@@ -4157,6 +4157,584 @@
     "block": 11,
     "authorization": "not_proven_on_chain"
    }
+  },
+  {
+   "name": "N11: the set lists the adapters in another order than the release",
+   "defect": "N11",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A2",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N2",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "N11: a block at exactly T counts for the floor",
+   "defect": "N11",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 300
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 2,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "N11: a release whose validFrom is exactly the time of D is in force",
+   "defect": "N11",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     },
+     {
+      "validFrom": 1100,
+      "rows": [
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "verifier_not_in_release"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "N11: a window that ends exactly seven days after T is not too far",
+   "defect": "N11",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 604900,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "hold": "open"
+   },
+   "draft1": {
+    "hold": "open"
+   }
+  },
+  {
+   "name": "N3: block time runs back",
+   "defect": "N3",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 450
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "hold": "block_time_invalid"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
   }
  ],
  "effects": [
@@ -4172,8 +4750,7 @@
    ],
    "want": {
     "verdict": "met",
-    "which": [],
-    "slots": []
+    "which": []
    },
    "draft1": "met"
   },
@@ -4194,8 +4771,7 @@
     "verdict": "unmet",
     "which": [
      1
-    ],
-    "slots": []
+    ]
    },
    "draft1": "unmet"
   },
@@ -4207,8 +4783,7 @@
    "declared": [],
    "want": {
     "verdict": "no_effect_declared",
-    "which": [],
-    "slots": []
+    "which": []
    },
    "draft1": "no_effect_declared"
   },
@@ -4224,8 +4799,7 @@
    ],
    "want": {
     "verdict": "not_executed",
-    "which": [],
-    "slots": []
+    "which": []
    },
    "draft1": "not_executed"
   },
@@ -4241,8 +4815,7 @@
    ],
    "want": {
     "verdict": "unprovable",
-    "which": [],
-    "slots": []
+    "which": []
    },
    "draft1": "unprovable"
   },
@@ -4259,13 +4832,7 @@
    ],
    "want": {
     "verdict": "only_slots_declared",
-    "which": [],
-    "slots": [
-     {
-      "index": 0,
-      "equalAtBlockEnd": false
-     }
-    ]
+    "which": []
    },
    "draft1": "unmet"
   },
@@ -4282,13 +4849,7 @@
    ],
    "want": {
     "verdict": "only_slots_declared",
-    "which": [],
-    "slots": [
-     {
-      "index": 0,
-      "equalAtBlockEnd": true
-     }
-    ]
+    "which": []
    },
    "draft1": "met"
   },
@@ -4308,15 +4869,59 @@
    ],
    "want": {
     "verdict": "met",
-    "which": [],
-    "slots": [
-     {
-      "index": 1,
-      "equalAtBlockEnd": false
-     }
-    ]
+    "which": []
    },
    "draft1": "unmet"
+  },
+  {
+   "name": "N11: a slot declared before an event that is seen",
+   "defect": "N11",
+   "executed": true,
+   "direct": true,
+   "declared": [
+    {
+     "slot": true,
+     "seen": false
+    },
+    {
+     "seen": true
+    }
+   ],
+   "want": {
+    "verdict": "met",
+    "which": []
+   },
+   "draft1": "unmet"
+  }
+ ],
+ "entryEffects": [
+  {
+   "name": "executed, the batch does not name the asserter",
+   "executed": true,
+   "asserter": false,
+   "want": {
+    "verdict": "no_effect_declared",
+    "which": []
+   }
+  },
+  {
+   "name": "executed, the batch names the asserter: held until certen-effects/1 is frozen",
+   "executed": true,
+   "asserter": true,
+   "want": {
+    "verdict": "",
+    "which": null
+   },
+   "hold": "effects_format_unfrozen"
+  },
+  {
+   "name": "not executed, whatever the batch names",
+   "executed": false,
+   "asserter": true,
+   "want": {
+    "verdict": "not_executed",
+    "which": []
+   }
   }
  ]
 }

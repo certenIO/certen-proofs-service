@@ -27,6 +27,12 @@ type vectors struct {
 		Want             EffectResult
 		Draft1           string
 	} `json:"effects"`
+	EntryEffects []struct {
+		Name               string
+		Executed, Asserter bool
+		Want               EffectResult
+		Hold               string
+	} `json:"entryEffects"`
 }
 
 func load(t *testing.T) vectors {
@@ -41,7 +47,7 @@ func load(t *testing.T) vectors {
 	if err := d.Decode(&v); err != nil {
 		t.Fatal(err)
 	}
-	if len(v.Legs) < 38 || len(v.Effects) < 8 {
+	if len(v.Legs) < 43 || len(v.Effects) < 9 || len(v.EntryEffects) < 3 {
 		t.Fatalf("%d leg and %d effect vectors", len(v.Legs), len(v.Effects))
 	}
 	return v
@@ -78,6 +84,11 @@ func TestVectors(t *testing.T) {
 			seen[c.Defect] = true
 		}
 	}
+	for _, c := range v.EntryEffects {
+		if got, hold := EntryEffects(c.Executed, c.Asserter); !reflect.DeepEqual(got, c.Want) || hold != c.Hold {
+			t.Errorf("%s: %+v %q, want %+v %q", c.Name, got, hold, c.Want, c.Hold)
+		}
+	}
 	for _, d := range []string{"F1", "F2", "F3", "F4", "F5", "F7", "M6", "M7", "D1"} {
 		if !seen[d] {
 			t.Errorf("no vector shows draft 1 failing on %s", d)
@@ -93,7 +104,7 @@ type predecessor struct {
 
 // decideDraft1 is the text of draft 1, C1 to C5, kept to show what it got wrong.
 func decideDraft1(f Facts, p *predecessor, anchorOf map[string]string) Decision {
-	k := &kernel{used: map[string]bool{}, sets: map[string][]Verifier{}, proofs: map[string]bool{}}
+	k := newKernel()
 	for _, b := range f.Blocks {
 		moved := false
 		for _, e := range b.Events {
@@ -171,6 +182,7 @@ type world struct {
 	f     Facts
 	pre   *predecessor
 	ops   int
+	ran   bool           // the leg itself ran
 	chain map[string]Leg // the legs on Accumulate, by hash
 }
 
@@ -205,7 +217,7 @@ func pick[T any](r *rand.Rand, xs ...T) T { return xs[r.IntN(len(xs))] }
 
 func newWorld(seed uint64) *world {
 	r := rand.New(rand.NewPCG(seed, 7))
-	w := &world{r: r, k: &kernel{used: map[string]bool{}, sets: map[string][]Verifier{}, proofs: map[string]bool{}}, chain: map[string]Leg{}}
+	w := &world{r: r, k: newKernel(), chain: map[string]Leg{}}
 	w.f.Releases = []Release{{Rows: []Row{{"A1", "adapter", "N1"}, {"A2", "adapter", "N2"}}}}
 	pre := Leg{TxHash: "pre", Kind: 1, Leaf: "P", Epoch: pick(r, "0", "e1", "e2"), NotAfter: 100 + uint64(r.IntN(12))*100, Time: uint64(r.IntN(12)) * 100}
 	leg := Leg{TxHash: "leg", Kind: 1, Leaf: "L", Epoch: pick(r, "0", "e1", "e2", "never"), NotAfter: 100 + uint64(r.IntN(18))*100, Time: uint64(r.IntN(12)) * 100}
@@ -223,7 +235,7 @@ func newWorld(seed uint64) *world {
 
 // step makes one block.
 func (w *world) step(n uint64) {
-	b := Block{Number: n, Time: n * 100}
+	b := Block{Number: n, Time: n * 100, Hash: fmt.Sprintf("b%d", n)}
 	for range w.r.IntN(4) {
 		var e *Event
 		switch w.r.IntN(6) {
@@ -252,9 +264,9 @@ func (w *world) step(n uint64) {
 			if l, ok := w.chain[tx]; ok && l.Time <= b.Time {
 				e = &Event{Proof: &Proof{Anchor: pick(w.r, "N1", "N2"), TxHash: tx}}
 			}
-		case 3: // the attacker runs the predecessor's hash under fields of his own
+		case 3: // the attacker runs the predecessor's hash, or the leg's, under fields of his own
 			if w.k.exists {
-				e = w.run(b.Time, Leg{TxHash: "pre", Kind: 1, Leaf: "Z", Epoch: w.k.epoch, NotAfter: b.Time}, other)
+				e = w.run(b.Time, Leg{TxHash: pick(w.r, "pre", "pre", "pre", "leg"), Kind: 1, Leaf: "Z", Epoch: w.k.epoch, NotAfter: b.Time}, other)
 			}
 		case 4:
 			if l, ok := w.chain["pre"]; ok {
@@ -262,6 +274,7 @@ func (w *world) step(n uint64) {
 			}
 		case 5:
 			e = w.run(b.Time, w.f.Leg, pick(w.r, relA, relB, other))
+			w.ran = w.ran || e != nil
 		}
 		if e != nil {
 			w.k.apply(*e)
@@ -289,9 +302,8 @@ func violations(t *testing.T, seeds int, decide func(Facts, *predecessor) Decisi
 				}
 				continue
 			}
-			ran := w.k.used[usedKey(1, "leg")]
-			if d != first || first.Status == NotExecuted && ran {
-				bad = append(bad, fmt.Sprintf("seed %d: %+v, then %+v, ran=%v", s, first, d, ran))
+			if d != first || first.Status == NotExecuted && w.ran {
+				bad = append(bad, fmt.Sprintf("seed %d: %+v, then %+v, ran=%v", s, first, d, w.ran))
 				break
 			}
 		}
@@ -341,7 +353,6 @@ func TestFactsThatCannotBeAreRefused(t *testing.T) {
 		"no such kind":       func(f *Facts) { f.Leg.Kind = 3 },
 		"releases unordered": func(f *Facts) { f.Releases = []Release{{ValidFrom: 5}, {ValidFrom: 5}} },
 		"a missing block":    func(f *Facts) { f.Blocks = []Block{{Number: 1}, {Number: 3}} },
-		"time runs back":     func(f *Facts) { f.Blocks = []Block{{Number: 1, Time: 5}, {Number: 2, Time: 4}} },
 		"a run before code":  func(f *Facts) { f.Blocks = []Block{{Events: []Event{{Run: &Run{TxHash: "x"}}}}} },
 		"created twice":      func(f *Facts) { f.Blocks = []Block{{Events: []Event{{Create: &Create{}}, {Create: &Create{}}}}} },
 	} {

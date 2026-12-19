@@ -1,4 +1,4 @@
-// Package rules is the canonical choice of certen-exec-result/1 (C07 DESIGN.md, draft 3, rules C1 to C5, C9 and C11) as
+// Package rules is the canonical choice of certen-exec-result/1 (C07 DESIGN.md, draft 4, rules C1 to C5, C9 and C11) as
 // pure functions over chain facts: which block decides a kernel leg, what it decides, and what may be said about its
 // authorisation and effects. Nothing here reads a chain; callers pass facts of final blocks only.
 package rules
@@ -21,6 +21,8 @@ const (
 	holdKernelNotDeployed = "kernel_not_deployed"
 	holdWindowTooFar      = "window_too_far"
 	holdForeignLeaf       = "foreign_leaf"
+	holdBlockTimeInvalid  = "block_time_invalid"
+	holdEffectsUnfrozen   = "effects_format_unfrozen"
 )
 
 // MaxWindow is the kernel's and derivation's seven days, in seconds.
@@ -71,6 +73,7 @@ type Proof struct {
 // Block is a final block of the leg's chain.
 type Block struct {
 	Number uint64  `json:"number"`
+	Hash   string  `json:"hash,omitempty"`
 	Time   uint64  `json:"time"`
 	Events []Event `json:"events,omitempty"`
 }
@@ -199,10 +202,13 @@ func Decide(f Facts) (Decision, error) {
 			return Decision{}, ErrFacts
 		}
 	}
-	k := &kernel{used: map[string]bool{}, sets: map[string][]Verifier{}, proofs: map[string]bool{}}
+	k := newKernel()
 	for i, b := range f.Blocks {
-		if i > 0 && (b.Number != f.Blocks[i-1].Number+1 || b.Time < f.Blocks[i-1].Time) {
+		if i > 0 && b.Number != f.Blocks[i-1].Number+1 {
 			return Decision{}, ErrFacts
+		}
+		if i > 0 && b.Time < f.Blocks[i-1].Time {
+			return Decision{Hold: holdBlockTimeInvalid}, nil // a window that has closed could open again
 		}
 		rel := inForce(f.Releases, b.Time)
 		for _, e := range b.Events {
@@ -221,7 +227,7 @@ func Decide(f Facts) (Decision, error) {
 				if leaf != f.Leg.Leaf {
 					return Decision{Hold: holdForeignLeaf}, nil
 				}
-				return decideExecuted(b, rel, k.set, by), nil
+				return decideExecuted(b, rel, by), nil
 			}
 			k.apply(e)
 		}
@@ -260,18 +266,15 @@ func dead(l Leg, k *kernel, now uint64) string {
 	return WindowPassed
 }
 
-// decideExecuted is C5 for an executed leg: the verifier the kernel names, by address and by the code hash in the set.
-func decideExecuted(b Block, rel Release, set []Verifier, by string) Decision {
-	d := Decision{Status: Executed, Block: b.Number, Authorization: VerifierNotInRelease}
-	for _, v := range set {
-		if v.Address != by {
-			continue
-		}
-		if row, ok := rel.releaseRow(v); ok {
-			d.Authorization, d.Adapter = ProvenOnChain, row.Adapter
+// decideExecuted is C5 for an executed leg: the verifier the kernel's log names is a row's adapter. The kernel itself checked that
+// it was in the set and had the code hash it was added with; the release pins the code at that address.
+func decideExecuted(b Block, rel Release, by string) Decision {
+	for _, row := range rel.Rows {
+		if row.Adapter == by {
+			return Decision{Status: Executed, Block: b.Number, Authorization: ProvenOnChain, Adapter: by}
 		}
 	}
-	return d
+	return Decision{Status: Executed, Block: b.Number, Authorization: VerifierNotInRelease}
 }
 
 // authorization is C5 for a leg that did not run: the set in force during the leg's epoch, or the present set when the kernel has
@@ -304,31 +307,32 @@ const (
 	OnlySlotsDeclared = "only_slots_declared"
 )
 
-// Effect is one declaration with what the chain shows for it. An event declaration (Slot false) has Seen: the event is in the leg's
-// own receipt, or the on-chain asserter passed. A slot declaration has Seen: the slot holds the value in the state after the
-// deciding block.
+// Effect is one declaration with what the chain shows for it. Seen: the event is in the leg's own receipt. A slot declaration (Slot)
+// is never judged: a later transaction of the same block may have written the slot.
 type Effect struct {
 	Slot bool `json:"slot,omitempty"`
 	Seen bool `json:"seen"`
 }
 
-// SlotReport says what a declared slot holds at the end of the deciding block. It is no verdict on the leg: a later transaction of
-// the same block may have written the slot.
-type SlotReport struct {
-	Index      int  `json:"index"`
-	AtBlockEnd bool `json:"equalAtBlockEnd"`
-}
-
 // EffectResult is core.effects.
 type EffectResult struct {
-	Verdict string       `json:"verdict"`
-	Which   []int        `json:"which"`
-	Slots   []SlotReport `json:"slots"`
+	Verdict string `json:"verdict"`
+	Which   []int  `json:"which"`
 }
 
-// Effects is C11. direct: the transaction called the kernel itself.
+// EntryEffects is what an entry may say today, with the state that holds the leg when it may say nothing. asserter: the batch names
+// the release's effect asserter. How such a batch is read is certen-effects/1, which is not written; until it is frozen no verdict
+// of Effects may reach an entry.
+func EntryEffects(executed, asserter bool) (EffectResult, string) {
+	if executed && asserter {
+		return EffectResult{}, holdEffectsUnfrozen
+	}
+	return Effects(executed, true, nil), ""
+}
+
+// Effects is C11. direct: the transaction called the kernel itself, with the canonical encoding of its arguments.
 func Effects(executed, direct bool, declared []Effect) EffectResult {
-	r := EffectResult{Which: []int{}, Slots: []SlotReport{}}
+	r := EffectResult{Which: []int{}}
 	if !executed {
 		r.Verdict = EffectNotExecuted
 		return r
@@ -336,7 +340,6 @@ func Effects(executed, direct bool, declared []Effect) EffectResult {
 	events := 0
 	for i, e := range declared {
 		if e.Slot {
-			r.Slots = append(r.Slots, SlotReport{Index: i, AtBlockEnd: e.Seen})
 			continue
 		}
 		events++
