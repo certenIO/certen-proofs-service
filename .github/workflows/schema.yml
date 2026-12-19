@@ -62,4 +62,5 @@ jobs:
             fi
           done
       - run: go vet ./...
+      - uses: foundry-rs/foundry-toolchain@v1 # anvil, the EVM node pkg/chaingate is tested against
       - run: go test ./... -count=1
