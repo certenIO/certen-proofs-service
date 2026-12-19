@@ -213,7 +213,7 @@ func (p *pass) included(ctx context.Context, l types.Log) (*evidence.Inclusion, 
 		return nil, evidence.Receipt{}, err
 	}
 	if b.Header.Hash() != l.BlockHash {
-		return nil, evidence.Receipt{}, held("providers_disagree", "a log names another block %d than the chain has", l.BlockNumber)
+		return nil, evidence.Receipt{}, p.doubt(ctx, "providers_disagree", "a log names another block %d than the chain has", l.BlockNumber)
 	}
 	r, err := evidence.Find(b, l)
 	if err != nil {

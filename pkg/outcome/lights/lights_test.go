@@ -86,6 +86,11 @@ func TestWalk(t *testing.T) {
 	if _, _, err := walk(Cursor{at.Number, common.Hash{1}}, to); !errors.Is(err, ErrGap) {
 		t.Fatalf("a cursor on another chain: %v", err)
 	}
+	fork := types.CopyHeader(to)
+	fork.Extra = []byte("fork")
+	if at, _, err := walk(Cursor{}, fork); !errors.Is(err, ErrGap) || at.Number >= to.Number.Uint64() {
+		t.Fatalf("another final block of this number: %d, %v", at.Number, err)
+	}
 
 	hidden := want[4]
 	lies := map[string]simchain.Edit{

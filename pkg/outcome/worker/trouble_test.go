@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -258,6 +260,10 @@ func TestRun(t *testing.T) {
 // Both operators tell the same lie. It may take time, and never becomes an answer.
 func TestLies(t *testing.T) {
 	w := start(t)
+	w.s.Until(simchain.ProveCfdc, true)
+	proof := w.s.Find(simchain.ProveCfdc)
+	w.s.Calls(w.s.Time()+1, simchain.Call{To: *proof.To, Data: proof.Input}) // anybody may send it again
+	control := w.s.Until(simchain.ControlCff7, true)
 	w.s.Until(simchain.Run27a6, true)
 	w.s.Finish()
 	l, gone := w.leg(cfdc, cfdcTime), w.leg(old80b4, old80b4Time)
@@ -289,10 +295,29 @@ func TestLies(t *testing.T) {
 			return all(m, params, result)
 		}
 	}
+	without := func(tx common.Hash) simchain.Edit {
+		return func(m string, _ []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+			if m != "eth_getLogs" {
+				return result, nil
+			}
+			var logs []json.RawMessage
+			_ = json.Unmarshal(result, &logs)
+			return json.Marshal(slices.DeleteFunc(logs, func(l json.RawMessage) bool { return bytes.Contains(l, []byte(tx.Hex())) }))
+		}
+	}
+	block := func(n uint64) string { return w.s.BlockHash(n).Hex() }
+	// A leg of the epoch that ended in a CONTROL which changed no verifier. Without it the window would seem to have passed.
+	const at = 1796886605
+	left := legOf(t, w.s.Intents[cfdc], at, func(g *derivation.Leg) {
+		g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = w.epochOf(cfdc), at-60, at+60, [32]byte{1}
+	})
 	anchor := common.HexToAddress(w.list[0].On(base)[0].Anchor)
 	client := common.HexToAddress(w.list[0].On(base)[0].LightClient)
 	honest := w.worker(nil)
-	want, wantGone := judge(t, honest, l), judge(t, honest, gone)
+	want, wantGone, wantLeft := judge(t, honest, l), judge(t, honest, gone), judge(t, honest, left)
+	if wantLeft.Reason != rules.EpochMoved {
+		t.Fatalf("%+v", wantLeft)
+	}
 	leaf27 := judge(t, honest, other).Leaf
 	both := func(lies ...simchain.Edit) simchain.Edit {
 		return func(m string, params []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
@@ -317,6 +342,10 @@ func TestLies(t *testing.T) {
 		"no header in the light client":          {drop(client, common.Hash{}), l, "log_gap"},
 		"a CONTROL is missing":                   {drop(w.s.Kernel, controlApplied), gone, "log_gap"},
 		"a CONTROL leaves the verifiers it adds": {drop(w.s.Kernel, verifierAdded), gone, "log_gap"},
+		"a run in another block":                 {swap(executed, block(w.blockOf(simchain.RunCfdc)), block(1)), l, "providers_disagree"},
+		"a CONTROL in another block":             {swap(controlApplied, block(control), block(1)), left, "providers_disagree"},
+		"only the second proof":                  {without(proof.Hash), l, "log_gap"},
+		"a CONTROL that changes no verifier":     {without(w.s.Find(simchain.ControlCff7).Hash), left, "log_gap"},
 		"a CONTROL with another epoch":           {swap(controlApplied, "96d6bcec", "96d6bced"), gone, "control_salt_unknown"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -329,6 +358,8 @@ func TestLies(t *testing.T) {
 			s, answer := judge(t, x, c.leg), want
 			if c.leg.TxHash == gone.TxHash {
 				answer = wantGone
+			} else if c.leg.TxHash == left.TxHash {
+				answer = wantLeft
 			}
 			if s != answer {
 				t.Fatalf("after the lie\n%+v\nwant\n%+v", s, answer)
@@ -442,6 +473,14 @@ func TestMadeLegs(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 	wantHold(t, judge(t, x, leg(cfdc, at, func(g *derivation.Leg) { g.Kernel = [20]byte{1}; g.Epoch = now })), "kernel_not_deployed")
+	// a kernel whose address no build of the releases gives
+	list := bytes.ReplaceAll(simchain.Releases, []byte(x.Releases[0].Kernels[0].Deployer), []byte("0x0000000000000000000000000000000000000001"))
+	unknown := w.worker(nil)
+	var err error
+	if unknown.Releases, err = release.Parse(list); err != nil {
+		t.Fatal(err)
+	}
+	wantHold(t, judge(t, unknown, w.leg(cfdc, cfdcTime)), "kernel_code_unknown")
 	wantHold(t, judge(t, x, leg(cfdc, at, func(g *derivation.Leg) { g.Kind = 2; g.Epoch = now })), "not_the_kernels_account")
 }
 

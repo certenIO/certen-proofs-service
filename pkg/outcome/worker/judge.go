@@ -284,7 +284,6 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, marks []uint6
 	notRun := d.Status == rules.NotExecuted
 
 	var c rules.Core
-	before := p.events // the proofs that count
 	if notRun {
 		if c, err = p.notExecuted(ctx, &core, marks, at); err != nil {
 			return err
@@ -295,7 +294,6 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, marks []uint6
 			return err
 		}
 		p.out.Tx = run.TxHash.Hex()
-		before = slices.DeleteFunc(slices.Clone(p.events), func(e logged) bool { return !e.before(run) })
 	}
 
 	var row release.Row
@@ -303,13 +301,13 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, marks []uint6
 	if d.Authorization == rules.ProvenOnChain {
 		rows := rel.On(p.leg.ChainID)
 		row = rows[slices.IndexFunc(rows, func(r release.Row) bool { return r.Adapter == d.Adapter })]
-		i := slices.IndexFunc(before, func(e logged) bool {
+		i := slices.IndexFunc(p.events, func(e logged) bool {
 			return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor && e.log.BlockNumber <= at.Number.Uint64()
 		})
 		if i < 0 {
 			return p.doubt(ctx, "log_gap", "the adapter took a proof that no log of its anchor shows")
 		}
-		if way, err = p.proven(ctx, &core.Authorization, row, before[i].log); err != nil {
+		if way, err = p.proven(ctx, &core.Authorization, row, p.events[i].log); err != nil {
 			return err
 		}
 	} else {
@@ -504,7 +502,7 @@ func (p *pass) toShow(c rules.Core, rel release.Release, proven string) (map[com
 func (p *pass) stateAfter(ctx context.Context, core string, D uint64, want map[common.Address][]common.Hash) (chain.State, error) {
 	fits := func(st chain.State) (bool, error) {
 		n := st.Header.Number.Uint64()
-		if n < D || n > p.final.Number.Uint64() {
+		if n < D {
 			return false, nil
 		}
 		h, err := p.header(ctx, n)

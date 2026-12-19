@@ -206,6 +206,8 @@ func TestAdiriProven(t *testing.T) {
 	built(t, x, s, rules.Executed, "", rules.ProvenOnChain, run)
 
 	y := there(w.worker2017(nil))
+	w.com.to = w.blockOf(simchain.HeaderCfdc) - 1 // the header steps of the proof are missing, and that is no gap
+	wantHold(t, judge(t, y, l), "awaiting_committee")
 	w.com.to = run - 2 // the proof is in the block before the run
 	wantHold(t, judge(t, y, l), "awaiting_committee")
 	w.com.to = run - 1 // the walk reaches the proof, and the run itself has no certificate
