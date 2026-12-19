@@ -48,25 +48,30 @@ type adiriWorld struct {
 
 type when struct{ epoch, time uint64 }
 
-// onAdiri replays the history up to the kernel's second set of verifiers, and adds one block for each entry of after.
+// onAdiri replays the history up to the header of cfdc0555, and adds one block for each entry of after.
 func onAdiri(t *testing.T, after ...when) (*adiriWorld, *Worker) {
+	t.Helper()
+	return onAdiriUntil(t, simchain.HeaderCfdc, after...)
+}
+
+func onAdiriUntil(t *testing.T, last string, after ...when) (*adiriWorld, *Worker) {
 	t.Helper()
 	s := simchain.Start(t, base) // the signatures of the history name this chain
 	list, err := release.Parse(simchain.Releases)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Until(simchain.HeaderCfdc, true)
+	s.Until(last, true)
 	w := &adiriWorld{world: &world{t: t, s: s, list: list}, node: s.Provider(1), end: s.Head()}
 	for range after {
 		s.Mine(s.Time()+1, 0)
 	}
 	s.Finish()
-	last := after[len(after)-1]
+	newest := after[len(after)-1]
 	s.Epochs(w.node, chain.Adiri, func(h *types.Header) {
 		n, e := h.Number.Uint64(), when{0, h.Time}
 		if n > w.end {
-			e = last
+			e = newest
 			if i := n - w.end - 1; i < uint64(len(after)) {
 				e = after[i]
 			}
@@ -189,4 +194,57 @@ func TestAdiriEpochMoved(t *testing.T) {
 	// The epoch before ended after T, so its late blocks decide, not the first ones of the next.
 	w, x = onAdiri(t, when{1, T - 9000}, when{1, T + 5}, when{1, T + 3000}, when{2, T - 3}, when{2, T + 4}, when{2, T + 7001}, when{3, T + 7002})
 	built(t, x, judge(t, x, w.leg2017(old80b4, T)), rules.NotExecuted, rules.EpochMoved, rules.VerifierNotInRelease, w.end+2)
+}
+
+// With one operator the light client's events come from the header walk, and only as far as the committee has signed. What eth_getLogs says of it
+// counts for nothing. The real proof of cfdc0555 names Base Sepolia, so its leg is judged here on a chain with Adiri's rules under that number.
+func TestAdiriProven(t *testing.T) {
+	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
+	run := w.blockOf(simchain.RunCfdc)
+	l := w.leg(cfdc, cfdcTime)
+	there := func(x *Worker) *Worker { x.Chains[base] = x.Chains[chain.Adiri]; return x }
+	s := judge(t, there(x), l)
+	built(t, x, s, rules.Executed, "", rules.ProvenOnChain, run)
+
+	y := there(w.worker2017(nil))
+	w.com.to = run - 2 // the proof is in the block before the run
+	wantHold(t, judge(t, y, l), "awaiting_committee")
+	w.com.to = run - 1 // the walk reaches the proof, and the run itself has no certificate
+	wantHold(t, judge(t, y, l), "awaiting_committee")
+	w.com.to = run
+	if again := judge(t, y, l); again != s {
+		t.Fatalf("%+v\n%+v", s, again)
+	}
+
+	// The node leaves a header of the light client out of a block's receipts: the walk stops there.
+	z := there(w.worker2017(nil))
+	client := common.HexToAddress(w.list[0].On(base)[0].LightClient)
+	w.node.Also(func(m string, params []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+		return simchain.Dropping(func(a common.Address, _ []common.Hash) bool { return a == client })(m, params, result)
+	})
+	wantHold(t, judge(t, z, l), "log_gap")
+	w.node.Also(nil)
+	if again := judge(t, z, l); again != s {
+		t.Fatalf("%+v\n%+v", s, again)
+	}
+}
+
+// A run of another leaf under the leg's hash is a fact, and still no end: the leg is looked at again in every pass (note N2 of review 7).
+func TestForeignLeafIsNoEnd(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	if err := x.Store.AddLeg(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.Store.SetState(ctx, l.Key, store.State{Phase: store.Held, Hold: "foreign_leaf"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := x.Store.State(ctx, l.Key); s.Phase != store.Built || s.Hold != "" {
+		t.Fatalf("%+v", s)
+	}
 }

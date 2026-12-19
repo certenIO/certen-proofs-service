@@ -283,6 +283,7 @@ type Edit func(method string, params []json.RawMessage, result json.RawMessage) 
 type Provider struct {
 	URL   string
 	edit  atomic.Pointer[Edit]
+	also  atomic.Pointer[Edit]
 	ask   func(params []byte) []byte // changes a question before it goes to the chain
 	Asked atomic.Int64
 }
@@ -293,6 +294,15 @@ func (p *Provider) Set(e Edit) {
 		p.edit.Store(nil)
 	} else {
 		p.edit.Store(&e)
+	}
+}
+
+// Also puts a second edit after the first one; nil takes it away.
+func (p *Provider) Also(e Edit) {
+	if e == nil {
+		p.also.Store(nil)
+	} else {
+		p.also.Store(&e)
 	}
 }
 
@@ -348,6 +358,9 @@ func (s *Sim) answer(p *Provider, body []byte) json.RawMessage {
 		result = json.RawMessage("null")
 	}
 	if e := p.edit.Load(); e != nil && err == nil {
+		result, err = (*e)(q.Method, q.Params, result)
+	}
+	if e := p.also.Load(); e != nil && err == nil {
 		result, err = (*e)(q.Method, q.Params, result)
 	}
 	out := map[string]any{"jsonrpc": "2.0", "id": q.ID, "result": result}
