@@ -56,3 +56,6 @@ config.bat
 
 # never commit real env files
 .env
+
+# The lifted build packages are source, not build output.
+!lift/**/build/

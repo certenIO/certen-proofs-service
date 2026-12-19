@@ -1,0 +1,394 @@
+[
+  {
+    "file": "append.go",
+    "function": "PlanAppend",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "if false",
+    "reason": "The error of the final NewAddendum call is unreachable: NewAddendum fails only for a (chain, level, kind) that is not a table row (PlanAppend returns finality_chain_broken{kind} for exactly that two statements earlier), for a level the chain already holds (PlanAppend returns level_already_present just before), for a container that does not decode or whose header disagrees with the addendum's kind, chain or level (Registry.JudgeAddendum, which runs immediately before it on the same evidence, decodes the same container strictly and returns finality_evidence_malformed or finality_block_mismatch for exactly those). With the guard off the same value is returned. The guard stays as the defence in depth of the last constructor call, and every other error guard of PlanAppend is killed by a test."
+  },
+  {
+    "file": "capturers.go",
+    "function": "SupervisorConfig.withDefaults",
+    "operator": "cmp_boundary",
+    "original": "c.RestartMax < c.RestartMin",
+    "mutated": "c.RestartMax <= c.RestartMin",
+    "reason": "The mutated comparison is the inner one, evaluated after RestartMax was replaced by the 5 minute default: it differs only when RestartMin equals exactly 5 minutes, and then 'RestartMax = RestartMin' assigns the value RestartMax already has. (The outer comparison with the same text is killed: TestSupervisorConfigDefaultsAndClamps keeps equal bounds of 3 s.)"
+  },
+  {
+    "file": "capturers.go",
+    "function": "superviseCapturer",
+    "operator": "cmp_boundary",
+    "original": "wait > cfg.RestartMax",
+    "mutated": "wait >= cfg.RestartMax",
+    "reason": "The clamp assigns cfg.RestartMax to wait when wait exceeds it; at wait == cfg.RestartMax the mutated comparison also assigns cfg.RestartMax, the value wait already has, so no execution can tell > from >=. (The flip to <= and the unclamped doubling are killed by TestCapturerRestartBackoffDoublesIsClampedAndResetsAfterALongRun.)"
+  },
+  {
+    "file": "addendum.go",
+    "function": "Top",
+    "operator": "cmp_boundary",
+    "original": "a.Level > top",
+    "mutated": "a.Level >= top",
+    "reason": "When a.Level equals top, assigning top = a.Level leaves top unchanged, so > and >= give the same result for every chain."
+  },
+  {
+    "file": "addendum.go",
+    "function": "ParseProofID",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "if false",
+    "reason": "The string was already checked to be 36 characters with lower-case hex digits at every non-dash position, so hex.DecodeString of the dash-stripped 32 digits cannot fail; the branch is unreachable defence."
+  },
+  {
+    "file": "addendum.go",
+    "function": "strictObject",
+    "operator": "logic_swap",
+    "original": "err != nil || !ok",
+    "mutated": "err != nil && !ok",
+    "reason": "The text passed json.Valid, so Token never errs; when the first token is not a Delim, d is the zero Delim which is != '{', so the third operand refuses it exactly as the original does."
+  },
+  {
+    "file": "addendum.go",
+    "function": "strictObject",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "if false",
+    "reason": "The text passed json.Valid, so dec.Token inside the object cannot return an error; the branch is unreachable."
+  },
+  {
+    "file": "addendum.go",
+    "function": "strictObject",
+    "operator": "guard_off",
+    "original": "if err := dec.Decode(&v); err != nil",
+    "mutated": "if err := dec.Decode(&v); false",
+    "reason": "The text passed json.Valid, so decoding the value that follows a key cannot fail; the branch is unreachable."
+  },
+  {
+    "file": "addendum.go",
+    "function": "strictHex",
+    "operator": "guard_off",
+    "original": "if len(s)%2 != 0",
+    "mutated": "if false",
+    "reason": "An odd-length string reaches hex.DecodeString, which refuses it, and that refusal returns the identical named state (field, not_lowercase_hex), so the observable result is the same."
+  },
+  {
+    "file": "addendum.go",
+    "function": "strictHex",
+    "operator": "int_literal",
+    "original": "len(s)%2 != 0",
+    "mutated": "len(s)%1 != 0",
+    "reason": "Same as the guard: with the odd-length check weakened the odd string is refused by hex.DecodeString with the identical not_lowercase_hex state."
+  },
+  {
+    "file": "addendum.go",
+    "function": "strictHex",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "if false",
+    "reason": "Every character was just checked to be a lower-case hex digit and the length to be even, so hex.DecodeString cannot fail; the branch is unreachable."
+  },
+  {
+    "file": "codec.go",
+    "function": "Reader.LP",
+    "operator": "int_literal",
+    "original": "max >= 0",
+    "mutated": "max >= -1",
+    "reason": "For max == -1 the comparison uint64(n) > uint64(max) is n > 2^64-1, which is never true, so treating -1 as a bound is identical to treating it as no bound."
+  },
+  {
+    "file": "codec.go",
+    "function": "Reader.Count",
+    "operator": "cmp_boundary",
+    "original": "minElem > 0",
+    "mutated": "minElem >= 0",
+    "reason": "For minElem == 0 the product n*minElem is 0, which is never greater than the remaining length, so the check is a no-op either way."
+  },
+  {
+    "file": "codec.go",
+    "function": "Reader.Nodes",
+    "operator": "cmp_boundary",
+    "original": "i > 0",
+    "mutated": "i >= 0",
+    "reason": "At i == 0 prev is the zero hash and the check h <= prev would need a keccak256 output of 32 zero bytes, which no node produces (no preimage is known)."
+  },
+  {
+    "file": "codec.go",
+    "function": "EncodeNodes",
+    "operator": "cmp_boundary",
+    "original": "string(list[j].h[:]) < string(list[j-1].h[:])",
+    "mutated": "string(list[j].h[:]) <= string(list[j-1].h[:])",
+    "reason": "The list was de-duplicated on the hash first, so two adjacent entries never have equal hashes and < and <= order identically."
+  },
+  {
+    "file": "evidence.go",
+    "function": "DeriveIncluded",
+    "operator": "guard_off",
+    "original": "if h.Hash != [32]byte(s.BlockHash)",
+    "mutated": "if false",
+    "reason": "s.Verify() has already required keccak256(s.Header) == s.BlockHash and ReadHeader computes h.Hash as keccak256 of the same bytes, so the two can never differ here."
+  },
+  {
+    "file": "pins.go",
+    "function": "EmbeddedPins",
+    "operator": "guard_off",
+    "original": "if err != nil || len(want) != 32",
+    "mutated": "if false",
+    "reason": "PinsSHA256 is a package constant pinned to 64 hex digits by TestThePinsConstantEqualsTheHashOfTheEmbeddedBytes; the branch is unreachable."
+  },
+  {
+    "file": "pins.go",
+    "function": "EmbeddedPins",
+    "operator": "logic_swap",
+    "original": "err != nil || len(want) != 32",
+    "mutated": "err != nil && len(want) != 32",
+    "reason": "PinsSHA256 is a package constant that TestThePinsConstantEqualsTheHashOfTheEmbeddedBytes pins to 64 lower-case hex digits, so decoding it cannot fail or be the wrong length; no input reaches the branch."
+  },
+  {
+    "file": "pins.go",
+    "function": "EthSepoliaPins.validate",
+    "operator": "cmp_boundary",
+    "original": "a.Period < e.Anchors[i-1].Period",
+    "mutated": "a.Period <= e.Anchors[i-1].Period",
+    "reason": "Equal periods are refused by the preceding anchor_period_duplicate check, so this comparison is only reached with unequal periods where < and <= agree."
+  },
+  {
+    "file": "pins.go",
+    "function": "EthSepoliaPins.validate",
+    "operator": "cmp_boundary",
+    "original": "e.MinParticipants*3 < e.SyncCommitteeSize*2",
+    "mutated": "e.MinParticipants*3 <= e.SyncCommitteeSize*2",
+    "reason": "The comparison is reached only with sync_committee_size == 512 (any other value is refused just before it as bad_value{sync_committee_size}), and 3*min_participants == 1024 has no integer solution, so < and <= agree for every reachable input."
+  },
+  {
+    "file": "pins.go",
+    "function": "walkKeys",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "if false",
+    "reason": "parsePins calls walkKeys only after json.Valid, so dec.Token cannot return an error; the branch is unreachable."
+  },
+  {
+    "file": "pins.go",
+    "function": "walkKeys",
+    "operator": "guard_off",
+    "original": "if _, err := dec.Token(); err != nil",
+    "mutated": "if _, err := dec.Token(); false",
+    "reason": "parsePins calls walkKeys only after json.Valid, so the closing delimiter is always present; the branch is unreachable."
+  },
+  {
+    "file": "registry.go",
+    "function": "NewRegistry",
+    "operator": "guard_off",
+    "original": "if err := r.RegisterProfile(p); err != nil",
+    "mutated": "if err := r.RegisterProfile(p); false",
+    "reason": "DefaultProfiles is fixed data that passes validate and has one profile per chain (pinned by the registry tests); the panic branch is unreachable."
+  },
+  {
+    "file": "registry.go",
+    "function": "Registry.Chains",
+    "operator": "cmp_boundary",
+    "original": "out[i] < out[j]",
+    "mutated": "out[i] <= out[j]",
+    "reason": "The slice holds map keys, which are distinct, so < and <= sort identically."
+  },
+  {
+    "file": "report.go",
+    "function": "Registry.VerifyLeg",
+    "operator": "cmp_boundary",
+    "original": "l > rep.Headline",
+    "mutated": "l >= rep.Headline",
+    "reason": "The loop visits LevelL1Posted then LevelFinalized, each once, and Headline starts at LevelNone, so l never equals Headline when compared."
+  },
+  {
+    "file": "state.go",
+    "function": "maxInt",
+    "operator": "cmp_boundary",
+    "original": "a > b",
+    "mutated": "a >= b",
+    "reason": "When a == b both branches return the same value."
+  },
+  {
+    "file": "table.go",
+    "function": "LevelAvailability",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "if false",
+    "reason": "KindFor returns the empty string on every error path, so skipping the early continue assigns the same empty string to out[l]."
+  },
+  {
+    "file": "upgrader.go",
+    "function": "UpgraderConfig.withDefaults",
+    "operator": "cmp_boundary",
+    "original": "d <= 0",
+    "mutated": "d < 0",
+    "reason": "For d == 0 the jitter branch returns 0 + Int63n(1) == 0, the same value as returning d."
+  },
+  {
+    "file": "upgrader.go",
+    "function": "UpgraderConfig.withDefaults",
+    "operator": "int_literal",
+    "original": "d <= 0",
+    "mutated": "d <= 1",
+    "reason": "For d == 1 the jitter branch returns 1 + Int63n(1) == 1, the same value as returning d."
+  },
+  {
+    "file": "upgrader.go",
+    "function": "Upgrader.upgradeLeg",
+    "operator": "guard_off",
+    "original": "if len(targets) == 0",
+    "mutated": "if false",
+    "reason": "With no missing stored level the loops below do nothing, done stays true and record(..., done) with the same current is called, so skipping the early return changes nothing observable."
+  },
+  {
+    "file": "upgrader.go",
+    "function": "Upgrader.upgradeLeg",
+    "operator": "int_literal",
+    "original": "len(targets) == 0",
+    "mutated": "len(targets) == -1",
+    "reason": "len(targets) == -1 is never true, which is the same as the guard being off (see that entry)."
+  },
+  {
+    "file": "upgrader.go",
+    "function": "Upgrader.upgradeLeg",
+    "operator": "cmp_boundary",
+    "original": "a.Level > current",
+    "mutated": "a.Level >= current",
+    "reason": "When a.Level equals current the assignment current = a.Level leaves it unchanged."
+  },
+  {
+    "file": "upgrader.go",
+    "function": "Upgrader.upgradeLeg",
+    "operator": "cmp_boundary",
+    "original": "w < MinPoll",
+    "mutated": "w <= MinPoll",
+    "reason": "At w == MinPoll (time.Second) the clamp assigns MinPoll, the same value. (Re-read RB12 OPS-A2 item 8: the entry named time.Second, the code names the constant MinPoll.)"
+  },
+  {
+    "file": "upgrader.go",
+    "function": "Upgrader.upgradeLeg",
+    "operator": "cmp_boundary",
+    "original": "wait < 0",
+    "mutated": "wait <= 0",
+    "reason": "wait is either -1 (unset) or at least one second, never 0, so < 0 and <= 0 agree."
+  },
+  {
+    "file": "upgrader.go",
+    "function": "Upgrader.build",
+    "operator": "int_literal",
+    "original": "make(chan out, 1)",
+    "mutated": "make(chan out, 2)",
+    "reason": "The goroutine sends exactly once, so capacity 2 behaves like capacity 1 (capacity 0 is killed by the goroutine-leak test)."
+  },
+  {
+    "file": "memory.go",
+    "function": "MemoryBudget.yieldYoungest",
+    "operator": "cmp_boundary",
+    "original": "t.age > v.age",
+    "mutated": "t.age >= v.age",
+    "reason": "Ages are unique among the builds in the budget: newAge hands out a strictly increasing counter, and a build that is run again re-joins with its old age only after its previous ticket has left (the hold is released when the prover returns, before the next try starts). With distinct ages > and >= choose the same ticket."
+  },
+  {
+    "file": "memory.go",
+    "function": "MemoryBudget.acquire",
+    "operator": "cmp_boundary",
+    "original": "b.wait <= 0",
+    "mutated": "b.wait < 0",
+    "reason": "A wait of 0 arms a timer that has already expired, so the loop refuses at its next iteration: the same refusal after no wait (a release landing in that instant is within the meaning of no wait)."
+  },
+  {
+    "file": "memory.go",
+    "function": "MemoryBudget.acquire",
+    "operator": "int_literal",
+    "original": "b.wait <= 0",
+    "mutated": "b.wait <= 1",
+    "reason": "A wait of 1 ns arms a timer that has expired by the time the loop looks again: the same refusal after no wait, as for a wait of 0."
+  },
+  {
+    "file": "memory.go",
+    "function": "MemoryBudget.Reserve",
+    "operator": "cmp_boundary",
+    "original": "n <= 0",
+    "mutated": "n < 0",
+    "reason": "Reserve(0) reserves zero bytes through acquire (used += 0, a gauge write) and returns a release that gives zero back: no state differs from the early return."
+  },
+  {
+    "file": "memory.go",
+    "function": "Hold.AddCtx",
+    "operator": "cmp_boundary",
+    "original": "n <= 0",
+    "mutated": "n < 0",
+    "reason": "Add(0) reserves zero bytes (used += 0, held += 0) instead of returning early: no observable difference."
+  },
+  {
+    "file": "memory.go",
+    "function": "Hold.Release",
+    "operator": "guard_off",
+    "original": "if h.budget == nil",
+    "mutated": "if false",
+    "reason": "A hold without a budget never holds bytes (Add returns before reserving) and is never a root (newHold returns before joining a ticket), so the next statement, if !h.root { if n > 0 ... return }, returns for it with n == 0: the same effect."
+  },
+  {
+    "file": "memory.go",
+    "function": "Hold.Release",
+    "operator": "cmp_boundary",
+    "original": "n > 0",
+    "mutated": "n >= 0",
+    "reason": "give(t, 0) subtracts zero, wakes the waiters once more and does nothing else; a spurious wake-up only makes waiters re-check a state that has not changed."
+  },
+  {
+    "file": "status.go",
+    "function": "BuilderStatus.Document",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "if false",
+    "reason": "json.Marshal(d) cannot fail here: d holds strings, a uint64 and one json.RawMessage, and that RawMessage is the Canonical rendering of a StateError, which is always valid JSON. The error branch is unreachable."
+  },
+  {
+    "file": "addendum.go",
+    "function": "CarriedLeg.Ref",
+    "operator": "int_literal",
+    "original": "len(hdr) == 0",
+    "mutated": "len(hdr) == -1",
+    "reason": "hdr is the decoding of a non-empty string (the empty string returned two statements earlier), so it holds at least one byte: len(hdr) == 0 and len(hdr) == -1 are both never true."
+  },
+  {
+    "file": "addendum.go",
+    "function": "CarriedLegWithHeaderOf",
+    "operator": "cmp_boundary",
+    "original": "len(b.HeaderRLP) > 0",
+    "mutated": "len(b.HeaderRLP) >= 0",
+    "reason": "for a block with an empty header hex.EncodeToString returns the empty string, the value HeaderRLP already holds, so assigning it changes nothing."
+  },
+  {
+    "file": "status.go",
+    "function": "var:statusMembers",
+    "operator": "int_literal",
+    "original": "make([]string, 0, t.NumField())",
+    "mutated": "make([]string, 1, t.NumField())",
+    "reason": "the extra empty member name added at index 0 is compared as k != m && EqualFold(k, m): for the empty name that is false for every key (a non-empty key is not EqualFold to it; an empty key equals it and is skipped), so the refusal set is unchanged."
+  },
+  {
+    "file": "status.go",
+    "function": "var:statusMembers",
+    "operator": "logic_swap",
+    "original": "name != \"\" && name != \"-\"",
+    "mutated": "name != \"\" || name != \"-\"",
+    "reason": "with || the names '' and '-' join statusMembers; k != m && EqualFold(k, m) is false for them for every key k (the same reasoning as the empty prefix element), so the refusal set is unchanged."
+  },
+  {
+    "file": "status.go",
+    "function": "checkStatusMemberNames",
+    "operator": "int_literal",
+    "original": "make([]string, 0, len(top))",
+    "mutated": "make([]string, 1, len(top))",
+    "reason": "the extra empty key at index 0 of the sorted key list is compared with every member name and is EqualFold to none of them (all non-empty), so no refusal is added or removed."
+  },
+  {
+    "file": "addendum.go",
+    "function": "ParseSection",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "if false",
+    "reason": "strictString fails with AddendumMalformed(leg.headerRlp, bad_value); with the guard off hs stays empty and strictHex of it yields a zero-length slice that the length rule right after refuses with the identical AddendumMalformed(leg.headerRlp, bad_value), so the verdict and the state are the same."
+  }
+]
