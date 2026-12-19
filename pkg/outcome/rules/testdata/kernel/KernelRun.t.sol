@@ -183,14 +183,18 @@ contract KernelRun {
         f.notAfter = uint64(block.timestamp + 10);
         f.epoch = k.epoch();
         vm.recordLogs();
-        try k.control(f, o, bytes32(n), v[by], "") {
-            report(vm.getRecordedLogs());
+        try k.control(f, o, salt(n), v[by], "") {
+            report(vm.getRecordedLogs(), salt(n));
         } catch {
             vm.getRecordedLogs();
         }
     }
 
-    function report(Vm.Log[] memory logs) internal {
+    function salt(uint256 i) internal pure returns (bytes32) {
+        return keccak256(abi.encode("salt", i));
+    }
+
+    function report(Vm.Log[] memory logs, bytes32 s) internal {
         string memory changes;
         bool some;
         for (uint256 i; i < logs.length; ++i) {
@@ -214,7 +218,7 @@ contract KernelRun {
             string.concat(
                 string.concat(firstControl ? "" : ",", '{"txHash":"', vm.toString(last.topics[1]), '","leaf":"', vm.toString(leaf)),
                 string.concat('","verifier":"', hexOf(address(uint160(uint256(last.topics[2])))), '","newEpoch":"'),
-                string.concat(vm.toString(epoch), '","changes":[', changes, '],"slots":', slots(), "}")
+                string.concat(vm.toString(epoch), '","salt":"', vm.toString(s), '","changes":[', changes, '],"slots":', slots(), "}")
             )
         );
         firstControl = false;

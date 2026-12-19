@@ -49,6 +49,8 @@ func TestStepVectors(t *testing.T) {
 			Named  []uint64
 			Steps  Steps
 			Files  fileSet
+			// LightClient replaces the file's where it is given, here and in Check.
+			LightClient *LightClient
 		}
 		Long struct {
 			Rule, RestSha256 string
@@ -62,16 +64,27 @@ func TestStepVectors(t *testing.T) {
 			Steps   Steps
 			Files   fileSet
 			Records map[string]Header
-			Named   map[string]string
-			Want    string
+			Hops    []struct {
+				From, To string
+				Steps    []Step
+			}
+			Named       map[string]string
+			Want        string
+			LightClient *LightClient
 		}
 	}
 	read(t, "step_vectors.json", &v)
-	if len(v.Build) < 9 || len(v.Check) < 29 {
+	if len(v.Build) < 12 || len(v.Check) < 84 {
 		t.Fatalf("%d and %d cases", len(v.Build), len(v.Check))
 	}
+	client := func(x *LightClient) LightClient {
+		if x != nil {
+			return *x
+		}
+		return v.LightClient
+	}
 	for _, c := range v.Build {
-		s, files, err := stepsOf(v.LightClient, c.Events, c.Named, c.Size)
+		s, files, err := stepsOf(client(c.LightClient), c.Events, c.Named, c.Size)
 		if err != nil || !reflect.DeepEqual(s, c.Steps) {
 			t.Errorf("%s: %v\n%s\nwant\n%s", c.Name, err, encode(s), encode(c.Steps))
 		}
@@ -86,7 +99,15 @@ func TestStepVectors(t *testing.T) {
 	}
 	for _, c := range v.Check {
 		records := heights(c.Records)
-		got := checkSteps(v.LightClient, c.Steps, heights(c.Named), StepSources{c.Files.get, proves, func(h uint64) (Header, bool) { r, ok := records[h]; return r, ok }}, c.Size)
+		got := checkSteps(client(c.LightClient), c.Steps, heights(c.Named), StepSources{c.Files.get, proves, func(h uint64) (Header, bool) { r, ok := records[h]; return r, ok },
+			func(from, to string) []Step {
+				for _, h := range c.Hops {
+					if h.From == from && h.To == to {
+						return h.Steps
+					}
+				}
+				return nil
+			}}, c.Size)
 		if got != c.Want {
 			t.Errorf("%s: %q, want %q", c.Name, got, c.Want)
 		}
@@ -108,9 +129,41 @@ func TestStepVectors(t *testing.T) {
 	if sum := sha256.Sum256(encode(s.Updates.Rest)); v.Long.RestSha256 != "0x"+hex.EncodeToString(sum[:]) {
 		t.Error("another rest")
 	}
-	if bad := CheckSteps(v.LightClient, s, map[uint64]string{2445: head(2445).Hash}, StepSources{func(n string) []byte { return files[n] }, proves, func(h uint64) (Header, bool) { return head(h), true }}); bad != "" {
+	if bad := CheckSteps(v.LightClient, s, map[uint64]string{2445: head(2445).Hash}, StepSources{func(n string) []byte { return files[n] }, proves, func(h uint64) (Header, bool) { return head(h), true }, hopper(v.LightClient)}); bad != "" {
 		t.Error(bad)
 	}
+}
+
+// hopper proves every hop in two steps, where there is a height between.
+func hopper(lc LightClient) func(from, to string) []Step {
+	return func(from, to string) []Step {
+		a, _ := number(from)
+		b, _ := number(to)
+		one := func(a, b uint64) Step { return lc.step(HeaderEvent{To: head(b), Call: callOf(lc, a, b, false)}, a) }
+		if b > a+1 {
+			return []Step{one(a, a+1), one(a+1, b)}
+		}
+		return []Step{one(a, b)}
+	}
+}
+
+// callOf is a direct call with a statement from header a to header b and proofs that hold in these tests.
+func callOf(lc LightClient, a, b uint64, agg bool) *Call {
+	h := func(s string) string { x := sha256.Sum256([]byte(s)); return hex.EncodeToString(x[:]) }
+	w := func(n uint64) string { return wordOf(n)[2:] }
+	p, q := head(a), head(b)
+	id, version := "ZKLC/P_step/v3", uint64(3)
+	if agg {
+		id, version = "ZKLC/P_agg/v1", 1
+	}
+	pv := h(id) + w(version) + lc.ChainIDHash[2:] + w(p.Height) + p.Hash[2:] + p.NextVals[2:] + w(p.Seconds) + w(uint64(p.Nanos)) +
+		w(q.Height) + q.Hash[2:] + q.NextVals[2:] + w(q.Seconds) + w(uint64(q.Nanos)) + w(0) + w(0)
+	if !agg {
+		pv += w(1)
+	}
+	raw, _ := hex.DecodeString(pv)
+	sum := sha256.Sum256(raw)
+	return &Call{"0x" + pv, "0x" + hex.EncodeToString(sum[:]) + strings.Repeat("00", 324), "0x" + strings.Repeat("0b", 260)}
 }
 
 func head(h uint64) Header {
@@ -131,22 +184,9 @@ func (c *chain) step(r *rand.Rand) {
 		if r.IntN(3) == 0 {
 			return nil
 		}
-		h := func(s string) string { x := sha256.Sum256([]byte(s)); return hex.EncodeToString(x[:]) }
-		w := func(n uint64) string { return wordOf(n)[2:] }
-		p, q := head(a), head(b)
-		agg := !backfill && r.IntN(4) == 0
-		id, version := "ZKLC/P_step/v3", uint64(3)
-		if agg {
-			id, version = "ZKLC/P_agg/v1", 1
-		}
-		pv := h(id) + w(version) + c.lc.ChainIDHash[2:] + w(p.Height) + p.Hash[2:] + p.NextVals[2:] + w(p.Seconds) + w(uint64(p.Nanos)) +
-			w(q.Height) + q.Hash[2:] + q.NextVals[2:] + w(q.Seconds) + w(uint64(q.Nanos)) + w(0) + w(0)
-		if !agg {
-			pv += w(1)
-		}
-		raw, _ := hex.DecodeString(pv)
-		sum := sha256.Sum256(raw)
-		return &Call{"0x" + pv, "0x" + hex.EncodeToString(sum[:]) + strings.Repeat("00", 324+r.IntN(2)), "0x" + strings.Repeat("0b", 260)}
+		k := callOf(c.lc, a, b, !backfill && r.IntN(4) == 0)
+		k.ProofA += strings.Repeat("00", r.IntN(2))
+		return k
 	}
 	if r.IntN(3) > 0 {
 		from := c.stored[len(c.stored)-1-r.IntN(min(3, len(c.stored)))]
@@ -182,7 +222,7 @@ func TestEveryWriterMakesTheSameSteps(t *testing.T) {
 		if err != nil {
 			t.Fatal(seed, err)
 		}
-		src := StepSources{func(n string) []byte { return files[n] }, proves, func(h uint64) (Header, bool) { return head(h), slices.Contains(c.stored, h) }}
+		src := StepSources{func(n string) []byte { return files[n] }, proves, func(h uint64) (Header, bool) { return head(h), slices.Contains(c.stored, h) }, hopper(c.lc)}
 		if bad := checkSteps(c.lc, s, hashes, src, size); bad != "" {
 			t.Fatalf("seed %d: %s", seed, bad)
 		}
@@ -244,6 +284,51 @@ func TestEveryWriterMakesTheSameSteps(t *testing.T) {
 		t.Errorf("the longest path has %d segments", longest)
 	}
 	t.Logf("%d cores, %d changed ones refused, longest path %d segments", built, refused, longest)
+}
+
+// 250 updates, the last one sent through a wrapper (review 5, B1). A wrapped step says where it starts, and the record shows only where
+// it ends: without a proof of the hop, one step could stand for all 250.
+func TestAWrappedStepHidesNothing(t *testing.T) {
+	lc := LightClient{"84532", "0x1c", wordOf(5), wordOf(1), wordOf(2), wordOf(3), wordOf(4), head(100)}
+	var events []HeaderEvent
+	for i := range uint64(250) {
+		events = append(events, HeaderEvent{To: head(110 + 10*i), Call: callOf(lc, 100+10*i, 110+10*i, false)})
+	}
+	events[249].Call = nil
+	last := lc.step(events[249], 100)
+	check := func(s Steps, files map[string][]byte, hop []Step) string {
+		return CheckSteps(lc, s, map[uint64]string{2600: head(2600).Hash}, StepSources{func(n string) []byte { return files[n] }, proves,
+			func(h uint64) (Header, bool) { return head(h), h == 2600 }, func(string, string) []Step { return hop }})
+	}
+	step := func(a, b uint64) Step { return lc.step(HeaderEvent{To: head(b), Call: callOf(lc, a, b, false)}, a) }
+	honest, files, err := StepsOf(lc, events, []uint64{2600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lie := Steps{Backfills: []StepList{}, Updates: StepList{Rest: []Step{last}, Segments: []string{}, To: "2600"}}
+	gap, gapFiles, err := StepsOf(lc, slices.Delete(slices.Clone(events), 248, 249), []uint64{2600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name  string
+		steps Steps
+		files map[string][]byte
+		hop   []Step
+		want  string
+	}{
+		{"honest, no hop", honest, files, nil, stepHopMissing},
+		{"honest", honest, files, []Step{step(2590, 2600)}, ""},
+		{"one step for all, no hop", lie, nil, nil, stepHopMissing},
+		{"one step for all, with the honest hop", lie, nil, []Step{step(2590, 2600)}, stepGap},
+		{"one step for all, proven", lie, nil, []Step{step(100, 2600)}, ""},
+		{"one direct update hidden, no hop", gap, gapFiles, nil, stepHopMissing},
+		{"one direct update hidden, with the honest hop", gap, gapFiles, []Step{step(2590, 2600)}, stepGap},
+	} {
+		if got := check(c.steps, c.files, c.hop); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
 }
 
 // Events no light client can have written are an error.

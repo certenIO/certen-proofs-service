@@ -2,7 +2,7 @@ package rules
 
 import "reflect"
 
-// This file is the release list's own rules (C07 DESIGN.md, draft 5, C9): which entries of its data account count, and when a
+// This file is the release list's own rules (C07 DESIGN.md, draft 6, C9): which entries of its data account count, and when a
 // reading of it may judge a deciding block.
 
 // PublishLead is how long before its validFrom a release must be on Accumulate, in seconds.
@@ -68,6 +68,13 @@ func ValidReleases(book string, entries []ListEntry) ([]Release, []string, error
 		}
 	}
 	return rs, void, nil
+}
+
+// SameRelease is the test of worker and gate, each with the valid releases it holds: both must judge a deciding block with timestamp d
+// by one release. The lists as a whole may differ. A release that is published while one of them has not been updated stops only the
+// legs it is in force for.
+func SameRelease(worker, gate []Release, d uint64) bool {
+	return len(worker) > 0 && len(gate) > 0 && reflect.DeepEqual(inForce(worker, d), inForce(gate, d))
 }
 
 // ReleaseAt is the release that judges a deciding block with timestamp d, or the state that holds the leg. Only readings at or after

@@ -1,6 +1,14 @@
 package rules
 
-// This file is the two halves of a not-executed leg's evidence (C07 DESIGN.md, draft 5, section 1.4). The core holds only what
+import (
+	"encoding/hex"
+	"reflect"
+	"strings"
+
+	"golang.org/x/crypto/sha3"
+)
+
+// This file is the two halves of a not-executed leg's evidence (C07 DESIGN.md, draft 6, section 1.4). The core holds only what
 // the deciding block D fixes, so two writers on different days write the same bytes. The state addition comes from any later final
 // block W and is outside the hashed core. CheckState says whether the addition proves the core.
 
@@ -8,38 +16,65 @@ package rules
 type Log struct {
 	Number uint64 `json:"number"`
 	Hash   string `json:"hash"`
-	// From is the epoch before a Control. On chain it is bound: newEpoch = keccak256(epoch, salt, txHash).
-	From string `json:"from,omitempty"`
 	// First marks the first IntentProven for a hash on its anchor (FirstProof). A later IntentProven for the same hash only adds flags, and would hide that a record existed at D.
 	First bool  `json:"first,omitempty"`
 	Event Event `json:"event"`
 }
 
+// ControlStep is a CONTROL as the core and the addition hold it: small values only, because whoever sends the transaction can make
+// its receipt megabytes long. Its new epoch is computed, not stated. The receipt is a file of its own beside the evidence.
+type ControlStep struct {
+	Number  uint64   `json:"number"`
+	Hash    string   `json:"hash"`
+	TxHash  string   `json:"txHash"`
+	Salt    string   `json:"salt"`
+	Changes []Change `json:"changes,omitempty"`
+}
+
+// Mark is a block header of a chain with epochs.
+type Mark struct {
+	Number     uint64 `json:"number"`
+	Hash       string `json:"hash"`
+	Parent     string `json:"parent"`
+	Time       uint64 `json:"time"`
+	ChainEpoch uint64 `json:"chainEpoch"`
+}
+
+// Edges are the two ends of the chain epoch E that holds D, for a leg with ByEpoch. Before is the last block of E-1 and the first of
+// E; After is the last block of E and the first of E+1. Each is there when a rule needs it (edgesNeeded), else empty.
+type Edges struct {
+	Before []Mark `json:"before"`
+	After  []Mark `json:"after"`
+}
+
 // Core is the part of the evidence that D fixes.
 type Core struct {
-	Number        uint64 `json:"number"` // D
-	Hash          string `json:"hash"`
-	Time          uint64 `json:"time"`
-	ParentTime    uint64 `json:"parentTime"`
-	Reason        string `json:"reason"`
-	Authorization string `json:"authorization"`
-	Adapter       string `json:"adapter,omitempty"`
-	Created       Log    `json:"created"`
-	Controls      []Log  `json:"controls"`           // every CONTROL of the kernel up to the end of D
-	AfterRun      *Log   `json:"afterRun,omitempty"` // the run of afterTx, when the reason is window_passed and afterTx is set
-	Proof         *Log   `json:"proof,omitempty"`    // the first proof event on the adapter's anchor, when proven
+	Number        uint64        `json:"number"` // D
+	Hash          string        `json:"hash"`
+	Time          uint64        `json:"time"`
+	ParentTime    uint64        `json:"parentTime"`
+	ChainEpoch    uint64        `json:"chainEpoch,omitempty"` // in D's header, where the chain has epochs
+	Reason        string        `json:"reason"`
+	Authorization string        `json:"authorization"`
+	Adapter       string        `json:"adapter,omitempty"`
+	Created       Log           `json:"created"`
+	Controls      []ControlStep `json:"controls"`           // every CONTROL of the kernel up to the end of D
+	AfterRun      *Log          `json:"afterRun,omitempty"` // the run of afterTx, when the reason is window_passed and afterTx is set
+	Proof         *Log          `json:"proof,omitempty"`    // the first proof event on the adapter's anchor, when proven
 }
 
 // State is the addition: the kernel and the release anchors at the end of W, and what happened between D and W.
 type State struct {
-	Number    uint64   `json:"number"` // W
-	Hash      string   `json:"hash"`
-	Used      bool     `json:"used"`      // the leg's own replay slot
-	AfterUsed bool     `json:"afterUsed"` // used[1, afterTx]; false when afterTx is zero
-	Epoch     string   `json:"epoch"`
-	Slots     Slots    `json:"slots"`   // all four, empty ones included
-	Records   []string `json:"records"` // the release anchors that hold a record of the leg's hash
-	Later     []Log    `json:"later"`   // after D and up to W
+	Number    uint64        `json:"number"` // W
+	Hash      string        `json:"hash"`
+	Used      bool          `json:"used"`      // the leg's own replay slot
+	AfterUsed bool          `json:"afterUsed"` // used[1, afterTx]; false when afterTx is zero
+	Epoch     string        `json:"epoch"`
+	Slots     Slots         `json:"slots"`    // all four, empty ones included
+	Records   []string      `json:"records"`  // the release anchors that hold a record of the leg's hash
+	Controls  []ControlStep `json:"controls"` // every CONTROL after D and up to W
+	Later     []Log         `json:"later"`    // the other logs after D and up to W
+	Edges     *Edges        `json:"edges,omitempty"`
 }
 
 // ReceiptLog is a log of one receipt as FirstProof needs it. Event is the event's name, empty for any other topic 0.
@@ -66,7 +101,7 @@ func CoreOf(f Facts) (c Core, ok bool, err error) {
 	if err != nil || d.Status != NotExecuted {
 		return Core{}, false, err
 	}
-	c = Core{Reason: d.Reason, Authorization: d.Authorization, Adapter: d.Adapter, Controls: []Log{}}
+	c = Core{Reason: d.Reason, Authorization: d.Authorization, Adapter: d.Adapter, Controls: []ControlStep{}}
 	anchor := ""
 	for _, b := range f.Blocks {
 		if b.Number == d.Block {
@@ -77,13 +112,12 @@ func CoreOf(f Facts) (c Core, ok bool, err error) {
 			}
 		}
 	}
-	epoch := ""
 	for i, b := range f.Blocks {
 		if b.Number > d.Block {
 			break
 		}
 		if b.Number == d.Block {
-			c.Number, c.Hash, c.Time = b.Number, b.Hash, b.Time
+			c.Number, c.Hash, c.Time, c.ChainEpoch = b.Number, b.Hash, b.Time, b.ChainEpoch
 			if i > 0 {
 				c.ParentTime = f.Blocks[i-1].Time
 			}
@@ -92,10 +126,9 @@ func CoreOf(f Facts) (c Core, ok bool, err error) {
 			l := Log{Number: b.Number, Hash: b.Hash, Event: e}
 			switch {
 			case e.Create != nil:
-				c.Created, epoch = l, "0"
+				c.Created = l
 			case e.Control != nil:
-				l.From, epoch = epoch, e.Control.NewEpoch
-				c.Controls = append(c.Controls, l)
+				c.Controls = append(c.Controls, controlStep(b, e.Control))
 			case e.Run != nil && e.Run.TxHash == f.Leg.AfterTx && d.Reason == WindowPassed:
 				c.AfterRun = &l
 			case e.Proof != nil && e.Proof.TxHash == f.Leg.TxHash && e.Proof.Anchor == anchor && c.Proof == nil:
@@ -106,23 +139,26 @@ func CoreOf(f Facts) (c Core, ok bool, err error) {
 	return c, true, nil
 }
 
+func controlStep(b Block, c *Control) ControlStep {
+	return ControlStep{b.Number, b.Hash, c.TxHash, c.Salt, c.Changes}
+}
+
 // StateOf is the addition for core c taken at block w, which must be among the facts and not before D.
 func StateOf(f Facts, c Core, w uint64) State {
 	k := newKernel()
-	s := State{Records: []string{}, Later: []Log{}}
+	s := State{Records: []string{}, Controls: []ControlStep{}, Later: []Log{}, Edges: edgesOf(f, c)}
 	for _, b := range f.Blocks {
 		if b.Number > w {
 			break
 		}
 		s.Number, s.Hash = b.Number, b.Hash
 		for _, e := range b.Events {
-			if b.Number > c.Number && (e.Control != nil ||
-				e.Run != nil && (e.Run.TxHash == f.Leg.TxHash || e.Run.TxHash == f.Leg.AfterTx) ||
+			if b.Number > c.Number && e.Control != nil {
+				s.Controls = append(s.Controls, controlStep(b, e.Control))
+			}
+			if b.Number > c.Number && (e.Run != nil && (e.Run.TxHash == f.Leg.TxHash || e.Run.TxHash == f.Leg.AfterTx) ||
 				e.Proof != nil && e.Proof.TxHash == f.Leg.TxHash) {
 				l := Log{Number: b.Number, Hash: b.Hash, Event: e}
-				if e.Control != nil {
-					l.From = k.epoch
-				}
 				l.First = e.Proof != nil && !k.proofs[e.Proof.Anchor+"/"+e.Proof.TxHash]
 				s.Later = append(s.Later, l)
 			}
@@ -143,6 +179,61 @@ func StateOf(f Facts, c Core, w uint64) State {
 	return s
 }
 
+func edgesOf(f Facts, c Core) *Edges {
+	var left uint64
+	epoch := ""
+	for _, b := range f.Blocks {
+		for _, x := range b.Events {
+			switch {
+			case x.Create != nil:
+				epoch = "0"
+			case x.Control != nil:
+				if epoch == f.Leg.Epoch {
+					left = b.Number
+				}
+				epoch = x.Control.NewEpoch
+			}
+		}
+	}
+	before, after := f.Leg.edgesNeeded(c, left)
+	if !before && !after {
+		return nil
+	}
+	e := Edges{Before: []Mark{}, After: []Mark{}}
+	mark := func(i int) Mark {
+		b, parent := f.Blocks[i], ""
+		if i > 0 {
+			parent = f.Blocks[i-1].Hash
+		}
+		return Mark{b.Number, b.Hash, parent, b.Time, b.ChainEpoch}
+	}
+	for i := 1; i < len(f.Blocks); i++ {
+		switch a, b := f.Blocks[i-1].ChainEpoch, f.Blocks[i].ChainEpoch; {
+		case before && a+1 == b && b == c.ChainEpoch:
+			e.Before = []Mark{mark(i - 1), mark(i)}
+		case after && a+1 == b && a == c.ChainEpoch:
+			e.After = []Mark{mark(i - 1), mark(i)}
+		}
+	}
+	return &e
+}
+
+// NextEpoch is the kernel's: keccak256 of the epoch, the salt and the transaction hash, three words. "0" is the epoch at launch.
+func NextEpoch(epoch, salt, txHash string) string {
+	if epoch == "0" {
+		epoch = wordOf(0)
+	}
+	h := sha3.NewLegacyKeccak256()
+	for _, s := range []string{epoch, salt, txHash} {
+		raw, err := hex.DecodeString(strings.TrimPrefix(s, "0x"))
+		if err != nil || len(raw) != 32 {
+			return ""
+		}
+		h.Write(raw)
+	}
+	return "0x" + hex.EncodeToString(h.Sum(nil))
+}
+
 // What CheckState refuses. Empty means the addition proves the core.
 const (
 	badAuthentication = "block_authentication"
@@ -157,13 +248,74 @@ const (
 	badCanonical      = "canonical_choice"
 	badProofEvent     = "proof_event_missing"
 	badAuthorization  = "authorization_status"
+	badControl        = "control_receipt"
+	badEdges          = "epoch_edges"
+
+	// These two say that something is missing, not that something is false.
+	controlMissing = "control_receipt_missing"
+	edgesMissing   = "epoch_edges_missing"
 )
 
-// CheckState judges a core with one addition. final holds the hashes of blocks known to be final on the leg's chain, with their
-// numbers; every block named here must be one of them, because the number of a block decides whether its event came by D.
-func CheckState(l Leg, releases []Release, c Core, s State, final map[string]uint64) string {
-	known := func(number uint64, hash string) bool { n, ok := final[hash]; return ok && n == number }
-	logs := append(append([]Log{c.Created}, c.Controls...), s.Later...)
+// StateSources are what a verifier has beside core and addition. Final holds the hashes of blocks known to be final on the leg's
+// chain, with their numbers; every block named must be one of them, because the number of a block decides whether its event came by D.
+// Receipt gives the receipt file of the CONTROL with this transaction hash: its log, with the block whose header the file was checked
+// against. NextEpoch is the function NextEpoch; the vectors give a table in its place, so that their names stay readable.
+type StateSources struct {
+	Final     map[string]uint64
+	Receipt   func(txHash string) (Log, bool)
+	NextEpoch func(epoch, salt, txHash string) string
+}
+
+// edgesNeeded says which ends of D's chain epoch must be shown, where block time may run back between two of them. left is the block in
+// which the kernel left the leg's epoch, or 0. After: the leg could still run in the next epoch, unless that one started after
+// notAfter. Before: D is the lowest block only if the epoch before ended without one; where D is the very block that left the leg's
+// epoch, no time matters. Further epochs do not matter: each lasts hours.
+func (l Leg) edgesNeeded(c Core, left uint64) (before, after bool) {
+	after = l.ByEpoch && c.Reason != EpochMoved
+	return l.ByEpoch && c.ChainEpoch > 0 && (after || left != 0 && left < c.Number), after
+}
+
+func (l Leg) checkEdges(c Core, e *Edges, left uint64) string {
+	before, after := l.edgesNeeded(c, left)
+	if !before && !after {
+		if e != nil {
+			return badEdges
+		}
+		return ""
+	}
+	if e == nil {
+		return edgesMissing
+	}
+	edge := func(m []Mark, epoch uint64) bool {
+		return len(m) == 2 && m[0].Number+1 == m[1].Number && m[0].Hash == m[1].Parent && m[0].ChainEpoch == epoch && m[1].ChainEpoch == epoch+1
+	}
+	if after && !edge(e.After, c.ChainEpoch) || !after && len(e.After) > 0 || before && !edge(e.Before, c.ChainEpoch-1) || !before && len(e.Before) > 0 {
+		return badEdges
+	}
+	if after && e.After[1].Time <= l.NotAfter {
+		return badBlockTime
+	}
+	if before {
+		if p := e.Before[0]; p.Number >= c.Created.Number && p.Time >= l.Time && (p.Time > l.NotAfter || left != 0 && left <= p.Number) {
+			return badCanonical
+		}
+	}
+	return ""
+}
+
+// CheckState judges a core with one addition.
+func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) string {
+	known := func(number uint64, hash string) bool { n, ok := src.Final[hash]; return ok && n == number }
+	controls := append(append([]ControlStep{}, c.Controls...), s.Controls...)
+	logs := append([]Log{c.Created}, s.Later...)
+	for _, x := range controls {
+		logs = append(logs, Log{Number: x.Number, Hash: x.Hash})
+	}
+	if s.Edges != nil {
+		for _, x := range append(append([]Mark{}, s.Edges.Before...), s.Edges.After...) {
+			logs = append(logs, Log{Number: x.Number, Hash: x.Hash})
+		}
+	}
 	if c.AfterRun != nil {
 		logs = append(logs, *c.AfterRun)
 	}
@@ -193,22 +345,27 @@ func CheckState(l Leg, releases []Release, c Core, s State, final map[string]uin
 	if !k.apply(c.Created.Event) {
 		return badHistory
 	}
-	step := func(x Log) bool {
-		if x.Event.Control == nil || x.From != k.epoch || x.Number < last {
+	epochs := []string{}
+	step := func(x ControlStep) bool {
+		if x.Number < last {
 			return false
 		}
 		last = x.Number
-		return k.apply(x.Event)
+		next := src.NextEpoch(k.epoch, x.Salt, x.TxHash)
+		epochs = append(epochs, next)
+		return k.apply(Event{Control: &Control{TxHash: x.TxHash, NewEpoch: next, Changes: x.Changes}})
 	}
-	parentMoved := false // the leg's epoch had been left before D
+	left := uint64(0) // the block in which the kernel left the leg's epoch, if it did by D
 	for _, x := range c.Controls {
+		had := k.epoch == l.Epoch
 		if x.Number > c.Number || !step(x) {
 			return badHistory
 		}
-		if _, had := k.sets[l.Epoch]; x.Number < c.Number {
-			parentMoved = had && k.epoch != l.Epoch
+		if had {
+			left = x.Number
 		}
 	}
+	parentMoved := left != 0 && left < c.Number
 	atD := *k
 	atD.sets = make(map[string]Slots, len(k.sets))
 	for e, v := range k.sets {
@@ -217,17 +374,18 @@ func CheckState(l Leg, releases []Release, c Core, s State, final map[string]uin
 	atD.used, atD.proofs = map[string]bool{}, map[string]bool{}
 	var laterLeg, laterAfter bool
 	laterProof := map[string]bool{}
+	for _, x := range s.Controls {
+		if x.Number <= c.Number || x.Number > s.Number || !step(x) {
+			return badHistory
+		}
+		laterLeg = laterLeg || l.Kind == 2 && x.TxHash == l.TxHash
+	}
 	for _, x := range s.Later {
 		if x.Number <= c.Number || x.Number > s.Number {
 			return badHistory
 		}
 		e := x.Event
 		switch {
-		case e.Control != nil:
-			if !step(x) {
-				return badHistory
-			}
-			laterLeg = laterLeg || l.Kind == 2 && e.Control.TxHash == l.TxHash
 		case e.Run != nil:
 			laterLeg = laterLeg || l.Kind == 1 && e.Run.TxHash == l.TxHash
 			laterAfter = laterAfter || e.Run.TxHash == l.AfterTx
@@ -237,6 +395,17 @@ func CheckState(l Leg, releases []Release, c Core, s State, final map[string]uin
 	}
 	if k.epoch != s.Epoch || k.set != s.Slots {
 		return badHistory
+	}
+	// The chain shows that no CONTROL is missing. Only its receipt shows which block holds it and what it changed, in which order.
+	for i, x := range controls {
+		r, ok := src.Receipt(x.TxHash)
+		if !ok {
+			return controlMissing
+		}
+		if e := r.Event.Control; e == nil || r.Number != x.Number || r.Hash != x.Hash || e.TxHash != x.TxHash || e.NewEpoch != epochs[i] ||
+			len(e.Changes) != len(x.Changes) || len(x.Changes) > 0 && !reflect.DeepEqual(e.Changes, x.Changes) {
+			return badControl
+		}
 	}
 
 	// The kernel sets a slot once and logs it once. Set at W: the log says whether that was after D. A verifier that is not ours
@@ -268,6 +437,9 @@ func CheckState(l Leg, releases []Release, c Core, s State, final map[string]uin
 	// D is the lowest such block: at its parent the kernel was absent, the leg was not there yet, or no reason was true.
 	if c.Created.Number != c.Number && c.ParentTime >= l.Time && (parentMoved || c.ParentTime > l.NotAfter) {
 		return badCanonical
+	}
+	if bad := l.checkEdges(c, s.Edges, left); bad != "" {
+		return bad
 	}
 
 	rel := inForce(releases, c.Time)

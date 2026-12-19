@@ -53,7 +53,7 @@ func load(t *testing.T) vectors {
 	t.Helper()
 	var v vectors
 	read(t, "vectors.json", &v)
-	if len(v.Legs) < 54 || len(v.Effects) < 9 || len(v.EntryEffects) < 3 {
+	if len(v.Legs) < 72 || len(v.Effects) < 9 || len(v.EntryEffects) < 3 {
 		t.Fatalf("%d leg and %d effect vectors", len(v.Legs), len(v.Effects))
 	}
 	return v
@@ -104,7 +104,7 @@ func TestVectorsOnDraft1(t *testing.T) {
 			seen[c.Defect] = true
 		}
 	}
-	for _, d := range []string{"F1", "F2", "F3", "F4", "F5", "F7", "M6", "M7", "D1"} {
+	for _, d := range []string{"F1", "F2", "F3", "F4", "F5", "F7", "M6", "M7", "D1", "D13"} {
 		if !seen[d] {
 			t.Errorf("no vector shows draft 1 failing on %s", d)
 		}
@@ -197,6 +197,7 @@ type world struct {
 	f     Facts
 	pre   *predecessor
 	ops   int
+	back  uint64         // how much too early this epoch of the chain started
 	ran   bool           // the leg itself ran
 	chain map[string]Leg // the legs on Accumulate, by hash
 }
@@ -229,6 +230,20 @@ func (w *world) run(now uint64, l Leg, v Verifier) *Event {
 	return &Event{Run: &Run{TxHash: l.TxHash, Leaf: l.Leaf, Verifier: v.Address}}
 }
 
+// next is the kernel's hash chain with readable names: epoch n comes from epoch n-1 and the salt and hash of CONTROL n, and from nothing else.
+func (w *world) next(epoch, salt, txHash string) string {
+	for i := 1; i <= w.ops; i++ {
+		from := "0"
+		if i > 1 {
+			from = fmt.Sprintf("e%d", i-1)
+		}
+		if epoch == from && salt == fmt.Sprintf("s%d", i) && txHash == fmt.Sprintf("c%d", i) {
+			return fmt.Sprintf("e%d", i)
+		}
+	}
+	return ""
+}
+
 func pick[T any](r *rand.Rand, xs ...T) T { return xs[r.IntN(len(xs))] }
 
 func newWorld(seed uint64) *world {
@@ -252,6 +267,17 @@ func newWorld(seed uint64) *world {
 // step makes one block.
 func (w *world) step(n uint64) {
 	b := Block{Number: n, Time: n * 100, Hash: fmt.Sprintf("b%d", n)}
+	if w.f.Leg.ByEpoch { // an epoch of the chain has six blocks, and the first two may come up to four blocks' time too early
+		b.ChainEpoch = (n - 1) / 6
+		if n > 6 && n%6 == 1 {
+			w.back = uint64(w.r.IntN(5)) * 100
+		}
+		if n%6 == 1 {
+			b.Time -= w.back
+		} else if n%6 == 2 {
+			b.Time -= w.back / 200 * 100
+		}
+	}
 	for range w.r.IntN(4) {
 		var e *Event
 		switch w.r.IntN(6) {
@@ -266,7 +292,7 @@ func (w *world) step(n uint64) {
 				for by == (Verifier{}) {
 					by = pick(w.r, w.k.set[:]...)
 				}
-				c := &Control{TxHash: fmt.Sprintf("c%d", w.ops), Leaf: "c", Verifier: by.Address, NewEpoch: fmt.Sprintf("e%d", w.ops)}
+				c := &Control{TxHash: fmt.Sprintf("c%d", w.ops), Leaf: "c", Verifier: by.Address, NewEpoch: fmt.Sprintf("e%d", w.ops), Salt: fmt.Sprintf("s%d", w.ops)}
 				set := w.k.set
 				for range w.r.IntN(4) { // the certifier may go and come back, but it must be there at the end
 					v := pick(w.r, relA, relB, other, spare)
@@ -310,11 +336,12 @@ func (w *world) step(n uint64) {
 
 // violations runs random histories and returns every one in which an answer given at some block is another answer later: a leg said
 // to be dead that runs, or an entry that another day would have written differently.
-func violations(t *testing.T, seeds int, decide func(Facts, *predecessor) Decision) (bad []string, decided map[string]int) {
+func violations(t *testing.T, seeds int, epochs bool, decide func(Facts, *predecessor) Decision) (bad []string, decided map[string]int) {
 	t.Helper()
 	decided = map[string]int{}
 	for s := range seeds {
 		w := newWorld(uint64(s))
+		w.f.Leg.ByEpoch = epochs && s%2 == 0
 		var first Decision
 		for n := uint64(1); n <= 24; n++ {
 			w.step(n)
@@ -347,7 +374,7 @@ func present(t *testing.T) func(Facts, *predecessor) Decision {
 
 // Over random histories with a dishonest verifier, no answer is ever contradicted by a later block. Draft 1's are.
 func TestAnAnswerIsFinal(t *testing.T) {
-	bad, decided := violations(t, 40000, present(t))
+	bad, decided := violations(t, 50000, true, present(t))
 	if len(bad) > 0 {
 		t.Fatalf("%d histories contradict an answer, first: %s", len(bad), bad[0])
 	}
@@ -362,8 +389,17 @@ func TestAnAnswerIsFinal(t *testing.T) {
 			t.Errorf("%q was reached %d times: the histories do not cover it", want, n)
 		}
 	}
+	// The rule for a chain with epochs is needed: without it, the same histories contradict an answer.
+	if bad, _ := violations(t, 40000, true, func(f Facts, p *predecessor) Decision {
+		f.Leg.ByEpoch = false
+		return present(t)(f, p)
+	}); len(bad) == 0 {
+		t.Error("no history shows why the rule for chain epochs is there")
+	} else {
+		t.Logf("without the rule for chain epochs %d histories contradict an answer, first: %s", len(bad), bad[0])
+	}
 	anchors := load(t).AnchorOf
-	if bad, _ := violations(t, 40000, func(f Facts, p *predecessor) Decision { return decideDraft1(f, p, anchors) }); len(bad) == 0 {
+	if bad, _ := violations(t, 40000, false, func(f Facts, p *predecessor) Decision { return decideDraft1(f, p, anchors) }); len(bad) == 0 {
 		t.Error("the same histories do not contradict draft 1: the test sees nothing")
 	}
 }
@@ -385,6 +421,8 @@ func TestFactsThatCannotBeAreRefused(t *testing.T) {
 		"a change that is neither": func(f *Facts) { f.Blocks = controlled(Change{}) },
 		"a change that is both":    func(f *Facts) { f.Blocks = controlled(Change{Add: &relB, Remove: "A1"}) },
 		"a missing block":          func(f *Facts) { f.Blocks = []Block{{Number: 1}, {Number: 3}} },
+		"a chain epoch left out":   func(f *Facts) { f.Leg.ByEpoch, f.Blocks = true, []Block{{Number: 1}, {Number: 2, ChainEpoch: 2}} },
+		"a chain epoch goes back":  func(f *Facts) { f.Leg.ByEpoch, f.Blocks = true, []Block{{Number: 1, ChainEpoch: 1}, {Number: 2}} },
 		"a run before code":        func(f *Facts) { f.Blocks = []Block{{Events: []Event{{Run: &Run{TxHash: "x"}}}}} },
 		"created twice": func(f *Facts) {
 			f.Blocks = []Block{{Events: []Event{{Create: &Create{Set: []Verifier{relA}}}, {Create: &Create{Set: []Verifier{relA}}}}}}

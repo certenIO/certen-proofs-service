@@ -1,5 +1,5 @@
 {
- "format": "certen-release-vectors/1",
+ "format": "certen-release-vectors/2",
  "book": "acc://list.acme/book",
  "cases": [
   {
@@ -2547,6 +2547,445 @@
    "hold": "release_list_old",
    "want": null,
    "void": []
+  }
+ ],
+ "gate": [
+  {
+   "name": "one list",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": true
+  },
+  {
+   "name": "the worker has a release that is not in force yet",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    },
+    {
+     "validFrom": 46800,
+     "rows": [
+      {
+       "adapter": "A3",
+       "codeHash": "adapter",
+       "anchor": "N3"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 46799,
+   "same": true
+  },
+  {
+   "name": "from its validFrom on the gate must have it",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    },
+    {
+     "validFrom": 46800,
+     "rows": [
+      {
+       "adapter": "A3",
+       "codeHash": "adapter",
+       "anchor": "N3"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 46800,
+   "same": false
+  },
+  {
+   "name": "an old D, long after it",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    },
+    {
+     "validFrom": 46800,
+     "rows": [
+      {
+       "adapter": "A3",
+       "codeHash": "adapter",
+       "anchor": "N3"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 32400,
+   "same": true
+  },
+  {
+   "name": "the gate is ahead of the worker, D before the new release",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 36000,
+   "same": true
+  },
+  {
+   "name": "the gate is ahead of the worker, D after it",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": false
+  },
+  {
+   "name": "one validFrom, another anchor",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N7"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": false
+  },
+  {
+   "name": "the same rows from another validFrom",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 25200,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": false
+  },
+  {
+   "name": "D before every validFrom: the first of each list",
+   "worker": [
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    },
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 3600,
+   "same": true
+  },
+  {
+   "name": "the gate holds no release",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [],
+   "d": 43200,
+   "same": false
+  },
+  {
+   "name": "the worker holds no release",
+   "worker": [],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": false
   }
  ]
 }

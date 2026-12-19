@@ -3,6 +3,7 @@ package rules
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
@@ -11,7 +12,7 @@ import (
 	"strings"
 )
 
-// This file is C7 (C07 DESIGN.md, draft 5): which header steps the evidence of a proven leg holds, and their bytes. The steps of a
+// This file is C7 (C07 DESIGN.md, draft 6): which header steps the evidence of a proven leg holds, and their bytes. The steps of a
 // path are cut into segments of SegmentSteps. A complete segment is a file of its own, named by its SHA-256 in the core; the rest is in the core. All
 // of it is fixed by the light client's events up to the named headers, so every writer makes the same bytes, and the core stays
 // small however many steps there are.
@@ -55,8 +56,9 @@ type HeaderEvent struct {
 	Call     *Call  `json:"call,omitempty"`
 }
 
-// Step is one hop. A direct step carries the statement and both proofs. A wrapped one carries what the light client stored, which a
-// record of its storage must show; its receipt is not used, because anybody can make a receipt megabytes long.
+// Step is one hop. A direct step carries the statement and both proofs. A wrapped one carries what the light client stored. Beside the
+// core it needs a record of the light client's storage, and a hop: direct steps from its start to its end. Its receipt is not used,
+// because anybody can make a receipt megabytes long.
 type Step struct {
 	From               string  `json:"from"`
 	HeaderHash         string  `json:"headerHash,omitempty"`
@@ -208,10 +210,11 @@ func encode(v any) []byte {
 	return raw
 }
 
-// What CheckSteps answers. The first two say that something is missing, the others that something is false.
+// What CheckSteps answers. The first three say that something is missing, the others that something is false.
 const (
 	stepSegmentMissing = "segment_missing"
 	stepRecordMissing  = "step_record_missing"
+	stepHopMissing     = "step_hop_missing"
 	stepSegmentHash    = "segment_hash"
 	stepSegmentFormat  = "segment_format"
 	stepCut            = "step_cut"
@@ -219,17 +222,20 @@ const (
 	stepStatement      = "step_statement"
 	stepProof          = "groth16"
 	stepRecord         = "step_record"
+	stepHop            = "step_hop"
 	stepHeader         = "header_hash"
 	stepNotNeeded      = "step_not_needed"
 )
 
 // StepSources are what a verifier has beside the core. File gives a segment by name, nil when there is none. Prove checks both proofs
 // of a direct step under its program ids. Record is the light client's record of a height, shown by a storage proof at any final
-// block: a record is written once and never changed.
+// block: a record is written once and never changed. Hop gives the hop for a wrapped step by its from and to, nil when there is none:
+// direct steps in a row. Nothing else binds where a wrapped step starts, so without it every step before could be left out.
 type StepSources struct {
 	File   func(name string) []byte
 	Prove  func(Step) bool
 	Record func(height uint64) (Header, bool)
+	Hop    func(from, to string) []Step
 }
 
 // CheckSteps checks every step of s, and that the paths reach the named headers (height to hash). Empty means they do.
@@ -347,13 +353,10 @@ func (lc LightClient) walk(l StepList, at Header, root *uint64, backfill bool, s
 
 // hop checks one step from the known header at and gives the header it leads to.
 func (lc LightClient) hop(st Step, at Header, backfill bool, src StepSources) (Header, string) {
-	to, ok := number(st.To)
-	if !ok || to <= at.Height {
-		return at, stepStatement
-	}
 	if st.Kind == stepWrapped {
-		seconds, ok := number(st.Seconds)
-		if !ok || st.Nanos == nil || !equal(st, Step{From: st.From, To: st.To, Kind: stepWrapped, HeaderHash: st.HeaderHash, NextValidatorsHash: st.NextValidatorsHash, Seconds: st.Seconds, Nanos: st.Nanos}) {
+		to, ok1 := number(st.To)
+		seconds, ok2 := number(st.Seconds)
+		if !ok1 || !ok2 || to <= at.Height || st.Nanos == nil || !equal(st, Step{From: st.From, To: st.To, Kind: stepWrapped, HeaderHash: st.HeaderHash, NextValidatorsHash: st.NextValidatorsHash, Seconds: st.Seconds, Nanos: st.Nanos}) {
 			return at, stepStatement
 		}
 		next := Header{to, st.HeaderHash, st.NextValidatorsHash, seconds, *st.Nanos}
@@ -367,8 +370,30 @@ func (lc LightClient) hop(st Step, at Header, backfill bool, src StepSources) (H
 		if r != next {
 			return at, stepRecord
 		}
+		proofs := src.Hop(st.From, st.To)
+		if len(proofs) == 0 {
+			return at, stepHopMissing
+		}
+		got := at
+		for _, p := range proofs {
+			if from, ok := number(p.From); !ok || from != got.Height {
+				return at, stepGap
+			}
+			var bad string
+			if got, bad = lc.direct(p, got, false, src); bad != "" {
+				return at, bad
+			}
+		}
+		if got != next {
+			return at, stepHop
+		}
 		return next, ""
 	}
+	return lc.direct(st, at, backfill, src)
+}
+
+// direct checks a step with a statement and proofs. It is the normal rule of every header proof, in a path and in a hop.
+func (lc LightClient) direct(st Step, at Header, backfill bool, src StepSources) (Header, string) {
 	a, b := lc.programs(st.PublicValues, backfill)
 	if a == "" || !equal(st, Step{From: st.From, To: st.To, Kind: stepDirect, ProgramA: a, ProgramB: b, PublicValues: st.PublicValues, ProofA: st.ProofA, ProofB: st.ProofB}) ||
 		len(st.ProofA) != 2+2*356 || len(st.ProofB) != 2+2*260 || !isHex(st.ProofA) || !isHex(st.ProofB) || !isHex(st.PublicValues) {
@@ -376,30 +401,33 @@ func (lc LightClient) hop(st Step, at Header, backfill bool, src StepSources) (H
 	}
 	pv, _ := hex.DecodeString(st.PublicValues[2:])
 	word := func(i int) string { return "0x" + hex.EncodeToString(pv[32*i:32*i+32]) }
-	num := func(i int) uint64 { // a value that does not fit is no height or time of any header
-		n := new(big.Int).SetBytes(pv[32*i : 32*i+32])
-		if !n.IsUint64() {
-			return 0
-		}
-		return n.Uint64()
-	}
+	low := func(i int) uint64 { return binary.BigEndian.Uint64(pv[32*i+24 : 32*i+32]) } // of a word that must be compared as a whole too
 	statement, version := sha256.Sum256([]byte("ZKLC/P_step/v3")), uint64(3)
 	if len(pv) == 480 {
 		statement, version = sha256.Sum256([]byte("ZKLC/P_agg/v1")), 1
-	} else if items := new(big.Int).SetBytes(pv[480:512]); items.Sign() == 0 || backfill && items.Cmp(big.NewInt(1)) != 0 {
+	} else if word(15) == wordOf(0) || backfill && word(15) != wordOf(1) {
 		return at, stepStatement
 	}
-	next := Header{num(8), word(9), word(10), num(11), uint32(min(num(12), 1_000_000_000))}
-	if word(0) != "0x"+hex.EncodeToString(statement[:]) || num(1) != version || word(2) != lc.ChainIDHash ||
-		num(3) != at.Height || word(4) != at.Hash || word(5) != at.NextVals ||
+	next := Header{low(8), word(9), word(10), low(11), uint32(low(12))}
+	if word(0) != "0x"+hex.EncodeToString(statement[:]) || word(1) != wordOf(version) || word(2) != lc.ChainIDHash ||
+		word(3) != wordOf(at.Height) || word(4) != at.Hash || word(5) != at.NextVals ||
 		word(6) != wordOf(at.Seconds) || word(7) != wordOf(uint64(at.Nanos)) ||
-		next.Height != to || word(11) != wordOf(next.Seconds) || next.Nanos >= 1_000_000_000 || !later(next, at) {
+		word(8) != st.toWord() || word(11) != wordOf(next.Seconds) || word(12) != wordOf(uint64(next.Nanos)) || next.Nanos >= 1_000_000_000 ||
+		next.Height <= at.Height || !later(next, at) {
 		return at, stepStatement
 	}
 	if !src.Prove(st) {
 		return at, stepProof
 	}
 	return next, ""
+}
+
+// toWord is the height a step says it ends at, as a word of a statement; empty when it is not a number.
+func (s Step) toWord() string {
+	if n, ok := number(s.To); ok {
+		return wordOf(n)
+	}
+	return ""
 }
 
 func later(a, b Header) bool {

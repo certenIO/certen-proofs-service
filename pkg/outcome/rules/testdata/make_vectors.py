@@ -1,4 +1,4 @@
-"""Makes step_vectors.json and release_vectors.json (C7 and C9 of C07 DESIGN.md, draft 5).
+"""Makes step_vectors.json and release_vectors.json (C7 and C9 of C07 DESIGN.md, draft 6).
 
 A second implementation of the bytes, on purpose: nothing here calls the Go code, so the two can only agree by both following the
 text. The proofs are stand-ins: proof A starts with sha256(publicValues), and a vector's "prove" is exactly that test.
@@ -36,11 +36,11 @@ def call(a, b, agg=False, items=1, pad=0):
     return {"publicValues": "0x" + pv.hex(), "proofA": "0x" + (bytes.fromhex(sha(pv)) + bytes(324) + bytes(pad)).hex(), "proofB": "0x" + (b"\x0b" * 260).hex()}
 
 
-def step(a, e):
+def step(a, e, lc=LC):
     b, c = e["to"], e.get("call")
     s = {"from": str(a["height"]), "to": str(b["height"])}
     n = (len(c["publicValues"]) - 2) // 2 if c else 0
-    if c and len(c["proofA"]) == 714 and len(c["proofB"]) == 522 and (n == 512 or n == 480 and not e.get("backfill")):
+    if c and len(c["proofA"]) == 714 and len(c["proofB"]) == 522 and (n == 512 or n == 480 and not e.get("backfill") and "aggA" in lc):
         ids = ("stepA", "stepB") if n == 512 else ("aggA", "aggB")
         return s | c | {"kind": "direct", "programA": LC[ids[0]], "programB": LC[ids[1]]}
     return s | {"kind": "wrapped", "headerHash": b["hash"], "nextValidatorsHash": b["nextVals"], "seconds": str(b["seconds"]), "nanos": b["nanos"]}
@@ -56,7 +56,7 @@ def cut(steps, to, size, files):
     return {"rest": steps, "segments": segs, "to": str(to)}
 
 
-def paths(events, named, size):
+def paths(events, named, size, lc=LC):
     """For each named height walk back to the checkpoint; the part made of updates is shared."""
     by = {e["to"]["height"]: e for e in events}
     ups = [e for e in events if not e.get("backfill")]
@@ -67,12 +67,12 @@ def paths(events, named, size):
         while at != 100 and by[at].get("backfill"):
             e = by[at]
             src = LC["checkpoint"] if e["from"] == 100 else by[e["from"]]["to"]
-            tail.insert(0, step(src, e))
+            tail.insert(0, step(src, e, lc))
             at = e["from"]
         top = max(top, at)
         if tail:
             backs.append(cut(tail, h, size, files))
-    main = [step(before[e["to"]["height"]], e) for e in ups if e["to"]["height"] <= top]
+    main = [step(before[e["to"]["height"]], e, lc) for e in ups if e["to"]["height"] <= top]
     return {"backfills": backs, "updates": cut(main, top, size, files)}, files
 
 
@@ -80,6 +80,8 @@ def up(a, b, how="direct"):
     e = {"to": header(b)}
     if how != "wrapped":
         e["call"] = call(header(a), header(b), agg=how == "agg", items=b - a, pad=32 if how == "padded" else 0)
+        if how == "padded B":
+            e["call"]["proofB"] += "00" * 32
     return e
 
 
@@ -103,9 +105,9 @@ def steps():
     ev = u[:6] + b[:2] + u[6:7] + b[2:] + u[7:]
     build = []
 
-    def ok(name, events, named, size=3):
-        s, files = paths(events, named, size)
-        build.append({"name": name, "size": size, "events": events, "named": named, "steps": s, "files": files})
+    def ok(name, events, named, size=3, lc=None):
+        s, files = paths(events, named, size, lc or LC)
+        build.append({"name": name, "size": size, "events": events, "named": named, "steps": s, "files": files} | ({"lightClient": lc} if lc else {}))
         return s, files
 
     ok("the checkpoint itself is named: no step", [], [100])
@@ -118,6 +120,12 @@ def steps():
     ok("a height from updates above the start of a backfill", ev, [131, 160])
     ok("one height named three times", ev, [140, 140, 140])
 
+    # the shape of a call in the builder: each of these is wrapped for one reason
+    ok("proof B has 32 bytes more", [up(100, 110, "padded B")], [110])
+    ok("a backfill with 480 bytes, under the aggregate programs", [up(100, 110), fill(100, 105, "agg")], [105])
+    bare = {k: v for k, v in LC.items() if k not in ("aggA", "aggB")}
+    ok("480 bytes where the light client has no aggregate programs", [up(100, 110, "agg")], [110], lc=bare)
+
     # 2,345 wrapped updates at the real size: only the names of the files are given
     many = [{"to": header(h)} for h in range(101, 101 + 2345)]
     s, files = paths(many, [2445], 100)
@@ -129,8 +137,13 @@ def steps():
     base, bfiles = paths(ev, [126, 160, 110], 3)
     records = {str(h): header(h) for h in (120, 125, 150)}
 
-    def case(name, want, mut=None, n=None, size=3):
-        c = json.loads(json.dumps({"name": name, "size": size, "steps": base, "files": bfiles, "records": records, "named": n or named, "want": want}))
+    direct = lambda a, b, **k: step(a, {"to": b, "call": call(a, b, **k)})
+    H = header
+    hop = lambda a, b, *steps: {"from": str(a), "to": str(b), "steps": list(steps)}
+    hops = [hop(110, 120, direct(H(110), H(115)), direct(H(115), H(120))), hop(123, 125, direct(H(123), H(125), items=2)), hop(140, 150, direct(H(140), H(150), agg=True))]
+
+    def case(name, want, mut=None, n=None, size=3, lc=None):
+        c = json.loads(json.dumps({"name": name, "size": size, "steps": base, "files": bfiles, "records": records, "hops": hops, "named": n or named, "want": want} | ({"lightClient": lc} if lc else {})))
         if mut:
             mut(c)
         check.append(c)
@@ -186,7 +199,91 @@ def steps():
     case("the statement names another hash for a backfilled height", "header_hash", None, named | {"126": header(126, " fork")["hash"]})
     case("a wrong end", "step_not_needed", lambda c: U(c).update(to="150"))
     case("a backfill path given twice", "step_not_needed", lambda c: c["steps"]["backfills"].append(B(c)))
-    write("step_vectors.json", {"format": "certen-step-vectors/1", "prove": "proofA starts with sha256(publicValues)", "lightClient": LC, "build": build, "long": long, "check": check})
+
+    # ---- a wrapped step needs a hop (review 5, B1)
+    hopof = lambda c, a: next(h for h in c["hops"] if h["from"] == str(a))
+    drop = lambda c, a: c["hops"].remove(hopof(c, a))
+    case("no hop for a wrapped update", "step_hop_missing", lambda c: drop(c, 110))
+    case("no hop for a wrapped backfill", "step_hop_missing", lambda c: drop(c, 123))
+    case("a hop without a step", "step_hop_missing", lambda c: hopof(c, 110).update(steps=[]))
+    case("a hop, but no record", "step_record_missing", lambda c: c["records"].pop("125"))
+    case("the hop of a wrapped update in one proof", "", lambda c: hopof(c, 110).update(steps=[direct(H(110), H(120))]))
+    case("a hop of ten proofs", "", lambda c: hopof(c, 110).update(steps=[direct(H(h), H(h + 1)) for h in range(110, 120)]))
+    case("a hop of ten proofs, one left out", "step_chain_gap", lambda c: hopof(c, 110).update(steps=[direct(H(h), H(h + 1)) for h in range(110, 120) if h != 114]))
+    case("a hop that starts at another height", "step_chain_gap", lambda c: hopof(c, 110)["steps"].pop(0))
+    case("a hop that starts at another header of that height", "step_statement", lambda c: hopof(c, 110).update(steps=[direct(header(110, " fork"), H(120))]))
+    case("a hop that starts with another validator set", "step_statement", lambda c: hopof(c, 110).update(steps=[direct(H(110) | {"nextVals": h32("other set")}, H(120))]))
+    case("a hop that ends too early", "step_hop", lambda c: hopof(c, 110)["steps"].pop())
+    case("a hop that ends too late", "step_hop", lambda c: hopof(c, 110)["steps"].append(direct(H(120), H(121))))
+    case("a hop that ends at another header of that height", "step_hop", lambda c: hopof(c, 110).update(steps=[direct(H(110), header(120, " fork"))]))
+    case("a hop that ends with another validator set", "step_hop", lambda c: hopof(c, 110).update(steps=[direct(H(110), H(120) | {"nextVals": h32("other set")})]))
+    case("the second proof of a hop does not hold", "groth16", lambda c: hopof(c, 110)["steps"][1].update(proofA="0x" + "00" * 356))
+    case("a wrapped step inside a hop", "step_statement", lambda c: hopof(c, 110).update(steps=[step(H(110), {"to": H(120)})]))
+
+    def lie(c, steps, recs=(), hs=()):
+        c.update(steps={"backfills": [], "updates": {"rest": steps, "segments": [], "to": steps[-1]["to"]}}, files={}, records={str(h): H(h) for h in recs}, hops=list(hs))
+    n160, w = {"160": named["160"]}, lambda a, b: step(H(a), {"to": H(b)})
+    case("every update before a wrapped one left out", "step_hop_missing", lambda c: lie(c, [w(100, 150), direct(H(150), H(160))], recs=[150]), n160)
+    case("the same with a proof from the start: another hash, and a header that is proven", "",
+         lambda c: lie(c, [w(100, 150), direct(H(150), H(160))], recs=[150], hs=[hop(100, 150, direct(H(100), H(150), items=50))]), n160)
+    case("a wrapped step over 250 updates, at the real size", "step_hop_missing", lambda c: lie(c, [w(100, 2600)], recs=[2600]), {"2600": H(2600)["hash"]}, size=100)
+    case("the same with a proof", "", lambda c: lie(c, [w(100, 2600)], recs=[2600], hs=[hop(100, 2600, direct(H(100), H(2600), agg=True))]), {"2600": H(2600)["hash"]}, size=100)
+    n125 = {"125": H(125)["hash"]}
+    case("a wrapped backfill shown as an update", "step_hop_missing", lambda c: lie(c, [w(100, 125)], recs=[125]), n125)
+
+    # ---- one for each rule of a step (review 5, B3). The last backfill, 125 to 126, is changed: no later step sees its end
+    last = lambda c: B(c)["rest"][0]
+    word_of = lambda i, v: (lambda c: direct_word(last(c), i, v))
+    val = lambda h: bytes.fromhex(h[2:])
+    case("the start's next validators are not those of the header reached", "step_statement", word_of(5, val(h32("invented set"))))
+    case("another statement", "step_statement", word_of(0, val(h32("ZKLC/P_step/v4"))))
+    case("another version of the statement", "step_statement", word_of(1, word(4)))
+    case("the start's seconds are not those of the header reached", "step_statement", word_of(6, word(1124)))
+    case("the start's nanoseconds are not those of the header reached", "step_statement", word_of(7, word(5)))
+    case("the start's height is above 64 bits", "step_statement", word_of(3, word(2**64 + 125)))
+    case("the end's height is above 64 bits", "step_statement", word_of(8, word(2**64 + 126)))
+    case("the end's seconds are above 64 bits", "step_statement", word_of(11, word(2**64 + 1126)))
+    case("the end's nanoseconds are 10^9", "step_statement", word_of(12, word(10**9)))
+    case("the end's nanoseconds are above 32 bits", "step_statement", word_of(12, word(2**32)))
+    case("the end's nanoseconds are above 64 bits", "step_statement", word_of(12, word(2**64)))
+    case("the end is earlier than the start", "step_statement", word_of(11, word(1124)))
+    case("the end is one nanosecond later", "", lambda c: (word_of(11, word(1125))(c), word_of(12, word(7))(c)))
+    case("the end has the time of the start", "step_statement", lambda c: (word_of(11, word(1125))(c), word_of(12, word(6))(c)))
+    case("the end is one nanosecond earlier", "step_statement", lambda c: (word_of(11, word(1125))(c), word_of(12, word(5))(c)))
+    case("a direct step to its own height", "step_statement", lambda c: (word_of(8, word(125))(c), last(c).update(to="125")))
+
+    def stale(c):
+        g = header(150) | {"seconds": 1140, "nanos": 0}
+        c["records"]["150"] = g
+        c["hops"] = [h for h in c["hops"] if h["from"] != "140"]
+        reseg(c, U(c), 1, lambda s: s["steps"][1].update(seconds="1140", nanos=0))
+    case("a wrapped step that ends at the time of its start, as its record says", "step_statement", stale)
+
+    def apart(c):
+        reseg(c, U(c), 0, lambda g: g["steps"][1].update({"from": "111"}))
+        hopof(c, 110)["from"] = "111"
+    case("a wrapped step that does not start where the path stands", "step_chain_gap", apart)
+    case("proof A has 32 bytes more", "step_statement", lambda c: last(c).update(proofA=last(c)["proofA"] + "00" * 32))
+    case("proof B has 32 bytes more", "step_statement", lambda c: last(c).update(proofB=last(c)["proofB"] + "00" * 32))
+    case("proof B is one byte short", "step_statement", lambda c: last(c).update(proofB=last(c)["proofB"][:-2]))
+    case("a proof in upper case", "step_statement", lambda c: last(c).update(proofB="0x" + "0B" * 260))
+    case("public values in upper case", "step_statement", lambda c: last(c).update(publicValues="0x" + last(c)["publicValues"][2:].upper()))
+    case("a height with a leading zero", "step_statement", lambda c: last(c).update(to="0126"))
+    case("a start with a leading zero", "step_statement", lambda c: last(c).update({"from": "0125"}))
+    case("seconds with a leading zero", "step_statement", lambda c: reseg(c, U(c), 0, lambda g: g["steps"][1].update(seconds="01120")))
+    case("a backfill with 480 bytes, under the aggregate programs", "step_statement", lambda c: B(c)["rest"].__setitem__(0, direct(H(125), H(126), agg=True)))
+    case("480 bytes where the light client has no aggregate programs", "step_statement", lambda c: lie(c, [direct(H(100), H(160), agg=True)]), n160, lc=bare)
+    nameless = {k: v for k, v in direct(H(100), H(160), agg=True).items() if k not in ("programA", "programB")}
+    case("the same, and the step names no program", "step_statement", lambda c: lie(c, [nameless]), n160, lc=bare)
+    case("only a backfilled height is named: the update its path starts from is needed", "", lambda c: U(c).update(json.loads(json.dumps(paths(ev, [126], 3)[0]["updates"]))), {"126": named["126"]})
+
+    def from_zero(c):
+        c["steps"]["backfills"][0] = {"rest": [direct(H(100), H(126)) | {"from": "0"}], "segments": [], "to": "126"}
+    case("a path of backfills that starts at a height nobody stored", "step_chain_gap", from_zero)
+    two, tfiles = paths(ev, [105, 126, 160, 110], 3)
+    case("two paths of backfills", "", lambda c: c.update(steps=two, files=tfiles), named | {"105": H(105)["hash"]})
+    case("the same in the other order", "step_not_needed", lambda c: c.update(steps=two | {"backfills": two["backfills"][::-1]}, files=tfiles), named | {"105": H(105)["hash"]})
+    write("step_vectors.json", {"format": "certen-step-vectors/2", "prove": "proofA starts with sha256(publicValues)", "lightClient": LC, "build": build, "long": long, "check": check})
 
 
 # ------------------------------------------------------------- releases
@@ -237,7 +334,24 @@ def releases():
     case("one node already has a release that was published after D", [], T(10, 30), R1,
          reads=[{"operator": "one", "time": T(10, 30), "entries": [e1]}, {"operator": "two", "time": T(13), "entries": [e1, ent(1, T(10, 40), rel(T(12), "A2"))]}], void=[""])
     case("nothing is published", [], T(11), hold="release_list_old")
-    write("release_vectors.json", {"format": "certen-release-vectors/1", "book": book, "cases": cases})
+
+    # worker and gate hold valid releases that need not be the same list (review 5, N2)
+    R3, gate = rel(T(13), "A3"), []
+
+    def same(name, worker, held, d, want):
+        gate.append({"name": name, "worker": worker, "gate": held, "d": d, "same": want})
+    same("one list", [R1, R2], [R1, R2], T(12), True)
+    same("the worker has a release that is not in force yet", [R1, R2, R3], [R1, R2], T(13) - 1, True)
+    same("from its validFrom on the gate must have it", [R1, R2, R3], [R1, R2], T(13), False)
+    same("an old D, long after it", [R1, R2, R3], [R1, R2], T(9), True)
+    same("the gate is ahead of the worker, D before the new release", [R1], [R1, R2], T(10), True)
+    same("the gate is ahead of the worker, D after it", [R1], [R1, R2], T(12), False)
+    same("one validFrom, another anchor", [R1], [json.loads(json.dumps(R1).replace("N1", "N7"))], T(12), False)
+    same("the same rows from another validFrom", [R1], [R1 | {"validFrom": T(7)}], T(12), False)
+    same("D before every validFrom: the first of each list", [R2, R1], [R2], T(1), True)
+    same("the gate holds no release", [R1], [], T(12), False)
+    same("the worker holds no release", [], [R1], T(12), False)
+    write("release_vectors.json", {"format": "certen-release-vectors/2", "book": book, "cases": cases, "gate": gate})
 
 
 steps()

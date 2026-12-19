@@ -10,15 +10,18 @@ import (
 
 type stateVectors struct {
 	Format string `json:"format"`
-	Cases  []struct {
-		Name   string
-		Facts  *Facts // when the case is an honest one: core and state must be what the builder makes of these
-		Leg    Leg
-		Core   Core
-		State  State
-		Final  map[string]uint64
-		Want   string // empty: the addition proves the core
-		Draft3 string // what draft 3 says: it knows a state at D only
+	// NextEpoch is NextEpoch as a table, "epoch salt txHash" to the next epoch. A triple that is not in it gives an epoch nobody has.
+	NextEpoch map[string]string
+	Cases     []struct {
+		Name     string
+		Facts    *Facts // when the case is an honest one: core and state must be what the builder makes of these
+		Leg      Leg
+		Core     Core
+		State    State
+		Final    map[string]uint64
+		Receipts []receiptFile
+		Want     string // empty: the addition proves the core
+		Draft3   string // what draft 3 says: it knows a state at D only
 		// Releases of the case, in list order, when they are not the file's.
 		Releases []Release
 		// KernelRun names the scenario of kernel_slots.json whose slots the state holds, after CONTROL number KernelControl.
@@ -39,7 +42,7 @@ func loadStates(t *testing.T) stateVectors {
 	t.Helper()
 	var v stateVectors
 	read(t, "state_vectors.json", &v)
-	if len(v.Cases) < 77 || len(v.FirstProof) < 6 {
+	if len(v.Cases) < 139 || len(v.FirstProof) < 6 {
 		t.Fatalf("%d and %d cases", len(v.Cases), len(v.FirstProof))
 	}
 	for i, c := range v.Cases {
@@ -50,19 +53,53 @@ func loadStates(t *testing.T) stateVectors {
 	return v
 }
 
+// receiptFile is a receipt file of a CONTROL: the transaction hash it was found by, and what it shows.
+type receiptFile struct {
+	Of  string
+	Log Log
+}
+
+// sources are what a verifier has in these tests.
+func sources(next func(a, b, c string) string, final map[string]uint64, receipts []receiptFile) StateSources {
+	return StateSources{Final: final, NextEpoch: next, Receipt: func(txHash string) (Log, bool) {
+		for _, r := range receipts {
+			if r.Of == txHash {
+				return r.Log, true
+			}
+		}
+		return Log{}, false
+	}}
+}
+
+func (v stateVectors) next(epoch, salt, txHash string) string {
+	return v.NextEpoch[epoch+" "+salt+" "+txHash]
+}
+
+// receiptsOf are the receipts of every CONTROL of a history.
+func receiptsOf(f Facts) (out []receiptFile) {
+	for _, b := range f.Blocks {
+		for _, e := range b.Events {
+			if e.Control != nil {
+				out = append(out, receiptFile{e.Control.TxHash, Log{Number: b.Number, Hash: b.Hash, Event: e}})
+			}
+		}
+	}
+	return out
+}
+
 // checkDraft3 is draft 3: the state must be the one at D, and nothing may come later.
-func checkDraft3(l Leg, rel []Release, c Core, s State, final map[string]uint64) string {
+func checkDraft3(l Leg, rel []Release, c Core, s State, src StateSources) string {
 	if s.Number != c.Number {
 		return "state_missed"
 	}
-	return CheckState(l, rel, c, s, final)
+	return CheckState(l, rel, c, s, src)
 }
 
 // Every vector passes on the present rules. This test knows nothing but the file, as another implementation would.
 func TestStateVectors(t *testing.T) {
 	v := loadStates(t)
 	for _, c := range v.Cases {
-		if got := CheckState(c.Leg, c.Releases, c.Core, c.State, c.Final); got != c.Want {
+		if got := CheckState(c.Leg, c.Releases, c.Core, c.State, sources(v.next, c.Final, c.Receipts)); got != c.Want {
 			t.Errorf("%s: %q, want %q", c.Name, got, c.Want)
 		}
 	}
@@ -77,7 +114,7 @@ func TestStateVectorsCoverAndRebuild(t *testing.T) {
 	v := loadStates(t)
 	names, missed := map[string]bool{}, 0
 	for _, c := range v.Cases {
-		if got := checkDraft3(c.Leg, c.Releases, c.Core, c.State, c.Final); got != c.Draft3 {
+		if got := checkDraft3(c.Leg, c.Releases, c.Core, c.State, sources(v.next, c.Final, c.Receipts)); got != c.Draft3 {
 			t.Errorf("%s: draft 3 gives %q, recorded %q", c.Name, got, c.Draft3)
 		}
 		names[c.Want] = true
@@ -97,7 +134,7 @@ func TestStateVectorsCoverAndRebuild(t *testing.T) {
 	if missed < 7 {
 		t.Errorf("only %d cases show draft 3 without an answer where there is one", missed)
 	}
-	for _, n := range []string{"", badAuthentication, badBeforeBlock, badBlockTime, badCreated, badHistory, badUsed, badFloor, badAfterTx, badReason, badCanonical, badProofEvent, badAuthorization} {
+	for _, n := range []string{"", badAuthentication, badBeforeBlock, badBlockTime, badCreated, badHistory, badUsed, badFloor, badAfterTx, badReason, badCanonical, badProofEvent, badAuthorization, badControl, controlMissing, badEdges, edgesMissing} {
 		if !names[n] {
 			t.Errorf("no case gives %q", n)
 		}
@@ -112,9 +149,9 @@ type kernelRuns struct {
 		Launch   []Verifier
 		Slots    Slots
 		Controls []struct {
-			TxHash, Leaf, Verifier, NewEpoch string
-			Changes                          []Change
-			Slots                            Slots
+			TxHash, Leaf, Verifier, NewEpoch, Salt string
+			Changes                                []Change
+			Slots                                  Slots
 		}
 	}
 }
@@ -134,7 +171,10 @@ func TestReplayGivesTheRealKernelsSlots(t *testing.T) {
 		}
 		slots[s.Name+" 0"] = s.Slots
 		for i, c := range s.Controls {
-			e := Event{Control: &Control{c.TxHash, c.Leaf, c.Verifier, c.NewEpoch, c.Changes}}
+			e := Event{Control: &Control{TxHash: c.TxHash, Leaf: c.Leaf, Verifier: c.Verifier, NewEpoch: c.NewEpoch, Salt: c.Salt, Changes: c.Changes}}
+			if got := NextEpoch(k.epoch, c.Salt, c.TxHash); got != c.NewEpoch {
+				t.Errorf("%s, CONTROL %d: epoch %s, real %s", s.Name, i+1, got, c.NewEpoch)
+			}
 			if !k.apply(e) || k.set != c.Slots {
 				t.Errorf("%s, CONTROL %d: %v, real %v", s.Name, i+1, k.set, c.Slots)
 			}
@@ -158,7 +198,7 @@ func TestReplayGivesTheRealKernelsSlots(t *testing.T) {
 					} else {
 						moved++
 					}
-					if got := CheckState(f.Leg, f.Releases, core, state, final); got != want {
+					if got := CheckState(f.Leg, f.Releases, core, state, sources(NextEpoch, final, receiptsOf(f))); got != want {
 						t.Errorf("%s, CONTROL %d, slots %d and %d exchanged: %q, want %q", s.Name, i+1, from, to, got, want)
 					}
 				}
@@ -190,6 +230,7 @@ func TestEveryLaterBlockProvesTheSameCore(t *testing.T) {
 	reasons := map[string]int{}
 	for seed := range 3000 {
 		w := newWorld(uint64(seed))
+		w.f.Leg.ByEpoch = seed%3 == 0
 		var first []byte
 		final := map[string]uint64{}
 		for n := uint64(1); n <= 24; n++ {
@@ -211,7 +252,8 @@ func TestEveryLaterBlockProvesTheSameCore(t *testing.T) {
 				t.Fatalf("seed %d: another core at block %d\n%s\n%s", seed, n, first, raw)
 			}
 			s := StateOf(w.f, c, n)
-			if bad := CheckState(w.f.Leg, w.f.Releases, c, s, final); bad != "" {
+			src := sources(w.next, final, receiptsOf(w.f))
+			if bad := CheckState(w.f.Leg, w.f.Releases, c, s, src); bad != "" {
 				t.Fatalf("seed %d, W %d: %s\ncore %s\nstate %+v", seed, n, bad, raw, s)
 			}
 			proofs++
@@ -226,10 +268,15 @@ func TestEveryLaterBlockProvesTheSameCore(t *testing.T) {
 						cut.Later = append(append([]Log{}, x.Later[:i]...), x.Later[i+1:]...)
 						states = append(states, cut)
 					}
+					for i := range x.Controls {
+						cut := x
+						cut.Controls = append(append([]ControlStep{}, x.Controls[:i]...), x.Controls[i+1:]...)
+						states = append(states, cut)
+					}
 				}
 				for _, x := range states {
 					lies++
-					if CheckState(w.f.Leg, w.f.Releases, lie, x, final) == "" {
+					if CheckState(w.f.Leg, w.f.Releases, lie, x, src) == "" {
 						raw2, _ := json.Marshal(lie)
 						t.Fatalf("seed %d, W %d: a false core passes\ntrue  %s\nfalse %s\nstate %+v", seed, n, raw, raw2, x)
 					}
@@ -286,16 +333,14 @@ func liesAbout(f Facts, c Core) (out []Core) {
 			continue
 		}
 		x := c
-		x.Number, x.Hash, x.Time, x.ParentTime, x.Controls = b.Number, b.Hash, b.Time, 0, []Log{}
+		x.Number, x.Hash, x.Time, x.ParentTime, x.ChainEpoch, x.Controls = b.Number, b.Hash, b.Time, 0, b.ChainEpoch, []ControlStep{}
 		if i > 0 {
 			x.ParentTime = f.Blocks[i-1].Time
 		}
-		epoch := "0"
 		for _, y := range f.Blocks[:i+1] {
 			for _, e := range y.Events {
 				if e.Control != nil {
-					x.Controls = append(x.Controls, Log{Number: y.Number, Hash: y.Hash, From: epoch, Event: e})
-					epoch = e.Control.NewEpoch
+					x.Controls = append(x.Controls, controlStep(y, e.Control))
 				}
 			}
 		}

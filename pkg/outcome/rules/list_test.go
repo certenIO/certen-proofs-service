@@ -16,10 +16,22 @@ func TestReleaseVectors(t *testing.T) {
 			Want  *Release
 			Void  []string // of the first reading's entries
 		}
+		// Gate: worker and gate each hold valid releases; same says whether they judge a block of time D by one release.
+		Gate []struct {
+			Name         string
+			Worker, Gate []Release
+			D            uint64
+			Same         bool
+		}
 	}
 	read(t, "release_vectors.json", &v)
-	if len(v.Cases) < 28 {
-		t.Fatalf("%d cases", len(v.Cases))
+	if len(v.Cases) < 28 || len(v.Gate) < 11 {
+		t.Fatalf("%d and %d cases", len(v.Cases), len(v.Gate))
+	}
+	for _, c := range v.Gate {
+		if got := SameRelease(c.Worker, c.Gate, c.D); got != c.Same {
+			t.Errorf("%s: %v", c.Name, got)
+		}
 	}
 	for _, c := range v.Cases {
 		got, hold, err := ReleaseAt(v.Book, c.Reads, c.D)

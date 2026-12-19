@@ -1,4 +1,4 @@
-// Package rules is the canonical choice of certen-exec-result/1 (C07 DESIGN.md, draft 5, rules C1 to C7, C9 and C11) as
+// Package rules is the canonical choice of certen-exec-result/1 (C07 DESIGN.md, draft 6, rules C1 to C7, C9 and C11) as
 // pure functions over chain facts: which block decides a kernel leg, what it decides, what may be said about its
 // authorisation and effects, which release judges it (list.go), and which header steps its evidence holds (steps.go). Nothing here reads a chain; callers pass facts of final blocks only.
 package rules
@@ -22,6 +22,7 @@ const (
 	holdWindowTooFar      = "window_too_far"
 	holdForeignLeaf       = "foreign_leaf"
 	holdBlockTimeInvalid  = "block_time_invalid"
+	holdNextEpoch         = "awaiting_next_epoch"
 	holdEffectsUnfrozen   = "effects_format_unfrozen"
 	holdReleaseListOld    = "release_list_old"
 	holdProvidersDisagree = "providers_disagree"
@@ -59,6 +60,7 @@ type Control struct {
 	Leaf     string   `json:"leaf"`
 	Verifier string   `json:"verifier"`
 	NewEpoch string   `json:"newEpoch"`
+	Salt     string   `json:"salt,omitempty"` // not in the log: from the leg's payload, or the word of the input that gives NewEpoch
 	Changes  []Change `json:"changes,omitempty"`
 }
 
@@ -83,10 +85,12 @@ type Proof struct {
 
 // Block is a final block of the leg's chain.
 type Block struct {
-	Number uint64  `json:"number"`
-	Hash   string  `json:"hash,omitempty"`
-	Time   uint64  `json:"time"`
-	Events []Event `json:"events,omitempty"`
+	Number uint64 `json:"number"`
+	Hash   string `json:"hash,omitempty"`
+	Time   uint64 `json:"time"`
+	// ChainEpoch is the epoch of the chain itself, where it has them (Leg.ByEpoch): the upper 32 bits of the header's nonce.
+	ChainEpoch uint64  `json:"chainEpoch,omitempty"`
+	Events     []Event `json:"events,omitempty"`
 }
 
 // Release is one release of the release list; Rows are in the release's own order. Asserter is the effect asserter it names.
@@ -113,6 +117,9 @@ type Leg struct {
 	NotAfter uint64 `json:"notAfter"`
 	AfterTx  string `json:"afterTx,omitempty"`
 	Time     uint64 `json:"time"`
+	// ByEpoch: on the leg's chain the block time may run back where one epoch of the chain ends and the next starts, and nowhere
+	// else (chain 2017, Adiri).
+	ByEpoch bool `json:"byEpoch,omitempty"`
 }
 
 // Facts are everything the decision depends on.
@@ -245,7 +252,16 @@ func Decide(f Facts) (Decision, error) {
 			}
 		}
 	}
+	if f.Leg.ByEpoch {
+		for i, b := range f.Blocks {
+			if i > 0 && b.ChainEpoch != f.Blocks[i-1].ChainEpoch && b.ChainEpoch != f.Blocks[i-1].ChainEpoch+1 {
+				return Decision{}, ErrFacts
+			}
+		}
+	}
 	k := newKernel()
+	hold := ""                              // the state of a leg whose first candidate could not be taken
+	was, moved, edge := false, false, false // C2 held at the block before; the epoch had moved there; C2 held at the end of the chain epoch before
 	for i, b := range f.Blocks {
 		if i > 0 && b.Number != f.Blocks[i-1].Number+1 {
 			return Decision{}, ErrFacts
@@ -273,21 +289,36 @@ func Decide(f Facts) (Decision, error) {
 				return Decision{}, ErrFacts
 			}
 		}
-		// C2. The floor: the leg was on Accumulate, and the kernel has code.
-		if !k.exists || b.Time < f.Leg.Time {
+		// C2. The floor: the leg was on Accumulate, and the kernel has code. D is a block that passes after one that does not.
+		reason := ""
+		if k.exists && b.Time >= f.Leg.Time {
+			reason = dead(f.Leg, k, b.Time)
+		}
+		if i > 0 && b.ChainEpoch != f.Blocks[i-1].ChainEpoch {
+			edge = was
+		}
+		first, wasMoved := reason != "" && !was, moved
+		was, moved = reason != "", k.left(f.Leg.Epoch)
+		// A leg that is held goes on: its own log still decides, and so does a moved epoch, which no block time can undo.
+		if !first || hold != "" && reason != EpochMoved {
 			continue
 		}
-		if reason := dead(f.Leg, k, b.Time); reason != "" {
-			// Only D and its parent count: an earlier pair cannot be seen by a writer that does not read every block.
-			if i > 0 && b.Time < f.Blocks[i-1].Time {
-				return Decision{Hold: holdBlockTimeInvalid}, nil
-			}
-			d := Decision{Status: NotExecuted, Reason: reason, Block: b.Number}
-			d.Authorization, d.Adapter = authorization(f.Leg, k, rel)
-			return d, nil
+		// Only D and its parent count: an earlier pair cannot be seen by a writer that does not read every block. On a chain with
+		// epochs the end of the epoch before counts too, unless the epoch moved in this very block.
+		if i > 0 && b.Time < f.Blocks[i-1].Time || f.Leg.ByEpoch && edge && (reason != EpochMoved || wasMoved) {
+			hold = holdBlockTimeInvalid
+			continue
 		}
+		if hold = untilNextEpoch(f, i, reason); hold != "" {
+			continue
+		}
+		d := Decision{Status: NotExecuted, Reason: reason, Block: b.Number}
+		d.Authorization, d.Adapter = authorization(f.Leg, k, rel)
+		return d, nil
 	}
 	switch {
+	case hold != "":
+		return Decision{Hold: hold}, nil
 	case !k.exists:
 		return Decision{Hold: holdKernelNotDeployed}, nil
 	case f.Leg.NotAfter > f.Leg.Time+MaxWindow:
@@ -296,10 +327,33 @@ func Decide(f Facts) (Decision, error) {
 	return Decision{Hold: holdOpen}, nil
 }
 
+// untilNextEpoch is the rule for a chain with epochs and a reason that rests on block time: the next epoch must have started later
+// than notAfter, or the leg could still run in it. Block i is the deciding one. The answer is the state that holds the leg, or empty.
+func untilNextEpoch(f Facts, i int, reason string) string {
+	if !f.Leg.ByEpoch || reason == EpochMoved {
+		return ""
+	}
+	for _, b := range f.Blocks[i:] {
+		if b.ChainEpoch > f.Blocks[i].ChainEpoch {
+			if b.Time <= f.Leg.NotAfter {
+				return holdBlockTimeInvalid
+			}
+			return ""
+		}
+	}
+	return holdNextEpoch
+}
+
+// left says that the kernel has had the epoch and is in a later one.
+func (k *kernel) left(epoch string) bool {
+	_, had := k.sets[epoch]
+	return had && k.epoch != epoch
+}
+
 // dead names why the leg can never run after a block with this state and time, or is empty. It is a function of the state and the
 // time alone, so one block has one answer.
 func dead(l Leg, k *kernel, now uint64) string {
-	if _, had := k.sets[l.Epoch]; had && k.epoch != l.Epoch {
+	if k.left(l.Epoch) {
 		return EpochMoved // an epoch is a hash chain: it never comes back
 	}
 	if now <= l.NotAfter {
