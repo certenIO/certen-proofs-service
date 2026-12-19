@@ -267,6 +267,12 @@ func TestMissingReceiptOfASpentNonceIsWaitedFor(t *testing.T) {
 	if look(2) {
 		t.Fatal("the wait of one try counted for the next")
 	}
+	if _, err := g.orders.change("relayer/a", func(o *Order) { o.State = Failed }); err != nil {
+		t.Fatal(err)
+	}
+	if o := place(t, g, order("a", 1)); o.State != Queued || o.From != w.from || len(o.Tries) != 2 {
+		t.Fatalf("what was signed for it is forgotten when it is asked for again: %s %v", o.State, o.Tries)
+	}
 }
 
 // A foreign transaction takes the nonce: the order goes out again, once, after the wait.
