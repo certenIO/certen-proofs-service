@@ -431,6 +431,14 @@ func TestPrunedProviders(t *testing.T) {
 		t.Fatalf("nobody shows block 0: %v", err)
 	}
 	r.rpcs(full.url, other.url)
+	if g, err := Open(ctx, r.cfg); err != nil { // too short to compare: not known to be foreign, and not asked either
+		t.Fatal(err)
+	} else if _, err := g.chains[31337].latest(ctx); err == nil || !strings.Contains(err.Error(), "to compare") {
+		t.Fatalf("a chain that could not be compared was asked: %v", err)
+	} else {
+		g.lock.Close()
+	}
+	strange.do("anvil_mine", "0x100")
 	if _, err := Open(ctx, r.cfg); !errors.Is(err, ethrpc.ErrGenesisMismatch) {
 		t.Fatalf("a pruned provider of another chain: %v", err)
 	}
