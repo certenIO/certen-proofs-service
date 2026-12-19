@@ -1,0 +1,407 @@
+// Package chain reads one EVM chain through providers of different operators (C07 DESIGN.md 4.1, 4.2). What the operators must agree
+// on is which block is final, its header and the logs. Everything else proves itself against an agreed header, so any one node may
+// serve it. A node that answers nothing, or too little, only delays an answer; two that answer differently hold it.
+package chain
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/certen/proofs-service/lift/pkg/ethproof"
+	"github.com/certen/proofs-service/lift/pkg/ethrpc"
+	"github.com/certen/proofs-service/lift/pkg/supportedchains"
+)
+
+// Adiri has no second operator: there the committee's certificate stands in for one.
+const Adiri = 2017
+
+var (
+	ErrDisagree = errors.New("providers disagree")
+	ErrTooFew   = errors.New("too few providers answered")
+	ErrReset    = errors.New("the chain is not the pinned one")
+)
+
+// Provider is one node and who runs it.
+type Provider struct {
+	Operator string `json:"operator"`
+	URL      string `json:"url"`
+}
+
+// Pin is a block that the chain must show: it tells a chain from its successor after a reset, which has the same id.
+type Pin struct {
+	Number uint64      `json:"number"`
+	Hash   common.Hash `json:"hash"`
+}
+
+type node struct {
+	operator string
+	rpc      *rpc.Client
+}
+
+// Chain is a chain and its providers.
+type Chain struct {
+	ID    uint64
+	need  int
+	pin   Pin
+	nodes []node
+}
+
+// readTimeout bounds one question to one node, retries included.
+const readTimeout = 45 * time.Second
+
+// Dial opens the providers. They must be of two operators, one on Adiri; two names for one host are one operator.
+func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chain, error) {
+	c := &Chain{ID: id, need: 2}
+	if id == Adiri {
+		c.need = 1
+	}
+	if _, ok := supportedchains.Lookup(int64(id)); !ok {
+		return nil, fmt.Errorf("chain %d is not served", id)
+	}
+	if genesis, pinned, err := ethrpc.PinnedGenesis(int64(id)); err != nil {
+		return nil, err
+	} else if pinned {
+		pin = &Pin{Hash: genesis}
+	}
+	if pin == nil || pin.Hash == (common.Hash{}) {
+		return nil, fmt.Errorf("chain %d: the config pins no block", id)
+	}
+	c.pin = *pin
+	seen := map[string]bool{}
+	for _, p := range providers {
+		u, err := url.Parse(p.URL)
+		if err != nil || u.Hostname() == "" || p.Operator == "" {
+			return nil, fmt.Errorf("chain %d: a provider without operator or host", id)
+		}
+		if host := strings.ToLower(u.Hostname()); seen["operator "+p.Operator] || seen["host "+host] {
+			return nil, fmt.Errorf("chain %d: two providers of %s", id, p.Operator)
+		} else {
+			seen["operator "+p.Operator], seen["host "+host] = true, true
+		}
+		r, err := ethrpc.DialRPCRetrying(ctx, p.URL)
+		if err != nil {
+			return nil, err
+		}
+		c.nodes = append(c.nodes, node{p.Operator, r})
+	}
+	if len(c.nodes) < c.need {
+		return nil, fmt.Errorf("chain %d: %d operators, %d needed", id, len(c.nodes), c.need)
+	}
+	return c, nil
+}
+
+// Close ends the connections.
+func (c *Chain) Close() {
+	for _, n := range c.nodes {
+		n.rpc.Close()
+	}
+}
+
+// Agreed says that the chain is read from nodes of two operators.
+func (c *Chain) Agreed() bool { return c.need > 1 }
+
+// CheckPin refuses a chain with another id or another pinned block on any node that answers.
+func (c *Chain) CheckPin(ctx context.Context) error {
+	id, err := agree(ctx, c, "chain id", func(ctx context.Context, r *rpc.Client) (hexutil.Uint64, error) {
+		var id hexutil.Uint64
+		return id, r.CallContext(ctx, &id, "eth_chainId")
+	})
+	if err == nil && uint64(id) != c.ID {
+		return fmt.Errorf("%w: it says it is chain %d, not %d", ErrReset, id, c.ID)
+	}
+	if err != nil {
+		return err
+	}
+	h, err := c.Header(ctx, c.pin.Number)
+	if err == nil && h.Hash() != c.pin.Hash {
+		return fmt.Errorf("%w: block %d is %s, pinned is %s", ErrReset, c.pin.Number, h.Hash(), c.pin.Hash)
+	}
+	return err
+}
+
+// ask puts one question to every node and gives the answers, by node; err tells of those that gave none.
+func ask[T any](ctx context.Context, c *Chain, read func(context.Context, *rpc.Client) (T, error)) (map[int]T, error) {
+	type answer struct {
+		i   int
+		v   T
+		err error
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	ch := make(chan answer, len(c.nodes))
+	for i, n := range c.nodes {
+		go func() {
+			v, err := read(ctx, n.rpc)
+			ch <- answer{i, v, err}
+		}()
+	}
+	got, errs := map[int]T{}, []error{}
+	for range c.nodes {
+		if a := <-ch; a.err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", c.nodes[a.i].operator, ethrpc.RedactError(a.err)))
+		} else {
+			got[a.i] = a.v
+		}
+	}
+	return got, errors.Join(errs...)
+}
+
+// agree is ask, where enough operators must answer and all who do must say the same.
+func agree[T any](ctx context.Context, c *Chain, what string, read func(context.Context, *rpc.Client) (T, error)) (T, error) {
+	var zero, first T
+	got, err := ask(ctx, c, read)
+	said := ""
+	for _, v := range got {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return zero, err
+		}
+		if said != "" && said != string(raw) {
+			return zero, fmt.Errorf("%w: chain %d, %s", ErrDisagree, c.ID, what)
+		}
+		said, first = string(raw), v
+	}
+	if len(got) < c.need {
+		return zero, fmt.Errorf("%w: chain %d, %s: %w", ErrTooFew, c.ID, what, errors.Join(err))
+	}
+	return first, nil
+}
+
+// anyOf gives the first answer that ok takes. It is for what proves itself.
+func anyOf[T any](ctx context.Context, c *Chain, what string, read func(context.Context, *rpc.Client) (T, error)) (T, error) {
+	var zero T
+	errs := []error{}
+	for _, n := range c.nodes {
+		ctx, cancel := context.WithTimeout(ctx, readTimeout)
+		v, err := read(ctx, n.rpc)
+		cancel()
+		if err == nil {
+			return v, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", n.operator, ethrpc.RedactError(err)))
+	}
+	return zero, fmt.Errorf("%w: chain %d, %s: %w", ErrTooFew, c.ID, what, errors.Join(errs...))
+}
+
+// header reads a header and requires that it hashes to the hash beside it: a field that is not known here must not be lost silently.
+func header(ctx context.Context, r *rpc.Client, method string, arg any) (*types.Header, error) {
+	var raw json.RawMessage
+	if err := r.CallContext(ctx, &raw, method, arg, false); err != nil {
+		return nil, err
+	}
+	return decodeHeader(raw)
+}
+
+func decodeHeader(raw json.RawMessage) (*types.Header, error) {
+	var b struct {
+		Hash common.Hash `json:"hash"`
+	}
+	h := new(types.Header)
+	if string(raw) == "null" || len(raw) == 0 {
+		return nil, errors.New("no such block")
+	}
+	if err := errors.Join(json.Unmarshal(raw, &b), json.Unmarshal(raw, h)); err != nil {
+		return nil, err
+	}
+	if h.Hash() != b.Hash {
+		return nil, fmt.Errorf("the header given for %s hashes to %s", b.Hash, h.Hash())
+	}
+	return h, nil
+}
+
+// Header is the header at a number. Ask only for numbers that are final.
+func (c *Chain) Header(ctx context.Context, number uint64) (*types.Header, error) {
+	h, err := agree(ctx, c, fmt.Sprintf("block %d", number), func(ctx context.Context, r *rpc.Client) (*types.Header, error) {
+		h, err := header(ctx, r, "eth_getBlockByNumber", hexutil.Uint64(number))
+		if err == nil && h.Number.Uint64() != number {
+			err = errors.New("another block than asked for")
+		}
+		return h, err
+	})
+	return h, err
+}
+
+// Headers are the headers from and to, in one request a node.
+func (c *Chain) Headers(ctx context.Context, from, to uint64) ([]*types.Header, error) {
+	return agree(ctx, c, fmt.Sprintf("blocks %d to %d", from, to), func(ctx context.Context, r *rpc.Client) ([]*types.Header, error) {
+		raw := make([]json.RawMessage, to-from+1)
+		batch := make([]rpc.BatchElem, len(raw))
+		for i := range batch {
+			batch[i] = rpc.BatchElem{Method: "eth_getBlockByNumber", Args: []any{hexutil.Uint64(from + uint64(i)), false}, Result: &raw[i]}
+		}
+		if err := r.BatchCallContext(ctx, batch); err != nil {
+			return nil, err
+		}
+		out := make([]*types.Header, len(raw))
+		for i := range batch {
+			h, err := decodeHeader(raw[i])
+			if err = errors.Join(batch[i].Error, err); err != nil {
+				return nil, fmt.Errorf("block %d: %w", from+uint64(i), err)
+			}
+			out[i] = h
+		}
+		return out, nil
+	})
+}
+
+// Final is the newest block that enough operators call final: the lowest of their answers, so a node that runs ahead moves nothing.
+func (c *Chain) Final(ctx context.Context) (*types.Header, error) {
+	got, err := ask(ctx, c, func(ctx context.Context, r *rpc.Client) (uint64, error) {
+		h, err := header(ctx, r, "eth_getBlockByNumber", "finalized")
+		if err != nil {
+			return 0, err
+		}
+		return h.Number.Uint64(), nil
+	})
+	if len(got) < c.need {
+		return nil, fmt.Errorf("%w: chain %d, the final block: %w", ErrTooFew, c.ID, errors.Join(err))
+	}
+	low := ^uint64(0)
+	for _, n := range got {
+		low = min(low, n)
+	}
+	return c.Header(ctx, low)
+}
+
+// Logs are all logs of the addresses in the blocks from and to, in the order of the chain.
+func (c *Chain) Logs(ctx context.Context, from, to uint64, addresses []common.Address) ([]types.Log, error) {
+	return agree(ctx, c, fmt.Sprintf("logs of blocks %d to %d", from, to), func(ctx context.Context, r *rpc.Client) ([]types.Log, error) {
+		logs := []types.Log{}
+		q := map[string]any{"fromBlock": hexutil.Uint64(from), "toBlock": hexutil.Uint64(to), "address": addresses}
+		if err := r.CallContext(ctx, &logs, "eth_getLogs", q); err != nil {
+			return nil, err
+		}
+		for i := range logs {
+			logs[i].BlockTimestamp, logs[i].Removed = 0, false // not every node gives the time
+			if logs[i].BlockNumber < from || logs[i].BlockNumber > to {
+				return nil, errors.New("a log of another block than asked for")
+			}
+		}
+		sort.Slice(logs, func(i, j int) bool {
+			a, b := logs[i], logs[j]
+			return a.BlockNumber < b.BlockNumber || a.BlockNumber == b.BlockNumber && a.Index < b.Index
+		})
+		return logs, nil
+	})
+}
+
+// oneNode is one node's bodies under an agreed header.
+type oneNode struct {
+	h *types.Header
+	r *rpc.Client
+}
+
+func (o oneNode) HeaderByHash(context.Context, common.Hash) (*types.Header, error) { return o.h, nil }
+func (o oneNode) AgreedLists(ctx context.Context, _ string, read func(context.Context, *rpc.Client) ([][]byte, error)) ([][]byte, error) {
+	return read(ctx, o.r)
+}
+
+// Block is the block of an agreed header with its transactions and receipts. They are checked against the header's roots, which the
+// operators agree on, so the first node that gives such lists will do.
+func (c *Chain) Block(ctx context.Context, h *types.Header) (*ethproof.Block, error) {
+	return anyOf(ctx, c, "bodies of block "+h.Number.String(), func(ctx context.Context, r *rpc.Client) (*ethproof.Block, error) {
+		return ethproof.ReadBlock(ctx, oneNode{h, r}, h.Hash())
+	})
+}
+
+// Transaction is the consensus encoding of a transaction, checked against its hash.
+func (c *Chain) Transaction(ctx context.Context, hash common.Hash) ([]byte, error) {
+	return anyOf(ctx, c, "transaction "+hash.Hex(), func(ctx context.Context, r *rpc.Client) ([]byte, error) {
+		var raw json.RawMessage
+		if err := r.CallContext(ctx, &raw, "eth_getTransactionByHash", hash); err != nil {
+			return nil, err
+		}
+		if len(raw) == 0 || string(raw) == "null" {
+			return nil, errors.New("no such transaction")
+		}
+		enc, _, err := ethproof.EncodeTxJSON(raw)
+		if err == nil && crypto.Keccak256Hash(enc) != hash {
+			err = errors.New("another transaction than asked for")
+		}
+		return enc, err
+	})
+}
+
+// Frame is a call of a trace.
+type Frame struct {
+	To    common.Address `json:"to"`
+	Input hexutil.Bytes  `json:"input"`
+	Calls []Frame        `json:"calls"`
+}
+
+// Trace is the tree of calls of a transaction. Nothing proves it: what is found in it must be.
+func (c *Chain) Trace(ctx context.Context, hash common.Hash) (Frame, error) {
+	return anyOf(ctx, c, "trace of "+hash.Hex(), func(ctx context.Context, r *rpc.Client) (Frame, error) {
+		var f Frame
+		return f, r.CallContext(ctx, &f, "debug_traceTransaction", hash, map[string]any{"tracer": "callTracer"})
+	})
+}
+
+// Accepts says whether a call to a contract succeeds in the state of the newest final block.
+func (c *Chain) Accepts(ctx context.Context, to common.Address, input []byte) (bool, error) {
+	return agree(ctx, c, "a call to "+to.Hex(), func(ctx context.Context, r *rpc.Client) (bool, error) {
+		var out hexutil.Bytes
+		err := r.CallContext(ctx, &out, "eth_call", map[string]any{"to": to, "data": hexutil.Bytes(input)}, "finalized")
+		var refused rpc.Error
+		if errors.As(err, &refused) && (refused.ErrorCode() == 3 || strings.Contains(strings.ToLower(refused.Error()), "revert")) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+}
+
+// State is a header with nodes of its state trie and of storage tries below it.
+type State struct {
+	Header *types.Header
+	Nodes  [][]byte
+}
+
+// StateAt asks for the proof of every slot in want at the block h, or at each node's newest block when h is nil. The header of a newest
+// block is one node's word until the chain has made it final; the nodes are not checked here either.
+func (c *Chain) StateAt(ctx context.Context, h *types.Header, want map[common.Address][]common.Hash) (State, error) {
+	return anyOf(ctx, c, "state proofs", func(ctx context.Context, r *rpc.Client) (State, error) {
+		s := State{Header: h}
+		if h == nil {
+			var err error
+			if s.Header, err = header(ctx, r, "eth_getBlockByNumber", "latest"); err != nil {
+				return s, err
+			}
+		}
+		for a, slots := range want {
+			var p struct {
+				AccountProof []hexutil.Bytes `json:"accountProof"`
+				StorageProof []struct {
+					Proof []hexutil.Bytes `json:"proof"`
+				} `json:"storageProof"`
+			}
+			if err := r.CallContext(ctx, &p, "eth_getProof", a, slots, (*hexutil.Big)(new(big.Int).Set(s.Header.Number))); err != nil {
+				return s, err
+			}
+			for _, n := range p.AccountProof {
+				s.Nodes = append(s.Nodes, n)
+			}
+			for _, x := range p.StorageProof {
+				for _, n := range x.Proof {
+					s.Nodes = append(s.Nodes, n)
+				}
+			}
+		}
+		if _, _, err := s.Read(want); err != nil {
+			return s, err // another node may do better
+		}
+		return s, nil
+	})
+}
