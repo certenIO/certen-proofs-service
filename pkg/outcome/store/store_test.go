@@ -1,0 +1,218 @@
+package store_test
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"net/url"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/lights"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+var ctx = context.Background()
+
+func TestMemory(t *testing.T) { conformance(t, store.NewMemory()) }
+
+// TestPostgres makes a schema and a login of its own in the database of CERTEN_TEST_DB, and takes both away again. The login may write what the
+// worker writes, and owns nothing.
+func TestPostgres(t *testing.T) {
+	dsn := os.Getenv("CERTEN_TEST_DB")
+	if dsn == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("CERTEN_TEST_DB is required in CI: a database test that did not run is not a green one")
+		}
+		t.Log("CERTEN_TEST_DB is not set: the PostgreSQL store is tested in CI")
+		return
+	}
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	name := "outcome_" + hex.EncodeToString(b)
+	admin, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	one, err := admin.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.Close()
+	do := func(q string) {
+		t.Helper()
+		if _, err := one.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%.80s: %v", q, err)
+		}
+	}
+	do("CREATE SCHEMA " + name)
+	defer func() {
+		do("DROP SCHEMA " + name + " CASCADE")
+		do("DROP ROLE " + name)
+	}()
+	do("SET search_path = " + name)
+	do("CREATE ROLE " + name + " LOGIN PASSWORD '" + name + "'")
+	open := func(user *url.Userinfo) (*store.Postgres, error) {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if user != nil {
+			u.User = user
+		}
+		q := u.Query()
+		q.Set("search_path", name)
+		u.RawQuery = q.Encode()
+		return store.OpenPostgres(ctx, u.String())
+	}
+	login := url.UserPassword(name, name)
+	do("GRANT USAGE ON SCHEMA " + name + " TO " + name)
+	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "tables") {
+		t.Fatalf("a database without the tables: %v", err)
+	}
+	do(store.Schema)
+	do("GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA " + name + " TO " + name)
+	if _, err := open(nil); err == nil || !strings.Contains(err.Error(), "superuser") {
+		t.Fatalf("the administrator's login: %v", err)
+	}
+	p, err := open(login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	conformance(t, p)
+	for _, q := range []string{"DELETE FROM kernel_evidence", "UPDATE kernel_state_additions SET bytes = ''", "TRUNCATE kernel_step_hops", "DELETE FROM kernel_control_receipts"} {
+		if _, err := one.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "append-only") {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+func conformance(t *testing.T, s store.Store) {
+	t.Helper()
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	same := func(got, want any) {
+		t.Helper()
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got  %+v\nwant %+v", got, want)
+		}
+	}
+	absent := func(err error) {
+		t.Helper()
+		if !errors.Is(err, store.ErrAbsent) {
+			t.Fatalf("not absent: %v", err)
+		}
+	}
+	leg := func(tx string, chainID uint64) store.Leg {
+		return store.Leg{Key: store.Key{ChainID: chainID, Kernel: "0x" + strings.Repeat("ab", 20), Kind: 1, TxHash: "0x" + strings.Repeat(tx, 32)}, Index: 1, Operators: 2,
+			Record: accumulate.Record{Transaction: []byte{1, 2}, Block: 7, Time: 1796859032, Receipt: accumulate.Receipt{Anchor: "0x01", Entries: []accumulate.Entry{{Hash: "0x02", Right: true}}}}}
+	}
+	a, b := leg("aa", 84532), leg("bb", 18446744073709551615)
+	ok(s.AddLeg(ctx, a))
+	ok(s.AddLeg(ctx, b))
+	core := []byte(`{"a":1}`)
+	name := evidence.Hash(core)
+	ok(s.PutFile(ctx, name, core))
+	ok(s.PutFile(ctx, name, core))
+	got, err := s.File(ctx, name)
+	ok(err)
+	same(got, core)
+	_, err = s.File(ctx, "0x00")
+	absent(err)
+
+	legs, err := s.Legs(ctx)
+	ok(err)
+	same(legs, []store.Leg{a, b})
+	_, err = s.State(ctx, leg("cc", 1).Key)
+	absent(err)
+	absent(s.SetState(ctx, leg("cc", 1).Key, store.State{}))
+	held := store.State{Phase: store.Held, Hold: "state_pending", Detail: "x", Status: "not_executed", Reason: "window_passed", Authorization: "not_proven_on_chain",
+		Block: 18446744073709551615, BlockHash: "0x03", Leaf: "0x04"}
+	built := store.State{Phase: store.Built, Status: "executed", Authorization: "proven_on_chain", Effect: "no_effect_declared", Block: 5, BlockHash: "0x03", Tx: "0x05",
+		Leaf: "0x04", Evidence: name, Size: len(core)}
+	for _, x := range []store.State{held, {}, held, built} {
+		ok(s.SetState(ctx, a.Key, x))
+		st, err := s.State(ctx, a.Key)
+		ok(err)
+		same(st, x)
+	}
+	ok(s.AddLeg(ctx, a)) // a second intake does not begin again
+	legs, err = s.Legs(ctx)
+	ok(err)
+	same(legs, []store.Leg{b})
+
+	add := store.Addition{Kind: "state", BlockHash: "0x09", Number: 9, Bytes: []byte("w9")}
+	ok(s.PutAddition(ctx, name, add))
+	ok(s.PutAddition(ctx, name, store.Addition{Kind: "state", BlockHash: "0x09", Number: 9, Bytes: []byte("other")}))
+	early := store.Addition{Kind: "state", BlockHash: "0x08", Number: 8, Bytes: []byte("w8")}
+	ok(s.PutAddition(ctx, name, early))
+	adds, err := s.Additions(ctx, name)
+	ok(err)
+	same(adds, []store.Addition{early, add})
+
+	ok(s.PutControl(ctx, 1, "0xk", "0xt", []byte("c")))
+	ok(s.PutControl(ctx, 1, "0xk", "0xt", []byte("d")))
+	got, err = s.Control(ctx, 1, "0xk", "0xt")
+	ok(err)
+	same(got, []byte("c"))
+	_, err = s.Control(ctx, 2, "0xk", "0xt")
+	absent(err)
+	ok(s.PutHop(ctx, 1, "0xl", 3, 5, []byte("h")))
+	got, err = s.Hop(ctx, 1, "0xl", 3, 5)
+	ok(err)
+	same(got, []byte("h"))
+	_, err = s.Hop(ctx, 1, "0xl", 4, 5)
+	absent(err)
+	ok(s.PutTransaction(ctx, common.Hash{1}, []byte("t")))
+	got, err = s.Transaction(ctx, common.Hash{1})
+	ok(err)
+	same(got, []byte("t"))
+	_, err = s.Transaction(ctx, common.Hash{2})
+	absent(err)
+
+	x, y := common.Address{1}, common.Address{2}
+	log := func(a common.Address, block uint64, index uint) types.Log {
+		return types.Log{Address: a, Topics: []common.Hash{{9}}, Data: []byte{1, 2, 3}, BlockNumber: block, Index: index, TxHash: common.Hash{5}, BlockHash: common.Hash{6}}
+	}
+	none := lights.Cursor{}
+	c5, c9 := lights.Cursor{Number: 5, Hash: common.Hash{55}}, lights.Cursor{Number: 9, Hash: common.Hash{99}}
+	at, logs, err := s.Logs(ctx, 1, x)
+	ok(err)
+	same(at, none)
+	same(len(logs), 0)
+	ok(s.AddLogs(ctx, 1, []common.Address{x, y}, none, c5, []types.Log{log(x, 2, 11), log(y, 2, 12), log(x, 4, 0), log(common.Address{3}, 4, 1)}))
+	ok(s.AddLogs(ctx, 1, []common.Address{x}, c5, c9, []types.Log{log(x, 9, 2)}))
+	if err := s.AddLogs(ctx, 1, []common.Address{y, x}, c5, c9, []types.Log{log(y, 9, 3)}); !errors.Is(err, store.ErrMoved) {
+		t.Fatalf("a cursor that another has moved: %v", err)
+	}
+	if err := s.AddLogs(ctx, 1, []common.Address{y}, none, c9, nil); !errors.Is(err, store.ErrMoved) {
+		t.Fatalf("a second start: %v", err)
+	}
+	at, logs, err = s.Logs(ctx, 1, x)
+	ok(err)
+	same(at, c9)
+	same(logs, []types.Log{log(x, 2, 11), log(x, 4, 0), log(x, 9, 2)})
+	at, logs, err = s.Logs(ctx, 1, y)
+	ok(err)
+	same(at, c5)
+	same(logs, []types.Log{log(y, 2, 12)})
+	ok(s.DropLogs(ctx, 1, x))
+	at, _, err = s.Logs(ctx, 1, x)
+	ok(err)
+	same(at, none)
+}

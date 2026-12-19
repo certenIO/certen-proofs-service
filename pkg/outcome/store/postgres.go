@@ -1,0 +1,267 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	_ "github.com/lib/pq" // the PostgreSQL driver
+
+	"github.com/certen/proofs-service/pkg/outcome/lights"
+)
+
+// Schema makes the tables. The migration job runs it, not the worker.
+//
+//go:embed schema.sql
+var Schema string
+
+// Postgres is the store of a running worker.
+type Postgres struct{ db *sql.DB }
+
+// OpenPostgres connects, and refuses a login that could change what is append-only: a superuser, or the owner of a table (3.3).
+func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
+	db, err := sql.Open("postgres", url)
+	if err != nil {
+		return nil, errors.New("the database URL cannot be read") // the driver's own text may hold the password
+	}
+	var tables int
+	var strong bool
+	err = db.QueryRowContext(ctx, `SELECT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)
+		OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+			WHERE c.oid = to_regclass('kernel_evidence') AND pg_has_role(current_user, r.oid, 'MEMBER')),
+		(SELECT count(*) FROM unnest(ARRAY['kernel_leg_outcomes', 'kernel_evidence', 'kernel_state_additions', 'kernel_step_hops',
+			'kernel_control_receipts', 'kernel_log_cursors', 'kernel_logs', 'kernel_transactions']) t WHERE to_regclass(t) IS NOT NULL)`).Scan(&strong, &tables)
+	switch {
+	case err != nil:
+	case tables != 8:
+		err = errors.New("the database does not have the worker's tables")
+	case strong:
+		err = errors.New("the worker's login is a superuser or owns the tables")
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Postgres{db}, nil
+}
+
+// Close ends the connection.
+func (p *Postgres) Close() error { return p.db.Close() }
+
+func (p *Postgres) exec(ctx context.Context, query string, args ...any) error {
+	_, err := p.db.ExecContext(ctx, query, args...)
+	return err
+}
+
+func n(v uint64) string { return strconv.FormatUint(v, 10) }
+
+func (p *Postgres) AddLeg(ctx context.Context, l Leg) error {
+	record, err := json.Marshal(l.Record)
+	if err != nil {
+		return err
+	}
+	return p.exec(ctx, `INSERT INTO kernel_leg_outcomes (chain_id, kernel, kind, tx_hash, leg_index, accumulate_record, accumulate_operators)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING`, n(l.ChainID), l.Kernel, l.Kind, l.TxHash, l.Index, string(record), l.Operators)
+}
+
+func (p *Postgres) Legs(ctx context.Context) ([]Leg, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT chain_id, kernel, kind, tx_hash, leg_index, accumulate_record, accumulate_operators FROM kernel_leg_outcomes
+		WHERE phase IS NULL OR phase IN ('seen', 'observed', 'held') ORDER BY created_at, tx_hash, chain_id, kernel, kind`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Leg
+	for rows.Next() {
+		var l Leg
+		var record []byte
+		if err := rows.Scan(&l.ChainID, &l.Kernel, &l.Kind, &l.TxHash, &l.Index, &record, &l.Operators); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(record, &l.Record); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) State(ctx context.Context, k Key) (s State, err error) {
+	err = p.db.QueryRowContext(ctx, `SELECT coalesce(phase, ''), coalesce(hold_reason, ''), coalesce(hold_detail, ''), coalesce(status, ''), coalesce(reason, ''),
+			coalesce(authorization_status, ''), coalesce(effects, ''), coalesce(deciding_block, 0), coalesce(deciding_block_hash, ''), coalesce(evm_tx, ''),
+			coalesce(leaf, ''), coalesce(evidence_sha256, ''), coalesce(evidence_size, 0)
+		FROM kernel_leg_outcomes WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash).
+		Scan(&s.Phase, &s.Hold, &s.Detail, &s.Status, &s.Reason, &s.Authorization, &s.Effect, &s.Block, &s.BlockHash, &s.Tx, &s.Leaf, &s.Evidence, &s.Size)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrAbsent
+	}
+	return s, err
+}
+
+func (p *Postgres) SetState(ctx context.Context, k Key, s State) error {
+	var block, size any
+	if s.BlockHash != "" {
+		block = n(s.Block)
+	}
+	if s.Evidence != "" {
+		size = s.Size
+	}
+	res, err := p.db.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
+			status = nullif($8, ''), reason = nullif($9, ''), authorization_status = nullif($10, ''), effects = nullif($11, ''), deciding_block = $12,
+			deciding_block_hash = nullif($13, ''), evm_tx = nullif($14, ''), leaf = nullif($15, ''), evidence_sha256 = nullif($16, ''), evidence_size = $17,
+			updated_at = $18
+		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, s.Phase, s.Hold, s.Detail, s.Status,
+		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now())
+	if err != nil {
+		return err
+	}
+	if c, err := res.RowsAffected(); err != nil || c == 1 {
+		return err
+	}
+	return ErrAbsent
+}
+
+func (p *Postgres) bytes(ctx context.Context, query string, args ...any) ([]byte, error) {
+	var raw []byte
+	err := p.db.QueryRowContext(ctx, query, args...).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrAbsent
+	}
+	return raw, err
+}
+
+func (p *Postgres) PutFile(ctx context.Context, hash string, raw []byte) error {
+	return p.exec(ctx, `INSERT INTO kernel_evidence (sha256, bytes, size) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, hash, raw, len(raw))
+}
+
+func (p *Postgres) File(ctx context.Context, hash string) ([]byte, error) {
+	return p.bytes(ctx, `SELECT bytes FROM kernel_evidence WHERE sha256 = $1`, hash)
+}
+
+func (p *Postgres) PutAddition(ctx context.Context, core string, a Addition) error {
+	return p.exec(ctx, `INSERT INTO kernel_state_additions (core_sha256, kind, block_hash, block_number, bytes) VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT DO NOTHING`, core, a.Kind, a.BlockHash, n(a.Number), a.Bytes)
+}
+
+func (p *Postgres) Additions(ctx context.Context, core string) ([]Addition, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT kind, block_hash, block_number, bytes FROM kernel_state_additions WHERE core_sha256 = $1
+		ORDER BY block_number, block_hash, kind`, core)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Addition{}
+	for rows.Next() {
+		var a Addition
+		if err := rows.Scan(&a.Kind, &a.BlockHash, &a.Number, &a.Bytes); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) PutControl(ctx context.Context, chainID uint64, kernel, txHash string, raw []byte) error {
+	return p.exec(ctx, `INSERT INTO kernel_control_receipts (chain_id, kernel, tx_hash, bytes) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+		n(chainID), kernel, txHash, raw)
+}
+
+func (p *Postgres) Control(ctx context.Context, chainID uint64, kernel, txHash string) ([]byte, error) {
+	return p.bytes(ctx, `SELECT bytes FROM kernel_control_receipts WHERE chain_id = $1 AND kernel = $2 AND tx_hash = $3`, n(chainID), kernel, txHash)
+}
+
+func (p *Postgres) PutHop(ctx context.Context, chainID uint64, client string, from, to uint64, raw []byte) error {
+	return p.exec(ctx, `INSERT INTO kernel_step_hops (chain_id, light_client, from_height, to_height, bytes) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+		n(chainID), client, n(from), n(to), raw)
+}
+
+func (p *Postgres) Hop(ctx context.Context, chainID uint64, client string, from, to uint64) ([]byte, error) {
+	return p.bytes(ctx, `SELECT bytes FROM kernel_step_hops WHERE chain_id = $1 AND light_client = $2 AND from_height = $3 AND to_height = $4`,
+		n(chainID), client, n(from), n(to))
+}
+
+func (p *Postgres) PutTransaction(ctx context.Context, hash common.Hash, raw []byte) error {
+	return p.exec(ctx, `INSERT INTO kernel_transactions (tx_hash, bytes) VALUES ($1, $2) ON CONFLICT DO NOTHING`, hash.Hex(), raw)
+}
+
+func (p *Postgres) Transaction(ctx context.Context, hash common.Hash) ([]byte, error) {
+	return p.bytes(ctx, `SELECT bytes FROM kernel_transactions WHERE tx_hash = $1`, hash.Hex())
+}
+
+// Logs reads cursor and logs in one query, so that another connection cannot change them in between.
+func (p *Postgres) Logs(ctx context.Context, chainID uint64, a common.Address) (at lights.Cursor, logs []types.Log, err error) {
+	logs = []types.Log{}
+	var hash string
+	var raw []byte
+	err = p.db.QueryRowContext(ctx, `SELECT c.block_number, c.block_hash, (SELECT coalesce(jsonb_agg(l.log ORDER BY l.block_number, l.log_index), '[]') FROM kernel_logs l
+			WHERE l.chain_id = c.chain_id AND l.address = c.address) FROM kernel_log_cursors c WHERE c.chain_id = $1 AND c.address = $2`,
+		n(chainID), lights.Address(a)).Scan(&at.Number, &hash, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return lights.Cursor{}, logs, nil
+	}
+	if err != nil {
+		return at, nil, err
+	}
+	at.Hash = common.HexToHash(hash)
+	return at, logs, json.Unmarshal(raw, &logs)
+}
+
+func (p *Postgres) AddLogs(ctx context.Context, chainID uint64, addresses []common.Address, from, to lights.Cursor, logs []types.Log) (err error) {
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	for _, a := range addresses {
+		name := lights.Address(a)
+		var res sql.Result
+		if from == (lights.Cursor{}) {
+			res, err = tx.ExecContext(ctx, `INSERT INTO kernel_log_cursors (chain_id, address, block_number, block_hash) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+				n(chainID), name, n(to.Number), to.Hash.Hex())
+		} else {
+			res, err = tx.ExecContext(ctx, `UPDATE kernel_log_cursors SET block_number = $3, block_hash = $4 WHERE chain_id = $1 AND address = $2
+				AND block_number = $5 AND block_hash = $6`, n(chainID), name, n(to.Number), to.Hash.Hex(), n(from.Number), from.Hash.Hex())
+		}
+		if err != nil {
+			return err
+		}
+		c, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if c != 1 {
+			_ = tx.Rollback()
+			return ErrMoved
+		}
+	}
+	for _, l := range logs {
+		if !slices.Contains(addresses, l.Address) {
+			continue
+		}
+		raw, err := json.Marshal(l)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO kernel_logs (chain_id, address, block_number, log_index, log) VALUES ($1, $2, $3, $4, $5)`,
+			n(chainID), lights.Address(l.Address), n(l.BlockNumber), int64(l.Index), string(raw)); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("log %d of block %d: %w", l.Index, l.BlockNumber, err)
+		}
+	}
+	return tx.Commit()
+}
+
+func (p *Postgres) DropLogs(ctx context.Context, chainID uint64, a common.Address) error {
+	return p.exec(ctx, `DELETE FROM kernel_log_cursors WHERE chain_id = $1 AND address = $2`, n(chainID), lights.Address(a))
+}

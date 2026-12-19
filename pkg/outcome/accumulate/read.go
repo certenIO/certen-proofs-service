@@ -1,0 +1,226 @@
+package accumulate
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/certen/proofs-service/lift/pkg/ethrpc"
+)
+
+var (
+	// ErrNotOnMainChain: the transaction is pending, failed, or a scratch write. It has no block, so no time, so no leg.
+	ErrNotOnMainChain = errors.New("not on the account's main chain")
+	ErrDisagree       = errors.New("Accumulate nodes disagree")
+)
+
+// Node is one operator's Accumulate node: the v3 API, and the CometBFT RPC of its partitions in any order.
+type Node struct {
+	Operator string   `json:"operator"`
+	API      string   `json:"api"`
+	Comet    []string `json:"comet"`
+}
+
+// Entry is one step of a receipt.
+type Entry struct {
+	Hash  string `json:"hash"`
+	Right bool   `json:"right"`
+}
+
+// Receipt leads from the transaction's hash to a root of Accumulate.
+type Receipt struct {
+	Anchor  string  `json:"anchor"`
+	Entries []Entry `json:"entries"`
+}
+
+// Record is a transaction that Accumulate has executed. Time is T of the rules: the time of header N+1, N being the block that executed it.
+type Record struct {
+	Transaction []byte  `json:"transaction"`
+	Block       uint64  `json:"block"`
+	Time        uint64  `json:"time"`
+	Receipt     Receipt `json:"receipt"`
+}
+
+// Read gets the record from every node. All that answer must give the same, and operators says how many did: the rules want two.
+func Read(ctx context.Context, nodes []Node, txHash [32]byte) (r Record, operators int, err error) {
+	var first []byte
+	var errs []error
+	seen := map[string]bool{}
+	for _, n := range nodes {
+		x, err := n.read(ctx, txHash)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", n.Operator, err))
+			continue
+		}
+		raw, err := json.Marshal(x)
+		if err != nil {
+			return Record{}, 0, err
+		}
+		if first != nil && !bytes.Equal(first, raw) {
+			return Record{}, 0, fmt.Errorf("%w about transaction %x", ErrDisagree, txHash)
+		}
+		first, r, seen[n.Operator] = raw, x, true
+	}
+	if len(seen) == 0 {
+		return Record{}, 0, errors.Join(append(errs, errors.New("no Accumulate node answered"))...)
+	}
+	return r, len(seen), nil
+}
+
+func (n Node) read(ctx context.Context, txHash [32]byte) (Record, error) {
+	name := hex.EncodeToString(txHash[:])
+	var m struct {
+		Message struct{ Transaction json.RawMessage }
+	}
+	if err := n.query(ctx, "acc://"+name+"@unknown", map[string]any{"queryType": "default"}, &m); err != nil {
+		return Record{}, err
+	}
+	raw, err := encode(m.Message.Transaction)
+	if err != nil {
+		return Record{}, err
+	}
+	in, err := Open(raw)
+	if err != nil {
+		return Record{}, err
+	}
+	if in.TxHash != txHash {
+		return Record{}, errors.New("the transaction that the node gives has another hash")
+	}
+	var c struct {
+		Entry   string
+		Receipt *struct {
+			Start, Anchor  string
+			Entries        []Entry
+			LocalBlock     uint64
+			LocalBlockTime time.Time
+		}
+	}
+	if err := n.query(ctx, in.Principal, map[string]any{"queryType": "chain", "name": "main", "entry": name, "includeReceipt": true}, &c); err != nil {
+		return Record{}, err
+	}
+	if !strings.EqualFold(c.Entry, name) || c.Receipt == nil || c.Receipt.LocalBlock == 0 || !strings.EqualFold(c.Receipt.Start, name) {
+		return Record{}, errors.New("the node gives no receipt of the main chain for the transaction")
+	}
+	out := Record{Transaction: raw, Block: c.Receipt.LocalBlock, Receipt: Receipt{Entries: []Entry{}}}
+	at := txHash[:]
+	for _, e := range c.Receipt.Entries {
+		h, err := hex.DecodeString(e.Hash)
+		if err != nil || len(h) != 32 {
+			return Record{}, errors.New("a receipt with a step that is no hash")
+		}
+		pair := append(append([]byte{}, h...), at...)
+		if e.Right {
+			pair = append(append([]byte{}, at...), h...)
+		}
+		sum := sha256.Sum256(pair)
+		at = sum[:]
+		out.Receipt.Entries = append(out.Receipt.Entries, Entry{"0x" + hex.EncodeToString(h), e.Right})
+	}
+	if out.Receipt.Anchor = "0x" + hex.EncodeToString(at); !strings.EqualFold(out.Receipt.Anchor, "0x"+c.Receipt.Anchor) {
+		return Record{}, errors.New("a receipt that does not lead to its anchor")
+	}
+	out.Time, err = n.headerTime(ctx, out.Block, c.Receipt.LocalBlockTime)
+	return out, err
+}
+
+// headerTime is the time of header block+1 on the partition that executed the transaction. The receipt names no partition. It gives the time
+// of its block, and only one partition has a header with that height and time.
+func (n Node) headerTime(ctx context.Context, block uint64, at time.Time) (uint64, error) {
+	var found uint64
+	var errs []error
+	for _, url := range n.Comet {
+		t, err := n.commit(ctx, url, block)
+		if err == nil && t.Unix() != at.Unix() {
+			continue
+		}
+		var next time.Time
+		if err == nil {
+			next, err = n.commit(ctx, url, block+1)
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if found != 0 && found != uint64(next.Unix()) {
+			return 0, errors.New("two partitions fit the receipt's block")
+		}
+		found = uint64(next.Unix())
+	}
+	if found == 0 {
+		return 0, errors.Join(append(errs, fmt.Errorf("no partition shows block %d with the receipt's time", block))...)
+	}
+	return found, nil
+}
+
+func (n Node) commit(ctx context.Context, url string, height uint64) (time.Time, error) {
+	var out struct {
+		SignedHeader struct {
+			Header struct {
+				Height string
+				Time   time.Time
+			}
+		} `json:"signed_header"`
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/commit?height=%d", strings.TrimRight(url, "/"), height), nil)
+	if err != nil {
+		return time.Time{}, ethrpc.RedactError(err)
+	}
+	if err := call(req, &out); err != nil {
+		return time.Time{}, err
+	}
+	if h := out.SignedHeader.Header; h.Height != fmt.Sprint(height) || h.Time.IsZero() {
+		return time.Time{}, errors.New("another header than asked for")
+	} else {
+		return h.Time, nil
+	}
+}
+
+func (n Node) query(ctx context.Context, scope string, query map[string]any, out any) error {
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "query", "params": map[string]any{"scope": scope, "query": query}})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.API, bytes.NewReader(body))
+	if err != nil {
+		return ethrpc.RedactError(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return call(req, out)
+}
+
+// notFound is the API's code for a record that does not exist.
+const notFound = -33404
+
+func call(req *http.Request, out any) error {
+	client := http.Client{Timeout: 30 * time.Second}
+	res, err := client.Do(req)
+	if err != nil {
+		return ethrpc.RedactError(err)
+	}
+	defer res.Body.Close()
+	var answer struct {
+		Result json.RawMessage
+		Error  *struct {
+			Code    int
+			Message string
+		}
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&answer); err != nil {
+		return fmt.Errorf("HTTP %d and no JSON answer", res.StatusCode)
+	}
+	if answer.Error != nil {
+		if answer.Error.Code == notFound {
+			return ErrNotOnMainChain
+		}
+		return fmt.Errorf("error %d: %s", answer.Error.Code, ethrpc.RedactText(answer.Error.Message))
+	}
+	return json.Unmarshal(answer.Result, out)
+}

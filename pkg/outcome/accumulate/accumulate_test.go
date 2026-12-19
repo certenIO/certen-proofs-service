@@ -1,0 +1,174 @@
+package accumulate
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// Two transactions as Kermit's API and CometBFT gave them.
+//
+//go:embed testdata/kermit.json
+var kermit []byte
+
+type sample struct {
+	Message json.RawMessage
+	Entry   struct {
+		Entry   string
+		Receipt json.RawMessage
+	}
+	Commits map[string]json.RawMessage
+}
+
+func samples(t *testing.T) []sample {
+	t.Helper()
+	var s []sample
+	if err := json.Unmarshal(kermit, &s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// serve is a node. edit changes an answer: what is asked, and the text of the answer.
+func serve(t *testing.T, s sample, edit func(ask, answer string) string) (api, comet string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ask, answer := "", ""
+		if r.Method == http.MethodGet {
+			ask = r.URL.Query().Get("height")
+			if answer = string(s.Commits[ask]); answer == "" {
+				answer = `{"error":{"code":-32603,"message":"height is not available"}}`
+			}
+		} else {
+			var q struct {
+				Params struct{ Query map[string]any }
+			}
+			_ = json.NewDecoder(r.Body).Decode(&q)
+			ask, answer = "message", `{"result":`+string(s.Message)+`}`
+			if q.Params.Query["queryType"] == "chain" {
+				raw, _ := json.Marshal(map[string]any{"entry": s.Entry.Entry, "receipt": s.Entry.Receipt})
+				ask, answer = "chain", `{"result":`+string(raw)+`}`
+			}
+		}
+		if edit != nil {
+			answer = edit(ask, answer)
+		}
+		_, _ = w.Write([]byte(answer))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL + "/v3", srv.URL
+}
+
+func TestRead(t *testing.T) {
+	all := samples(t)
+	_, elsewhere := serve(t, all[1], nil)
+	for i, s := range all {
+		api, comet := serve(t, s, nil)
+		// The partition is found among others.
+		good := Node{"a", api, []string{elsewhere, comet}}
+		if i == 1 {
+			good.Comet = []string{comet}
+		}
+		var hash [32]byte
+		_, _ = hex.Decode(hash[:], []byte(s.Entry.Entry))
+		want := []uint64{1796859032, 1796867014}[i]
+		r, n, err := Read(context.Background(), []Node{good, {"b", api, []string{comet}}}, hash)
+		if err != nil || n != 2 || r.Time != want {
+			t.Fatalf("%+v from %d operators: %v", r, n, err)
+		}
+		in, err := Open(r.Transaction)
+		if err != nil || in.TxHash != hash || len(in.Legs) != 1 || !strings.HasPrefix(in.Principal, "acc://zklc-kt-79009d.acme/") {
+			t.Fatalf("%+v %v", in, err)
+		}
+		if _, n, err := Read(context.Background(), []Node{good, {"a", api, []string{comet}}}, hash); err != nil || n != 1 {
+			t.Errorf("one operator with two nodes counts as %d: %v", n, err)
+		}
+		for name, x := range map[string]struct {
+			edit func(ask, answer string) string
+			want error // nil: the node does not count
+		}{
+			"another time of the header": {func(ask, a string) string {
+				return strings.Replace(a, ":32.486685213Z", ":52.486685213Z", 1)
+			}, ErrDisagree},
+			"a changed item":          {func(ask, a string) string { return strings.Replace(a, "43455254", "43455255", 1) }, nil},
+			"a memo that is not real": {func(ask, a string) string { return strings.Replace(a, `"memo": "`, `"memo": "x`, 1) }, nil},
+			"a changed receipt": {func(ask, a string) string {
+				if ask == "chain" {
+					return strings.Replace(a, `"right":true`, `"right":false`, 1)
+				}
+				return a
+			}, nil},
+			"no such record": {func(string, string) string { return `{"error":{"code":-33404,"message":"not found"}}` }, nil},
+			"no answer":      {func(string, string) string { return `<html>` }, nil},
+		} {
+			if i == 1 && x.want != nil {
+				continue // the text to change is the first sample's
+			}
+			api2, comet2 := serve(t, s, x.edit)
+			bad := Node{"b", api2, []string{comet2}}
+			_, n, err := Read(context.Background(), []Node{good, bad}, hash)
+			if x.want != nil && !errors.Is(err, x.want) || x.want == nil && (err != nil || n != 1) {
+				t.Errorf("%s: %d operators, %v", name, n, err)
+			}
+			if _, _, err := Read(context.Background(), []Node{bad}, hash); (name == "no such record") != errors.Is(err, ErrNotOnMainChain) {
+				t.Errorf("%s alone: %v", name, err)
+			}
+		}
+	}
+}
+
+// Every byte counts: what Open takes has one hash, and a change of any byte gives another or none.
+func TestOpen(t *testing.T) {
+	for _, s := range samples(t) {
+		var m struct {
+			Message struct{ Transaction json.RawMessage }
+		}
+		if err := json.Unmarshal(s.Message, &m); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := encode(m.Message.Transaction)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := Open(raw)
+		if err != nil || hex.EncodeToString(in.TxHash[:]) != s.Entry.Entry {
+			t.Fatalf("%x %v", in.TxHash, err)
+		}
+		for i := range raw {
+			x := bytes.Clone(raw)
+			x[i] ^= 1
+			if got, err := Open(x); err == nil && got.TxHash == in.TxHash {
+				t.Fatalf("byte %d does not count", i)
+			}
+			if _, err := Open(raw[:i]); err == nil {
+				t.Fatalf("%d bytes are enough", i)
+			}
+		}
+		if _, err := Open(append(bytes.Clone(raw), 0)); err == nil {
+			t.Fatal("a byte after the transaction passes")
+		}
+	}
+}
+
+// The header fields that kernel intents seldom have, as protocol/types_gen.go of Accumulate writes them.
+func TestRareHeaderFields(t *testing.T) {
+	raw, err := encode(json.RawMessage(`{"header":{"principal":"acc://a.acme/b","initiator":"` + strings.Repeat("11", 32) + `","metadata":"0102",
+		"expire":{"atTime":"1970-01-01T00:01:05Z"},"holdUntil":{"minorBlock":300},"authorities":["acc://x.acme"]},
+		"body":{"type":"writeData","writeToState":true,"entry":{"type":"doubleHash","data":["aa"]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := "010e" + hex.EncodeToString([]byte("acc://a.acme/b")) + "02" + strings.Repeat("11", 32) + "04020102" + "0503" + "018201" + "0603" + "01ac02" +
+		"070c" + hex.EncodeToString([]byte("acc://x.acme"))
+	want := "01" + hex.EncodeToString([]byte{byte(len(head) / 2)}) + head + "02" + "0b" + "0105" + "0205" + "01030201aa" + "0401"
+	if hex.EncodeToString(raw) != want {
+		t.Fatalf("\n%x\n%s", raw, want)
+	}
+}
