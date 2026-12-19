@@ -65,4 +65,5 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2: anvil, the EVM node pkg/chaingate is tested against
         with:
           version: v1.5.1
-      - run: go test ./... -count=1
+      # pkg/chaingate waits on a real node for four to nine minutes; the default limit for one package is ten
+      - run: go test ./... -count=1 -timeout 20m
