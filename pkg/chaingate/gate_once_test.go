@@ -275,6 +275,37 @@ func TestMissingReceiptOfASpentNonceIsWaitedFor(t *testing.T) {
 	}
 }
 
+// Before a new signature: an unclear answer about an earlier one stops it, and so does the sender's own record.
+func TestNothingIsSignedWhileAnEarlierOneIsUnclear(t *testing.T) {
+	n := startNode(t, "--block-time", "1")
+	r := newRig(t, n, "relayer")
+	p := startProxy(t, n, 2, nil)
+	r.rpcs(n.urls()[0], p.url)
+	g, stop := r.open(nil)
+	place(t, g, order("a", 1))
+	until(t, g, "a", "mined", func(o *Order) bool { return o.State == Mined })
+	stop()
+	w, ctx := g.workers[31337]["relayer"], context.Background()
+	if _, err := g.orders.change("relayer/a", func(o *Order) { o.State, o.Nonce, o.Tries = Queued, nil, nil }); err != nil { // its state was lost
+		t.Fatal(err)
+	}
+	if ok, err := w.earlier(ctx, named(g, "a"), 1); ok || err != nil || named(g, "a").State != Sent {
+		t.Fatalf("the record says it ran: go on %v, %v, %s", ok, err, named(g, "a").State)
+	}
+	place(t, g, order("b", 2))
+	if _, err := g.orders.change("relayer/b", func(o *Order) { o.From, o.Tries = w.from, []Try{{1, slot(1)}} }); err != nil {
+		t.Fatal(err)
+	}
+	p.set(answer("eth_getTransactionReceipt", `"error":{"code":-32603,"message":"broken"}`))
+	if ok, err := w.earlier(ctx, named(g, "b"), 1); ok || err == nil {
+		t.Fatalf("nobody knows whether the earlier one ran: go on %v, %v", ok, err)
+	}
+	p.set(nil)
+	if ok, err := w.earlier(ctx, named(g, "b"), 1); !ok || err != nil {
+		t.Fatalf("it did not run and its nonce is free: go on %v, %v", ok, err)
+	}
+}
+
 // A foreign transaction takes the nonce: the order goes out again, once, after the wait.
 func TestNonceUsedByAnotherTransaction(t *testing.T) {
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
