@@ -8,3 +8,4 @@ pkg/server/testdata/governance/vectors/* -text
 lift/** -text
 # The rule vectors are shared with the TypeScript verifier: the same bytes on every checkout.
 pkg/outcome/rules/testdata/* -text
+pkg/outcome/rules/testdata/kernel/* -text

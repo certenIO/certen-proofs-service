@@ -1,6 +1,6 @@
-// Package rules is the canonical choice of certen-exec-result/1 (C07 DESIGN.md, draft 4, rules C1 to C5, C9 and C11) as
-// pure functions over chain facts: which block decides a kernel leg, what it decides, and what may be said about its
-// authorisation and effects. Nothing here reads a chain; callers pass facts of final blocks only.
+// Package rules is the canonical choice of certen-exec-result/1 (C07 DESIGN.md, draft 5, rules C1 to C7, C9 and C11) as
+// pure functions over chain facts: which block decides a kernel leg, what it decides, what may be said about its
+// authorisation and effects, which release judges it (list.go), and which header steps its evidence holds (steps.go). Nothing here reads a chain; callers pass facts of final blocks only.
 package rules
 
 import "errors"
@@ -23,12 +23,14 @@ const (
 	holdForeignLeaf       = "foreign_leaf"
 	holdBlockTimeInvalid  = "block_time_invalid"
 	holdEffectsUnfrozen   = "effects_format_unfrozen"
+	holdReleaseListOld    = "release_list_old"
+	holdProvidersDisagree = "providers_disagree"
 )
 
 // MaxWindow is the kernel's and derivation's seven days, in seconds.
 const MaxWindow = 7 * 24 * 3600
 
-// Verifier is a member of a kernel's verifier set.
+// Verifier is a member of a kernel's verifier set. The zero value is an empty slot: address zero and code hash zero.
 type Verifier struct {
 	Address  string `json:"address"`
 	CodeHash string `json:"codeHash"`
@@ -42,19 +44,28 @@ type Event struct {
 	Proof   *Proof   `json:"proof,omitempty"`
 }
 
-// Create is the kernel's deployment with its launch set. Its epoch is "0".
+// Slots are the kernel's four verifier slots with their code hashes: storage slots 2 to 5 and 6 to 9, by index.
+type Slots [4]Verifier
+
+// Create is the kernel's deployment with its launch set, in the order of the constructor's arguments. Its epoch is "0".
 type Create struct {
 	Set []Verifier `json:"set"`
 }
 
-// Control is a ControlApplied with the VerifierAdded and VerifierRemoved logs before it in the same call.
+// Control is a ControlApplied with the VerifierAdded and VerifierRemoved logs before it in the same call, in log order. The order
+// matters: an added verifier takes the first empty slot of that moment.
 type Control struct {
-	TxHash   string     `json:"txHash"`
-	Leaf     string     `json:"leaf"`
-	Verifier string     `json:"verifier"`
-	NewEpoch string     `json:"newEpoch"`
-	Add      []Verifier `json:"add,omitempty"`
-	Remove   []string   `json:"remove,omitempty"`
+	TxHash   string   `json:"txHash"`
+	Leaf     string   `json:"leaf"`
+	Verifier string   `json:"verifier"`
+	NewEpoch string   `json:"newEpoch"`
+	Changes  []Change `json:"changes,omitempty"`
+}
+
+// Change is one VerifierAdded (Add) or VerifierRemoved (Remove, the address). Exactly one is set.
+type Change struct {
+	Add    *Verifier `json:"add,omitempty"`
+	Remove string    `json:"remove,omitempty"`
 }
 
 // Run is an Executed log.
@@ -78,10 +89,11 @@ type Block struct {
 	Events []Event `json:"events,omitempty"`
 }
 
-// Release is one release of the release list; Rows are in the release's own order.
+// Release is one release of the release list; Rows are in the release's own order. Asserter is the effect asserter it names.
 type Release struct {
 	ValidFrom uint64 `json:"validFrom"`
 	Rows      []Row  `json:"rows"`
+	Asserter  string `json:"asserter,omitempty"`
 }
 
 // Row is one deployment: an adapter and its anchor.
@@ -106,7 +118,7 @@ type Leg struct {
 // Facts are everything the decision depends on.
 type Facts struct {
 	Leg      Leg       `json:"leg"`
-	Releases []Release `json:"releases"` // ascending by ValidFrom
+	Releases []Release `json:"releases"` // the valid ones, in the order of the list (list.go), no two with one ValidFrom
 	Blocks   []Block   `json:"blocks"`   // consecutive, final, from the kernel's creation or before it
 }
 
@@ -127,30 +139,57 @@ var ErrFacts = errors.New("outcome rules: inconsistent facts")
 type kernel struct {
 	exists bool
 	epoch  string
-	set    []Verifier
+	set    Slots
 	used   map[string]bool
-	sets   map[string][]Verifier // epoch to the set in force during it; a key for every epoch the kernel has had
-	proofs map[string]bool       // anchor and txHash
+	sets   map[string]Slots // epoch to the set in force during it; a key for every epoch the kernel has had
+	proofs map[string]bool  // anchor and txHash
 }
 
 func usedKey(kind uint8, txHash string) string { return string(rune('0'+kind)) + txHash }
 
-func (k *kernel) apply(e Event) {
+func (s Slots) index(address string) int {
+	for i, v := range s {
+		if v.Address == address {
+			return i
+		}
+	}
+	return -1
+}
+
+// change is the kernel's _add and _remove: add takes the first empty slot, remove empties the slot it finds. It reports false for
+// a change the kernel would have refused.
+func (s *Slots) change(c Change) bool {
+	switch {
+	case c.Add != nil && c.Remove == "" && c.Add.Address != "" && s.index(c.Add.Address) < 0 && s.index("") >= 0:
+		s[s.index("")] = *c.Add
+	case c.Add == nil && c.Remove != "" && s.index(c.Remove) >= 0:
+		s[s.index(c.Remove)] = Verifier{}
+	default:
+		return false
+	}
+	return true
+}
+
+// apply reports false for an event that the kernel cannot have logged in this state.
+func (k *kernel) apply(e Event) bool {
 	switch {
 	case e.Create != nil:
-		k.exists, k.epoch, k.set = true, "0", e.Create.Set
-	case e.Control != nil:
-		next := make([]Verifier, 0, len(k.set)+len(e.Control.Add))
-		for _, v := range append(append([]Verifier{}, k.set...), e.Control.Add...) {
-			gone := false
-			for _, r := range e.Control.Remove {
-				gone = gone || r == v.Address
-			}
-			if !gone {
-				next = append(next, v)
+		k.exists, k.epoch = true, "0"
+		if len(e.Create.Set) == 0 {
+			return false
+		}
+		for _, v := range e.Create.Set {
+			if !k.set.change(Change{Add: &v}) {
+				return false
 			}
 		}
-		k.set, k.epoch = next, e.Control.NewEpoch
+	case e.Control != nil:
+		for _, c := range e.Control.Changes {
+			if !k.set.change(c) {
+				return false
+			}
+		}
+		k.epoch = e.Control.NewEpoch
 		k.used[usedKey(2, e.Control.TxHash)] = true
 	case e.Run != nil:
 		k.used[usedKey(1, e.Run.TxHash)] = true
@@ -160,17 +199,19 @@ func (k *kernel) apply(e Event) {
 	if k.exists {
 		k.sets[k.epoch] = k.set
 	}
+	return true
 }
 
-// inForce is C9: the last release valid at time t. Before the first release, the first one.
+// inForce is C9: the release with the latest validFrom at or before t. When there is none, the first of the LIST, not the one with
+// the lowest validFrom: a later entry may name an earlier time, and the answer for a block before both must not change then.
 func inForce(rs []Release, t uint64) Release {
-	r := rs[0]
-	for _, x := range rs {
-		if x.ValidFrom <= t {
-			r = x
+	best := -1
+	for i, x := range rs {
+		if x.ValidFrom <= t && (best < 0 || x.ValidFrom > rs[best].ValidFrom) {
+			best = i
 		}
 	}
-	return r
+	return rs[max(best, 0)]
 }
 
 // releaseRow is the release's row of a verifier: address and code hash must both match (C5).
@@ -183,9 +224,9 @@ func (r Release) releaseRow(v Verifier) (Row, bool) {
 	return Row{}, false
 }
 
-func (r Release) holdsAll(set []Verifier) bool {
+func (r Release) holdsAll(set Slots) bool {
 	for _, v := range set {
-		if _, ok := r.releaseRow(v); !ok {
+		if _, ok := r.releaseRow(v); !ok && v != (Verifier{}) {
 			return false
 		}
 	}
@@ -197,18 +238,17 @@ func Decide(f Facts) (Decision, error) {
 	if len(f.Releases) == 0 || f.Leg.TxHash == "" || f.Leg.Kind != 1 && f.Leg.Kind != 2 {
 		return Decision{}, ErrFacts
 	}
-	for i := 1; i < len(f.Releases); i++ {
-		if f.Releases[i].ValidFrom <= f.Releases[i-1].ValidFrom {
-			return Decision{}, ErrFacts
+	for i, r := range f.Releases {
+		for _, x := range f.Releases[:i] {
+			if x.ValidFrom == r.ValidFrom {
+				return Decision{}, ErrFacts
+			}
 		}
 	}
 	k := newKernel()
 	for i, b := range f.Blocks {
 		if i > 0 && b.Number != f.Blocks[i-1].Number+1 {
 			return Decision{}, ErrFacts
-		}
-		if i > 0 && b.Time < f.Blocks[i-1].Time {
-			return Decision{Hold: holdBlockTimeInvalid}, nil // a window that has closed could open again
 		}
 		rel := inForce(f.Releases, b.Time)
 		for _, e := range b.Events {
@@ -229,13 +269,19 @@ func Decide(f Facts) (Decision, error) {
 				}
 				return decideExecuted(b, rel, by), nil
 			}
-			k.apply(e)
+			if !k.apply(e) {
+				return Decision{}, ErrFacts
+			}
 		}
 		// C2. The floor: the leg was on Accumulate, and the kernel has code.
 		if !k.exists || b.Time < f.Leg.Time {
 			continue
 		}
 		if reason := dead(f.Leg, k, b.Time); reason != "" {
+			// Only D and its parent count: an earlier pair cannot be seen by a writer that does not read every block.
+			if i > 0 && b.Time < f.Blocks[i-1].Time {
+				return Decision{Hold: holdBlockTimeInvalid}, nil
+			}
 			d := Decision{Status: NotExecuted, Reason: reason, Block: b.Number}
 			d.Authorization, d.Adapter = authorization(f.Leg, k, rel)
 			return d, nil

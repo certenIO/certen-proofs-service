@@ -35,34 +35,57 @@ type vectors struct {
 	} `json:"entryEffects"`
 }
 
-func load(t *testing.T) vectors {
+// read decodes a file of testdata and refuses a key that the test does not know.
+func read(t *testing.T, name string, v any) {
 	t.Helper()
-	b, err := os.ReadFile("testdata/vectors.json")
+	b, err := os.ReadFile("testdata/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var v vectors
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
-	if err := d.Decode(&v); err != nil {
-		t.Fatal(err)
+	if err := d.Decode(v); err != nil {
+		t.Fatal(name, err)
 	}
-	if len(v.Legs) < 43 || len(v.Effects) < 9 || len(v.EntryEffects) < 3 {
+}
+
+func load(t *testing.T) vectors {
+	t.Helper()
+	var v vectors
+	read(t, "vectors.json", &v)
+	if len(v.Legs) < 54 || len(v.Effects) < 9 || len(v.EntryEffects) < 3 {
 		t.Fatalf("%d leg and %d effect vectors", len(v.Legs), len(v.Effects))
 	}
 	return v
 }
 
-// Every vector passes on the present rules. A vector that names a defect (D1 is the decision to drop the early answer) fails on the rules of draft 1, with the
-// wrong answer it records; every other vector has one answer under both.
+// Every vector passes on the present rules. This test knows nothing but the file, as another implementation would.
 func TestVectors(t *testing.T) {
 	v := load(t)
-	seen := map[string]bool{}
 	for _, c := range v.Legs {
 		got, err := Decide(c.Facts)
 		if err != nil || got != c.Want {
 			t.Errorf("%s: %+v, %v, want %+v", c.Name, got, err, c.Want)
 		}
+	}
+	for _, c := range v.Effects {
+		if got := Effects(c.Executed, c.Direct, c.Declared); !reflect.DeepEqual(got, c.Want) {
+			t.Errorf("%s: %+v, want %+v", c.Name, got, c.Want)
+		}
+	}
+	for _, c := range v.EntryEffects {
+		if got, hold := EntryEffects(c.Executed, c.Asserter); !reflect.DeepEqual(got, c.Want) || hold != c.Hold {
+			t.Errorf("%s: %+v %q, want %+v %q", c.Name, got, hold, c.Want, c.Hold)
+		}
+	}
+}
+
+// A vector that names a defect (D1 is the decision to drop the early answer) fails on the rules of draft 1, with the wrong answer it
+// records; every other vector has one answer under both.
+func TestVectorsOnDraft1(t *testing.T) {
+	v := load(t)
+	seen := map[string]bool{}
+	for _, c := range v.Legs {
 		if old := decideDraft1(c.Facts, c.Predecessor, v.AnchorOf); old != c.Draft1 {
 			t.Errorf("%s: draft 1 gives %+v, recorded %+v", c.Name, old, c.Draft1)
 		}
@@ -74,19 +97,11 @@ func TestVectors(t *testing.T) {
 		}
 	}
 	for _, c := range v.Effects {
-		if got := Effects(c.Executed, c.Direct, c.Declared); !reflect.DeepEqual(got, c.Want) {
-			t.Errorf("%s: %+v, want %+v", c.Name, got, c.Want)
-		}
 		if old := effectsDraft1(c.Executed, c.Direct, c.Declared); old != c.Draft1 {
 			t.Errorf("%s: draft 1 gives %s, recorded %s", c.Name, old, c.Draft1)
 		}
 		if c.Draft1 != c.Want.Verdict {
 			seen[c.Defect] = true
-		}
-	}
-	for _, c := range v.EntryEffects {
-		if got, hold := EntryEffects(c.Executed, c.Asserter); !reflect.DeepEqual(got, c.Want) || hold != c.Hold {
-			t.Errorf("%s: %+v %q, want %+v %q", c.Name, got, hold, c.Want, c.Hold)
 		}
 	}
 	for _, d := range []string{"F1", "F2", "F3", "F4", "F5", "F7", "M6", "M7", "D1"} {
@@ -190,14 +205,15 @@ var (
 	relA  = Verifier{"A1", "adapter"}
 	relB  = Verifier{"A2", "adapter"}
 	other = Verifier{"V1", "quorum"}
+	spare = Verifier{"V2", "quorum"} // refuses everything
 )
 
 func (w *world) accepts(v Verifier, l Leg, leaf string) bool {
 	if v == other {
 		return true
 	}
-	row, _ := w.f.Releases[0].releaseRow(v)
-	return w.k.proofs[row.Anchor+"/"+l.TxHash] && w.chain[l.TxHash] == l && leaf == l.Leaf
+	row, ok := w.f.Releases[0].releaseRow(v)
+	return ok && w.k.proofs[row.Anchor+"/"+l.TxHash] && w.chain[l.TxHash] == l && leaf == l.Leaf
 }
 
 // run is the kernel's execute: epoch, window, replay, afterTx, verifier.
@@ -246,16 +262,24 @@ func (w *world) step(n uint64) {
 		case 1:
 			if w.k.exists && w.r.IntN(2) == 0 {
 				w.ops++
-				c := &Control{TxHash: fmt.Sprintf("c%d", w.ops), Leaf: "c", Verifier: w.k.set[0].Address, NewEpoch: fmt.Sprintf("e%d", w.ops)}
-				v := pick(w.r, relA, relB, other)
-				in := false
-				for _, x := range w.k.set {
-					in = in || x == v
+				var by Verifier
+				for by == (Verifier{}) {
+					by = pick(w.r, w.k.set[:]...)
 				}
-				if !in {
-					c.Add = []Verifier{v}
-				} else if v != w.k.set[0] {
-					c.Remove = []string{v.Address}
+				c := &Control{TxHash: fmt.Sprintf("c%d", w.ops), Leaf: "c", Verifier: by.Address, NewEpoch: fmt.Sprintf("e%d", w.ops)}
+				set := w.k.set
+				for range w.r.IntN(4) { // the certifier may go and come back, but it must be there at the end
+					v := pick(w.r, relA, relB, other, spare)
+					x := Change{Add: &v}
+					if set.index(v.Address) >= 0 {
+						x = Change{Remove: v.Address}
+					}
+					if after := set; after.change(x) {
+						set, c.Changes = after, append(c.Changes, x)
+					}
+				}
+				if set.index(by.Address) < 0 {
+					c.Changes = append(c.Changes, Change{Add: &by}) // four candidates for four slots: there is room
 				}
 				e = &Event{Control: c}
 			}
@@ -348,13 +372,23 @@ func TestAnAnswerIsFinal(t *testing.T) {
 func TestFactsThatCannotBeAreRefused(t *testing.T) {
 	ok := Facts{Leg: Leg{TxHash: "leg", Kind: 1}, Releases: []Release{{}}}
 	for name, f := range map[string]func(*Facts){
-		"no release":         func(f *Facts) { f.Releases = nil },
-		"no hash":            func(f *Facts) { f.Leg.TxHash = "" },
-		"no such kind":       func(f *Facts) { f.Leg.Kind = 3 },
-		"releases unordered": func(f *Facts) { f.Releases = []Release{{ValidFrom: 5}, {ValidFrom: 5}} },
-		"a missing block":    func(f *Facts) { f.Blocks = []Block{{Number: 1}, {Number: 3}} },
-		"a run before code":  func(f *Facts) { f.Blocks = []Block{{Events: []Event{{Run: &Run{TxHash: "x"}}}}} },
-		"created twice":      func(f *Facts) { f.Blocks = []Block{{Events: []Event{{Create: &Create{}}, {Create: &Create{}}}}} },
+		"no release":          func(f *Facts) { f.Releases = nil },
+		"no hash":             func(f *Facts) { f.Leg.TxHash = "" },
+		"no such kind":        func(f *Facts) { f.Leg.Kind = 3 },
+		"releases unordered":  func(f *Facts) { f.Releases = []Release{{ValidFrom: 5}, {ValidFrom: 5}} },
+		"an empty launch set": func(f *Facts) { f.Blocks = []Block{{Events: []Event{{Create: &Create{}}}}} },
+		"five at launch": func(f *Facts) {
+			f.Blocks = []Block{{Events: []Event{{Create: &Create{Set: []Verifier{{"a", ""}, {"b", ""}, {"c", ""}, {"d", ""}, {"e", ""}}}}}}}
+		},
+		"added twice":              func(f *Facts) { f.Blocks = controlled(Change{Add: &relA}) },
+		"removed, not there":       func(f *Facts) { f.Blocks = controlled(Change{Remove: "A2"}) },
+		"a change that is neither": func(f *Facts) { f.Blocks = controlled(Change{}) },
+		"a change that is both":    func(f *Facts) { f.Blocks = controlled(Change{Add: &relB, Remove: "A1"}) },
+		"a missing block":          func(f *Facts) { f.Blocks = []Block{{Number: 1}, {Number: 3}} },
+		"a run before code":        func(f *Facts) { f.Blocks = []Block{{Events: []Event{{Run: &Run{TxHash: "x"}}}}} },
+		"created twice": func(f *Facts) {
+			f.Blocks = []Block{{Events: []Event{{Create: &Create{Set: []Verifier{relA}}}, {Create: &Create{Set: []Verifier{relA}}}}}}
+		},
 	} {
 		g := ok
 		f(&g)
@@ -365,4 +399,8 @@ func TestFactsThatCannotBeAreRefused(t *testing.T) {
 	if d, err := Decide(ok); err != nil || d.Hold != holdKernelNotDeployed {
 		t.Errorf("%+v %v", d, err)
 	}
+}
+
+func controlled(c Change) []Block {
+	return []Block{{Events: []Event{{Create: &Create{Set: []Verifier{relA}}}, {Control: &Control{TxHash: "c", NewEpoch: "e1", Changes: []Change{c}}}}}}
 }

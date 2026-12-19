@@ -1,6 +1,6 @@
 package rules
 
-// This file is the two halves of a not-executed leg's evidence (C07 DESIGN.md, draft 4, section 1.4). The core holds only what
+// This file is the two halves of a not-executed leg's evidence (C07 DESIGN.md, draft 5, section 1.4). The core holds only what
 // the deciding block D fixes, so two writers on different days write the same bytes. The state addition comes from any later final
 // block W and is outside the hashed core. CheckState says whether the addition proves the core.
 
@@ -10,8 +10,7 @@ type Log struct {
 	Hash   string `json:"hash"`
 	// From is the epoch before a Control. On chain it is bound: newEpoch = keccak256(epoch, salt, txHash).
 	From string `json:"from,omitempty"`
-	// First marks the first IntentProven for a hash on its anchor: the next log is IntentLedgerHeaders, which the anchor writes only
-	// then. A later IntentProven for the same hash only adds flags, and would hide that a record existed at D.
+	// First marks the first IntentProven for a hash on its anchor (FirstProof). A later IntentProven for the same hash only adds flags, and would hide that a record existed at D.
 	First bool  `json:"first,omitempty"`
 	Event Event `json:"event"`
 }
@@ -33,18 +32,32 @@ type Core struct {
 
 // State is the addition: the kernel and the release anchors at the end of W, and what happened between D and W.
 type State struct {
-	Number    uint64     `json:"number"` // W
-	Hash      string     `json:"hash"`
-	Used      bool       `json:"used"`      // the leg's own replay slot
-	AfterUsed bool       `json:"afterUsed"` // used[1, afterTx]; false when afterTx is zero
-	Epoch     string     `json:"epoch"`
-	Set       []Verifier `json:"set"`
-	Records   []string   `json:"records"` // the release anchors that hold a record of the leg's hash
-	Later     []Log      `json:"later"`   // after D and up to W
+	Number    uint64   `json:"number"` // W
+	Hash      string   `json:"hash"`
+	Used      bool     `json:"used"`      // the leg's own replay slot
+	AfterUsed bool     `json:"afterUsed"` // used[1, afterTx]; false when afterTx is zero
+	Epoch     string   `json:"epoch"`
+	Slots     Slots    `json:"slots"`   // all four, empty ones included
+	Records   []string `json:"records"` // the release anchors that hold a record of the leg's hash
+	Later     []Log    `json:"later"`   // after D and up to W
+}
+
+// ReceiptLog is a log of one receipt as FirstProof needs it. Event is the event's name, empty for any other topic 0.
+type ReceiptLog struct {
+	Address string `json:"address"`
+	Event   string `json:"event"`
+	TxHash  string `json:"txHash"`
+}
+
+// FirstProof says whether log i of a receipt is the first IntentProven of a hash on an anchor: the log directly after it is
+// IntentLedgerHeaders for the same hash, from the same anchor. The anchor writes that one only then.
+func FirstProof(logs []ReceiptLog, i int, anchor, txHash string) bool {
+	return i >= 0 && i+1 < len(logs) &&
+		logs[i] == ReceiptLog{anchor, "IntentProven", txHash} && logs[i+1] == ReceiptLog{anchor, "IntentLedgerHeaders", txHash}
 }
 
 func newKernel() *kernel {
-	return &kernel{used: map[string]bool{}, sets: map[string][]Verifier{}, proofs: map[string]bool{}}
+	return &kernel{used: map[string]bool{}, sets: map[string]Slots{}, proofs: map[string]bool{}}
 }
 
 // CoreOf is the core of a leg that did not run. ok is false for every other decision.
@@ -118,7 +131,7 @@ func StateOf(f Facts, c Core, w uint64) State {
 	}
 	s.Used = k.used[usedKey(f.Leg.Kind, f.Leg.TxHash)]
 	s.AfterUsed = f.Leg.AfterTx != "" && k.used[usedKey(1, f.Leg.AfterTx)]
-	s.Epoch, s.Set = k.epoch, k.set
+	s.Epoch, s.Slots = k.epoch, k.set
 	seen := map[string]bool{}
 	for _, r := range f.Releases {
 		for _, row := range r.Rows {
@@ -134,6 +147,7 @@ func StateOf(f Facts, c Core, w uint64) State {
 const (
 	badAuthentication = "block_authentication"
 	badBeforeBlock    = "state_before_block"
+	badBlockTime      = "block_time_invalid"
 	badCreated        = "kernel_not_created"
 	badHistory        = "epoch_history"
 	badUsed           = "replay_slot_set"
@@ -167,20 +181,24 @@ func CheckState(l Leg, releases []Release, c Core, s State, final map[string]uin
 	if s.Number < c.Number {
 		return badBeforeBlock
 	}
+	if c.ParentTime > c.Time {
+		return badBlockTime
+	}
 	if c.Created.Event.Create == nil || c.Created.Number > c.Number {
 		return badCreated
 	}
 
-	// The history is one hash chain from the launch set to the epoch and set at W, so no CONTROL can be left out or added.
+	// The history is one hash chain from the launch set to the epoch and the four slots at W, so no CONTROL can be left out or added.
 	k, last := newKernel(), c.Created.Number
-	k.apply(c.Created.Event)
+	if !k.apply(c.Created.Event) {
+		return badHistory
+	}
 	step := func(x Log) bool {
 		if x.Event.Control == nil || x.From != k.epoch || x.Number < last {
 			return false
 		}
 		last = x.Number
-		k.apply(x.Event)
-		return true
+		return k.apply(x.Event)
 	}
 	parentMoved := false // the leg's epoch had been left before D
 	for _, x := range c.Controls {
@@ -192,7 +210,7 @@ func CheckState(l Leg, releases []Release, c Core, s State, final map[string]uin
 		}
 	}
 	atD := *k
-	atD.sets = make(map[string][]Verifier, len(k.sets))
+	atD.sets = make(map[string]Slots, len(k.sets))
 	for e, v := range k.sets {
 		atD.sets[e] = v
 	}
@@ -217,24 +235,20 @@ func CheckState(l Leg, releases []Release, c Core, s State, final map[string]uin
 			laterProof[e.Proof.Anchor] = true
 		}
 	}
-	if k.epoch != s.Epoch || len(k.set) != len(s.Set) {
+	if k.epoch != s.Epoch || k.set != s.Slots {
 		return badHistory
-	}
-	for i, v := range k.set {
-		if v != s.Set[i] {
-			return badHistory
-		}
 	}
 
 	// The kernel sets a slot once and logs it once. Set at W: the log says whether that was after D. A verifier that is not ours
-	// can use the leg's own hash under other fields after D, so a set slot alone is no contradiction.
-	if s.Used && !laterLeg {
+	// can use the leg's own hash under other fields after D, so a set slot alone is no contradiction. A slot that is 0 with a run
+	// shown is one: real logs cannot give it.
+	if s.Used != laterLeg {
 		return badUsed
 	}
 	if l.AfterTx != "" {
 		byD := c.AfterRun != nil && c.AfterRun.Event.Run != nil && c.AfterRun.Event.Run.TxHash == l.AfterTx && c.AfterRun.Number <= c.Number
 		switch {
-		case byD && (!s.AfterUsed || laterAfter), c.AfterRun != nil && !byD:
+		case byD && (!s.AfterUsed || laterAfter), c.AfterRun != nil && !byD, laterAfter && !s.AfterUsed:
 			return badAfterTx
 		case byD:
 			atD.used[usedKey(1, l.AfterTx)] = true

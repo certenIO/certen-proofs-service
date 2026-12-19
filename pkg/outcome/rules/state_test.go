@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
 	"reflect"
 	"testing"
 )
@@ -20,8 +19,35 @@ type stateVectors struct {
 		Final  map[string]uint64
 		Want   string // empty: the addition proves the core
 		Draft3 string // what draft 3 says: it knows a state at D only
+		// Releases of the case, in list order, when they are not the file's.
+		Releases []Release
+		// KernelRun names the scenario of kernel_slots.json whose slots the state holds, after CONTROL number KernelControl.
+		KernelRun     string
+		KernelControl int
 	}
-	Releases []Release
+	Releases   []Release
+	FirstProof []struct {
+		Name           string
+		Logs           []ReceiptLog
+		Log            int
+		Anchor, TxHash string
+		Want           bool
+	}
+}
+
+func loadStates(t *testing.T) stateVectors {
+	t.Helper()
+	var v stateVectors
+	read(t, "state_vectors.json", &v)
+	if len(v.Cases) < 77 || len(v.FirstProof) < 6 {
+		t.Fatalf("%d and %d cases", len(v.Cases), len(v.FirstProof))
+	}
+	for i, c := range v.Cases {
+		if c.Releases == nil {
+			v.Cases[i].Releases = v.Releases
+		}
+	}
+	return v
 }
 
 // checkDraft3 is draft 3: the state must be the one at D, and nothing may come later.
@@ -32,26 +58,26 @@ func checkDraft3(l Leg, rel []Release, c Core, s State, final map[string]uint64)
 	return CheckState(l, rel, c, s, final)
 }
 
+// Every vector passes on the present rules. This test knows nothing but the file, as another implementation would.
 func TestStateVectors(t *testing.T) {
-	b, err := os.ReadFile("testdata/state_vectors.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var v stateVectors
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&v); err != nil {
-		t.Fatal(err)
-	}
-	if len(v.Cases) < 37 {
-		t.Fatalf("%d cases", len(v.Cases))
-	}
-	names, missed := map[string]bool{}, 0
+	v := loadStates(t)
 	for _, c := range v.Cases {
-		if got := CheckState(c.Leg, v.Releases, c.Core, c.State, c.Final); got != c.Want {
+		if got := CheckState(c.Leg, c.Releases, c.Core, c.State, c.Final); got != c.Want {
 			t.Errorf("%s: %q, want %q", c.Name, got, c.Want)
 		}
-		if got := checkDraft3(c.Leg, v.Releases, c.Core, c.State, c.Final); got != c.Draft3 {
+	}
+	for _, c := range v.FirstProof {
+		if got := FirstProof(c.Logs, c.Log, c.Anchor, c.TxHash); got != c.Want {
+			t.Errorf("%s: %v", c.Name, got)
+		}
+	}
+}
+
+func TestStateVectorsCoverAndRebuild(t *testing.T) {
+	v := loadStates(t)
+	names, missed := map[string]bool{}, 0
+	for _, c := range v.Cases {
+		if got := checkDraft3(c.Leg, c.Releases, c.Core, c.State, c.Final); got != c.Draft3 {
 			t.Errorf("%s: draft 3 gives %q, recorded %q", c.Name, got, c.Draft3)
 		}
 		names[c.Want] = true
@@ -71,10 +97,89 @@ func TestStateVectors(t *testing.T) {
 	if missed < 7 {
 		t.Errorf("only %d cases show draft 3 without an answer where there is one", missed)
 	}
-	for _, n := range []string{"", badAuthentication, badBeforeBlock, badCreated, badHistory, badUsed, badFloor, badAfterTx, badReason, badCanonical, badProofEvent, badAuthorization} {
+	for _, n := range []string{"", badAuthentication, badBeforeBlock, badBlockTime, badCreated, badHistory, badUsed, badFloor, badAfterTx, badReason, badCanonical, badProofEvent, badAuthorization} {
 		if !names[n] {
 			t.Errorf("no case gives %q", n)
 		}
+	}
+}
+
+// kernelRuns is what the real CertenKernel logged and stored (testdata/kernel/run.sh).
+type kernelRuns struct {
+	Format, KernelSource string
+	Scenarios            []struct {
+		Name     string
+		Launch   []Verifier
+		Slots    Slots
+		Controls []struct {
+			TxHash, Leaf, Verifier, NewEpoch string
+			Changes                          []Change
+			Slots                            Slots
+		}
+	}
+}
+
+// The replay gives the real kernel's slots after every CONTROL, and a history of the real logs is proven by the real slots, and by
+// no other arrangement of them.
+func TestReplayGivesTheRealKernelsSlots(t *testing.T) {
+	var runs kernelRuns
+	read(t, "kernel_slots.json", &runs)
+	slots, controls, moved := map[string]Slots{}, 0, 0
+	for _, s := range runs.Scenarios {
+		f := Facts{Releases: []Release{{Rows: []Row{{"A1", "adapter", "N1"}}}}, Blocks: []Block{{Number: 1, Hash: "b1", Time: 100, Events: []Event{{Create: &Create{s.Launch}}}}}}
+		final := map[string]uint64{"b1": 1}
+		k := newKernel()
+		if !k.apply(f.Blocks[0].Events[0]) || k.set != s.Slots {
+			t.Fatalf("%s: launch %v, real %v", s.Name, k.set, s.Slots)
+		}
+		slots[s.Name+" 0"] = s.Slots
+		for i, c := range s.Controls {
+			e := Event{Control: &Control{c.TxHash, c.Leaf, c.Verifier, c.NewEpoch, c.Changes}}
+			if !k.apply(e) || k.set != c.Slots {
+				t.Errorf("%s, CONTROL %d: %v, real %v", s.Name, i+1, k.set, c.Slots)
+			}
+			slots[fmt.Sprintf("%s %d", s.Name, i+1)] = c.Slots
+			n := uint64(i + 2)
+			final[fmt.Sprintf("b%d", n)] = n
+			f.Blocks = append(f.Blocks, Block{Number: n, Hash: fmt.Sprintf("b%d", n), Time: 100 * n, Events: []Event{e}})
+			f.Leg = Leg{TxHash: "leg", Kind: 1, Leaf: "L", Epoch: "never", NotAfter: 100*n - 1, Time: 100}
+			core, ok, err := CoreOf(f)
+			if err != nil || !ok {
+				t.Fatal(s.Name, ok, err)
+			}
+			state := StateOf(f, core, n)
+			for from := range 4 {
+				for to := range 4 {
+					state.Slots = c.Slots
+					state.Slots[from], state.Slots[to] = state.Slots[to], state.Slots[from]
+					want := badHistory
+					if state.Slots == c.Slots {
+						want = ""
+					} else {
+						moved++
+					}
+					if got := CheckState(f.Leg, f.Releases, core, state, final); got != want {
+						t.Errorf("%s, CONTROL %d, slots %d and %d exchanged: %q, want %q", s.Name, i+1, from, to, got, want)
+					}
+				}
+			}
+			controls++
+		}
+	}
+	if controls < 100 || moved < 500 {
+		t.Errorf("%d CONTROLs, %d other arrangements", controls, moved)
+	}
+	n := 0
+	for _, c := range loadStates(t).Cases {
+		if c.KernelRun != "" {
+			n++
+			if want, ok := slots[fmt.Sprintf("%s %d", c.KernelRun, c.KernelControl)]; !ok || c.State.Slots != want {
+				t.Errorf("%s: the vector does not hold the real kernel's slots", c.Name)
+			}
+		}
+	}
+	if n < 5 {
+		t.Errorf("%d vectors hold slots of the real kernel", n)
 	}
 }
 
