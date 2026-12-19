@@ -16,6 +16,7 @@ type vectors struct {
 	AnchorOf map[string]string `json:"anchorOf"` // what ANCHOR() answers, for every verifier that has one
 	Legs     []struct {
 		Name, Defect string
+		Predecessor  *predecessor // read by draft 1 only
 		Facts        Facts
 		Want, Draft1 Decision
 	} `json:"legs"`
@@ -40,13 +41,13 @@ func load(t *testing.T) vectors {
 	if err := d.Decode(&v); err != nil {
 		t.Fatal(err)
 	}
-	if len(v.Legs) < 29 || len(v.Effects) < 8 {
+	if len(v.Legs) < 38 || len(v.Effects) < 8 {
 		t.Fatalf("%d leg and %d effect vectors", len(v.Legs), len(v.Effects))
 	}
 	return v
 }
 
-// Every vector passes on the rules of draft 2. A vector that names a defect of draft 1 fails on the rules of draft 1, with the
+// Every vector passes on the present rules. A vector that names a defect (D1 is the decision to drop the early answer) fails on the rules of draft 1, with the
 // wrong answer it records; every other vector has one answer under both.
 func TestVectors(t *testing.T) {
 	v := load(t)
@@ -56,7 +57,7 @@ func TestVectors(t *testing.T) {
 		if err != nil || got != c.Want {
 			t.Errorf("%s: %+v, %v, want %+v", c.Name, got, err, c.Want)
 		}
-		if old := decideDraft1(c.Facts, v.AnchorOf); old != c.Draft1 {
+		if old := decideDraft1(c.Facts, c.Predecessor, v.AnchorOf); old != c.Draft1 {
 			t.Errorf("%s: draft 1 gives %+v, recorded %+v", c.Name, old, c.Draft1)
 		}
 		if c.Defect != "" && c.Draft1 != c.Want {
@@ -77,15 +78,21 @@ func TestVectors(t *testing.T) {
 			seen[c.Defect] = true
 		}
 	}
-	for _, d := range []string{"F1", "F2", "F3", "F4", "F5", "F7", "M6", "M7"} {
+	for _, d := range []string{"F1", "F2", "F3", "F4", "F5", "F7", "M6", "M7", "D1"} {
 		if !seen[d] {
 			t.Errorf("no vector shows draft 1 failing on %s", d)
 		}
 	}
 }
 
+// predecessor is the leg that afterTx names, as Accumulate holds it; nil when it holds none.
+type predecessor struct {
+	NotAfter uint64 `json:"notAfter"`
+	Time     uint64 `json:"time"`
+}
+
 // decideDraft1 is the text of draft 1, C1 to C5, kept to show what it got wrong.
-func decideDraft1(f Facts, anchorOf map[string]string) Decision {
+func decideDraft1(f Facts, p *predecessor, anchorOf map[string]string) Decision {
 	k := &kernel{used: map[string]bool{}, sets: map[string][]Verifier{}, proofs: map[string]bool{}}
 	for _, b := range f.Blocks {
 		moved := false
@@ -110,7 +117,7 @@ func decideDraft1(f Facts, anchorOf map[string]string) Decision {
 			}
 			k.apply(e)
 		}
-		p, reason := f.Predecessor, ""
+		reason := ""
 		switch {
 		case moved:
 			reason = EpochMoved
@@ -162,9 +169,9 @@ type world struct {
 	r     *rand.Rand
 	k     *kernel
 	f     Facts
+	pre   *predecessor
 	ops   int
 	chain map[string]Leg // the legs on Accumulate, by hash
-	trace []string
 }
 
 var (
@@ -206,7 +213,7 @@ func newWorld(seed uint64) *world {
 		leg.AfterTx = "pre"
 		if r.IntN(4) > 0 {
 			w.chain["pre"] = pre
-			w.f.Predecessor = &Predecessor{NotAfter: pre.NotAfter, Time: pre.Time}
+			w.pre = &predecessor{NotAfter: pre.NotAfter, Time: pre.Time}
 		}
 	}
 	w.chain["leg"] = leg
@@ -266,7 +273,7 @@ func (w *world) step(n uint64) {
 
 // violations runs random histories and returns every one in which an answer given at some block is another answer later: a leg said
 // to be dead that runs, or an entry that another day would have written differently.
-func violations(t *testing.T, seeds int, decide func(Facts) Decision) (bad []string, decided map[string]int) {
+func violations(t *testing.T, seeds int, decide func(Facts, *predecessor) Decision) (bad []string, decided map[string]int) {
 	t.Helper()
 	decided = map[string]int{}
 	for s := range seeds {
@@ -274,7 +281,7 @@ func violations(t *testing.T, seeds int, decide func(Facts) Decision) (bad []str
 		var first Decision
 		for n := uint64(1); n <= 24; n++ {
 			w.step(n)
-			d := decide(w.f)
+			d := decide(w.f, w.pre)
 			if first.Status == "" {
 				first = d
 				if d.Status != "" {
@@ -292,8 +299,8 @@ func violations(t *testing.T, seeds int, decide func(Facts) Decision) (bad []str
 	return bad, decided
 }
 
-func decide2(t *testing.T) func(Facts) Decision {
-	return func(f Facts) Decision {
+func present(t *testing.T) func(Facts, *predecessor) Decision {
+	return func(f Facts, _ *predecessor) Decision {
 		d, err := Decide(f)
 		if err != nil {
 			t.Fatal(err)
@@ -302,9 +309,9 @@ func decide2(t *testing.T) func(Facts) Decision {
 	}
 }
 
-// Over random histories with a dishonest verifier, no answer of draft 2 is ever contradicted by a later block. Draft 1's are.
+// Over random histories with a dishonest verifier, no answer is ever contradicted by a later block. Draft 1's are.
 func TestAnAnswerIsFinal(t *testing.T) {
-	bad, decided := violations(t, 40000, decide2(t))
+	bad, decided := violations(t, 40000, present(t))
 	if len(bad) > 0 {
 		t.Fatalf("%d histories contradict an answer, first: %s", len(bad), bad[0])
 	}
@@ -320,7 +327,7 @@ func TestAnAnswerIsFinal(t *testing.T) {
 		}
 	}
 	anchors := load(t).AnchorOf
-	if bad, _ := violations(t, 40000, func(f Facts) Decision { return decideDraft1(f, anchors) }); len(bad) == 0 {
+	if bad, _ := violations(t, 40000, func(f Facts, p *predecessor) Decision { return decideDraft1(f, p, anchors) }); len(bad) == 0 {
 		t.Error("the same histories do not contradict draft 1: the test sees nothing")
 	}
 }

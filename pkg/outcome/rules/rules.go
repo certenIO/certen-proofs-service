@@ -1,4 +1,4 @@
-// Package rules is the canonical choice of certen-exec-result/1 (C07 DESIGN.md, draft 2, rules C1 to C5, C9 and C11) as
+// Package rules is the canonical choice of certen-exec-result/1 (C07 DESIGN.md, draft 3, rules C1 to C5, C9 and C11) as
 // pure functions over chain facts: which block decides a kernel leg, what it decides, and what may be said about its
 // authorisation and effects. Nothing here reads a chain; callers pass facts of final blocks only.
 package rules
@@ -100,19 +100,11 @@ type Leg struct {
 	Time     uint64 `json:"time"`
 }
 
-// Predecessor is the EXECUTE leg named by afterTx, for the same chain and kernel, on the kernel's principal account. Time is as
-// for Leg. It is nil when the complete main chain of the account holds no such transaction.
-type Predecessor struct {
-	NotAfter uint64 `json:"notAfter"`
-	Time     uint64 `json:"time"`
-}
-
 // Facts are everything the decision depends on.
 type Facts struct {
-	Leg         Leg          `json:"leg"`
-	Predecessor *Predecessor `json:"predecessor,omitempty"`
-	Releases    []Release    `json:"releases"` // ascending by ValidFrom
-	Blocks      []Block      `json:"blocks"`   // consecutive, final, from the kernel's creation or before it
+	Leg      Leg       `json:"leg"`
+	Releases []Release `json:"releases"` // ascending by ValidFrom
+	Blocks   []Block   `json:"blocks"`   // consecutive, final, from the kernel's creation or before it
 }
 
 // Decision is an outcome, or the named state of a leg that has none (Hold).
@@ -237,7 +229,7 @@ func Decide(f Facts) (Decision, error) {
 		if !k.exists || b.Time < f.Leg.Time {
 			continue
 		}
-		if reason := dead(f, k, rel, b.Time); reason != "" {
+		if reason := dead(f.Leg, k, b.Time); reason != "" {
 			d := Decision{Status: NotExecuted, Reason: reason, Block: b.Number}
 			d.Authorization, d.Adapter = authorization(f.Leg, k, rel)
 			return d, nil
@@ -252,22 +244,20 @@ func Decide(f Facts) (Decision, error) {
 	return Decision{Hold: holdOpen}, nil
 }
 
-// dead names the first reason, in the fixed order, for which the leg can never run after a block with this state and time.
-func dead(f Facts, k *kernel, rel Release, now uint64) string {
-	_, had := k.sets[f.Leg.Epoch]
-	if had && k.epoch != f.Leg.Epoch {
+// dead names why the leg can never run after a block with this state and time, or is empty. It is a function of the state and the
+// time alone, so one block has one answer.
+func dead(l Leg, k *kernel, now uint64) string {
+	if _, had := k.sets[l.Epoch]; had && k.epoch != l.Epoch {
 		return EpochMoved // an epoch is a hash chain: it never comes back
 	}
-	// C4. The predecessor can no longer run: its window closed, and nobody in the set that will judge it for as long as this
-	// leg can run would take its hash under other fields.
-	if p := f.Predecessor; f.Leg.AfterTx != "" && p != nil && p.Time <= p.NotAfter && now > p.NotAfter &&
-		!k.used[usedKey(1, f.Leg.AfterTx)] && k.epoch == f.Leg.Epoch && rel.holdsAll(k.set) {
+	if now <= l.NotAfter {
+		return ""
+	}
+	// C4. It says only that the kernel holds no EXECUTE under the hash afterTx; what that hash names is not looked at.
+	if l.AfterTx != "" && !k.used[usedKey(1, l.AfterTx)] {
 		return AfterTxUnused
 	}
-	if now > f.Leg.NotAfter {
-		return WindowPassed
-	}
-	return ""
+	return WindowPassed
 }
 
 // decideExecuted is C5 for an executed leg: the verifier the kernel names, by address and by the code hash in the set.
