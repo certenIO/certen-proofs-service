@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -70,6 +71,7 @@ func TestReorganisation(t *testing.T) {
 	w.s.Do(&id, "evm_snapshot")
 	w.s.Mine(w.s.Time()+5, 0)
 	wantHold(t, judge(t, x, l), "state_pending") // the proof is of the newest block
+	wantHold(t, judge(t, x, l), "state_pending") // and that block is not final the second time either
 	gone := x.taken[l.Key].Header
 	w.s.Do(nil, "evm_revert", id)
 	w.s.Mine(w.s.Time()+7, 0)
@@ -262,7 +264,13 @@ func TestLies(t *testing.T) {
 	w := start(t)
 	w.s.Until(simchain.ProveCfdc, true)
 	proof := w.s.Find(simchain.ProveCfdc)
-	w.s.Calls(w.s.Time()+1, simchain.Call{To: *proof.To, Data: proof.Input}) // anybody may send it again
+	// A second IntentProven of the anchor, as it writes one for another statement of the same transaction. The history has none, so for one block
+	// the anchor's code is one that writes the log in its input.
+	var code hexutil.Bytes
+	w.s.Do(&code, "eth_getCode", proof.To, "latest")
+	w.s.Code(*proof.To, common.FromHex("606036036060600037604035602035600035606036036000a300"))
+	w.s.Calls(w.s.Time()+1, simchain.Call{To: *proof.To, Data: slices.Concat(intentProven[:], common.FromHex(w.leg(cfdc, 0).TxHash), make([]byte, 96))})
+	w.s.Code(*proof.To, code)
 	control := w.s.Until(simchain.ControlCff7, true)
 	w.s.Until(simchain.Run27a6, true)
 	w.s.Finish()
@@ -306,7 +314,7 @@ func TestLies(t *testing.T) {
 		}
 	}
 	block := func(n uint64) string { return w.s.BlockHash(n).Hex() }
-	// A leg of the epoch that ended in a CONTROL which changed no verifier. Without it the window would seem to have passed.
+	// A leg of the epoch that this CONTROL ended. Without it the window would seem to have passed.
 	const at = 1796886605
 	left := legOf(t, w.s.Intents[cfdc], at, func(g *derivation.Leg) {
 		g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = w.epochOf(cfdc), at-60, at+60, [32]byte{1}
@@ -328,31 +336,35 @@ func TestLies(t *testing.T) {
 		}
 	}
 	for name, c := range map[string]struct {
-		lie  simchain.Edit
-		leg  store.Leg
-		hold string
+		lie    simchain.Edit
+		leg    store.Leg
+		hold   string
+		detail string
 	}{
-		"the receipt of another leg's run":       {both(swap(executed, l.TxHash, gone.TxHash), swap(executed, other.TxHash, l.TxHash)), l, "log_gap"},
-		"the same, with the right leaf":          {both(swap(executed, l.TxHash, gone.TxHash), swap(executed, other.TxHash, l.TxHash), swap(executed, leaf27, want.Leaf)), l, "log_gap"},
-		"another leaf":                           {swap(executed, want.Leaf, other.TxHash), l, "log_gap"},
-		"the kernel does not exist":              {drop(w.s.Kernel, common.Hash{}), l, "log_gap"},
-		"its creation is missing":                {drop(w.s.Kernel, kernelCreated), l, "log_gap"},
-		"another kernel":                         {swap(kernelCreated, "6b65726e656c", "6b65726e656d"), l, "log_gap"},
-		"no proof on the anchor":                 {drop(anchor, intentProven), l, "log_gap"},
-		"no header in the light client":          {drop(client, common.Hash{}), l, "log_gap"},
-		"a CONTROL is missing":                   {drop(w.s.Kernel, controlApplied), gone, "log_gap"},
-		"a CONTROL leaves the verifiers it adds": {drop(w.s.Kernel, verifierAdded), gone, "log_gap"},
-		"a run in another block":                 {swap(executed, block(w.blockOf(simchain.RunCfdc)), block(1)), l, "providers_disagree"},
-		"a CONTROL in another block":             {swap(controlApplied, block(control), block(1)), left, "providers_disagree"},
-		"only the second proof":                  {without(proof.Hash), l, "log_gap"},
-		"a CONTROL that changes no verifier":     {without(w.s.Find(simchain.ControlCff7).Hash), left, "log_gap"},
-		"a CONTROL with another epoch":           {swap(controlApplied, "96d6bcec", "96d6bced"), gone, "control_salt_unknown"},
+		"the receipt of another leg's run":       {both(swap(executed, l.TxHash, gone.TxHash), swap(executed, other.TxHash, l.TxHash)), l, "log_gap", ""},
+		"the same, with the right leaf":          {both(swap(executed, l.TxHash, gone.TxHash), swap(executed, other.TxHash, l.TxHash), swap(executed, leaf27, want.Leaf)), l, "log_gap", ""},
+		"another leaf":                           {swap(executed, want.Leaf, other.TxHash), l, "log_gap", ""},
+		"the kernel does not exist":              {drop(w.s.Kernel, common.Hash{}), l, "log_gap", ""},
+		"its creation is missing":                {drop(w.s.Kernel, kernelCreated), l, "log_gap", ""},
+		"another kernel":                         {swap(kernelCreated, "6b65726e656c", "6b65726e656d"), l, "log_gap", ""},
+		"no proof on the anchor":                 {drop(anchor, intentProven), l, "log_gap", ""},
+		"no header in the light client":          {drop(client, common.Hash{}), l, "log_gap", ""},
+		"a CONTROL is missing":                   {drop(w.s.Kernel, controlApplied), gone, "log_gap", ""},
+		"a CONTROL leaves the verifiers it adds": {drop(w.s.Kernel, verifierAdded), gone, "log_gap", ""},
+		"a run in another block":                 {swap(executed, block(w.blockOf(simchain.RunCfdc)), block(1)), l, "providers_disagree", ""},
+		"a CONTROL in another block":             {swap(controlApplied, block(control), block(1)), left, "providers_disagree", ""},
+		"only the second proof":                  {without(proof.Hash), l, "log_gap", "is not the first on its anchor"},
+		"all logs of a CONTROL":                  {without(w.s.Find(simchain.ControlCff7).Hash), left, "log_gap", ""},
+		"a CONTROL with another epoch":           {swap(controlApplied, "96d6bcec", "96d6bced"), gone, "control_salt_unknown", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := w.worker(nil)
 			w.set(c.lie)
 			for range 2 {
-				wantHold(t, judge(t, x, c.leg), c.hold)
+				s := judge(t, x, c.leg)
+				if wantHold(t, s, c.hold); !strings.Contains(s.Detail, c.detail) {
+					t.Fatal(s.Detail)
+				}
 			}
 			w.set(nil)
 			s, answer := judge(t, x, c.leg), want
@@ -367,6 +379,14 @@ func TestLies(t *testing.T) {
 		})
 	}
 	built(t, honest, want, rules.Executed, "", rules.ProvenOnChain, w.blockOf(simchain.RunCfdc))
+
+	// The kernel is in an epoch that no log tells of, and has the verifiers it had.
+	w.s.Do(nil, "anvil_setStorageAt", w.s.Kernel, slot(1), common.Hash{1})
+	w.s.Finish()
+	w.s.Finish()
+	if s := judge(t, w.worker(nil), left); s.Hold != "log_gap" || !strings.Contains(s.Detail, "epoch_history") {
+		t.Fatalf("%+v", s)
+	}
 }
 
 // Outages: one node down, behind, pruned or slow to prove. The answer is late or the same.

@@ -243,9 +243,6 @@ func (p *pass) history(ctx context.Context, events []logged, marks ...uint64) (f
 	}
 	for _, e := range events {
 		i, _ := slices.BinarySearch(f.number, e.log.BlockNumber)
-		if f.Blocks[i].Hash != e.log.BlockHash.Hex() {
-			return f, p.doubt(ctx, "providers_disagree", "a log names another block %d than the chain has", e.log.BlockNumber)
-		}
 		f.Blocks[i].Events = append(f.Blocks[i].Events, e.event)
 	}
 	return f, nil
