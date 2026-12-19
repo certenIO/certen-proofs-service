@@ -306,7 +306,12 @@ func (c *chain) read(ctx context.Context, method string, p []json.RawMessage) (i
 		if err := json.Unmarshal(arg(0), &f); err != nil {
 			return nil, fmt.Errorf("log filter: %w", err)
 		}
-		if f["blockHash"] == nil { // a provider that lags would answer "none" for blocks it does not have
+		if one := f["blockHash"]; one != nil {
+			var h common.Hash // anything but a hash would slip past the limit on blocks
+			if s, ok := one.(string); !ok || h.UnmarshalText([]byte(s)) != nil {
+				return nil, errors.New("log filter: blockHash is not a block's hash")
+			}
+		} else { // a provider that lags would answer "none" for blocks it does not have
 			for _, k := range []string{"fromBlock", "toBlock"} {
 				if f[k] == nil {
 					return nil, fmt.Errorf("log filter: %s is required", k)

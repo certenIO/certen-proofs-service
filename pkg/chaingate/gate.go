@@ -54,6 +54,7 @@ type JobConfig struct {
 
 const (
 	maxAhead        = 8 * 24 * time.Hour // how long an order may live
+	maxData         = 128<<10 - 512      // nodes take no transaction above 128 KB; the rest of it needs some of that
 	defaultMaxTxGas = 16_777_216
 )
 
@@ -233,7 +234,8 @@ func (g *Gate) openJob(c *Config, name string, j JobConfig, keys map[common.Addr
 			gas = defaultMaxTxGas
 		}
 		w := &worker{chain: ch, job: name, from: from, orders: g.orders, maxTxGas: gas, logf: g.logf,
-			wake: make(chan struct{}, 1), every: 5 * time.Second, missing: map[string]time.Time{}, spent: map[string]time.Time{}}
+			wake: make(chan struct{}, 1), every: 5 * time.Second, missing: map[string]time.Time{}, spent: map[string]time.Time{},
+			paused: map[string]pause{}, maxPause: defaultMaxPause}
 		w.sender = &txSender{client: backend{ch}, from: from, chainID: big.NewInt(id), outbox: box, logf: g.logf,
 			sign: func(tx *types.Transaction) (*types.Transaction, error) {
 				signed, err := types.SignTx(tx, signer, key.PrivateKey)
@@ -242,7 +244,7 @@ func (g *Gate) openJob(c *Config, name string, j JobConfig, keys map[common.Addr
 				}
 				return signed, err
 			},
-			ceiling:    newCeiling(maxWei, int64(cc.NativeUSD*1e6), int64(cc.MaxCostUSD*1e6)),
+			ceiling:    w.affordable(newCeiling(maxWei, int64(cc.NativeUSD*1e6), int64(cc.MaxCostUSD*1e6))),
 			stuckAfter: defaultSenderStuckAfter, sendWait: defaultSenderSendWait, resumeWait: defaultSenderResumeWait, poll: defaultSenderPoll}
 		g.workers[id][name] = w
 	}
@@ -306,6 +308,9 @@ func (g *Gate) Place(o *Order) (*Order, error) {
 	now := time.Now()
 	if o.NotAfter <= now.Unix() || o.NotAfter > now.Add(maxAhead).Unix() {
 		return nil, &RefusedError{"BAD_END", "notAfter must be in the next eight days"}
+	}
+	if len(o.Data) > maxData {
+		return nil, &RefusedError{"TOO_LARGE", fmt.Sprintf("the data is %d bytes; at most %d fit in a transaction", len(o.Data), maxData)}
 	}
 	n := &Order{ID: o.ID, Chain: o.Chain, Job: o.Job, To: o.To, Data: o.Data, GasFloor: o.GasFloor, GasCeiling: o.GasCeiling,
 		NotAfter: o.NotAfter, State: Queued, Created: now.UTC()}

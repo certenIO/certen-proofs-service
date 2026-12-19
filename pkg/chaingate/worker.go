@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,9 +45,13 @@ func (o *txOutbox) next() uint64 {
 }
 
 // reopen puts a transaction a reorganisation dropped back in flight: the same signed transaction at the same nonce, so it
-// can still run at most once.
-func (o *txOutbox) reopen(nonce uint64) {
+// can still run at most once. The record at that nonce may be another order's, whose transaction lost the nonce to one
+// that had been refused; then there is nothing to send again, and the order is judged anew.
+func (o *txOutbox) reopen(nonce uint64, owner string) {
 	o.update(nonce, func(e *outboxEntry) {
+		if e.Owner != owner {
+			return
+		}
 		e.Resolved, e.ResolvedAt, e.Outcome, e.LastSent = false, time.Time{}, "", time.Time{}
 	})
 }
@@ -78,6 +83,37 @@ func newCeiling(maxWei *big.Int, usdMicro, maxMicroUSD int64) feeCeiling {
 	}
 }
 
+// affordable refuses a price at which the key cannot pay for all the gas. No node would take the transaction, and each try
+// would leave one more signature that has to be looked up from then on.
+func (w *worker) affordable(limit feeCeiling) feeCeiling {
+	return func(network, bid *big.Int, gas uint64) (*big.Int, error) {
+		bid, err := limit(network, bid, gas)
+		if err != nil {
+			return nil, err
+		}
+		w.mu.Lock()
+		have := w.balance
+		w.mu.Unlock()
+		if have == nil {
+			return nil, errors.New("the key's balance is not known")
+		}
+		if need := new(big.Int).Mul(bid, new(big.Int).SetUint64(gas)); have.Cmp(need) < 0 {
+			return nil, fmt.Errorf("the key has too little money: %s wei, and this may cost %s", have, need)
+		}
+		return bid, nil
+	}
+}
+
+// pause is how long a queued order is left alone after it could not be sent.
+type pause struct {
+	wait  time.Duration
+	until time.Time
+}
+
+// defaultMaxPause is the longest pause of an order nothing new was signed for; after a refused signature it is ten times
+// this, because every one of those is looked up before each later try.
+const defaultMaxPause = time.Minute
+
 // worker sends one job's orders on one chain with one key, one at a time.
 type worker struct {
 	chain    *chain
@@ -90,8 +126,10 @@ type worker struct {
 	wake     chan struct{}
 	every    time.Duration
 	missing  map[string]time.Time // mined order -> since when its receipt is cleanly not found
-	spent    map[string]time.Time // queued order -> since when a nonce it was signed for is spent and none of its receipts exist
-	signing  string               // the order a first transaction is being signed for
+	spent    map[string]time.Time // queued order -> since when every nonce it was signed for is spent for good and no receipt exists
+	paused   map[string]pause
+	maxPause time.Duration
+	signing  string // the order a first transaction is being signed for
 
 	mu      sync.Mutex
 	balance *big.Int
@@ -148,6 +186,9 @@ func (w *worker) pass(ctx context.Context) error {
 		}
 		if len(w.sender.outbox.entries()) > 0 { // a reorganisation reopened one, or the last send has no result yet
 			return nil
+		}
+		if time.Now().Before(w.paused[o.key()].until) {
+			continue
 		}
 		if err := w.send(ctx, o); err != nil {
 			return err
@@ -227,7 +268,7 @@ func (w *worker) confirm(ctx context.Context) error {
 		return err
 	}
 	for _, o := range mined {
-		r, err := w.chain.receipt(ctx, o.TxHash)
+		r, cost, err := w.chain.receiptAndCost(ctx, o.TxHash)
 		if errors.Is(err, ethereum.NotFound) {
 			since, seen := w.missing[o.key()]
 			if !seen {
@@ -238,10 +279,11 @@ func (w *worker) confirm(ctx context.Context) error {
 				// The order first: "sent" with a record marked mined is settled again, so a stop between the two repeats this.
 				if _, err := w.orders.change(o.key(), func(o *Order) {
 					o.State, o.Reason, o.Success, o.Block, o.BlockID, o.GasUsed = Sent, "its block was dropped by a reorganisation", nil, 0, common.Hash{}, 0
+					o.Cost = Cost{}
 				}); err != nil {
 					return err
 				}
-				w.sender.outbox.reopen(*o.Nonce)
+				w.sender.outbox.reopen(*o.Nonce, o.key())
 			}
 			continue
 		}
@@ -250,12 +292,16 @@ func (w *worker) confirm(ctx context.Context) error {
 			return err
 		}
 		final := r.BlockNumber.Cmp(fin.Number) <= 0
-		if !final && o.BlockID == r.BlockHash {
+		if cost.Unknown != "" && o.FeeWei != "" && o.BlockID == r.BlockHash { // known for this block before; it has not changed
+			cost = o.Cost
+		}
+		if !final && o.BlockID == r.BlockHash && o.Cost == cost {
 			continue
 		}
 		if _, err := w.orders.change(o.key(), func(o *Order) {
 			ok := r.Status == 1
 			o.Block, o.BlockID, o.GasUsed, o.Success = r.BlockNumber.Uint64(), r.BlockHash, r.GasUsed, &ok
+			o.Cost = cost
 			if final {
 				o.State = Final
 			}
@@ -266,14 +312,32 @@ func (w *worker) confirm(ctx context.Context) error {
 	return nil
 }
 
-// wait puts an order back in the queue with the reason it waits for.
-func (w *worker) wait(o *Order, reason string) error {
+// wait puts an order back in the queue with the reason it waits for, and leaves it alone for a while: twice as long each
+// time, up to limit, and not past its end time.
+func (w *worker) wait(o *Order, reason string, limit time.Duration) error {
+	p, now, end := w.paused[o.key()], time.Now(), time.Unix(o.NotAfter+1, 0)
+	p.wait = min(max(w.every, 2*p.wait), limit)
+	if p.until = now.Add(p.wait); now.Before(end) && p.until.After(end) {
+		p.until = end
+	}
+	w.paused[o.key()] = p
+	if o.State == Queued && o.Reason == reason {
+		return nil
+	}
 	_, err := w.orders.change(o.key(), func(o *Order) { o.State, o.Nonce, o.Reason = Queued, nil, reason })
 	return err
 }
 
-// fail ends an order that never ran. If something signed for it was refused and kept by a provider, asking again finds it.
-func (w *worker) fail(o *Order, reason string) error {
+// end ends an order that never ran, unless something signed for it can still run: a provider may have kept what it refused.
+// Then the order stays open until its nonce is used up, which the key's next order does. nonce is the key's next one; what was
+// signed for an earlier one is known not to have run (earlier).
+func (w *worker) end(o *Order, nonce uint64, reason string) error {
+	for _, t := range o.Tries {
+		if t.Nonce >= nonce {
+			return w.wait(o, fmt.Sprintf("ended (%s), but nonce %d can still be used by what was signed for it", reason, t.Nonce), w.maxPause)
+		}
+	}
+	delete(w.paused, o.key())
 	_, err := w.orders.change(o.key(), func(o *Order) { o.State, o.Nonce, o.Reason = Failed, nil, reason })
 	return err
 }
@@ -287,19 +351,23 @@ func (w *worker) note(tx *types.Transaction) error {
 		key = e.Owner
 	}
 	w.sender.outbox.mu.Unlock()
+	if o := w.orders.get(key); o != nil && slices.Contains(o.Tries, Try{tx.Nonce(), tx.Hash()}) {
+		return nil // the same price gives the same transaction
+	}
 	_, err := w.orders.change(key, func(o *Order) { o.Tries = append(o.Tries, Try{tx.Nonce(), tx.Hash()}) })
 	return err
 }
 
 // earlier looks for anything signed before for a queued order: on the chain, or still able to get there. A provider can keep
-// a transaction it refused and use it later. go on is false while that is not settled.
+// a transaction it refused and use it later. go on is false while that is not settled: then nothing more is signed. It is true
+// when everything signed for a nonce below the given one is known never to run.
 func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool, err error) {
 	if rec := w.sender.outbox.record(o.key()); rec != nil && rec.Outcome != "consumed elsewhere" {
 		// The sender has it in flight or mined; the order's own state was not saved, or the record came back with a restart.
 		_, err := w.orders.change(o.key(), func(o *Order) { o.State, o.Nonce, o.Reason = Sent, &rec.Nonce, "" })
 		return false, err
 	}
-	spent := false
+	spent := uint64(0) // the nonces below it are spent, as far as this order was signed for them
 	for _, t := range o.Tries {
 		_, err := w.chain.receipt(ctx, t.Hash)
 		if err == nil {
@@ -309,19 +377,31 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 			return false, err
 		}
 		if !errors.Is(err, ethereum.NotFound) {
+			delete(w.spent, o.key()) // not an answer, so the wait below starts again
 			return false, err
 		}
 		if t.Nonce > nonce { // it could still run after the new one
-			_, err := w.orders.change(o.key(), func(o *Order) { o.Reason = signedAhead })
-			return false, err
+			return false, w.wait(o, w.ended(o)+signedAhead, w.maxPause)
 		}
-		spent = spent || t.Nonce < nonce
+		if t.Nonce < nonce {
+			spent = max(spent, t.Nonce+1)
+		}
 	}
-	// A transaction of this order at the nonce now used cannot run beside the new one. One at a nonce already spent may have
-	// run, with its receipt not served yet: "no receipt" must stand for the same time the sender asks for.
-	if !spent {
+	// A transaction of this order at the nonce now used cannot run beside the new one. One at a spent nonce can run after a
+	// reorganisation, until the nonce is spent in a final block; and it may have run with its receipt not served yet, so from
+	// then on "no receipt" must stand for the same time the sender asks for.
+	if spent == 0 {
 		delete(w.spent, o.key())
 		return true, nil
+	}
+	final, err := w.sender.client.NonceAt(ctx, w.from, finalBlock)
+	if err != nil {
+		delete(w.spent, o.key())
+		return false, err
+	}
+	if final < spent {
+		delete(w.spent, o.key())
+		return false, w.wait(o, w.ended(o)+fmt.Sprintf("nonce %d, for which it was signed, went to another transaction; it waits until that is final", spent-1), w.maxPause)
 	}
 	since, seen := w.spent[o.key()]
 	if !seen {
@@ -337,6 +417,29 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 
 const signedAhead = "it was signed for a later nonce than the key is at now; it waits until that nonce is reached"
 
+func (w *worker) ended(o *Order) string {
+	if time.Now().Unix() > o.NotAfter {
+		return "ended, but "
+	}
+	return ""
+}
+
+// grounded reports whether the nonce below this one stays spent. A transaction this gate has no record of (a refused one that
+// a provider kept, or one from elsewhere) may leave the chain again, and nobody here could put it back: what had been sent
+// above it would wait for ever. So it must be final. This gate's own are sent again by confirm.
+func (w *worker) grounded(ctx context.Context, nonce uint64) (bool, error) {
+	if nonce == 0 || w.sender.outbox.known(nonce-1) {
+		return true, nil
+	}
+	if len(w.orders.list(func(o *Order) bool {
+		return o.Chain == w.chain.id && o.From == w.from && o.State == Final && o.Nonce != nil && *o.Nonce == nonce-1
+	})) > 0 {
+		return true, nil
+	}
+	final, err := w.sender.client.NonceAt(ctx, w.from, finalBlock)
+	return final >= nonce, err
+}
+
 // send judges one queued order and sends it when nothing forbids it.
 func (w *worker) send(ctx context.Context, o *Order) error {
 	onChain, err := w.sender.client.NonceAt(ctx, w.from, nil)
@@ -348,7 +451,12 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 		return err
 	}
 	if time.Now().Unix() > o.NotAfter {
-		return w.fail(o, "expired: it could not be sent before its end time")
+		return w.end(o, nonce, "expired: it could not be sent before its end time")
+	}
+	if ok, err := w.grounded(ctx, nonce); err != nil {
+		return err
+	} else if !ok {
+		return w.wait(o, fmt.Sprintf("nonce %d was used by a transaction this gate has no record of; it waits until that is final", nonce-1), w.maxPause)
 	}
 	head, err := w.chain.latest(ctx)
 	if err != nil {
@@ -360,7 +468,7 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 			return err
 		}
 		if code == "0x" || code == "" {
-			return w.fail(o, "no code at the address: the call would do nothing")
+			return w.end(o, nonce, "no code at the address: the call would do nothing")
 		}
 	}
 	limit := min(w.maxTxGas, head.GasLimit/100*99)
@@ -368,7 +476,7 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 		limit = min(limit, o.GasCeiling)
 	}
 	if o.GasFloor > limit {
-		return w.fail(o, fmt.Sprintf("gas: it asks for at least %d, the limit here is %d", o.GasFloor, limit))
+		return w.end(o, nonce, fmt.Sprintf("gas: it asks for at least %d, the limit here is %d", o.GasFloor, limit))
 	}
 	if o, err = w.orders.change(o.key(), func(o *Order) { o.State, o.Nonce, o.Reason, o.From = Sent, &nonce, "", w.from }); err != nil {
 		return err
@@ -383,14 +491,20 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 	var waiting *ChainWaitError
 	switch {
 	case err == nil, errors.Is(err, ErrNonceConsumedElsewhere):
+		delete(w.paused, o.key())
 		return w.settle()
 	case errors.As(err, &refused) && errors.As(err, &would):
-		return w.fail(o, "would fail: "+would.Reason)
+		return w.end(o, nonce, "would fail: "+would.Reason)
 	case errors.As(err, &refused) && errors.As(err, &gas):
-		return w.fail(o, "gas: "+gas.Error())
+		return w.end(o, nonce, "gas: "+gas.Error())
 	case errors.As(err, &refused):
-		return w.wait(o, refused.Err.Error())
+		most := w.maxPause
+		if isDefinitiveRejection(strings.ToLower(refused.Error())) {
+			most *= 10
+		}
+		return w.wait(o, refused.Err.Error(), most)
 	case errors.As(err, &waiting):
+		delete(w.paused, o.key())
 		return nil // it stays sent; the next pass goes on with it
 	}
 	return err

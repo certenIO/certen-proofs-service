@@ -24,7 +24,7 @@ const (
 	Sent   State = "sent"   // given to the chain (or about to be: the record comes first); its result is not known
 	Mined  State = "mined"  // in a block that may still be dropped
 	Final  State = "final"  // in a finalized block; Success says whether the call ran
-	Failed State = "failed" // ended and never ran; Reason says why
+	Failed State = "failed" // ended, never ran, and nothing signed for it can run any more; Reason says why
 )
 
 // Try is one transaction signed for an order.
@@ -43,20 +43,31 @@ type Order struct {
 	Data       hexutil.Bytes  `json:"data"`
 	GasFloor   uint64         `json:"gasFloor"`
 	GasCeiling uint64         `json:"gasCeiling"`
-	NotAfter   int64          `json:"notAfter"` // unix seconds: nothing is sent for the first time after it; what is in flight is finished
+	NotAfter   int64          `json:"notAfter"` // unix seconds: nothing is sent for the first time after it; what is in flight is finished,
+	// and an order with a signature that can still run stays open, saying so
 
-	State   State          `json:"state"`
-	Reason  string         `json:"reason,omitempty"`
-	Success *bool          `json:"success,omitempty"`
-	Nonce   *uint64        `json:"nonce,omitempty"`
-	TxHash  common.Hash    `json:"txHash"`
-	Block   uint64         `json:"block,omitempty"`
-	BlockID common.Hash    `json:"blockHash"`
-	GasUsed uint64         `json:"gasUsed,omitempty"`
+	State   State       `json:"state"`
+	Reason  string      `json:"reason,omitempty"`
+	Success *bool       `json:"success,omitempty"`
+	Nonce   *uint64     `json:"nonce,omitempty"`
+	TxHash  common.Hash `json:"txHash"`
+	Block   uint64      `json:"block,omitempty"`
+	BlockID common.Hash `json:"blockHash"`
+	GasUsed uint64      `json:"gasUsed,omitempty"`
+	Cost
 	From    common.Address `json:"from"`            // the key it is sent with
 	Tries   []Try          `json:"tries,omitempty"` // everything ever signed for it, saved before it can leave this process
 	Created time.Time      `json:"created"`
 	Updated time.Time      `json:"updated"`
+}
+
+// Cost is what an order's transaction cost, by the chain's own receipt; set with GasUsed. Either the three amounts are there, as
+// decimal text, or Unknown says why not: then whoever checks a spending limit stops.
+type Cost struct {
+	FeeWei      string `json:"feeWei,omitempty"`      // all of it: gas used x price, and the fee for L1 data
+	GasPriceWei string `json:"gasPriceWei,omitempty"` // the receipt's effective gas price
+	L1FeeWei    string `json:"l1FeeWei,omitempty"`    // a rollup's fee for L1 data beside the gas; "0" on a chain that takes none
+	Unknown     string `json:"feeUnknown,omitempty"`
 }
 
 // samePayload reports whether two orders ask for the same transaction.
@@ -124,12 +135,15 @@ func (s *orderStore) write(o *Order) error {
 	if err != nil {
 		return err
 	}
-	if err := writeSynced(s.file(o.key()), b); err != nil {
+	if err := writeFile(s.file(o.key()), b); err != nil {
 		return err
 	}
 	s.byKey[o.key()] = o
 	return nil
 }
+
+// writeFile is how orders and the sender's records reach the disk. The tests stop the gate at every one of these writes.
+var writeFile = writeSynced
 
 func writeSynced(path string, b []byte) error {
 	tmp := path + ".tmp"

@@ -60,6 +60,20 @@ func startProxy(t *testing.T, n *node, last int, f lie) *proxy {
 			Params []json.RawMessage
 		}
 		_ = json.Unmarshal(b, &q)
+		p.mu.Lock()
+		p.seen[q.Method]++
+		f := p.lie
+		p.mu.Unlock()
+		if q.Method == "eth_sendRawTransaction" && f != nil { // a transaction it refuses does not reach the node
+			if x := f(q.Method, q.Params, nil); x == "down" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			} else if x != "" {
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,%s}`, q.ID, x)
+				return
+			}
+			f = nil
+		}
 		res, err := http.Post(n.urls()[0], "application/json", bytes.NewReader(b))
 		if err != nil {
 			w.WriteHeader(http.StatusBadGateway)
@@ -69,10 +83,6 @@ func startProxy(t *testing.T, n *node, last int, f lie) *proxy {
 		res.Body.Close()
 		var a struct{ Result json.RawMessage }
 		_ = json.Unmarshal(out, &a)
-		p.mu.Lock()
-		p.seen[q.Method]++
-		f := p.lie
-		p.mu.Unlock()
 		if f != nil {
 			if x := f(q.Method, q.Params, a.Result); x == "down" {
 				w.WriteHeader(http.StatusServiceUnavailable)
@@ -261,7 +271,8 @@ func TestReceiptRules(t *testing.T) {
 	}
 }
 
-// D2. The finalized block is one two providers call final, and its content is agreed.
+// The finalized block is one two providers call final, and its content is agreed. The liar is each of the three in turn, because
+// of equal numbers only one is looked at.
 func TestForgedFinalizedHeader(t *testing.T) {
 	n := startNode(t, "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
@@ -278,16 +289,169 @@ func TestForgedFinalizedHeader(t *testing.T) {
 			return `"result":` + string(b)
 		}
 	}
+	ps := []*proxy{startProxy(t, n, 2, nil), startProxy(t, n, 3, nil), startProxy(t, n, 4, nil)}
+	r.rpcs(ps[0].url, ps[1].url, ps[2].url)
+	g, stop := r.open(nil)
+	stop()
+	for i, p := range ps {
+		for _, number := range []uint64{5, honest, honest + 2} {
+			p.set(forged(number))
+			h, err := g.chains[31337].finalized(context.Background())
+			if err != nil || h.Number.Uint64() != honest || h.Root == slot(0xbad) {
+				t.Errorf("provider %d calls a false block %d final: answered %v %v", i, number, h, err)
+			}
+		}
+		p.set(nil)
+	}
+}
+
+func providersOf(t *testing.T, g *Gate) map[string]providerHealth {
+	t.Helper()
+	var v struct{ Providers map[string][]providerHealth }
+	if err := json.Unmarshal([]byte(health(t, g)), &v); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]providerHealth{}
+	for _, p := range v.Providers["31337"] {
+		out[p.Host] = p
+	}
+	return out
+}
+
+func untilHealth(t *testing.T, g *Gate, host, what string, ok func(providerHealth) bool) {
+	t.Helper()
+	for end := time.Now().Add(15 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		p := providersOf(t, g)[host]
+		if ok(p) {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%s: %+v", what, p)
+		}
+	}
+}
+
+// A provider that answers nothing useful is named with what it says, whatever that is; the good ones stay good. When it is
+// back it is good again, and its last error can still be read.
+func TestHealthNamesAProviderThatAnswersNothing(t *testing.T) {
+	n := startNode(t, "--block-time", "1")
+	r := newRig(t, n, "relayer")
 	p := startProxy(t, n, 2, nil)
 	r.rpcs(append(n.urls(), p.url)...)
 	g, _ := r.open(nil)
-	for _, number := range []uint64{5, honest, honest + 2} {
-		p.set(forged(number))
-		_, out := post(t, g.Handler(), "/rpc/31337", token("relayer"), `{"id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}`)
-		b, _ := out["result"].(map[string]interface{})
-		if b == nil || b["number"] != fmt.Sprintf("0x%x", honest) || b["stateRoot"] == slot(0xbad).Hex() {
-			t.Errorf("one of three calls a false block %d final: answered %v", number, out)
+	untilHealth(t, g, "127.0.0.2", "a good one", func(h providerHealth) bool { return h.State == "good" && h.LastGood != "" && h.LastError == "" })
+	for says, x := range map[string]string{"invalid api key": `"error":{"code":-32000,"message":"invalid api key"}`, "internal": `"error":{"code":-32603,"message":"internal"}`,
+		"method off": `"error":{"code":-32601,"message":"method off"}`} {
+		p.set(func(string, []json.RawMessage, json.RawMessage) string { return x })
+		untilHealth(t, g, "127.0.0.2", "answers only "+says, func(h providerHealth) bool {
+			return h.State == "failing" && strings.Contains(h.Reason, says) && h.LastErrorAt != ""
+		})
+		for i := 0; i < 20; i++ {
+			time.Sleep(20 * time.Millisecond)
+			if v := providersOf(t, g); v["127.0.0.2"].State != "failing" || v["127.0.0.1"].State != "good" {
+				t.Fatalf("after a while: %+v", v)
+			}
 		}
+		p.set(nil)
+		untilHealth(t, g, "127.0.0.2", "it is back", func(h providerHealth) bool { return h.State == "good" && strings.Contains(h.LastError, says) })
+	}
+	// "No such block" and a refusal by the contract are answers.
+	c := g.chains[31337]
+	q := c.provider("127.0.0.2")
+	for _, err := range []error{ethereum.NotFound, codedErr{3, "execution reverted", "0x"}} {
+		if c.rate(q, forReads, err, false); q.bad {
+			t.Errorf("%v counts as a failure", err)
+		}
+	}
+	// A refused transaction or log query is kept as its last error only when it is one, and is no failure to answer reads.
+	var none provider
+	c.rate(&none, forSends, errors.New("insufficient funds"), false)
+	if none.lastErr != "" {
+		t.Error("a refused transaction is an error of the provider")
+	}
+	c.rate(&none, forSends, errors.New("method off"), false)
+	if none.lastErr == "" || none.bad {
+		t.Errorf("a provider that takes no transactions: %q, bad %v", none.lastErr, none.bad)
+	}
+}
+
+// Of three, the one that answers differently is named, not a pair.
+func TestTheOddProviderIsNamed(t *testing.T) {
+	n := startNode(t, "--block-time", "1")
+	r := newRig(t, n, "relayer")
+	p := startProxy(t, n, 2, answer("eth_getBalance", `"result":"0x1"`))
+	r.rpcs(append(n.urls(), p.url)...)
+	g, stop := r.open(nil)
+	stop()
+	_, err := g.workers[31337]["relayer"].balanceNow(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "127.0.0.2 answers differently from the others") {
+		t.Fatal(err)
+	}
+	if h := providersOf(t, g); h["127.0.0.2"].State != "failing" || h["127.0.0.1"].State != "good" || h["localhost"].State != "good" {
+		t.Fatalf("%+v", h)
+	}
+}
+
+// A provider whose chain was reset while the gate runs is noticed by the repeated check, is asked nothing more, and is named.
+func TestResetProviderIsNoticedAndNamed(t *testing.T) {
+	n := startNode(t, "--block-time", "1")
+	r := newRig(t, n, "relayer")
+	p := startProxy(t, n, 2, nil)
+	r.rpcs(append(n.urls(), p.url)...)
+	g, _ := r.open(func(w *worker) { w.chain.recheck = 500 * time.Millisecond })
+	time.Sleep(200 * time.Millisecond)
+	p.set(onTag("0x0", string(n.do("eth_getBlockByNumber", "0x1", false))))
+	untilHealth(t, g, "127.0.0.2", "another block 0", func(h providerHealth) bool { return h.State == "another genesis" && h.Reason != "" })
+	p.set(nil)
+	untilHealth(t, g, "127.0.0.2", "the right one again", func(h providerHealth) bool { return h.State == "good" })
+}
+
+// A head dated in the future is no head: otherwise whoever claims one makes the honest providers look behind.
+func TestHeadFromTheFutureIsRefused(t *testing.T) {
+	n := startNode(t, "--no-mining")
+	r := newRig(t, n, "relayer")
+	p := startProxy(t, n, 2, nil)
+	dated := func(ahead time.Duration) {
+		var x map[string]interface{}
+		_ = json.Unmarshal(n.do("eth_getBlockByNumber", "latest", false), &x)
+		x["number"], x["timestamp"] = "0xffff", fmt.Sprintf("0x%x", time.Now().Add(ahead).Unix())
+		b, _ := json.Marshal(x)
+		p.set(onTag("latest", string(b)))
+	}
+	r.rpcs(n.urls()[0], p.url)
+	g, stop := r.open(nil)
+	stop()
+	c, ctx := g.chains[31337], context.Background()
+	dated(70 * time.Second)
+	if _, err := c.latest(ctx); err == nil || !strings.Contains(err.Error(), "in the future") {
+		t.Fatalf("%v", err)
+	}
+	if h := providersOf(t, g); h["127.0.0.1"].State != "good" || h["127.0.0.2"].State != "failing" {
+		t.Fatalf("the honest one is blamed: %+v", h)
+	}
+	dated(50 * time.Second) // clocks differ a little
+	if _, err := c.latest(ctx); err == nil || strings.Contains(err.Error(), "in the future") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestAnswersAreBounded(t *testing.T) {
+	n := startNode(t)
+	r := newRig(t, n, "relayer")
+	p := startProxy(t, n, 2, nil)
+	r.rpcs(n.urls()[0], p.url)
+	g, stop := r.open(nil)
+	stop()
+	call := func(size int) string {
+		p.set(answer("eth_call", `"result":"0x`+strings.Repeat("0", size)+`"`))
+		_, out := post(t, g.Handler(), "/rpc/31337", token("relayer"), fmt.Sprintf(`{"id":1,"method":"eth_call","params":[{"to":"%s","data":"%s"},"latest"]}`, counter, slot(1)))
+		return fmt.Sprint(out["error"])
+	}
+	if e := call(maxAnswer / 2); !strings.Contains(e, "answer differently") {
+		t.Fatalf("a long answer was not read: %.300s", e)
+	}
+	if e := call(maxAnswer + 2); !strings.Contains(e, "larger than") {
+		t.Fatalf("%.300s", e)
 	}
 }
 
@@ -318,6 +482,7 @@ func TestStuckProviderIsLeftOut(t *testing.T) {
 	if sent.State == Failed {
 		t.Fatalf("a good order ended: %s", sent.Reason)
 	}
+	inPool(t, n, g, "fresh")
 	n.do("anvil_setNextBlockBaseFeePerGas", "0xba43b7400")
 	n.do("anvil_mine", "0x1")
 	until(t, g, "fresh", "mined", func(o *Order) bool { return o.State == Mined || o.State == Final })
@@ -405,10 +570,10 @@ func TestAnotherGenesisIsRefused(t *testing.T) {
 // Providers that have pruned block 0 (two of three on Base Sepolia, 2026-12-19) are tied to the pinned chain by a shared block.
 func TestPrunedProviders(t *testing.T) {
 	n, strange := startNode(t, "--no-mining"), startNode(t, "--no-mining")
-	for _, x := range []*node{n, strange} {
-		x.do("evm_increaseTime", 1000*x.port) // the two chains differ after block 0
-		x.do("anvil_mine", "0x60")
-	}
+	n.do("evm_increaseTime", 1000) // the two chains differ after block 0
+	n.do("anvil_mine", "0x60")
+	strange.do("evm_increaseTime", 2000)
+	strange.do("anvil_mine", "0x60")
 	pruned := func(m string, p []json.RawMessage, _ json.RawMessage) string {
 		if m == "eth_getBlockByNumber" && string(p[0]) == `"0x0"` {
 			return `"error":{"code":4444,"message":"pruned history unavailable"}`
@@ -464,6 +629,18 @@ func TestPrunedProviders(t *testing.T) {
 	} else {
 		g.lock.Close()
 	}
+	// Block 0 of another chain ties nobody: two providers of one reset chain would vouch for each other.
+	c = open(full.url, a.url)
+	full.set(onTag("0x0", string(strange.do("eth_getBlockByNumber", "0x1", false))))
+	c.provider("127.0.0.2").tie = nil
+	due(c)
+	for _, l := range c.reader.Locators() {
+		if err := c.pinned(ctx, l.Host, c.provider(l.Host), l.Client); err == nil {
+			t.Fatalf("%s was accepted", l.Host)
+		}
+	}
+	full.set(nil)
+	r.rpcs(full.url, other.url)
 	strange.do("anvil_mine", "0x100")
 	if _, err := Open(ctx, r.cfg); !errors.Is(err, ethrpc.ErrGenesisMismatch) {
 		t.Fatalf("a pruned provider of another chain: %v", err)
@@ -514,11 +691,16 @@ func TestRestAndHealth(t *testing.T) {
 func TestLogRangeIsLimited(t *testing.T) {
 	n := startNode(t)
 	r := newRig(t, n, "relayer")
+	p := startProxy(t, n, 2, nil)
+	r.rpcs(n.urls()[0], p.url)
 	g, _ := r.open(func(w *worker) { w.chain.maxLogs = 5 })
 	for f, ok := range map[string]bool{`{"fromBlock":"0x0","toBlock":"latest"}`: false, `{"blockHash":null,"fromBlock":"0x0","toBlock":"latest"}`: false,
-		`{"blockHash":null}`: false, `{"fromBlock":"0x1","toBlock":"0x7"}`: false, `{"fromBlock":"0x1","toBlock":"0x6"}`: true} {
+		`{"blockHash":null}`: false, `{"fromBlock":"0x1","toBlock":"0x7"}`: false, `{"fromBlock":"0x1","toBlock":"0x6"}`: true,
+		`{"blockHash":false,"fromBlock":"0x0","toBlock":"latest"}`: false, `{"blockHash":"","fromBlock":"0x0","toBlock":"latest"}`: false,
+		`{"blockHash":"0x","fromBlock":"0x0","toBlock":"latest"}`: false, `{"blockHash":"` + n.genesis().Hex() + `"}`: true} {
+		asked := p.count("eth_getLogs")
 		_, out := post(t, g.Handler(), "/rpc/31337", token("relayer"), `{"id":1,"method":"eth_getLogs","params":[`+f+`]}`)
-		if (out["error"] == nil) != ok {
+		if (out["error"] == nil) != ok || (strings.Contains(f, `"blockHash":`) && !strings.Contains(f, "null") && !ok && p.count("eth_getLogs") > asked) {
 			t.Errorf("%s: %v", f, out["error"])
 		}
 	}

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -63,18 +65,48 @@ func asRevert(err error) *RevertError {
 
 // A fact holds when at least two providers give it and none gives another. A provider that does not answer, rests, or is
 // behind is not counted. One bad provider of three can therefore delay an answer but not make a wrong one; with two
-// providers, one bad one stops the chain until it recovers. /health names it.
+// providers, one bad one stops the chain until it recovers. Two bad ones that work together can make anything a fact.
+// /health shows for each provider when it last answered and what went wrong last.
 const (
 	defaultMaxLag    = time.Minute      // a provider whose head is this much older than the others' is not asked
 	defaultRestBase  = 30 * time.Second // a provider that failed a whole read is left alone this long, then twice as long, up to
 	defaultRestMax   = 5 * time.Minute
 	defaultRetryWait = 500 * time.Millisecond
-	genesisRecheck   = 30 * time.Second
-	defaultMaxLogs   = 50_000 // blocks in one log query
-	maxReads         = 32     // reads for callers at one time, per chain
+	defaultRecheck   = 30 * time.Second // how often a provider must show again that it serves the pinned chain
+	maxFuture        = time.Minute      // a head dated later than this from now is no head
+	maxAnswer        = 16 << 20         // bytes one provider may answer with
+	defaultMaxLogs   = 50_000           // blocks in one log query
+	maxReads         = 32               // reads for callers at one time, per chain
 )
 
 var errBehind, errResting = errors.New("behind the other providers"), errors.New("resting after failing")
+
+// The provider clients use the default transport. No answer may fill the gate's memory, so it is bounded there.
+func init() { http.DefaultTransport = boundedAnswers{http.DefaultTransport} }
+
+type boundedAnswers struct{ http.RoundTripper }
+
+func (b boundedAnswers) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := b.RoundTripper.RoundTrip(r)
+	if err == nil {
+		res.Body = &boundedBody{ReadCloser: res.Body, left: maxAnswer}
+	}
+	return res, err
+}
+
+type boundedBody struct {
+	io.ReadCloser
+	left int
+}
+
+func (b *boundedBody) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		return 0, fmt.Errorf("the answer is larger than %d bytes", maxAnswer)
+	}
+	n, err := b.ReadCloser.Read(p[:min(len(p), b.left)])
+	b.left -= n
+	return n, err
+}
 
 // provider is what the gate knows about one provider.
 type provider struct {
@@ -86,6 +118,21 @@ type provider struct {
 	head      uint64
 	pinnedAt  time.Time     // when it was last seen to serve the pinned chain
 	tie       *types.Header // the block that shows it, for a provider without block 0
+	good      time.Time     // its last good answer
+	bad       bool          // it has given none since something went wrong
+	foreign   bool          // what went wrong: it serves another genesis
+	lastErr   string
+	errAt     time.Time
+}
+
+// failed keeps what went wrong last. The caller holds mu.
+func (p *provider) failed(err error) {
+	p.lastErr, p.errAt, p.foreign = ethrpc.BoundRedacted(err.Error(), 200), time.Now(), errors.Is(err, ethrpc.ErrGenesisMismatch)
+}
+
+// isAnswer: the provider did its work; the chain refused the call, or has no such thing.
+func isAnswer(err error) bool {
+	return err == nil || errors.Is(err, ethereum.NotFound) || asRevert(err) != nil
 }
 
 // chain is one target chain.
@@ -96,11 +143,14 @@ type chain struct {
 	hosts   []string
 	reader  *ethrpc.AgreeingReader // used for its providers, whose chain ids it has checked
 
-	maxLag, restBase, restMax, retryWait time.Duration
-	maxLogs                              uint64
+	maxLag, restBase, restMax, retryWait, recheck time.Duration
+	maxLogs                                       uint64
+	fees                                          *feeRule // nil: not known how this chain charges
 
 	mu    sync.Mutex
 	known map[string]*provider
+	seen  map[common.Address][]nonceAt // blocks that are not final yet, for finalNonce
+	final map[common.Address]uint64
 	reads chan struct{}
 }
 
@@ -110,8 +160,8 @@ func openChain(ctx context.Context, id int64, cc ChainConfig) (*chain, error) {
 		return nil, err
 	}
 	c := &chain{id: id, genesis: cc.Genesis, depth: ethrpc.RecentStateDepthFor(id), hosts: ethrpc.ProviderHosts(cc.RPCs), reader: r,
-		maxLag: defaultMaxLag, restBase: defaultRestBase, restMax: defaultRestMax, retryWait: defaultRetryWait, maxLogs: defaultMaxLogs,
-		known: map[string]*provider{}, reads: make(chan struct{}, maxReads)}
+		maxLag: defaultMaxLag, restBase: defaultRestBase, restMax: defaultRestMax, retryWait: defaultRetryWait, recheck: defaultRecheck, maxLogs: defaultMaxLogs,
+		fees: feeRules[id], known: map[string]*provider{}, seen: map[common.Address][]nonceAt{}, final: map[common.Address]uint64{}, reads: make(chan struct{}, maxReads)}
 	for _, p := range ask(ctx, c, forHeads, providerBound, func(context.Context, *ethclient.Client) (bool, error) { return true, nil }) {
 		if errors.Is(p.err, ethrpc.ErrGenesisMismatch) {
 			return nil, p.err
@@ -136,7 +186,7 @@ func (c *chain) provider(host string) *provider {
 // from then on it must keep serving the block it was tied by, which moves up with the chain.
 func (c *chain) pinned(ctx context.Context, host string, p *provider, cl *ethclient.Client) error {
 	p.mu.Lock()
-	fresh, tie := time.Since(p.pinnedAt) < genesisRecheck, p.tie
+	fresh, tie := time.Since(p.pinnedAt) < c.recheck, p.tie
 	p.mu.Unlock()
 	if fresh {
 		return nil
@@ -262,8 +312,8 @@ func ask[T any](ctx context.Context, c *chain, why purpose, bound time.Duration,
 				}
 			}
 			out[i].val, out[i].err = v, ethrpc.RedactError(err)
-			if ctx.Err() == nil && (why == forReads || why == forHeads) {
-				c.rate(p, err, cctx.Err() != nil)
+			if ctx.Err() == nil {
+				c.rate(p, why, err, cctx.Err() != nil)
 			}
 		}(i, l)
 	}
@@ -271,16 +321,34 @@ func ask[T any](ctx context.Context, c *chain, why purpose, bound time.Duration,
 	return out
 }
 
-// rate lets a provider rest that could not answer a whole read, and ends the rest of one that did.
-func (c *chain) rate(p *provider, err error, late bool) {
+// rate keeps what a provider did. One that could not answer a whole read just now rests; one that could ends its rest. A
+// log query or a transaction it refuses says nothing about its other answers, so that is only kept as its last error.
+func (c *chain) rate(p *provider, why purpose, err error, late bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	ok := isAnswer(err)
+	switch {
+	case ok:
+		p.good = time.Now()
+	case why != forSends || !isSendAnswer(err):
+		p.failed(err)
+	}
+	if why != forReads && why != forHeads {
+		return
+	}
+	p.bad = !ok
 	if err == nil || !(late || ethrpc.IsTransient(err)) {
 		p.restFor, p.restUntil, p.reason = 0, time.Time{}, ""
 		return
 	}
 	p.restFor = min(max(c.restBase, 2*p.restFor), c.restMax)
 	p.restUntil, p.reason = time.Now().Add(p.restFor), ethrpc.BoundRedacted(err.Error(), 200)
+}
+
+// isSendAnswer: the node looked at the transaction and said no, or has it already.
+func isSendAnswer(err error) bool {
+	s := strings.ToLower(err.Error())
+	return isDefinitiveRejection(s) || strings.Contains(s, "already known") || strings.Contains(s, "underpriced") || strings.Contains(s, "nonce too low")
 }
 
 // reasons names the providers that gave no answer.
@@ -298,7 +366,8 @@ func tooFew[T any](c *chain, what string, n int, rs []reply[T]) error {
 	return fmt.Errorf("%w: chain %d %s: %d of %d (%s)", ethrpc.ErrTooFewProviders, c.id, what, n, len(rs), reasons(rs))
 }
 
-// agreed is the one answer of at least two providers, none of whom gives another. fact is what has to be equal.
+// agreed is the one answer of at least two providers, none of whom gives another. fact is what has to be equal. When one
+// alone differs from two or more, it is named.
 func agreed[T any](c *chain, what string, rs []reply[T], fact func(T) string) (T, error) {
 	var first *reply[T]
 	var none T
@@ -311,6 +380,15 @@ func agreed[T any](c *chain, what string, rs []reply[T], fact func(T) string) (T
 		if first == nil {
 			first = &rs[i]
 		} else if fact(first.val) != fact(rs[i].val) {
+			if odd := oddOne(rs, fact); odd != "" {
+				err := fmt.Errorf("%w: chain %d %s: %s answers differently from the others", ethrpc.ErrProvidersDisagree, c.id, what, odd)
+				p := c.provider(odd)
+				p.mu.Lock()
+				p.failed(err)
+				p.bad = true
+				p.mu.Unlock()
+				return none, err
+			}
 			return none, fmt.Errorf("%w: chain %d %s: %s and %s answer differently", ethrpc.ErrProvidersDisagree, c.id, what, first.host, rs[i].host)
 		}
 	}
@@ -318,6 +396,30 @@ func agreed[T any](c *chain, what string, rs []reply[T], fact func(T) string) (T
 		return none, tooFew(c, what, n, rs)
 	}
 	return first.val, nil
+}
+
+// oddOne is the one provider whose answer differs from all the others', which are equal; "" when it is not that clear.
+func oddOne[T any](rs []reply[T], fact func(T) string) string {
+	hosts := map[string][]string{}
+	for _, r := range rs {
+		if r.err == nil {
+			f := fact(r.val)
+			hosts[f] = append(hosts[f], r.host)
+		}
+	}
+	odd := ""
+	for _, h := range hosts {
+		if len(h) == 1 {
+			if odd != "" {
+				return ""
+			}
+			odd = h[0]
+		}
+	}
+	if len(hosts) != 2 {
+		return ""
+	}
+	return odd
 }
 
 func (c *chain) header(ctx context.Context, what string, read func(context.Context, *ethclient.Client) (*types.Header, error)) (*types.Header, error) {
@@ -361,7 +463,11 @@ func second(rs []reply[*types.Header]) (highest, ref *types.Header, n int) {
 
 func headAt(tag rpc.BlockNumber) func(context.Context, *ethclient.Client) (*types.Header, error) {
 	return func(ctx context.Context, cl *ethclient.Client) (*types.Header, error) {
-		return cl.HeaderByNumber(ctx, big.NewInt(int64(tag)))
+		h, err := cl.HeaderByNumber(ctx, big.NewInt(int64(tag)))
+		if err == nil && h.Time > uint64(time.Now().Add(maxFuture).Unix()) {
+			return nil, fmt.Errorf("its block %s is dated %s, which is in the future", h.Number, time.Unix(int64(min(h.Time, 1<<40)), 0).UTC().Format(time.RFC3339))
+		}
+		return h, err
 	}
 }
 
@@ -403,39 +509,112 @@ func (c *chain) finalized(ctx context.Context) (*types.Header, error) {
 	return c.headerAt(ctx, ref.Number.Uint64())
 }
 
+// nonceAt is how many nonces of a key were spent at a block.
+type nonceAt struct {
+	number *big.Int
+	hash   common.Hash
+	spent  uint64
+}
+
+// finalNonce is how many of a key's nonces are spent in a final block, as far as this process has seen: too low rather than
+// too high. It does not read the state at the final block, because nodes that keep only recent state do not have it (on a
+// rollup that block is hundreds or thousands of blocks old). It keeps recent blocks with the count there; once such a block is
+// final, so is the count. So the first answer above zero may take as long as a block takes to become final.
+// One caller at a time for each key.
+func (c *chain) finalNonce(ctx context.Context, a common.Address) (uint64, error) {
+	h, err := c.latest(ctx)
+	if err != nil {
+		return 0, err
+	}
+	s, err := c.agreedState(ctx, "eth_getTransactionCount", []interface{}{a}, h.Hash())
+	if err != nil {
+		return 0, err
+	}
+	spent, err := hexutil.DecodeUint64(s)
+	if err != nil {
+		return 0, err
+	}
+	fin, err := c.finalized(ctx)
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	seen, final := c.seen[a], c.final[a]
+	c.mu.Unlock()
+	if n := len(seen); spent > final && (n == 0 || seen[n-1].spent != spent) {
+		seen = append(seen, nonceAt{h.Number, h.Hash(), spent})
+	}
+	for len(seen) > 0 && seen[0].number.Cmp(fin.Number) <= 0 {
+		at, err := c.headerAt(ctx, seen[0].number.Uint64())
+		if err != nil {
+			return 0, err
+		}
+		if at.Hash() == seen[0].hash { // else a reorganisation dropped it
+			final = max(final, seen[0].spent)
+		}
+		seen = seen[1:]
+	}
+	c.mu.Lock()
+	c.seen[a], c.final[a] = seen, final
+	c.mu.Unlock()
+	return final, nil
+}
+
 // receipt is a transaction's receipt when two providers give the same one. It is not found only when every provider that
 // answers (two at least) has none: one that has it, or one that lost it, is never enough to say "it did not run".
 func (c *chain) receipt(ctx context.Context, h common.Hash) (*types.Receipt, error) {
-	rs := ask(ctx, c, forReads, providerBound, func(cctx context.Context, cl *ethclient.Client) (string, error) {
-		r, err := cl.TransactionReceipt(cctx, h)
-		if errors.Is(err, ethereum.NotFound) {
-			return "", nil
+	r, _, err := c.receiptAndCost(ctx, h)
+	return r, err
+}
+
+// receiptAndCost is the receipt and what its transaction cost; or why that cannot be said, which is no error.
+func (c *chain) receiptAndCost(ctx context.Context, h common.Hash) (*types.Receipt, Cost, error) {
+	type answer struct {
+		receipt string // "" when it has none
+		price   feeFields
+	}
+	rs := ask(ctx, c, forReads, providerBound, func(cctx context.Context, cl *ethclient.Client) (a answer, err error) {
+		var raw json.RawMessage
+		if err := cl.Client().CallContext(cctx, &raw, "eth_getTransactionReceipt", h); err != nil || string(raw) == "null" {
+			return a, err
 		}
-		if err != nil {
-			return "", err
+		r := new(types.Receipt)
+		if err := json.Unmarshal(raw, r); err != nil {
+			return a, err
 		}
 		if r.TxHash != h {
-			return "", errors.New("it serves another transaction's receipt")
+			return a, errors.New("it serves another transaction's receipt")
 		}
-		r.EffectiveGasPrice = nil // some providers leave these out
+		_ = json.Unmarshal(raw, &a.price) // what cannot be read counts as left out
+		r.EffectiveGasPrice = nil         // not every provider gives it; the fee is judged by itself
 		for _, l := range r.Logs {
 			l.BlockTimestamp = 0
 		}
 		b, err := json.Marshal(r)
-		return string(b), err
+		a.receipt = string(b)
+		return a, err
 	})
-	have, none := make([]reply[string], 0, len(rs)), 0
+	have, none := make([]reply[answer], 0, len(rs)), 0
 	for _, r := range rs {
-		if r.err == nil && r.val == "" {
+		if r.err == nil && r.val.receipt == "" {
 			none++
 			continue
 		}
 		have = append(have, r)
 	}
-	s, err := agreed(c, "receipt of "+h.Hex(), have, func(s string) string { return s })
+	a, err := agreed(c, "receipt of "+h.Hex(), have, func(a answer) string { return a.receipt })
 	if err == nil {
 		r := new(types.Receipt)
-		return r, json.Unmarshal([]byte(s), r)
+		if err := json.Unmarshal([]byte(a.receipt), r); err != nil {
+			return nil, Cost{}, err
+		}
+		prices := make([]feeFields, 0, len(have))
+		for _, x := range have {
+			if x.err == nil {
+				prices = append(prices, x.val.price)
+			}
+		}
+		return r, c.fees.cost(prices, r.GasUsed), nil
 	}
 	found := 0
 	for _, r := range have {
@@ -445,14 +624,65 @@ func (c *chain) receipt(ctx context.Context, h common.Hash) (*types.Receipt, err
 	}
 	switch {
 	case errors.Is(err, ethrpc.ErrProvidersDisagree):
-		return nil, err
+		return nil, Cost{}, err
 	case found > 0 && none > 0:
-		return nil, fmt.Errorf("%w: chain %d receipt of %s: %d have it, %d do not", ethrpc.ErrProvidersDisagree, c.id, h, found, none)
+		return nil, Cost{}, fmt.Errorf("%w: chain %d receipt of %s: %d have it, %d do not", ethrpc.ErrProvidersDisagree, c.id, h, found, none)
 	case none >= ethrpc.MinAgreeingProviders:
-		return nil, ethereum.NotFound
+		return nil, Cost{}, ethereum.NotFound
 	}
-	return nil, tooFew(c, "receipt of "+h.Hex(), found+none, rs)
+	return nil, Cost{}, tooFew(c, "receipt of "+h.Hex(), found+none, rs)
 }
+
+// feeRule is how a chain charges for a transaction, beyond gas used x effective gas price.
+type feeRule struct{ l1Fee bool }
+
+// feeRules are the chains whose charge is known. On Arbitrum the fee for L1 data is part of the gas used; the OP stack takes it
+// beside that and puts it in the receipt.
+var feeRules = map[int64]*feeRule{11155111: {}, 84532: {l1Fee: true}, 421614: {}, 2017: {}, 31337: {}}
+
+// feeFields are the members of a raw receipt that say what was paid. They are the node's account of what it took, so the rules
+// of each chain (Arbitrum takes no tip) are in them; no hash covers them, so two providers must give the same.
+type feeFields struct {
+	Price      *hexutil.Big `json:"effectiveGasPrice"`
+	L1         *hexutil.Big `json:"l1Fee"`
+	OpScalar   *hexutil.Big `json:"operatorFeeScalar"`
+	OpConstant *hexutil.Big `json:"operatorFeeConstant"`
+}
+
+func (f *feeRule) cost(prices []feeFields, gasUsed uint64) (first Cost) {
+	if f == nil {
+		return Cost{Unknown: "it is not known how this chain charges"}
+	}
+	n := 0
+	for _, p := range prices {
+		if charged(p.OpScalar) || charged(p.OpConstant) {
+			return Cost{Unknown: "the chain takes an operator fee, which this gate cannot count"}
+		}
+		if !f.l1Fee && charged(p.L1) {
+			return Cost{Unknown: "a provider names a fee for L1 data, which this chain is not known to take"}
+		}
+		if !charged(p.Price) || (f.l1Fee && p.L1 == nil) {
+			continue // left out
+		}
+		l1 := new(big.Int)
+		if f.l1Fee {
+			l1 = p.L1.ToInt()
+		}
+		sum := new(big.Int).Mul(p.Price.ToInt(), new(big.Int).SetUint64(gasUsed))
+		c := Cost{FeeWei: sum.Add(sum, l1).String(), GasPriceWei: p.Price.ToInt().String(), L1FeeWei: l1.String()}
+		if n++; n == 1 {
+			first = c
+		} else if first != c {
+			return Cost{Unknown: "providers disagree about what was paid"}
+		}
+	}
+	if n < ethrpc.MinAgreeingProviders {
+		return Cost{Unknown: fmt.Sprintf("%d of %d providers say what it cost; two are needed", n, len(prices))}
+	}
+	return first
+}
+
+func charged(v *hexutil.Big) bool { return v != nil && v.ToInt().Sign() > 0 }
 
 // agreedCall is eth_call at the block with this hash. overrides are, as the caller gave them, the state's and the block's.
 func (c *chain) agreedCall(ctx context.Context, call json.RawMessage, overrides []json.RawMessage, block common.Hash) (hexutil.Bytes, error) {
@@ -502,11 +732,21 @@ func (c *chain) agreedLogs(ctx context.Context, filter map[string]interface{}) (
 
 type providerHealth struct {
 	Host         string `json:"host"`
-	State        string `json:"state"` // good, behind, resting, or never answered
+	State        string `json:"state"` // good, behind, failing, resting, another genesis, or never answered
 	Head         uint64 `json:"head,omitempty"`
 	BehindSec    int64  `json:"behindSeconds,omitempty"`
 	RestingUntil string `json:"restingUntil,omitempty"`
 	Reason       string `json:"reason,omitempty"`
+	LastGood     string `json:"lastGood,omitempty"`
+	LastError    string `json:"lastError,omitempty"` // stays after it recovered
+	LastErrorAt  string `json:"lastErrorAt,omitempty"`
+}
+
+func stamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 // health is every configured provider and what is wrong with it.
@@ -519,12 +759,17 @@ func (c *chain) health() []providerHealth {
 	for i, h := range c.hosts {
 		p := c.provider(h)
 		p.mu.Lock()
-		v := providerHealth{Host: h, State: "good", Head: p.head, BehindSec: int64(p.behind.Seconds()), Reason: p.reason}
+		v := providerHealth{Host: h, State: "good", Head: p.head, BehindSec: int64(p.behind.Seconds()), Reason: p.reason,
+			LastGood: stamp(p.good), LastError: p.lastErr, LastErrorAt: stamp(p.errAt)}
 		switch {
 		case !asked[h]:
 			v.State = "never answered"
+		case p.bad && p.foreign:
+			v.State, v.Reason = "another genesis", p.lastErr
 		case p.restFor > 0:
-			v.State, v.RestingUntil = "resting", p.restUntil.UTC().Format(time.RFC3339)
+			v.State, v.RestingUntil = "resting", stamp(p.restUntil)
+		case p.bad:
+			v.State, v.Reason = "failing", p.lastErr
 		case p.behind > 0:
 			v.State = "behind"
 		}
@@ -584,6 +829,9 @@ func (b backend) SuggestGasPrice(ctx context.Context) (*big.Int, error) {
 // NonceAt is the LOWEST answer: a nonce counts as spent only once every answering provider says so, because "spent and not
 // by us" is what lets an order be sent a second time.
 func (b backend) NonceAt(ctx context.Context, a common.Address, block *big.Int) (uint64, error) {
+	if block != nil && block.Cmp(finalBlock) == 0 {
+		return b.finalNonce(ctx, a)
+	}
 	rs := ask(ctx, b.chain, forReads, providerBound, func(c context.Context, l *ethclient.Client) (uint64, error) {
 		return l.NonceAt(c, a, block)
 	})

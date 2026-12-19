@@ -52,6 +52,10 @@ type node struct {
 	c    *rpc.Client
 }
 
+// born is block 0's time at every node: equal, so that two nodes have one genesis, and long ago, so that a test can move a
+// clock forward without reaching the future.
+var born = fmt.Sprint(time.Now().Unix() - 7200)
+
 func startNode(t *testing.T, args ...string) *node {
 	t.Helper()
 	bin, err := exec.LookPath("anvil")
@@ -64,7 +68,7 @@ func startNode(t *testing.T, args ...string) *node {
 	}
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
-	cmd := exec.Command(bin, append([]string{"--port", fmt.Sprint(port), "--silent"}, args...)...)
+	cmd := exec.Command(bin, append([]string{"--port", fmt.Sprint(port), "--silent", "--timestamp", born}, args...)...)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -173,6 +177,7 @@ func (r *rig) open(tune func(*worker)) (g *Gate, stop func()) {
 			w.every, w.sender.poll, w.sender.grace = 50*time.Millisecond, 50*time.Millisecond, 400*time.Millisecond
 			w.sender.resumeWait, w.sender.sendWait, w.sender.stuckAfter = 600*time.Millisecond, 900*time.Millisecond, 500*time.Millisecond
 			w.chain.maxLag, w.chain.restBase, w.chain.restMax, w.chain.retryWait = 5*time.Second, 300*time.Millisecond, time.Second, 10*time.Millisecond
+			w.maxPause = 400 * time.Millisecond
 			if tune != nil {
 				tune(w)
 			}
@@ -225,6 +230,14 @@ func until(t *testing.T, g *Gate, id string, what string, ok func(*Order) bool) 
 			t.Fatalf("%s never became %s: %s %q", id, what, o.State, o.Reason)
 		}
 	}
+}
+
+// inPool waits until the node itself has the newest transaction of the order: the order says "sent" before it leaves.
+func inPool(t *testing.T, n *node, g *Gate, id string) *Order {
+	t.Helper()
+	return until(t, g, id, "known to the node", func(o *Order) bool {
+		return len(o.Tries) > 0 && n.num("eth_getTransactionCount", o.From, "pending") > o.Tries[len(o.Tries)-1].Nonce
+	})
 }
 
 func is(s State) func(*Order) bool { return func(o *Order) bool { return o.State == s } }
@@ -359,7 +372,7 @@ func TestPriceWaitsAndResumesOrExpires(t *testing.T) {
 		t.Fatalf("%d transactions were sent above the limit", c)
 	}
 	fee(1)
-	until(t, g, "patient", "sent", func(o *Order) bool { return len(o.Tries) > 0 })
+	inPool(t, n, g, "patient")
 	n.do("anvil_mine", "0x1")
 	until(t, g, "patient", "mined", is(Mined))
 	if n.times(1) != 1 || n.times(2) != 0 {
@@ -392,7 +405,7 @@ func TestReorganisationSendsTheSameTransactionAgain(t *testing.T) {
 	g, _ := r.open(nil)
 	snap := n.do("evm_snapshot")
 	place(t, g, order("a", 1))
-	until(t, g, "a", "sent", func(o *Order) bool { return len(o.Tries) > 0 })
+	inPool(t, n, g, "a")
 	n.do("anvil_mine", "0x1")
 	first := until(t, g, "a", "mined", func(o *Order) bool { return o.State == Mined && o.Block > 0 })
 	var ok bool
@@ -404,7 +417,7 @@ func TestReorganisationSendsTheSameTransactionAgain(t *testing.T) {
 		t.Fatal("the block was not dropped")
 	}
 	o := until(t, g, "a", "sent again", is(Sent))
-	if !strings.Contains(o.Reason, "reorganisation") || o.Success != nil {
+	if first.FeeWei == "" || !strings.Contains(o.Reason, "reorganisation") || o.Success != nil || o.GasUsed != 0 || o.Cost != (Cost{}) {
 		t.Fatalf("after the reorganisation: %+v", o)
 	}
 	var second *Order

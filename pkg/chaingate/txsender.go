@@ -1,5 +1,6 @@
 // Copied from the validator repository, pkg/execution/tx_sender.go at 24b89604f08244ed08a27f6e7cedd5029f66f3a5. Changed: the
-// package name, the ethrpc import path, and the estimate error, which is returned without the validator-only wrapper.
+// package name, the ethrpc import path, the estimate error, which is returned without the validator-only wrapper, when a nonce counts
+// as used by another transaction (only in a final block), and the file writing, which is this package's.
 
 package chaingate
 
@@ -21,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 // =============================================================================
@@ -54,8 +56,9 @@ import (
 //     never as a failure: the transaction stays in the outbox, and Resume drives it forward (and
 //     replaces it when stuck) before this key sends anything new.
 //   - "Another transaction took this nonce" (ErrNonceConsumedElsewhere - the payload did not run) is
-//     concluded only after every receipt read for the nonce has cleanly said "not found" for the grace
-//     period. A read that errors is not evidence of absence.
+//     concluded only once the nonce is spent in a FINAL block and every receipt read for it has then
+//     cleanly said "not found" for the grace period. Before that a reorganisation can give the nonce
+//     back to this transaction. A read that errors is not evidence of absence.
 
 // senderBackend is what the sender needs from a chain client. *ethclient.Client satisfies it.
 type senderBackend interface {
@@ -67,6 +70,9 @@ type senderBackend interface {
 	NonceAt(ctx context.Context, account common.Address, blockNumber *big.Int) (uint64, error)
 	PendingNonceAt(ctx context.Context, account common.Address) (uint64, error)
 }
+
+// finalBlock asks NonceAt for the count no reorganisation can take back.
+var finalBlock = big.NewInt(int64(rpc.FinalizedBlockNumber))
 
 // SendRequest is one transaction's payload. The sender owns pricing and signing.
 type SendRequest struct {
@@ -250,10 +256,15 @@ func (s *txSender) driveToResult(ctx context.Context, entry *outboxEntry, latest
 		}
 		// The nonce is spent but none of our hashes has a receipt. Against a load-balanced RPC the
 		// nonce can move before the node answering the receipt query has indexed it, so "consumed
-		// elsewhere" - which says the payload did NOT run - needs every receipt read to have been a
-		// clean "not found", continuously, for spentGrace.
+		// elsewhere" - which says the payload did NOT run - needs the nonce spent in a final block and,
+		// from then on, every receipt read to have been a clean "not found" for spentGrace.
 		mined, nerr := s.client.NonceAt(ctx, s.from, nil)
+		gone := false
 		if nerr == nil && mined > entry.Nonce && clean {
+			final, ferr := s.client.NonceAt(ctx, s.from, finalBlock)
+			gone = ferr == nil && final > entry.Nonce
+		}
+		if gone {
 			if spentSince.IsZero() {
 				spentSince = time.Now()
 			} else if time.Since(spentSince) >= s.spentGrace() {
@@ -266,7 +277,7 @@ func (s *txSender) driveToResult(ctx context.Context, entry *outboxEntry, latest
 			spentSince = time.Time{}
 		}
 
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) && spentSince.IsZero() { // a grace period that has begun is seen through
 			return nil, "", &ChainWaitError{Label: entry.Label, Nonce: entry.Nonce,
 				Hashes: append([]string(nil), entry.Hashes...), Err: context.DeadlineExceeded}
 		}
@@ -730,8 +741,7 @@ func pruneResolved(byN map[uint64]*outboxEntry) {
 	}
 }
 
-// saveOutbox writes the outbox atomically - a temp file, fsync'd, renamed over the old one, then the
-// directory fsync'd so the rename itself survives a crash - dropping resolved entries past retention.
+// saveOutbox writes the outbox atomically (writeSynced), dropping resolved entries past retention.
 func saveOutbox(path string, byN map[uint64]*outboxEntry) error {
 	cutoff := time.Now().Add(-outboxRetention)
 	list := make([]*outboxEntry, 0, len(byN))
@@ -750,32 +760,7 @@ func saveOutbox(path string, byN map[uint64]*outboxEntry) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(blob); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	// Directory fsync makes the rename durable on POSIX filesystems. Windows cannot open a directory
-	// for syncing and does not need it (MoveFileEx is durable on NTFS), so its error is ignored there.
-	if d, derr := os.Open(dir); derr == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return writeFile(path, blob)
 }
 
 // gasEstimateMarginPct is the headroom over the node's estimate. An estimate is the cost against the state it was read
