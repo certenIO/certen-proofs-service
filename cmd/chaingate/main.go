@@ -51,8 +51,16 @@ func main() {
 		}
 	}()
 	log.Printf("serving on %s", c.Listen)
-	g.Run(ctx)
-	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(sctx)
+	// The server ends before the gate frees its folder: an order taken after that would be unknown to the next gate.
+	work, end := context.WithCancel(context.Background())
+	go func() {
+		defer end()
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if srv.Shutdown(sctx) != nil {
+			_ = srv.Close()
+		}
+	}()
+	g.Run(work)
 }

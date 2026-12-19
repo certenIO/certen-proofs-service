@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net"
 	"net/http"
 	"strconv"
@@ -107,8 +106,8 @@ func (g *Gate) serveOrderState(w http.ResponseWriter, r *http.Request) {
 	if job == "" {
 		return
 	}
-	o := g.orders.get(r.PathValue("id"))
-	if o == nil || o.Job != job {
+	o := g.orders.get(job + "/" + r.PathValue("id"))
+	if o == nil {
 		refuse(w, http.StatusNotFound, "UNKNOWN_ORDER", "no such order")
 		return
 	}
@@ -125,9 +124,9 @@ type jobHealth struct {
 }
 
 func (g *Gate) serveHealth(w http.ResponseWriter, _ *http.Request) {
-	providers, jobs := map[int64][]string{}, map[int64]map[string]jobHealth{}
+	providers, jobs := map[int64][]providerHealth{}, map[int64]map[string]jobHealth{}
 	for id, c := range g.chains {
-		providers[id], jobs[id] = c.reader.Hosts(), map[string]jobHealth{}
+		providers[id], jobs[id] = c.health(), map[string]jobHealth{}
 		for name, wk := range g.workers[id] {
 			v := jobHealth{Address: wk.from, Open: map[State]int{}}
 			wk.mu.Lock()
@@ -159,6 +158,9 @@ type rpcError struct {
 }
 
 func (g *Gate) serveRPC(w http.ResponseWriter, r *http.Request) {
+	if g.caller(w, r) == "" { // readers use up the same providers the sender needs
+		return
+	}
 	var req struct {
 		ID     json.RawMessage   `json:"id"`
 		Method string            `json:"method"`
@@ -185,6 +187,13 @@ func (g *Gate) serveRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
+	select {
+	case c.reads <- struct{}{}:
+		defer func() { <-c.reads }()
+	case <-ctx.Done():
+		answer(nil, &rpcError{Code: -32002, Message: "too many reads at one time"})
+		return
+	}
 	res, err := c.read(ctx, req.Method, req.Params)
 	var rv *RevertError
 	switch {
@@ -197,17 +206,17 @@ func (g *Gate) serveRPC(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// block resolves a block parameter. "latest" is a recent block every answering provider holds, "finalized" the lowest
-// block any of them calls final.
+// block resolves a block parameter. "latest" is a recent block, "finalized" the newest one two providers call final; both
+// are held by every provider that answers.
 func (c *chain) block(ctx context.Context, p json.RawMessage) (*types.Header, error) {
 	if len(p) == 0 || string(p) == "null" {
-		return c.reader.RecentAgreedHeader(ctx)
+		return c.latest(ctx)
 	}
 	var s string
 	if json.Unmarshal(p, &s) == nil {
 		switch s {
 		case "latest":
-			return c.reader.RecentAgreedHeader(ctx)
+			return c.latest(ctx)
 		case "finalized":
 			return c.finalized(ctx)
 		case "earliest":
@@ -217,7 +226,7 @@ func (c *chain) block(ctx context.Context, p json.RawMessage) (*types.Header, er
 		if err != nil {
 			return nil, fmt.Errorf("block %q is not served: use latest, finalized, earliest, a number or a hash", s)
 		}
-		return c.reader.HeaderByNumber(ctx, new(big.Int).SetUint64(n))
+		return c.headerAt(ctx, n)
 	}
 	var byHash struct {
 		Hash common.Hash `json:"blockHash"`
@@ -225,7 +234,7 @@ func (c *chain) block(ctx context.Context, p json.RawMessage) (*types.Header, er
 	if err := json.Unmarshal(p, &byHash); err != nil || byHash.Hash == (common.Hash{}) {
 		return nil, errors.New("the block parameter is not understood")
 	}
-	return c.reader.HeaderByHash(ctx, byHash.Hash)
+	return c.headerOf(ctx, byHash.Hash)
 }
 
 func (c *chain) read(ctx context.Context, method string, p []json.RawMessage) (interface{}, error) {
@@ -239,7 +248,7 @@ func (c *chain) read(ctx context.Context, method string, p []json.RawMessage) (i
 	case "eth_chainId":
 		return hexutil.Uint64(c.id), nil // every provider was checked for it before it was asked anything
 	case "eth_blockNumber":
-		h, err := c.reader.RecentAgreedHeader(ctx)
+		h, err := c.latest(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -280,7 +289,7 @@ func (c *chain) read(ctx context.Context, method string, p []json.RawMessage) (i
 		if err := json.Unmarshal(arg(0), &h); err != nil {
 			return nil, fmt.Errorf("transaction hash: %w", err)
 		}
-		r, err := c.reader.TransactionReceipt(ctx, h)
+		r, err := c.receipt(ctx, h)
 		if errors.Is(err, ethereum.NotFound) {
 			return nil, nil
 		}
@@ -293,7 +302,7 @@ func (c *chain) read(ctx context.Context, method string, p []json.RawMessage) (i
 		if err := json.Unmarshal(arg(0), &f); err != nil {
 			return nil, fmt.Errorf("log filter: %w", err)
 		}
-		if _, byHash := f["blockHash"]; !byHash { // a provider that lags would answer "none" for blocks it does not have
+		if f["blockHash"] == nil { // a provider that lags would answer "none" for blocks it does not have
 			for _, k := range []string{"fromBlock", "toBlock"} {
 				if f[k] == nil {
 					return nil, fmt.Errorf("log filter: %s is required", k)
@@ -307,6 +316,9 @@ func (c *chain) read(ctx context.Context, method string, p []json.RawMessage) (i
 					return nil, fmt.Errorf("log filter %s: %w", k, err)
 				}
 				f[k] = hexutil.Uint64(h.Number.Uint64())
+			}
+			if from, to := f["fromBlock"].(hexutil.Uint64), f["toBlock"].(hexutil.Uint64); to > from && uint64(to-from) > c.maxLogs {
+				return nil, fmt.Errorf("log filter: at most %d blocks at a time", c.maxLogs)
 			}
 		}
 		return c.agreedLogs(ctx, f)

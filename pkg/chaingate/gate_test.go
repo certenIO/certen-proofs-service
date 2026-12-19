@@ -112,6 +112,14 @@ func (n *node) num(method string, args ...interface{}) uint64 {
 	return v.Uint64()
 }
 
+func (n *node) genesis() common.Hash {
+	var b struct{ Hash common.Hash }
+	if err := json.Unmarshal(n.do("eth_getBlockByNumber", "0x0", false), &b); err != nil {
+		n.t.Fatal(err)
+	}
+	return b.Hash
+}
+
 func slot(i int) common.Hash { return common.BigToHash(big.NewInt(int64(i))) }
 
 // times is how often the call for slot i has run.
@@ -128,7 +136,7 @@ func newRig(t *testing.T, n *node, jobs ...string) *rig {
 	t.Helper()
 	dir := t.TempDir()
 	r := &rig{t: t, n: n, from: map[string]common.Address{}, cfg: &Config{StateDir: filepath.Join(dir, "state"), Jobs: map[string]JobConfig{},
-		Chains: map[int64]ChainConfig{31337: {RPCs: n.urls(), MaxGwei: 100, MaxCostUSD: 1000, NativeUSD: 1000}}}}
+		Chains: map[int64]ChainConfig{31337: {RPCs: n.urls(), Genesis: n.genesis(), MaxGwei: 100, MaxCostUSD: 1000, NativeUSD: 1000}}}}
 	for _, j := range jobs {
 		key, _ := crypto.GenerateKey()
 		r.from[j] = crypto.PubkeyToAddress(key.PublicKey)
@@ -163,7 +171,8 @@ func (r *rig) open(tune func(*worker)) (g *Gate, stop func()) {
 	for _, jobs := range g.workers {
 		for _, w := range jobs {
 			w.every, w.sender.poll, w.sender.grace = 50*time.Millisecond, 50*time.Millisecond, 400*time.Millisecond
-			w.sender.resumeWait, w.sender.sendWait, w.sender.stuckAfter = 300*time.Millisecond, 300*time.Millisecond, 500*time.Millisecond
+			w.sender.resumeWait, w.sender.sendWait, w.sender.stuckAfter = 600*time.Millisecond, 900*time.Millisecond, 500*time.Millisecond
+			w.chain.maxLag, w.chain.restBase, w.chain.restMax, w.chain.retryWait = 5*time.Second, 300*time.Millisecond, time.Second, 10*time.Millisecond
 			if tune != nil {
 				tune(w)
 			}
@@ -184,6 +193,14 @@ func (r *rig) open(tune func(*worker)) (g *Gate, stop func()) {
 	return g, stop
 }
 
+// named is the order with this id, whatever job it is of.
+func named(g *Gate, id string) *Order {
+	if l := g.orders.list(func(o *Order) bool { return o.ID == id }); len(l) == 1 {
+		return l[0]
+	}
+	return nil
+}
+
 func order(id string, i int) *Order {
 	return &Order{ID: id, Chain: 31337, Job: "relayer", To: counter, Data: slot(i).Bytes(), NotAfter: time.Now().Add(time.Hour).Unix()}
 }
@@ -200,7 +217,7 @@ func place(t *testing.T, g *Gate, o *Order) *Order {
 func until(t *testing.T, g *Gate, id string, what string, ok func(*Order) bool) *Order {
 	t.Helper()
 	for end := time.Now().Add(40 * time.Second); ; time.Sleep(30 * time.Millisecond) {
-		o := g.orders.get(id)
+		o := named(g, id)
 		if ok(o) {
 			return o
 		}
@@ -323,8 +340,10 @@ func TestPriceWaitsAndResumesOrExpires(t *testing.T) {
 	n := startNode(t, "--no-mining")
 	r := newRig(t, n, "relayer")
 	fee := func(gwei int64) {
-		n.do("anvil_setNextBlockBaseFeePerGas", hexutil.EncodeBig(big.NewInt(gwei*1e9)))
-		n.do("anvil_mine", "0x1")
+		for i := 0; i < 4; i++ { // the price is read three blocks below the head
+			n.do("anvil_setNextBlockBaseFeePerGas", hexutil.EncodeBig(big.NewInt(gwei*1e9)))
+			n.do("anvil_mine", "0x1")
+		}
 	}
 	fee(500)
 	g, _ := r.open(nil)
@@ -340,7 +359,7 @@ func TestPriceWaitsAndResumesOrExpires(t *testing.T) {
 		t.Fatalf("%d transactions were sent above the limit", c)
 	}
 	fee(1)
-	until(t, g, "patient", "sent", func(o *Order) bool { return len(o.Hashes) > 0 })
+	until(t, g, "patient", "sent", func(o *Order) bool { return len(o.Tries) > 0 })
 	n.do("anvil_mine", "0x1")
 	until(t, g, "patient", "mined", is(Mined))
 	if n.times(1) != 1 || n.times(2) != 0 {
@@ -373,7 +392,7 @@ func TestReorganisationSendsTheSameTransactionAgain(t *testing.T) {
 	g, _ := r.open(nil)
 	snap := n.do("evm_snapshot")
 	place(t, g, order("a", 1))
-	until(t, g, "a", "sent", func(o *Order) bool { return len(o.Hashes) > 0 })
+	until(t, g, "a", "sent", func(o *Order) bool { return len(o.Tries) > 0 })
 	n.do("anvil_mine", "0x1")
 	first := until(t, g, "a", "mined", func(o *Order) bool { return o.State == Mined && o.Block > 0 })
 	var ok bool
@@ -391,7 +410,7 @@ func TestReorganisationSendsTheSameTransactionAgain(t *testing.T) {
 	var second *Order
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(200 * time.Millisecond) {
 		n.do("anvil_mine", "0x1")
-		if second = g.orders.get("a"); second.State == Mined && second.Block > 0 {
+		if second = named(g, "a"); second.State == Mined && second.Block > 0 {
 			break
 		}
 		if time.Now().After(end) {
@@ -417,12 +436,12 @@ func TestSentWithoutRecordIsSentOnce(t *testing.T) {
 	zero := uint64(0)
 	lost, old := order("lost", 1), order("old", 2)
 	for _, o := range []*Order{lost, old} {
-		o.State, o.Nonce, o.Created = Sent, &zero, time.Now()
+		o.State, o.Nonce, o.Created, o.From = Sent, &zero, time.Now(), r.from["relayer"]
 		if err := s.write(o); err != nil {
 			t.Fatal(err)
 		}
 	}
-	b, err := os.ReadFile(s.file("old"))
+	b, err := os.ReadFile(s.file("relayer/old"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +451,10 @@ func TestSentWithoutRecordIsSentOnce(t *testing.T) {
 	}
 	m["updated"] = time.Now().Add(-8 * 24 * time.Hour)
 	b, _ = json.Marshal(m)
-	if err := os.WriteFile(s.file("old"), b, 0o600); err != nil {
+	if err := os.WriteFile(s.file("relayer/old"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveOutbox(filepath.Join(r.cfg.StateDir, "sent", fmt.Sprintf("31337-%s.json", strings.ToLower(r.from["relayer"].Hex()))), nil); err != nil {
 		t.Fatal(err)
 	}
 	g, _ := r.open(nil)
@@ -441,7 +463,7 @@ func TestSentWithoutRecordIsSentOnce(t *testing.T) {
 		t.Fatalf("an order whose record may have been pruned: %s %q", o.State, o.Reason)
 	}
 	time.Sleep(time.Second)
-	if o := g.orders.get("old"); o.State != Sent || n.times(1) != 1 || n.times(2) != 0 {
+	if o := named(g, "old"); o.State != Sent || n.times(1) != 1 || n.times(2) != 0 {
 		t.Fatalf("ran %d and %d times; the old order is %s", n.times(1), n.times(2), o.State)
 	}
 }
@@ -571,7 +593,7 @@ func TestOneGatePerFolderAndOneKeyPerJob(t *testing.T) {
 
 func TestSettingsAreChecked(t *testing.T) {
 	good := func() *Config {
-		return &Config{StateDir: "s", Chains: map[int64]ChainConfig{5: {RPCs: []string{"http://a", "http://b"}, MaxGwei: 1, MaxCostUSD: 1, NativeUSD: 1}},
+		return &Config{StateDir: "s", Chains: map[int64]ChainConfig{5: {RPCs: []string{"http://a", "http://b"}, Genesis: slot(1), MaxGwei: 1, MaxCostUSD: 1, NativeUSD: 1}},
 			Jobs: map[string]JobConfig{"j": {Keystore: "k", PasswordFile: "p", TokenFile: "t", Chains: []int64{5}}}}
 	}
 	if err := good().check(); err != nil {
@@ -579,6 +601,7 @@ func TestSettingsAreChecked(t *testing.T) {
 	}
 	for name, spoil := range map[string]func(*Config, *ChainConfig, *JobConfig){
 		"one host":     func(_ *Config, c *ChainConfig, _ *JobConfig) { c.RPCs = []string{"http://a/1", "http://a/2"} },
+		"no genesis":   func(_ *Config, c *ChainConfig, _ *JobConfig) { c.Genesis = common.Hash{} },
 		"no gwei":      func(_ *Config, c *ChainConfig, _ *JobConfig) { c.MaxGwei = 0 },
 		"no cost":      func(_ *Config, c *ChainConfig, _ *JobConfig) { c.MaxCostUSD = 0 },
 		"no price":     func(_ *Config, c *ChainConfig, _ *JobConfig) { c.NativeUSD = 1e-9 },
@@ -636,7 +659,7 @@ func TestReadsAreAnswered(t *testing.T) {
 	h := g.Handler()
 	ask := func(method, params string) map[string]interface{} {
 		t.Helper()
-		_, out := post(t, h, "/rpc/31337", "", `{"jsonrpc":"2.0","id":7,"method":"`+method+`","params":`+params+`}`)
+		_, out := post(t, h, "/rpc/31337", token("relayer"), `{"jsonrpc":"2.0","id":7,"method":"`+method+`","params":`+params+`}`)
 		if out["id"] != float64(7) {
 			t.Fatalf("%s: id %v", method, out["id"])
 		}
@@ -689,7 +712,7 @@ func TestReadsAreAnswered(t *testing.T) {
 			t.Errorf("%s %s was answered: %v", method, params, out["result"])
 		}
 	}
-	if _, out := post(t, h, "/rpc/1", "", `{"id":1,"method":"eth_chainId"}`); out["error"] == nil {
+	if _, out := post(t, h, "/rpc/1", token("relayer"), `{"id":1,"method":"eth_chainId"}`); out["error"] == nil {
 		t.Error("a chain that is not served was answered")
 	}
 }
@@ -705,13 +728,13 @@ func TestProvidersThatDisagreeAnswerNothing(t *testing.T) {
 	c.RPCs = []string{a.urls()[0], b.urls()[1]}
 	r.cfg.Chains[31337] = c
 	g, _ := r.open(nil)
-	_, out := post(t, g.Handler(), "/rpc/31337", "", `{"id":1,"method":"eth_blockNumber"}`)
+	_, out := post(t, g.Handler(), "/rpc/31337", token("relayer"), `{"id":1,"method":"eth_blockNumber"}`)
 	if e, _ := out["error"].(map[string]interface{}); e == nil || !strings.Contains(e["message"].(string), "providers disagree") {
 		t.Fatalf("answered %v", out)
 	}
 	place(t, g, order("a", 1))
 	time.Sleep(time.Second)
-	if o := g.orders.get("a"); o.State != Queued || a.num("eth_getTransactionCount", r.from["relayer"], "pending") != 0 {
+	if o := named(g, "a"); o.State != Queued || a.num("eth_getTransactionCount", r.from["relayer"], "pending") != 0 {
 		t.Fatalf("sent while the providers disagree: %+v", o)
 	}
 	_, health := 0, httptest.NewRecorder()
@@ -798,7 +821,8 @@ func TestVerdicts(t *testing.T) {
 		rs    []reply[uint64]
 		want  uint64
 		fails bool
-	}{{[]reply[uint64]{est(5), est(9), down}, 9, false}, {[]reply[uint64]{rev, rev, down}, 0, true}, {[]reply[uint64]{rev, est(5)}, 0, false},
+	}{{[]reply[uint64]{est(5), est(9), down}, 9, false}, {[]reply[uint64]{est(5), est(1000)}, 0, false},
+		{[]reply[uint64]{est(5), est(6), est(1000)}, 6, false}, {[]reply[uint64]{est(1), est(6), est(5)}, 5, false}, {[]reply[uint64]{rev, rev, down}, 0, true}, {[]reply[uint64]{rev, est(5)}, 0, false},
 		{[]reply[uint64]{rev, down}, 0, false}, {[]reply[uint64]{est(5), down}, 0, false}, {[]reply[uint64]{rev, rev, est(5)}, 0, false}} {
 		got, err := estimateVerdict(1, c.rs)
 		var would *WouldFailError

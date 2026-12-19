@@ -35,11 +35,12 @@ type Config struct {
 
 // ChainConfig is one target chain.
 type ChainConfig struct {
-	RPCs       []string `json:"rpcs"`       // at least two hosts
-	MaxGwei    float64  `json:"maxGwei"`    // most this gate pays per gas
-	MaxCostUSD float64  `json:"maxCostUsd"` // most one transaction may cost at worst
-	NativeUSD  float64  `json:"nativeUsd"`  // price of the native token used for that
-	MaxTxGas   uint64   `json:"maxTxGas"`   // default 16,777,216
+	RPCs       []string    `json:"rpcs"`       // at least two hosts; with two, one bad one stops the chain until it recovers
+	Genesis    common.Hash `json:"genesis"`    // hash of block 0: a provider of any other chain is refused, at the start and later
+	MaxGwei    float64     `json:"maxGwei"`    // most this gate pays per gas
+	MaxCostUSD float64     `json:"maxCostUsd"` // most one transaction may cost at worst, without a rollup's fee for L1 data
+	NativeUSD  float64     `json:"nativeUsd"`  // price of the native token used for that
+	MaxTxGas   uint64      `json:"maxTxGas"`   // default 16,777,216
 }
 
 // JobConfig is one sending key and who may use it.
@@ -79,6 +80,9 @@ func (c *Config) check() error {
 	for id, ch := range c.Chains {
 		if len(ethrpc.ProviderHosts(ch.RPCs)) < ethrpc.MinAgreeingProviders {
 			return fmt.Errorf("chain %d: rpcs needs %d different hosts", id, ethrpc.MinAgreeingProviders)
+		}
+		if ch.Genesis == (common.Hash{}) {
+			return fmt.Errorf("chain %d: genesis, the hash of its block 0, must be set", id)
 		}
 		// Compared as the whole numbers the limits are kept in: a price too small to count would divide by zero.
 		if ch.MaxGwei*1e9 < 1 || ch.MaxCostUSD*1e6 < 1 || ch.NativeUSD*1e6 < 1 {
@@ -146,11 +150,9 @@ func (g *Gate) open(ctx context.Context, c *Config) (err error) {
 		return err
 	}
 	for id, cc := range c.Chains {
-		r, err := ethrpc.NewAgreeingReader(ctx, id, cc.RPCs, 0)
-		if err != nil {
+		if g.chains[id], err = openChain(ctx, id, cc); err != nil {
 			return fmt.Errorf("chain %d: %w", id, err)
 		}
-		g.chains[id] = &chain{id: id, reader: r}
 		g.workers[id] = map[string]*worker{}
 	}
 	keys, tokens := map[common.Address]string{}, map[string]string{}
@@ -160,8 +162,13 @@ func (g *Gate) open(ctx context.Context, c *Config) (err error) {
 		}
 	}
 	for _, o := range g.orders.list((*Order).open) { // an open order nobody serves must be noticed, not kept quiet
-		if g.workers[o.Chain][o.Job] == nil {
+		w := g.workers[o.Chain][o.Job]
+		if w == nil {
 			return fmt.Errorf("order %s is open, but job %s on chain %d is not configured", o.ID, o.Job, o.Chain)
+		}
+		if len(o.Tries) > 0 && o.From != w.from { // with another key it could run a second time
+			return fmt.Errorf("order %s was signed by %s, but job %s now has the key of %s: bring the old key back until it has ended",
+				o.ID, o.From, o.Job, w.from)
 		}
 	}
 	return nil
@@ -204,7 +211,17 @@ func (g *Gate) openJob(c *Config, name string, j JobConfig, keys map[common.Addr
 	}
 	for _, id := range ids {
 		cc, ch := c.Chains[id], g.chains[id]
-		box, err := openTxOutbox(filepath.Join(c.StateDir, "sent", fmt.Sprintf("%d-%s.json", id, strings.ToLower(from.Hex()))))
+		path := filepath.Join(c.StateDir, "sent", fmt.Sprintf("%d-%s.json", id, strings.ToLower(from.Hex())))
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			// Made here, before this key's first order: if it is missing later, it was lost.
+			if used := g.orders.list(func(o *Order) bool { return o.Chain == id && o.From == from }); len(used) > 0 {
+				return fmt.Errorf("the record of what %s sent on chain %d is gone (%s), but %d orders used it", from, id, path, len(used))
+			}
+			if err := saveOutbox(path, nil); err != nil {
+				return err
+			}
+		}
+		box, err := openTxOutbox(path)
 		if err != nil {
 			return err
 		}
@@ -215,14 +232,19 @@ func (g *Gate) openJob(c *Config, name string, j JobConfig, keys map[common.Addr
 		if gas == 0 {
 			gas = defaultMaxTxGas
 		}
-		g.workers[id][name] = &worker{chain: ch, job: name, from: from, orders: g.orders, maxTxGas: gas, logf: g.logf,
-			wake: make(chan struct{}, 1), every: 5 * time.Second, missing: map[string]time.Time{},
-			sender: &txSender{client: backend{ch}, from: from, chainID: big.NewInt(id), outbox: box, logf: g.logf,
-				sign: func(tx *types.Transaction) (*types.Transaction, error) {
-					return types.SignTx(tx, signer, key.PrivateKey)
-				},
-				ceiling:    newCeiling(maxWei, int64(cc.NativeUSD*1e6), int64(cc.MaxCostUSD*1e6)),
-				stuckAfter: defaultSenderStuckAfter, sendWait: defaultSenderSendWait, resumeWait: defaultSenderResumeWait, poll: defaultSenderPoll}}
+		w := &worker{chain: ch, job: name, from: from, orders: g.orders, maxTxGas: gas, logf: g.logf,
+			wake: make(chan struct{}, 1), every: 5 * time.Second, missing: map[string]time.Time{}, spent: map[string]time.Time{}}
+		w.sender = &txSender{client: backend{ch}, from: from, chainID: big.NewInt(id), outbox: box, logf: g.logf,
+			sign: func(tx *types.Transaction) (*types.Transaction, error) {
+				signed, err := types.SignTx(tx, signer, key.PrivateKey)
+				if err == nil {
+					err = w.note(signed)
+				}
+				return signed, err
+			},
+			ceiling:    newCeiling(maxWei, int64(cc.NativeUSD*1e6), int64(cc.MaxCostUSD*1e6)),
+			stuckAfter: defaultSenderStuckAfter, sendWait: defaultSenderSendWait, resumeWait: defaultSenderResumeWait, poll: defaultSenderPoll}
+		g.workers[id][name] = w
 	}
 	return nil
 }
@@ -266,12 +288,16 @@ func (g *Gate) Place(o *Order) (*Order, error) {
 	s := g.orders
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if old := s.byID[o.ID]; old != nil {
+	old := s.byKey[o.key()]
+	if old != nil {
 		if !old.samePayload(o) {
 			return nil, &RefusedError{"ID_USED", "this id already names another transaction"}
 		}
 		if old.State != Failed {
 			return old.clone(), nil
+		}
+		if len(old.Tries) > 0 && old.From != w.from {
+			return nil, &RefusedError{"OTHER_KEY", "it was signed with another key before and could run twice"}
 		}
 	}
 	if g.stopped() && !g.never[o.Job] {
@@ -283,6 +309,9 @@ func (g *Gate) Place(o *Order) (*Order, error) {
 	}
 	n := &Order{ID: o.ID, Chain: o.Chain, Job: o.Job, To: o.To, Data: o.Data, GasFloor: o.GasFloor, GasCeiling: o.GasCeiling,
 		NotAfter: o.NotAfter, State: Queued, Created: now.UTC()}
+	if old != nil { // it ended without running as far as anybody knew; what was signed for it is not forgotten
+		n.From, n.Tries = old.From, old.Tries
+	}
 	if err := s.write(n); err != nil {
 		return nil, err
 	}
