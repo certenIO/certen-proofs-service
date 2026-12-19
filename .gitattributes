@@ -4,3 +4,7 @@ pkg/server/testdata/finality/* -text
 pkg/database/testdata/validator/* -text
 pkg/server/testdata/governance/* -text
 pkg/server/testdata/governance/vectors/* -text
+# Lifted code and fixtures keep their source bytes: lift/PROVENANCE.tsv pins them by SHA-256.
+lift/** -text
+# The rule vectors are shared with the TypeScript verifier: the same bytes on every checkout.
+pkg/outcome/rules/testdata/* -text
