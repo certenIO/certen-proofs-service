@@ -167,9 +167,8 @@ func TestAdiriTimeRunsBack(t *testing.T) {
 	s := judge(t, x, w.leg2017(cfdc, T))
 	built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.VerifierNotInRelease, w.end+4)
 
-	// D is the first block of its epoch, and earlier than its parent
-	w, x = onAdiri(t, when{1, T + 5}, when{1, over - 1}, when{2, over + 9}, when{3, over + 1}, when{3, over + 4001}, when{4, over + 8000})
-	_ = w
+	// An epoch that ended 3,591 seconds after the one before it
+	w, x = onAdiri(t, when{1, T + 5}, when{1, over - 1}, when{2, over + 9}, when{2, over + 3590}, when{3, over + 3600})
 	wantHold(t, judge(t, x, w.leg2017(cfdc, T)), "epoch_too_short")
 }
 

@@ -238,6 +238,8 @@ func TestDeadline(t *testing.T) {
 		}
 		first := w.s.Head() - 1 // at cfdcEnd+1
 		w.s.Finish()
+		w.s.Finish()
+		w.s.Finish()
 		s := judge(t, x, l)
 		c := built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, first)
 		if c.Outcome.Parent == nil || c.Authorization.Event == nil || len(c.Outcome.Epochs) == 0 {
