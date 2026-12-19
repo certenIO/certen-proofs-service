@@ -734,7 +734,7 @@ func TestOrdersOverHTTP(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{fmt.Sprintf(`{"id":"v","chain":31337,"to":"%s","value":1,"notAfter":%d}`, counter, end),
-		fmt.Sprintf(`{"id":"v","chain":31337,"notAfter":%d}`, end), `{`} {
+		fmt.Sprintf(`{"id":"v","chain":31337,"data":"0x01","notAfter":%d}`, end), `{`} {
 		if code, _ := post(t, h, "/orders", token("relayer"), bad); code != 400 {
 			t.Fatalf("%s got %d", bad, code)
 		}
@@ -752,6 +752,15 @@ func TestOrdersOverHTTP(t *testing.T) {
 		}
 	}
 	until(t, g, "x", "mined", func(o *Order) bool { return o.State == Mined || o.State == Final })
+
+	if code, o := post(t, h, "/orders", token("relayer"), fmt.Sprintf(`{"id":"tick","chain":31337,"notAfter":%d}`, end)); code != 200 ||
+		o["to"] != strings.ToLower(r.from["relayer"].Hex()) {
+		t.Fatalf("a tick: %d %v", code, o)
+	}
+	until(t, g, "tick", "mined", func(o *Order) bool { return o.State == Mined || o.State == Final })
+	if code, o := post(t, h, "/orders", token("relayer"), fmt.Sprintf(`{"id":"t2","chain":5,"notAfter":%d}`, end)); code != 409 || o["error"] != "UNKNOWN_CHAIN_OR_JOB" {
+		t.Fatalf("a tick of a chain that is not served: %d %v", code, o)
+	}
 }
 
 // =============================================================================

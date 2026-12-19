@@ -78,9 +78,16 @@ func (g *Gate) serveOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields() // "value" among them: this gate moves no money of its own
-	if err := d.Decode(&ask); err != nil || ask.To == nil {
-		refuse(w, http.StatusBadRequest, "BAD_ORDER", fmt.Sprintf("the order cannot be read or has no address (%v)", err))
+	if err := d.Decode(&ask); err != nil || (ask.To == nil && len(ask.Data) > 0) {
+		refuse(w, http.StatusBadRequest, "BAD_ORDER", fmt.Sprintf("the order cannot be read, or has data and no address (%v)", err))
 		return
+	}
+	if ask.To == nil { // a tick: the job's empty transfer to itself, for a chain that makes no block until one is wanted
+		if wk := g.workers[ask.Chain][job]; wk != nil {
+			ask.To = &wk.from
+		} else {
+			ask.To = new(common.Address) // Place names what is wrong with the chain
+		}
 	}
 	o, err := g.Place(&Order{ID: ask.ID, Chain: ask.Chain, Job: job, To: *ask.To, Data: ask.Data, GasFloor: ask.GasFloor,
 		GasCeiling: ask.GasCeiling, NotAfter: ask.NotAfter})
