@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -98,7 +97,7 @@ func TestStepVectors(t *testing.T) {
 		events = append(events, HeaderEvent{To: head(101 + i)})
 	}
 	s, files, err := StepsOf(v.LightClient, events, []uint64{100 + uint64(v.Long.Count)})
-	if err != nil || !slices.Equal(s.Updates.Segments, v.Long.Segments) || len(files) != 2 {
+	if err != nil || !slices.Equal(s.Updates.Segments, v.Long.Segments) || len(files) != v.Long.Count/SegmentSteps {
 		t.Fatalf("%v %v", err, s.Updates.Segments)
 	}
 	for i, n := range v.Long.Segments {
@@ -282,14 +281,15 @@ func TestSizeOfTheSteps(t *testing.T) {
 	for _, perDay := range []int{5, 65} {
 		for _, years := range []int{1, 5, 10} {
 			n := perDay * 365 * years
-			line := fmt.Sprintf("%d a day, %d years: %d steps;", perDay, years, n)
-			for _, size := range []int{SegmentSteps, 100} {
-				line += fmt.Sprintf(" segments of %d: %d files, core now %d bytes, at most %d;", size, n/size, n/size*name+n%size*one, n/size*name+(size-1)*one)
+			names := n / SegmentSteps * name
+			t.Logf("%d a day, %d years: %d steps, %d files of together %d bytes; core: %d bytes of names, %d of steps now, at most %d together",
+				perDay, years, n, n/SegmentSteps, n/SegmentSteps*SegmentSteps*one, names, n%SegmentSteps*one, names+(SegmentSteps-1)*one)
+			if names > 200_000 {
+				t.Errorf("the names alone take %d bytes", names)
 			}
-			t.Log(line)
 		}
 	}
-	if worst := 4 * (SegmentSteps - 1) * one; worst > 16<<20 {
+	if worst := 4 * (SegmentSteps - 1) * one; worst > 1<<20 {
 		t.Errorf("four paths just below a full segment take %d bytes", worst)
 	}
 }

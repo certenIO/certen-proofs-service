@@ -120,7 +120,7 @@ def steps():
 
     # 2,345 wrapped updates at the real size: only the names of the files are given
     many = [{"to": header(h)} for h in range(101, 101 + 2345)]
-    s, files = paths(many, [2445], 1000)
+    s, files = paths(many, [2445], 100)
     long = {"rule": "update i (1 to 2345) is wrapped and stores height 100+i: hash sha256('header <height>'), nextVals sha256('set'), seconds 1000+height, nanos height mod 7",
             "count": 2345, "segments": s["updates"]["segments"], "lengths": [len(files[n]) for n in s["updates"]["segments"]], "restSha256": "0x" + sha(canon(s["updates"]["rest"]))}
 

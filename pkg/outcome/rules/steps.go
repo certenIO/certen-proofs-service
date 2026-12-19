@@ -17,7 +17,7 @@ import (
 // small however many steps there are.
 
 // SegmentSteps is the number of steps in one segment file.
-const SegmentSteps = 1000
+const SegmentSteps = 100
 
 // Header is what a light client stores of an Accumulate header.
 type Header struct {
