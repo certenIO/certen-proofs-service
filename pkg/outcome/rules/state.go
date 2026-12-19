@@ -311,7 +311,7 @@ func (l Leg) checkEdges(c Core, e *Edges, left uint64) string {
 		return badBlockTime // the leg could still run in E+1
 	case after && c.Reason == EpochMoved && l.timeUp(e.After[1].Time):
 		return badCanonical // D's parent was dead for good
-	case c.Reason == EpochMoved && first && left == c.Number && c.Created.Number != c.Number && l.timeUp(c.ParentTime) && l.timeUp(c.Time):
+	case c.Reason == EpochMoved && first && c.Created.Number != c.Number && l.timeUp(c.ParentTime) && l.timeUp(c.Time):
 		return badCanonical // so was the last block of E-1
 	case before && left != 0 && left <= e.Before[0].Number && e.Before[0].Time >= l.Time:
 		return badCanonical // and here too, by its epoch

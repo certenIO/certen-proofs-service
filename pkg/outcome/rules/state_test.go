@@ -43,7 +43,7 @@ func loadStates(t *testing.T) stateVectors {
 	t.Helper()
 	var v stateVectors
 	read(t, "state_vectors.json", &v)
-	if len(v.Cases) < 167 || len(v.FirstProof) < 6 {
+	if len(v.Cases) < 171 || len(v.FirstProof) < 6 {
 		t.Fatalf("%d and %d cases", len(v.Cases), len(v.FirstProof))
 	}
 	for i, c := range v.Cases {

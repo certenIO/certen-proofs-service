@@ -53,7 +53,7 @@ func load(t *testing.T) vectors {
 	t.Helper()
 	var v vectors
 	read(t, "vectors.json", &v)
-	if len(v.Legs) < 84 || len(v.Effects) < 9 || len(v.EntryEffects) < 3 {
+	if len(v.Legs) < 86 || len(v.Effects) < 9 || len(v.EntryEffects) < 3 {
 		t.Fatalf("%d leg and %d effect vectors", len(v.Legs), len(v.Effects))
 	}
 	return v

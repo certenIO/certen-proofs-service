@@ -25580,6 +25580,799 @@
    ]
   },
   {
+   "name": "Adiri: the same, and that first block is earlier than its parent",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 10,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "hash": "b1",
+      "time": 10
+     },
+     {
+      "number": 2,
+      "hash": "b2",
+      "time": 12
+     },
+     {
+      "number": 3,
+      "hash": "b3",
+      "time": 13
+     },
+     {
+      "number": 4,
+      "hash": "b4",
+      "time": 20
+     },
+     {
+      "number": 5,
+      "hash": "b5",
+      "time": 16,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       },
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 6,
+      "hash": "b6",
+      "time": 21,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "hash": "b7",
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "hash": "b8",
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "leg": {
+    "txHash": "leg",
+    "kind": 1,
+    "leaf": "L",
+    "epoch": "0",
+    "notAfter": 14,
+    "time": 10,
+    "byEpoch": true
+   },
+   "core": {
+    "number": 5,
+    "hash": "b5",
+    "time": 16,
+    "parentTime": 20,
+    "chainEpoch": 1,
+    "reason": "epoch_moved",
+    "authorization": "not_proven_on_chain",
+    "created": {
+     "number": 5,
+     "hash": "b5",
+     "event": {
+      "create": {
+       "set": [
+        {
+         "address": "A1",
+         "codeHash": "adapter"
+        }
+       ]
+      }
+     }
+    },
+    "controls": [
+     {
+      "number": 5,
+      "hash": "b5",
+      "txHash": "c1",
+      "salt": "s1"
+     }
+    ]
+   },
+   "state": {
+    "number": 8,
+    "hash": "b8",
+    "used": false,
+    "afterUsed": false,
+    "epoch": "e1",
+    "slots": [
+     {
+      "address": "A1",
+      "codeHash": "adapter"
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     }
+    ],
+    "records": [],
+    "controls": [],
+    "later": [],
+    "edges": {
+     "before": [
+      {
+       "number": 4,
+       "hash": "b4",
+       "parent": "b3",
+       "time": 20,
+       "chainEpoch": 0
+      },
+      {
+       "number": 5,
+       "hash": "b5",
+       "parent": "b4",
+       "time": 16,
+       "chainEpoch": 1
+      }
+     ],
+     "after": []
+    }
+   },
+   "final": {
+    "b1": 1,
+    "b2": 2,
+    "b3": 3,
+    "b4": 4,
+    "b5": 5,
+    "b6": 6,
+    "b7": 7,
+    "b8": 8,
+    "b9": 9,
+    "b10": 10,
+    "b11": 11,
+    "b12": 12,
+    "b13": 13,
+    "b14": 14,
+    "b15": 15,
+    "b16": 16,
+    "b17": 17,
+    "b18": 18,
+    "b19": 19
+   },
+   "want": "",
+   "draft3": "state_missed",
+   "receipts": [
+    {
+     "of": "c1",
+     "log": {
+      "number": 5,
+      "hash": "b5",
+      "event": {
+       "control": {
+        "txHash": "c1",
+        "leaf": "c",
+        "verifier": "A1",
+        "newEpoch": "e1",
+        "salt": "s1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Adiri: the kernel is made after the window in a first block that is earlier than its parent",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 10,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "hash": "b1",
+      "time": 10
+     },
+     {
+      "number": 2,
+      "hash": "b2",
+      "time": 12
+     },
+     {
+      "number": 3,
+      "hash": "b3",
+      "time": 13
+     },
+     {
+      "number": 4,
+      "hash": "b4",
+      "time": 20
+     },
+     {
+      "number": 5,
+      "hash": "b5",
+      "time": 16,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 6,
+      "hash": "b6",
+      "time": 21,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "hash": "b7",
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "hash": "b8",
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "leg": {
+    "txHash": "leg",
+    "kind": 1,
+    "leaf": "L",
+    "epoch": "0",
+    "notAfter": 14,
+    "time": 10,
+    "byEpoch": true
+   },
+   "core": {
+    "number": 5,
+    "hash": "b5",
+    "time": 16,
+    "parentTime": 20,
+    "chainEpoch": 1,
+    "reason": "window_passed",
+    "authorization": "not_proven_on_chain",
+    "created": {
+     "number": 5,
+     "hash": "b5",
+     "event": {
+      "create": {
+       "set": [
+        {
+         "address": "A1",
+         "codeHash": "adapter"
+        }
+       ]
+      }
+     }
+    },
+    "controls": []
+   },
+   "state": {
+    "number": 8,
+    "hash": "b8",
+    "used": false,
+    "afterUsed": false,
+    "epoch": "0",
+    "slots": [
+     {
+      "address": "A1",
+      "codeHash": "adapter"
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     }
+    ],
+    "records": [],
+    "controls": [],
+    "later": [],
+    "edges": {
+     "before": [
+      {
+       "number": 4,
+       "hash": "b4",
+       "parent": "b3",
+       "time": 20,
+       "chainEpoch": 0
+      },
+      {
+       "number": 5,
+       "hash": "b5",
+       "parent": "b4",
+       "time": 16,
+       "chainEpoch": 1
+      }
+     ],
+     "after": [
+      {
+       "number": 7,
+       "hash": "b7",
+       "parent": "b6",
+       "time": 70,
+       "chainEpoch": 1
+      },
+      {
+       "number": 8,
+       "hash": "b8",
+       "parent": "b7",
+       "time": 168,
+       "chainEpoch": 2
+      }
+     ]
+    }
+   },
+   "final": {
+    "b1": 1,
+    "b2": 2,
+    "b3": 3,
+    "b4": 4,
+    "b5": 5,
+    "b6": 6,
+    "b7": 7,
+    "b8": 8,
+    "b9": 9,
+    "b10": 10,
+    "b11": 11,
+    "b12": 12,
+    "b13": 13,
+    "b14": 14,
+    "b15": 15,
+    "b16": 16,
+    "b17": 17,
+    "b18": 18,
+    "b19": 19
+   },
+   "want": "",
+   "draft3": "state_missed",
+   "receipts": []
+  },
+  {
+   "name": "Adiri: the kernel leaves the epoch in the last block of a chain epoch, and the time falls below T again: a later block",
+   "leg": {
+    "txHash": "leg",
+    "kind": 1,
+    "leaf": "L",
+    "epoch": "0",
+    "notAfter": 11,
+    "time": 16,
+    "byEpoch": true
+   },
+   "core": {
+    "number": 6,
+    "hash": "b6",
+    "time": 17,
+    "parentTime": 15,
+    "chainEpoch": 1,
+    "reason": "epoch_moved",
+    "authorization": "not_proven_on_chain",
+    "created": {
+     "number": 1,
+     "hash": "b1",
+     "event": {
+      "create": {
+       "set": [
+        {
+         "address": "A1",
+         "codeHash": "adapter"
+        }
+       ]
+      }
+     }
+    },
+    "controls": [
+     {
+      "number": 4,
+      "hash": "b4",
+      "txHash": "c1",
+      "salt": "s1"
+     }
+    ]
+   },
+   "state": {
+    "number": 8,
+    "hash": "b8",
+    "used": false,
+    "afterUsed": false,
+    "epoch": "e1",
+    "slots": [
+     {
+      "address": "A1",
+      "codeHash": "adapter"
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     }
+    ],
+    "records": [],
+    "controls": [],
+    "later": [],
+    "edges": {
+     "before": [
+      {
+       "number": 4,
+       "hash": "b4",
+       "parent": "b3",
+       "time": 16,
+       "chainEpoch": 0
+      },
+      {
+       "number": 5,
+       "hash": "b5",
+       "parent": "b4",
+       "time": 15,
+       "chainEpoch": 1
+      }
+     ],
+     "after": []
+    }
+   },
+   "final": {
+    "b1": 1,
+    "b2": 2,
+    "b3": 3,
+    "b4": 4,
+    "b5": 5,
+    "b6": 6,
+    "b7": 7,
+    "b8": 8,
+    "b9": 9,
+    "b10": 10,
+    "b11": 11,
+    "b12": 12,
+    "b13": 13,
+    "b14": 14,
+    "b15": 15,
+    "b16": 16,
+    "b17": 17,
+    "b18": 18,
+    "b19": 19
+   },
+   "want": "canonical_choice",
+   "draft3": "state_missed",
+   "receipts": [
+    {
+     "of": "c1",
+     "log": {
+      "number": 4,
+      "hash": "b4",
+      "event": {
+       "control": {
+        "txHash": "c1",
+        "leaf": "c",
+        "verifier": "A1",
+        "newEpoch": "e1",
+        "salt": "s1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Adiri: an epoch long left, the window passed, D is the first block of its chain epoch and the first after T",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 11,
+     "time": 16,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "hash": "b1",
+      "time": 10,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "hash": "b2",
+      "time": 12,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "hash": "b3",
+      "time": 13
+     },
+     {
+      "number": 4,
+      "hash": "b4",
+      "time": 14
+     },
+     {
+      "number": 5,
+      "hash": "b5",
+      "time": 16,
+      "chainEpoch": 1
+     },
+     {
+      "number": 6,
+      "hash": "b6",
+      "time": 17,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "hash": "b7",
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "hash": "b8",
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "leg": {
+    "txHash": "leg",
+    "kind": 1,
+    "leaf": "L",
+    "epoch": "0",
+    "notAfter": 11,
+    "time": 16,
+    "byEpoch": true
+   },
+   "core": {
+    "number": 5,
+    "hash": "b5",
+    "time": 16,
+    "parentTime": 14,
+    "chainEpoch": 1,
+    "reason": "epoch_moved",
+    "authorization": "not_proven_on_chain",
+    "created": {
+     "number": 1,
+     "hash": "b1",
+     "event": {
+      "create": {
+       "set": [
+        {
+         "address": "A1",
+         "codeHash": "adapter"
+        }
+       ]
+      }
+     }
+    },
+    "controls": [
+     {
+      "number": 2,
+      "hash": "b2",
+      "txHash": "c1",
+      "salt": "s1"
+     }
+    ]
+   },
+   "state": {
+    "number": 8,
+    "hash": "b8",
+    "used": false,
+    "afterUsed": false,
+    "epoch": "e1",
+    "slots": [
+     {
+      "address": "A1",
+      "codeHash": "adapter"
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     }
+    ],
+    "records": [],
+    "controls": [],
+    "later": [],
+    "edges": {
+     "before": [
+      {
+       "number": 4,
+       "hash": "b4",
+       "parent": "b3",
+       "time": 14,
+       "chainEpoch": 0
+      },
+      {
+       "number": 5,
+       "hash": "b5",
+       "parent": "b4",
+       "time": 16,
+       "chainEpoch": 1
+      }
+     ],
+     "after": []
+    }
+   },
+   "final": {
+    "b1": 1,
+    "b2": 2,
+    "b3": 3,
+    "b4": 4,
+    "b5": 5,
+    "b6": 6,
+    "b7": 7,
+    "b8": 8,
+    "b9": 9,
+    "b10": 10,
+    "b11": 11,
+    "b12": 12,
+    "b13": 13,
+    "b14": 14,
+    "b15": 15,
+    "b16": 16,
+    "b17": 17,
+    "b18": 18,
+    "b19": 19
+   },
+   "want": "",
+   "draft3": "state_missed",
+   "receipts": [
+    {
+     "of": "c1",
+     "log": {
+      "number": 2,
+      "hash": "b2",
+      "event": {
+       "control": {
+        "txHash": "c1",
+        "leaf": "c",
+        "verifier": "A1",
+        "newEpoch": "e1",
+        "salt": "s1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
    "name": "another leaf under the leg's hash ran after D",
    "leg": {
     "txHash": "leg",
