@@ -195,7 +195,11 @@ func edgesOf(f Facts, c Core) *Edges {
 			}
 		}
 	}
-	before, after := f.Leg.edgesNeeded(c, left)
+	first := false
+	for i, b := range f.Blocks {
+		first = first || i > 0 && b.Number == c.Number && b.ChainEpoch != f.Blocks[i-1].ChainEpoch
+	}
+	before, after := f.Leg.edgesNeeded(c, left, first)
 	if !before && !after {
 		return nil
 	}
@@ -266,17 +270,25 @@ type StateSources struct {
 	NextEpoch func(epoch, salt, txHash string) string
 }
 
-// edgesNeeded says which ends of D's chain epoch must be shown, where block time may run back between two of them. left is the block in
-// which the kernel left the leg's epoch, or 0. After: the leg could still run in the next epoch, unless that one started after
-// notAfter. Before: D is the lowest block only if the epoch before ended without one; where D is the very block that left the leg's
-// epoch, no time matters. Further epochs do not matter: each lasts hours.
-func (l Leg) edgesNeeded(c Core, left uint64) (before, after bool) {
-	after = l.ByEpoch && c.Reason != EpochMoved
-	return l.ByEpoch && c.ChainEpoch > 0 && (after || left != 0 && left < c.Number), after
+// edgesNeeded says which ends of D's chain epoch E must be shown, on a chain whose block time may run back where an epoch starts. D is
+// the lowest block that is dead for good. left is the block in which the kernel left the leg's epoch, or 0; first: D is the first of E.
+// After: without it nobody can say whether D (a reason of the window) or its parent (dead by the time, with the epoch left in D
+// itself) was dead for good. Before: the last block of E-1 may have been dead for good when the kernel had left the epoch before D; and
+// it shows that D is the first of E, which alone may be earlier than its parent.
+// Nothing else needs showing: inside E time does not run back, so a last block of E-1 that is dead by the time shows at D's parent.
+func (l Leg) edgesNeeded(c Core, left uint64, first bool) (before, after bool) {
+	if !l.ByEpoch {
+		return false, false
+	}
+	moved := left != 0 && left < c.Number
+	// A parent dead by the time, with the epoch not yet left there: CheckState has refused one where it was.
+	open := c.Reason == EpochMoved && c.Created.Number != c.Number && l.timeUp(c.ParentTime)
+	return c.ChainEpoch > 0 && (moved || open || c.ParentTime > c.Time), c.Reason != EpochMoved || open && !first
 }
 
 func (l Leg) checkEdges(c Core, e *Edges, left uint64) string {
-	before, after := l.edgesNeeded(c, left)
+	first := e != nil && len(e.Before) == 2 && e.Before[1].Number == c.Number
+	before, after := l.edgesNeeded(c, left, first)
 	if !before && !after {
 		if e != nil {
 			return badEdges
@@ -292,13 +304,17 @@ func (l Leg) checkEdges(c Core, e *Edges, left uint64) string {
 	if after && !edge(e.After, c.ChainEpoch) || !after && len(e.After) > 0 || before && !edge(e.Before, c.ChainEpoch-1) || !before && len(e.Before) > 0 {
 		return badEdges
 	}
-	if after && e.After[1].Time <= l.NotAfter {
+	switch {
+	case c.ParentTime > c.Time && !first:
 		return badBlockTime
-	}
-	if before {
-		if p := e.Before[0]; p.Number >= c.Created.Number && p.Time >= l.Time && (p.Time > l.NotAfter || left != 0 && left <= p.Number) {
-			return badCanonical
-		}
+	case after && c.Reason != EpochMoved && !l.timeUp(e.After[1].Time):
+		return badBlockTime // the leg could still run in E+1
+	case after && c.Reason == EpochMoved && l.timeUp(e.After[1].Time):
+		return badCanonical // D's parent was dead for good
+	case c.Reason == EpochMoved && first && left == c.Number && c.Created.Number != c.Number && l.timeUp(c.ParentTime) && l.timeUp(c.Time):
+		return badCanonical // so was the last block of E-1
+	case before && left != 0 && left <= e.Before[0].Number && e.Before[0].Time >= l.Time:
+		return badCanonical // and here too, by its epoch
 	}
 	return ""
 }
@@ -333,7 +349,7 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 	if s.Number < c.Number {
 		return badBeforeBlock
 	}
-	if c.ParentTime > c.Time {
+	if c.ParentTime > c.Time && (!l.ByEpoch || c.ChainEpoch == 0) {
 		return badBlockTime
 	}
 	if c.Created.Event.Create == nil || c.Created.Number > c.Number {
@@ -372,7 +388,7 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 		atD.sets[e] = v
 	}
 	atD.used, atD.proofs = map[string]bool{}, map[string]bool{}
-	var laterLeg, laterAfter bool
+	var laterLeg, laterAfter, ran bool // ran: the leg itself, not another leaf under its hash
 	laterProof := map[string]bool{}
 	for _, x := range s.Controls {
 		if x.Number <= c.Number || x.Number > s.Number || !step(x) {
@@ -386,9 +402,12 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 		}
 		e := x.Event
 		switch {
+		case e.Run == nil && e.Proof == nil:
+			return badHistory // a CONTROL has its own list
 		case e.Run != nil:
 			laterLeg = laterLeg || l.Kind == 1 && e.Run.TxHash == l.TxHash
 			laterAfter = laterAfter || e.Run.TxHash == l.AfterTx
+			ran = ran || l.Kind == 1 && e.Run.TxHash == l.TxHash && e.Run.Leaf == l.Leaf
 		case e.Proof != nil && e.Proof.TxHash == l.TxHash && x.First:
 			laterProof[e.Proof.Anchor] = true
 		}
@@ -406,12 +425,13 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 			len(e.Changes) != len(x.Changes) || len(x.Changes) > 0 && !reflect.DeepEqual(e.Changes, x.Changes) {
 			return badControl
 		}
+		ran = ran || l.Kind == 2 && x.TxHash == l.TxHash && r.Event.Control.Leaf == l.Leaf
 	}
 
 	// The kernel sets a slot once and logs it once. Set at W: the log says whether that was after D. A verifier that is not ours
 	// can use the leg's own hash under other fields after D, so a set slot alone is no contradiction. A slot that is 0 with a run
 	// shown is one: real logs cannot give it.
-	if s.Used != laterLeg {
+	if s.Used != laterLeg || ran {
 		return badUsed
 	}
 	if l.AfterTx != "" {
@@ -434,8 +454,9 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 	if c.AfterRun != nil && (c.Reason != WindowPassed || l.AfterTx == "") {
 		return badCanonical
 	}
-	// D is the lowest such block: at its parent the kernel was absent, the leg was not there yet, or no reason was true.
-	if c.Created.Number != c.Number && c.ParentTime >= l.Time && (parentMoved || c.ParentTime > l.NotAfter) {
+	// D is the lowest such block: at its parent the kernel was absent, the leg was not there yet, or no reason was true. Where the kernel
+	// left the epoch in D itself, on a chain with epochs, checkEdges says whether a parent dead by the time was so for good.
+	if c.Created.Number != c.Number && c.ParentTime >= l.Time && (parentMoved || c.ParentTime > l.NotAfter && (!l.ByEpoch || c.Reason != EpochMoved)) {
 		return badCanonical
 	}
 	if bad := l.checkEdges(c, s.Edges, left); bad != "" {

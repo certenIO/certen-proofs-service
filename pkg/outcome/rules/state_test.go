@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"testing"
 )
@@ -42,7 +43,7 @@ func loadStates(t *testing.T) stateVectors {
 	t.Helper()
 	var v stateVectors
 	read(t, "state_vectors.json", &v)
-	if len(v.Cases) < 139 || len(v.FirstProof) < 6 {
+	if len(v.Cases) < 167 || len(v.FirstProof) < 6 {
 		t.Fatalf("%d and %d cases", len(v.Cases), len(v.FirstProof))
 	}
 	for i, c := range v.Cases {
@@ -347,4 +348,135 @@ func liesAbout(f Facts, c Core) (out []Core) {
 		out = append(out, x)
 	}
 	return out
+}
+
+// epochHistory is a kernel on a chain whose time runs back where its epochs start, with the leg's times inside such a gap. Two things
+// hold, as on Adiri, where an epoch lasts hours: each epoch ends after the one before it ended, and starts after the one before that.
+func epochHistory(seed uint64) Facts {
+	r := rand.New(rand.NewPCG(seed, 13))
+	f := Facts{Releases: []Release{{Rows: []Row{{"A1", "adapter", "N1"}}}}}
+	var ends []uint64
+	now, n, controls := 10+uint64(r.IntN(3)), uint64(0), 0
+	created := uint64(1 + r.IntN(5))
+	for epoch := range 5 {
+		if epoch > 0 {
+			now -= min(now-1, uint64(r.IntN(8)))
+		}
+		if epoch > 1 {
+			now = max(now, ends[epoch-2]+1)
+		}
+		for i, size := 0, 1+r.IntN(4); i < size; i++ {
+			if i > 0 {
+				now += uint64(r.IntN(4))
+			}
+			if i == size-1 && epoch > 0 {
+				now = max(now, ends[epoch-1]+1)
+			}
+			n++
+			b := Block{Number: n, Hash: fmt.Sprintf("b%d", n), Time: now, ChainEpoch: uint64(epoch)}
+			if n == created {
+				b.Events = append(b.Events, Event{Create: &Create{Set: []Verifier{relA}}})
+			}
+			if n >= created && controls < 2 && r.IntN(6) == 0 {
+				controls++
+				b.Events = append(b.Events, Event{Control: &Control{TxHash: fmt.Sprintf("c%d", controls), Leaf: "c", Verifier: "A1",
+					NewEpoch: fmt.Sprintf("e%d", controls), Salt: fmt.Sprintf("s%d", controls)}})
+			}
+			f.Blocks = append(f.Blocks, b)
+		}
+		ends = append(ends, now)
+	}
+	f.Leg = Leg{TxHash: "leg", Kind: 1, Leaf: "L", Epoch: pick(r, "0", "0", "e1"), NotAfter: 8 + uint64(r.IntN(14)), Time: 8 + uint64(r.IntN(14)), ByEpoch: true}
+	return f
+}
+
+// On a chain with epochs there is one answer: the lowest block after which the leg can never run. The oracle looks at the whole
+// history and knows nothing of epochs' ends. Every block is tried with every reason, and only the oracle's block may pass.
+func TestOneBlockIsDeadForGood(t *testing.T) {
+	seen := map[string]int{}
+	for seed := range uint64(15000) {
+		f := epochHistory(seed)
+		last := f.Blocks[len(f.Blocks)-1]
+		var left []bool // after each block, whether the kernel has left the leg's epoch
+		exists, had, epoch := []bool{}, false, ""
+		final := map[string]uint64{}
+		for _, b := range f.Blocks {
+			final[b.Hash] = b.Number
+			for _, e := range b.Events {
+				if e.Create != nil {
+					epoch = "0"
+				} else {
+					epoch = e.Control.NewEpoch
+				}
+				had = had || epoch == f.Leg.Epoch
+			}
+			exists, left = append(exists, epoch != ""), append(left, had && epoch != f.Leg.Epoch)
+		}
+		want, reason := uint64(0), ""
+		for i, b := range f.Blocks {
+			if !exists[i] || b.Time < f.Leg.Time {
+				continue
+			}
+			dead := true
+			for j := i; j < len(f.Blocks) && !left[i]; j++ {
+				dead = dead && f.Blocks[j].Time > f.Leg.NotAfter && f.Blocks[j].Time >= f.Leg.Time
+			}
+			if !dead {
+				continue
+			}
+			if left[i] {
+				want, reason = b.Number, EpochMoved
+			} else if b.ChainEpoch < last.ChainEpoch {
+				want, reason = b.Number, WindowPassed
+			}
+			break
+		}
+		d, err := Decide(f)
+		if err != nil || d.Block != want || d.Reason != reason {
+			t.Fatalf("seed %d: %+v, %v, want block %d, %s\n%+v", seed, d, err, want, reason, f)
+		}
+		next := func(epoch, salt, txHash string) string { return "e" + txHash[1:] }
+		for i, b := range f.Blocks {
+			c := Core{Number: b.Number, Hash: b.Hash, Time: b.Time, ChainEpoch: b.ChainEpoch, Authorization: NotProvenOnChain, Controls: []ControlStep{}}
+			if i > 0 {
+				c.ParentTime = f.Blocks[i-1].Time
+			}
+			for _, x := range f.Blocks {
+				for _, e := range x.Events {
+					if e.Create != nil {
+						c.Created = Log{Number: x.Number, Hash: x.Hash, Event: e}
+					} else if x.Number <= b.Number {
+						c.Controls = append(c.Controls, controlStep(x, e.Control))
+					}
+				}
+			}
+			for _, c.Reason = range []string{EpochMoved, WindowPassed, AfterTxUnused} {
+				s := StateOf(f, c, last.Number)
+				got := CheckState(f.Leg, f.Releases, c, s, sources(next, final, receiptsOf(f)))
+				if (got == "") != (b.Number == want && c.Reason == reason) {
+					t.Fatalf("seed %d: block %d, %s: %q, the answer is block %d, %s\n%+v\nedges %+v", seed, b.Number, c.Reason, got, want, reason, f, s.Edges)
+				}
+				if got == "" {
+					shape := fmt.Sprintf("%s edges=%v", reason, s.Edges != nil)
+					if s.Edges != nil {
+						shape = fmt.Sprintf("%s before=%d after=%d", reason, len(s.Edges.Before), len(s.Edges.After))
+					}
+					seen[shape]++
+					if c.ParentTime > c.Time {
+						seen["earlier than its parent"]++
+					}
+				}
+			}
+		}
+		if want == 0 {
+			seen["none yet"]++
+		}
+	}
+	for _, shape := range []string{"window_passed before=0 after=2", "window_passed before=2 after=2", "epoch_moved edges=false", "epoch_moved before=2 after=0",
+		"epoch_moved before=2 after=2", "epoch_moved before=0 after=2", "earlier than its parent"} {
+		if seen[shape] < 20 {
+			t.Errorf("%q came up %d times", shape, seen[shape])
+		}
+	}
+	t.Log(seen)
 }

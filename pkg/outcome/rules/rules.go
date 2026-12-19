@@ -260,8 +260,8 @@ func Decide(f Facts) (Decision, error) {
 		}
 	}
 	k := newKernel()
-	hold := ""                              // the state of a leg whose first candidate could not be taken
-	was, moved, edge := false, false, false // C2 held at the block before; the epoch had moved there; C2 held at the end of the chain epoch before
+	hold := ""   // the state of a leg whose first candidate could not be taken
+	was := false // the block before was dead for good, or nobody can say yet
 	for i, b := range f.Blocks {
 		if i > 0 && b.Number != f.Blocks[i-1].Number+1 {
 			return Decision{}, ErrFacts
@@ -294,22 +294,25 @@ func Decide(f Facts) (Decision, error) {
 		if k.exists && b.Time >= f.Leg.Time {
 			reason = dead(f.Leg, k, b.Time)
 		}
-		if i > 0 && b.ChainEpoch != f.Blocks[i-1].ChainEpoch {
-			edge = was
+		// On a chain with epochs the time of the next epoch decides whether the leg is dead for good.
+		again, waiting := false, false
+		if reason != "" && reason != EpochMoved && f.Leg.ByEpoch {
+			again, waiting = nextEpoch(f, i)
 		}
-		first, wasMoved := reason != "" && !was, moved
-		was, moved = reason != "", k.left(f.Leg.Epoch)
+		first := reason != "" && !again && !was
+		was = reason != "" && !again
 		// A leg that is held goes on: its own log still decides, and so does a moved epoch, which no block time can undo.
 		if !first || hold != "" && reason != EpochMoved {
 			continue
 		}
-		// Only D and its parent count: an earlier pair cannot be seen by a writer that does not read every block. On a chain with
-		// epochs the end of the epoch before counts too, unless the epoch moved in this very block.
-		if i > 0 && b.Time < f.Blocks[i-1].Time || f.Leg.ByEpoch && edge && (reason != EpochMoved || wasMoved) {
-			hold = holdBlockTimeInvalid
+		if waiting {
+			hold = holdNextEpoch
 			continue
 		}
-		if hold = untilNextEpoch(f, i, reason); hold != "" {
+		// Only D and its parent count: an earlier pair cannot be seen by a writer that does not read every block. The first block of
+		// a chain epoch may be earlier than its parent.
+		if i > 0 && b.Time < f.Blocks[i-1].Time && (!f.Leg.ByEpoch || b.ChainEpoch == f.Blocks[i-1].ChainEpoch) {
+			hold = holdBlockTimeInvalid
 			continue
 		}
 		d := Decision{Status: NotExecuted, Reason: reason, Block: b.Number}
@@ -327,22 +330,19 @@ func Decide(f Facts) (Decision, error) {
 	return Decision{Hold: holdOpen}, nil
 }
 
-// untilNextEpoch is the rule for a chain with epochs and a reason that rests on block time: the next epoch must have started later
-// than notAfter, or the leg could still run in it. Block i is the deciding one. The answer is the state that holds the leg, or empty.
-func untilNextEpoch(f Facts, i int, reason string) string {
-	if !f.Leg.ByEpoch || reason == EpochMoved {
-		return ""
-	}
+// nextEpoch looks from block i, after which the leg is dead by the time, to the first block of the next epoch of the chain. again: that
+// block is early enough for the leg to run, or comes before the leg, so block i is not dead for good. waiting: it is not there yet.
+func nextEpoch(f Facts, i int) (again, waiting bool) {
 	for _, b := range f.Blocks[i:] {
 		if b.ChainEpoch > f.Blocks[i].ChainEpoch {
-			if b.Time <= f.Leg.NotAfter {
-				return holdBlockTimeInvalid
-			}
-			return ""
+			return !f.Leg.timeUp(b.Time), false
 		}
 	}
-	return holdNextEpoch
+	return false, true
 }
+
+// timeUp says that at this time the leg was on Accumulate and its window had passed.
+func (l Leg) timeUp(now uint64) bool { return now >= l.Time && now > l.NotAfter }
 
 // left says that the kernel has had the epoch and is in a later one.
 func (k *kernel) left(epoch string) bool {
