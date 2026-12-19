@@ -190,6 +190,32 @@ func TestReceiptsLostAfterMined(t *testing.T) {
 	once(t, n, 1)
 }
 
+// Both providers are without the receipt for a moment: that is no reorganisation yet.
+func TestShortLossOfAReceiptIsNotAReorganisation(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "32")
+	r := newRig(t, n, "relayer")
+	a, b := startProxy(t, n, 2, nil), startProxy(t, n, 3, nil)
+	r.rpcs(a.url, b.url)
+	g, _ := r.open(func(w *worker) { like(w); w.sender.grace = 3 * time.Second })
+	place(t, g, order("a", 1))
+	until(t, g, "a", "mined", func(o *Order) bool { return o.State == Mined && o.Block > 0 })
+	a.set(answer("eth_getTransactionReceipt", noReceipt))
+	b.set(answer("eth_getTransactionReceipt", noReceipt))
+	for end := time.Now().Add(1200 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if o := named(g, "a"); o.State != Mined {
+			t.Fatalf("believed at once: %s %q", o.State, o.Reason)
+		}
+	}
+	a.set(nil)
+	b.set(nil)
+	time.Sleep(300 * time.Millisecond)
+	if o := named(g, "a"); o.State != Mined {
+		t.Fatalf("after the receipts came back: %s", o.State)
+	}
+	once(t, n, 1)
+}
+
 func TestReceiptRules(t *testing.T) {
 	n := startNode(t)
 	r := newRig(t, n, "relayer")
