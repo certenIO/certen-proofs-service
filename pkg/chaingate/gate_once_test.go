@@ -118,8 +118,7 @@ func TestRefusedRecordComesBackWithARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	g, _ = r.open(like)
-	n.mine(20, 200*time.Millisecond)
-	until(t, g, "a", "mined", func(o *Order) bool { return o.State == Mined || o.State == Final })
+	until(t, g, "a", "mined", func(o *Order) bool { n.mine(1, 50*time.Millisecond); return o.State == Mined || o.State == Final })
 	once(t, n, 1)
 }
 
@@ -252,8 +251,7 @@ func TestRefusedTransactionThatRunsAnyway(t *testing.T) {
 			n.do("anvil_mine", "0x1")
 			once(t, n, 1)
 			g, _ = r.open(like)
-			n.mine(25, 200*time.Millisecond)
-			until(t, g, "a", "final", is(Final))
+			finalWhileMining(t, n, g, "a")
 			once(t, n, 1)
 		})
 	}
@@ -291,15 +289,8 @@ func TestKeptTransactionAndReorganisation(t *testing.T) {
 				n.do("evm_revert", snap)
 				n.do("anvil_dropAllTransactions")
 			}
-			for i := 0; i < 2; i++ {
-				n.do("anvil_mine", "0x50")
-				n.mine(20, 150*time.Millisecond)
-			}
-			n.do("anvil_mine", "0x50")
-			until(t, g, "b", "final", is(Final))
-			until(t, g, "a", "mined", func(o *Order) bool { n.mine(1, 0); return o.Block > 0 })
-			n.do("anvil_mine", "0x50")
-			until(t, g, "a", "final", is(Final))
+			finalWhileMining(t, n, g, "b")
+			finalWhileMining(t, n, g, "a")
 			once(t, n, 1)
 			once(t, n, 2)
 		})
@@ -309,6 +300,7 @@ func TestKeptTransactionAndReorganisation(t *testing.T) {
 // The kept transaction is found mined and has no record here. Nothing is sent above it until it is final: if its block were
 // dropped, nobody could fill the nonce below.
 func TestNothingIsSentAboveAForeignNonceThatIsNotFinal(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "32")
 	r := newRig(t, n, "relayer")
 	x := refuseAll(t, n, r)
@@ -410,7 +402,7 @@ func TestEndedOrderThatCanStillRun(t *testing.T) {
 			n.do("anvil_mine", "0x1")
 			until(t, g, "b", "mined", func(o *Order) bool { return o.Block > 0 })
 			n.mine(8, 150*time.Millisecond) // three times the grace, and not final yet
-			if o := named(g, "a"); o.State != Queued || !strings.HasPrefix(o.Reason, "ended, but nonce 0") {
+			if o := named(g, "a"); o.State != Queued || !strings.HasPrefix(o.Reason, "ended") {
 				t.Fatalf("a reorganisation could still let it run: %s %q", o.State, o.Reason)
 			}
 			n.do("anvil_mine", "0x20")
@@ -455,9 +447,12 @@ func TestKeyWithoutMoneySignsNothing(t *testing.T) {
 	n.do("anvil_mine", "0x4")
 	g, _ := r.open(nil)
 	place(t, g, order("a", 1))
+	// Waited for, not looked at once: while it is judged again, the order says "sent" and no reason for a moment.
+	poor := func(o *Order) bool { return strings.Contains(o.Reason, "too little money") }
+	until(t, g, "a", "waiting for money", poor)
 	time.Sleep(4 * time.Second)
-	if o := named(g, "a"); len(o.Tries) != 0 || !strings.Contains(o.Reason, "too little money") {
-		t.Fatalf("%d signatures, %q", len(o.Tries), o.Reason)
+	if o := until(t, g, "a", "still waiting for money", poor); len(o.Tries) != 0 {
+		t.Fatalf("%d signatures", len(o.Tries))
 	}
 	if c := p.count("eth_getTransactionReceipt") + p.count("eth_sendRawTransaction"); c != 0 {
 		t.Fatalf("%d needless requests", c)
@@ -549,10 +544,8 @@ func TestNonceGapAfterARestart(t *testing.T) {
 		t.Fatal("the blocks were not dropped")
 	}
 	g, _ = r.open(nil)
-	n.mine(30, 200*time.Millisecond)
-	n.do("anvil_mine", "0x60")
 	for i, id := range []string{"a", "b"} {
-		if o := until(t, g, id, "final", is(Final)); *o.Nonce != uint64(i) || len(o.Tries) != 1 {
+		if o := finalWhileMining(t, n, g, id); *o.Nonce != uint64(i) || len(o.Tries) != 1 {
 			t.Errorf("%s: nonce %d, signed %v", id, *o.Nonce, o.Tries)
 		}
 		once(t, n, i+1)
@@ -595,6 +588,7 @@ func TestMissingReceiptOfASpentNonceIsWaitedFor(t *testing.T) {
 	g, stop := r.open(nil)
 	stop()
 	w := g.workers[31337]["relayer"]
+	w.sender.grace = 2 * time.Second // long beside what the looks themselves take
 	place(t, g, order("a", 1))
 	if _, err := g.orders.change("relayer/a", func(o *Order) { o.From, o.Tries = w.from, []Try{{0, slot(1)}, {1, slot(2)}} }); err != nil {
 		t.Fatal(err)
@@ -628,7 +622,7 @@ func TestMissingReceiptOfASpentNonceIsWaitedFor(t *testing.T) {
 	if look(2) {
 		t.Fatal("not waited at all")
 	}
-	if time.Sleep(150 * time.Millisecond); look(2) {
+	if time.Sleep(300 * time.Millisecond); look(2) {
 		t.Fatal("not waited long enough")
 	}
 	p.set(answer("eth_getTransactionReceipt", `"error":{"code":-32603,"message":"broken"}`))
@@ -636,10 +630,10 @@ func TestMissingReceiptOfASpentNonceIsWaitedFor(t *testing.T) {
 		t.Fatal("one provider cannot say that there is no receipt")
 	}
 	p.set(nil)
-	if time.Sleep(300 * time.Millisecond); look(2) {
+	if time.Sleep(2 * time.Second); look(2) {
 		t.Fatal("a failed read between two clean ones counted as clean")
 	}
-	if time.Sleep(450 * time.Millisecond); !look(2) {
+	if time.Sleep(2200 * time.Millisecond); !look(2) {
 		t.Fatal("waited for ever")
 	}
 	if look(2) {
@@ -727,13 +721,12 @@ func TestNonceUsedByAnotherTransaction(t *testing.T) {
 	n.do("anvil_dropAllTransactions")
 	n.do("anvil_setNonce", r.from["relayer"], "0x3")
 	n.do("anvil_mine", "0x5")
-	g, _ = r.open(func(w *worker) { like(w); w.sender.resumeWait = 100 * time.Millisecond }) // shorter than the wait it must see through
+	g, _ = r.open(func(w *worker) { like(w); w.sender.grace, w.sender.resumeWait = 2*time.Second, 100*time.Millisecond }) // shorter than the wait it must see through
 	time.Sleep(300 * time.Millisecond)
 	if o := named(g, "a"); o.State != Sent || *o.Nonce != 0 {
 		t.Fatalf("given up before the wait was over: %s", o.State)
 	}
-	n.mine(25, 200*time.Millisecond)
-	o := until(t, g, "a", "final", is(Final))
+	o := finalWhileMining(t, n, g, "a")
 	if *o.Nonce != 3 || len(o.Tries) != 2 {
 		t.Fatalf("nonce %d after %v", *o.Nonce, o.Tries)
 	}

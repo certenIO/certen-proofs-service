@@ -240,6 +240,12 @@ func inPool(t *testing.T, n *node, g *Gate, id string) *Order {
 	})
 }
 
+// finalWhileMining makes blocks until the order is final, so nothing depends on how fast the gate was.
+func finalWhileMining(t *testing.T, n *node, g *Gate, id string) *Order {
+	t.Helper()
+	return until(t, g, id, "final", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return o.State == Final })
+}
+
 func is(s State) func(*Order) bool { return func(o *Order) bool { return o.State == s } }
 
 func refusedAs(t *testing.T, err error, code string) {
@@ -483,6 +489,7 @@ func TestSentWithoutRecordIsSentOnce(t *testing.T) {
 
 // The real program is killed at random moments and started again. Every order runs exactly once.
 func TestKilledProgramSendsEveryOrderOnce(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	bin := filepath.Join(t.TempDir(), "chaingate.exe")
