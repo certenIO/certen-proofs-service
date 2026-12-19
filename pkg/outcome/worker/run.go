@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
@@ -38,9 +39,20 @@ func (w *Worker) Pass(ctx context.Context) error {
 			w.Log("leg %s on chain %d: %v", l.TxHash, l.ChainID, err)
 		case is != was:
 			w.Log("leg %s on chain %d: %s %s %s %s %s", l.TxHash, l.ChainID, is.Phase, is.Status, is.Reason, is.Hold, is.Detail)
+			if is.Hold != was.Hold {
+				w.alarm(l, is)
+			}
 		}
 	}
 	return ctx.Err()
+}
+
+// alarm calls an operator for a hold that does not end by itself, or that breaks what the rules rest on.
+func (w *Worker) alarm(l store.Leg, s store.State) {
+	switch name, _, _ := strings.Cut(s.Hold, ":"); name {
+	case "epoch_too_short", "foreign_leaf", "block_time_invalid", "chain_reset", "evidence_refused", "verifier_crashed":
+		w.Log("ALARM leg %s on chain %d is held: %s: %s", l.TxHash, l.ChainID, s.Hold, s.Detail)
+	}
 }
 
 // follow reads every light client up to the newest final block, so that the hops behind wrapped steps are kept while nodes still have them.

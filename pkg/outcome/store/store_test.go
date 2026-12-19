@@ -151,6 +151,39 @@ func conformance(t *testing.T, s store.Store) {
 		ok(err)
 		same(st, x)
 	}
+	news := func(k store.Key, bodies ...string) {
+		t.Helper()
+		st, err := s.State(ctx, k)
+		ok(err)
+		raw := [][]byte{}
+		for _, b := range bodies {
+			raw = append(raw, []byte(b))
+		}
+		ok(s.SetState(ctx, k, st, raw...))
+	}
+	said := func(got []store.Push, err error) (out []string) {
+		t.Helper()
+		ok(err)
+		for _, p := range got {
+			out = append(out, p.TxHash[2:4]+" "+string(p.Body)+p.End)
+		}
+		return out
+	}
+	news(a.Key, "1", "2")
+	news(b.Key, "3")
+	news(a.Key, "4")
+	absent(s.SetState(ctx, leg("cc", 1).Key, store.State{}, []byte("5")))
+	same(said(s.WaitingPushes(ctx)), []string{"aa 1", "aa 2", "bb 3", "aa 4"})
+	waiting, err := s.WaitingPushes(ctx)
+	ok(err)
+	same(waiting[2].Key, b.Key)
+	ok(s.EndPush(ctx, waiting[0].ID, store.Taken))
+	same(said(s.WaitingPushes(ctx)), []string{"aa 2", "bb 3", "aa 4"})
+	ok(s.EndPush(ctx, waiting[1].ID, store.Refused))
+	same(said(s.WaitingPushes(ctx)), []string{"bb 3"})
+	same(said(s.Pushes(ctx, a.Key)), []string{"aa 1taken", "aa 2refused", "aa 4"})
+	absent(s.EndPush(ctx, 1<<40, store.Taken))
+
 	ok(s.AddLeg(ctx, a)) // a second intake does not begin again
 	legs, err = s.Legs(ctx)
 	ok(err)

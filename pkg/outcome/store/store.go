@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -38,6 +39,7 @@ const (
 	Open     = ""
 	Observed = "observed"
 	Built    = "evidence_built"
+	Verified = "verified" // set by the gate only
 	Held     = "held"
 )
 
@@ -52,6 +54,20 @@ type State struct {
 	Evidence              string
 	Size                  int
 }
+
+// Push is a message for the gateway about a leg. ID gives the order in which they were made.
+type Push struct {
+	Key
+	ID   int64
+	Body []byte
+	End  string
+}
+
+// How a push ends. Until then it waits.
+const (
+	Taken   = "taken"
+	Refused = "refused" // the gateway has other facts: an alarm, and the leg's later messages are not sent
+)
 
 // Addition is a state or records file for a core, taken at block Number.
 type Addition struct {
@@ -69,7 +85,10 @@ type Store interface {
 	AddLeg(context.Context, Leg) error
 	Legs(context.Context) ([]Leg, error) // those without finished evidence, oldest first
 	State(context.Context, Key) (State, error)
-	SetState(context.Context, Key, State) error
+	SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error // all or nothing
+	Pushes(context.Context, Key) ([]Push, error)                          // all ever made for a leg, in order
+	WaitingPushes(context.Context) ([]Push, error)                        // in order, without the legs that have a refused one
+	EndPush(ctx context.Context, id int64, end string) error
 
 	PutFile(ctx context.Context, hash string, raw []byte) error
 	File(ctx context.Context, hash string) ([]byte, error)
@@ -107,6 +126,7 @@ type Memory struct {
 	mu        sync.Mutex
 	legs      []Leg
 	states    map[Key]State
+	pushes    []Push
 	files     map[string][]byte // files, controls, hops and transactions, by a name with their kind
 	additions map[string][]Addition
 	progress  map[place]progress
@@ -131,7 +151,7 @@ func (m *Memory) Legs(context.Context) ([]Leg, error) {
 	defer m.mu.Unlock()
 	var out []Leg
 	for _, l := range m.legs {
-		if m.states[l.Key].Phase != Built {
+		if p := m.states[l.Key].Phase; p != Built && p != Verified {
 			out = append(out, l)
 		}
 	}
@@ -147,13 +167,40 @@ func (m *Memory) State(_ context.Context, k Key) (State, error) {
 	return State{}, ErrAbsent
 }
 
-func (m *Memory) SetState(_ context.Context, k Key, s State) error {
+func (m *Memory) SetState(_ context.Context, k Key, s State, pushes ...[]byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.states[k]; !ok {
 		return ErrAbsent
 	}
 	m.states[k] = s
+	for _, body := range pushes {
+		m.pushes = append(m.pushes, Push{Key: k, ID: int64(len(m.pushes) + 1), Body: body})
+	}
+	return nil
+}
+
+func (m *Memory) Pushes(_ context.Context, k Key) ([]Push, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(m.pushes), func(p Push) bool { return p.Key != k }), nil
+}
+
+func (m *Memory) WaitingPushes(context.Context) ([]Push, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(m.pushes), func(p Push) bool {
+		return p.End != "" || slices.ContainsFunc(m.pushes, func(q Push) bool { return q.Key == p.Key && q.End == Refused })
+	}), nil
+}
+
+func (m *Memory) EndPush(_ context.Context, id int64, end string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id < 1 || id > int64(len(m.pushes)) {
+		return ErrAbsent
+	}
+	m.pushes[id-1].End = end
 	return nil
 }
 

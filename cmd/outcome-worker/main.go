@@ -29,6 +29,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/release"
+	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
@@ -45,6 +46,8 @@ type Config struct {
 		Pin       *chain.Pin       `json:"pin"`
 		Providers []chain.Provider `json:"providers"`
 	} `json:"chains"`
+	// Gateway hears how far each leg is, when it is set (https://host). Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
+	Gateway string `json:"gateway"`
 }
 
 // every is the time between two looks.
@@ -105,11 +108,24 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		s = p
 	}
 	if args[0] == "run" {
-		w, err := open(ctx, c, s, 0, log.New(out, "", log.LstdFlags|log.LUTC).Printf)
+		say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
+		w, err := open(ctx, c, s, 0, say)
 		if err != nil {
 			return err
 		}
-		return w.Run(ctx, every)
+		if c.Gateway == "" {
+			say("no gateway in the config: the status messages wait in the store")
+			return w.Run(ctx, every)
+		}
+		sender, err := status.NewSender(c.Gateway, os.Getenv("OUTCOME_SERVICE_TOKEN_SECRET"), s, say)
+		if err != nil {
+			return err
+		}
+		ended := make(chan struct{})
+		go func() { sender.Run(ctx, every); close(ended) }()
+		err = w.Run(ctx, every)
+		<-ended // before the store is closed
+		return err
 	}
 
 	l, err := find(ctx, c, k)

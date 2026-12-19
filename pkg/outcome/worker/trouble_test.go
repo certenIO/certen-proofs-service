@@ -150,8 +150,8 @@ func (s *stopping) write(do func() error) error {
 	return do()
 }
 
-func (s *stopping) SetState(c context.Context, k store.Key, v store.State) error {
-	return s.write(func() error { return s.Store.SetState(c, k, v) })
+func (s *stopping) SetState(c context.Context, k store.Key, v store.State, p ...[]byte) error {
+	return s.write(func() error { return s.Store.SetState(c, k, v, p...) })
 }
 func (s *stopping) PutFile(c context.Context, h string, raw []byte) error {
 	return s.write(func() error { return s.Store.PutFile(c, h, raw) })

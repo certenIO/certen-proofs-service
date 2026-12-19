@@ -1,0 +1,223 @@
+package status
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+var (
+	ctx  = context.Background()
+	hash = func(b string) string { return "0x" + strings.Repeat(b, 32) }
+	legs = []derivation.Leg{{}, {PayloadHash: [32]byte{0xab}, NotAfter: 1797811199}}
+	ran  = store.State{Phase: store.Built, Status: "executed", Authorization: "proven_on_chain", Block: 42, BlockHash: hash("b1"), Tx: hash("c1"), Evidence: hash("e1")}
+	not  = store.State{Phase: store.Built, Status: "not_executed", Reason: "window_passed", Block: 43, BlockHash: hash("b2"), Evidence: hash("e2")}
+)
+
+func leg(tx string) store.Leg {
+	return store.Leg{Key: store.Key{ChainID: 84532, Kernel: "0x" + strings.Repeat("5a", 20), Kind: 1, TxHash: hash(tx)}, Index: 1, Operators: 2}
+}
+
+// put takes a leg into a store with the messages of some states.
+func put(t *testing.T, s store.Store, l store.Leg, states ...store.State) {
+	t.Helper()
+	if err := s.AddLeg(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range states {
+		before, err := s.Pushes(ctx, l.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		news, err := News(l, legs, x, before)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetState(ctx, l.Key, x, news...); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestNews(t *testing.T) {
+	held := func(name string) store.State {
+		return store.State{Phase: store.Held, Hold: name, Status: "executed", Tx: hash("c1")}
+	}
+	observed := ran
+	observed.Phase = store.Observed
+	verified := ran
+	verified.Phase = store.Verified
+	for name, x := range map[string]struct {
+		states []store.State
+		want   string
+	}{
+		"it ran":                      {[]store.State{ran}, "observed evidence_built"},
+		"it did not run":              {[]store.State{not}, "observed evidence_built"},
+		"nothing is known":            {[]store.State{{}}, ""},
+		"known, and not proven yet":   {[]store.State{observed}, ""},
+		"held with a likely answer":   {[]store.State{held("state_pending")}, "held:state_pending"},
+		"the same hold twice":         {[]store.State{held("log_gap"), {}, held("log_gap")}, "held:log_gap"},
+		"another hold between":        {[]store.State{held("log_gap"), held("state_pending"), held("log_gap")}, "held:log_gap held:state_pending held:log_gap"},
+		"held, then built":            {[]store.State{held("log_gap"), ran, ran, verified}, "held:log_gap observed evidence_built verified"},
+		"built, held, and once again": {[]store.State{ran, held("verifier_crashed"), ran, held("verifier_crashed")}, "observed evidence_built held:verifier_crashed"},
+	} {
+		s := store.NewMemory()
+		put(t, s, leg("aa"), x.states...)
+		all, _ := s.Pushes(ctx, leg("aa").Key)
+		var got []string
+		for i, p := range all {
+			var m map[string]any
+			if err := json.Unmarshal(p.Body, &m); err != nil {
+				t.Fatal(err)
+			}
+			phase := m["phase"].(string)
+			if phase == store.Held {
+				if m["outcome"] != nil || m["executeTx"] != nil {
+					t.Errorf("%s: a hold tells an outcome that is not proven: %s", name, p.Body)
+				}
+				phase += ":" + m["holdReason"].(string)
+			}
+			got = append(got, phase)
+			if dir := os.Getenv("OUTCOME_DUMP"); dir != "" {
+				_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("push-%s-%d.json", strings.ReplaceAll(name, " ", "-"), i)), p.Body, 0o600)
+			}
+		}
+		if strings.Join(got, " ") != x.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	s := store.NewMemory()
+	put(t, s, leg("aa"), ran)
+	put(t, s, leg("bb"), not)
+	all, _ := s.WaitingPushes(ctx)
+	whole := `"legIndex":1,"legCount":2,"chainId":84532,"kernel":"0x` + strings.Repeat("5a", 20) + `","kind":"EXECUTE","payloadHash":"0xab` + strings.Repeat("0", 62) + `","notAfter":1797811199,`
+	for i, want := range []string{
+		`{"txHash":"` + strings.Repeat("aa", 32) + `",` + whole + `"phase":"observed","outcome":"executed","blockNumber":42,"blockHash":"` + hash("b1") + `","executeTx":"` + hash("c1") + `"}`,
+		`{"txHash":"` + strings.Repeat("aa", 32) + `",` + whole + `"phase":"evidence_built","outcome":"executed","blockNumber":42,"blockHash":"` + hash("b1") + `","executeTx":"` + hash("c1") +
+			`","evidenceSha256":"` + strings.Repeat("e1", 32) + `"}`,
+		`{"txHash":"` + strings.Repeat("bb", 32) + `",` + whole + `"phase":"observed","outcome":"not_executed","reason":"window_passed","blockNumber":43,"blockHash":"` + hash("b2") + `"}`,
+	} {
+		if string(all[i].Body) != want {
+			t.Errorf("got  %s\nwant %s", all[i].Body, want)
+		}
+	}
+}
+
+// The gateway's own verifyServiceToken (commit eef727c) takes this token for this body.
+func TestToken(t *testing.T) {
+	const want = "t=1797811199,m=POST,kv=v1,n=0011,v1=6127d30caf6c180dcb6e149ca6dcd9fd1938718df83532745be8b67ebc63b11f"
+	if got := token([]byte("test-secret"), 1797811199, "0011", []byte(`{"a":"<é>"}`)); got != want {
+		t.Fatal(got)
+	}
+}
+
+// gateway answers with a code for each message, by the first letters of its transaction and its phase.
+type gateway struct {
+	codes map[string]int
+	got   []string
+	seen  map[string]bool
+}
+
+func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	var m struct{ TxHash, Phase string }
+	_ = json.Unmarshal(raw, &m)
+	parts := strings.Split(r.Header.Get("X-Certen-Service-Token"), ",")
+	if len(parts) != 5 || r.URL.Path != "/internal/v1/kernel/status" || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	var at int64
+	_, _ = fmt.Sscanf(parts[0], "t=%d", &at)
+	if nonce := parts[3][2:]; g.seen[nonce] || token([]byte("k"), at, nonce, raw) != strings.Join(parts, ",") || time.Since(time.Unix(at, 0)) > time.Minute {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	} else {
+		g.seen[nonce] = true
+	}
+	name := m.TxHash[:2] + " " + m.Phase
+	g.got = append(g.got, name)
+	if c := g.codes[name]; c != 0 {
+		w.Header().Set("Location", "/elsewhere")
+		w.WriteHeader(c)
+		return
+	}
+	_, _ = w.Write([]byte(`{"applied":false}`))
+}
+
+func TestSender(t *testing.T) {
+	g := &gateway{codes: map[string]int{}, seen: map[string]bool{}}
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	for name, x := range map[string]struct {
+		codes        map[string]int
+		first, again string
+		alarms       int
+		fails        bool
+	}{
+		"all taken":                   {nil, "aa observed,aa evidence_built,bb observed,bb evidence_built", "", 0, false},
+		"a conflict is the end":       {map[string]int{"aa observed": 409}, "aa observed,bb observed,bb evidence_built", "", 1, false},
+		"one that is not understood":  {map[string]int{"aa observed": 400}, "aa observed,bb observed,bb evidence_built", "aa observed,aa evidence_built", 1, false},
+		"the gateway is in trouble":   {map[string]int{"aa evidence_built": 503}, "aa observed,aa evidence_built", "aa evidence_built,bb observed,bb evidence_built", 0, true},
+		"the credential is not taken": {map[string]int{"aa observed": 401}, "aa observed", "aa observed,aa evidence_built,bb observed,bb evidence_built", 0, true},
+		"a redirect is no answer":     {map[string]int{"aa observed": 307}, "aa observed", "aa observed,aa evidence_built,bb observed,bb evidence_built", 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, alarms := store.NewMemory(), 0
+			put(t, s, leg("aa"), ran)
+			put(t, s, leg("bb"), not)
+			x1, err := NewSender(srv.URL, "k", s, func(f string, a ...any) {
+				if strings.HasPrefix(f, "ALARM") {
+					alarms++
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.codes, g.got = x.codes, nil
+			if err := x1.Pass(ctx); (err != nil) != x.fails {
+				t.Fatal(err)
+			}
+			if got := strings.Join(g.got, ","); got != x.first || alarms != x.alarms {
+				t.Fatalf("%s, %d alarms", got, alarms)
+			}
+			g.codes, g.got = nil, nil
+			if err := x1.Pass(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(g.got, ","); got != x.again || alarms != x.alarms {
+				t.Fatalf("the second time %s, %d alarms", got, alarms)
+			}
+		})
+	}
+	// Nobody is there, and the message stays.
+	srv.Close()
+	s := store.NewMemory()
+	put(t, s, leg("aa"), ran)
+	x, _ := NewSender(srv.URL, "k", s, t.Logf)
+	if err := x.Pass(ctx); err == nil {
+		t.Fatal("a gateway that is down")
+	}
+	if all, _ := s.WaitingPushes(ctx); len(all) != 2 {
+		t.Fatal(all)
+	}
+	for _, bad := range []string{"", "gw.example", "https://gw.example/api", "https://u:p@gw.example", "ftp://gw.example"} {
+		if _, err := NewSender(bad, "k", s, t.Logf); err == nil || strings.Contains(err.Error(), "u:p") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+	if _, err := NewSender("https://gw.example", "", s, t.Logf); err == nil {
+		t.Error("no secret")
+	}
+}

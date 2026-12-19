@@ -1,0 +1,184 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/simchain"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+type verifier func(file []byte) ([]byte, error)
+
+func (f verifier) Verify(_ context.Context, file []byte) ([]byte, error) { return f(file) }
+
+// phases are what the gateway is to hear of a leg.
+func phases(t *testing.T, s store.Store, k store.Key) string {
+	t.Helper()
+	all, err := s.Pushes(ctx, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, p := range all {
+		var m struct{ Phase, HoldReason string }
+		if err := json.Unmarshal(p.Body, &m); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, strings.TrimSuffix(m.Phase+":"+m.HoldReason, ":"))
+	}
+	return strings.Join(out, " ")
+}
+
+// Nothing can be written before the separate verifier has said `verified` of the same bytes, the same leg and the same outcome.
+func TestGate(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	l := w.leg(cfdc, cfdcTime)
+	st := judge(t, w.worker(nil), l)
+	// honest answers as ZKEV1.md section 8 has it, from the file alone
+	honest := func(file []byte) map[string]any {
+		var f struct{ Core json.RawMessage }
+		if err := json.Unmarshal(file, &f); err != nil {
+			t.Fatal(err)
+		}
+		return map[string]any{"verdict": "verified", "reason": nil, "evidenceHash": evidence.Hash(f.Core),
+			"actionKey": map[string]any{"chainId": "84532", "kernel": l.Kernel, "kind": 1, "legIndex": l.Index, "txHash": l.TxHash},
+			"outcome": map[string]any{"status": st.Status, "reason": nil, "leaf": st.Leaf, "authorization": st.Authorization, "transaction": st.Tx,
+				"block": map[string]any{"hash": st.BlockHash, "number": fmt.Sprint(st.Block), "timestamp": "1"}},
+			"effects": map[string]any{"verdict": st.Effect}}
+	}
+	in := func(m map[string]any, name string) map[string]any { return m[name].(map[string]any) }
+	for name, x := range map[string]struct {
+		edit func(m map[string]any)
+		hold string
+	}{
+		"verified":             {func(m map[string]any) {}, ""},
+		"refused":              {func(m map[string]any) { m["verdict"], m["reason"] = "refused", "addition_unused" }, "evidence_refused:addition_unused"},
+		"unverifiable":         {func(m map[string]any) { m["verdict"], m["reason"] = "unverifiable", "segment_missing" }, "evidence_refused:segment_missing"},
+		"a reason in no form":  {func(m map[string]any) { m["verdict"], m["reason"] = "refused", "Bad Reason" }, "verifier_crashed"},
+		"another word":         {func(m map[string]any) { m["verdict"] = "ok" }, "verifier_crashed"},
+		"verified, but why":    {func(m map[string]any) { m["reason"] = "state" }, "evidence_refused:gate_mismatch"},
+		"other evidence":       {func(m map[string]any) { m["evidenceHash"] = l.TxHash }, "evidence_refused:gate_mismatch"},
+		"another chain":        {func(m map[string]any) { in(m, "actionKey")["chainId"] = "8453" }, "evidence_refused:gate_mismatch"},
+		"another kernel":       {func(m map[string]any) { in(m, "actionKey")["kernel"] = "0x00" }, "evidence_refused:gate_mismatch"},
+		"another kind":         {func(m map[string]any) { in(m, "actionKey")["kind"] = 2 }, "evidence_refused:gate_mismatch"},
+		"another leg":          {func(m map[string]any) { in(m, "actionKey")["legIndex"] = 5 }, "evidence_refused:gate_mismatch"},
+		"another transaction":  {func(m map[string]any) { in(m, "actionKey")["txHash"] = "0x00" }, "evidence_refused:gate_mismatch"},
+		"no outcome":           {func(m map[string]any) { m["outcome"] = nil }, "evidence_refused:gate_mismatch"},
+		"another status":       {func(m map[string]any) { in(m, "outcome")["status"] = "not_executed" }, "evidence_refused:gate_mismatch"},
+		"another reason":       {func(m map[string]any) { in(m, "outcome")["reason"] = "epoch_moved" }, "evidence_refused:gate_mismatch"},
+		"another leaf":         {func(m map[string]any) { in(m, "outcome")["leaf"] = "0x00" }, "evidence_refused:gate_mismatch"},
+		"another proof":        {func(m map[string]any) { in(m, "outcome")["authorization"] = "verifier_not_in_release" }, "evidence_refused:gate_mismatch"},
+		"another EVM run":      {func(m map[string]any) { in(m, "outcome")["transaction"] = "0x00" }, "evidence_refused:gate_mismatch"},
+		"another block":        {func(m map[string]any) { in(in(m, "outcome"), "block")["hash"] = "0x00" }, "evidence_refused:gate_mismatch"},
+		"another block number": {func(m map[string]any) { in(in(m, "outcome"), "block")["number"] = "1" }, "evidence_refused:gate_mismatch"},
+		"other effects":        {func(m map[string]any) { in(m, "effects")["verdict"] = "shown" }, "evidence_refused:gate_mismatch"},
+		"no effects":           {func(m map[string]any) { m["effects"] = nil }, "evidence_refused:gate_mismatch"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x1 := w.worker(nil)
+			alarms := 0
+			x1.Log = func(f string, _ ...any) {
+				if strings.HasPrefix(f, "ALARM") {
+					alarms++
+				}
+			}
+			st := judge(t, x1, l)
+			var judged []byte
+			v, err := x1.Gate(ctx, verifier(func(file []byte) ([]byte, error) {
+				judged = file
+				m := honest(file)
+				x.edit(m)
+				return json.Marshal(m)
+			}), l)
+			now, _ := x1.Store.State(ctx, l.Key)
+			if x.hold == "" {
+				if err != nil || now.Phase != store.Verified || alarms != 0 {
+					t.Fatal(now, err, alarms)
+				}
+				leg, s, file, err := v.Open()
+				if err != nil || leg.Key != l.Key || s != now || !bytes.Equal(file, judged) {
+					t.Fatal("the writer does not get what was judged", err)
+				}
+				if got := phases(t, x1.Store, l.Key); got != "observed evidence_built verified" {
+					t.Fatal(got)
+				}
+				return
+			}
+			if v != nil || err == nil || now.Hold != x.hold || now.Evidence != st.Evidence || alarms != 1 {
+				t.Fatalf("%+v %v, %d alarms", now, err, alarms)
+			}
+			if _, _, _, err := v.Open(); err == nil {
+				t.Fatal("something to write from")
+			}
+			if got := phases(t, x1.Store, l.Key); got != "observed evidence_built held:"+x.hold {
+				t.Fatal(got)
+			}
+		})
+	}
+
+	x := w.worker(nil)
+	if _, err := x.Gate(ctx, nil, l); err == nil {
+		t.Fatal("a leg that nobody knows")
+	}
+	if err := x.Store.AddLeg(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.Gate(ctx, nil, l); err == nil {
+		t.Fatal("a leg without evidence")
+	}
+	judge(t, x, l)
+	if v, err := x.Gate(ctx, verifier(func([]byte) ([]byte, error) { return nil, errors.New("exit status 1") }), l); v != nil || err == nil {
+		t.Fatal("a verifier that crashed")
+	}
+	if s, _ := x.Store.State(ctx, l.Key); s.Hold != "verifier_crashed" {
+		t.Fatalf("%+v", s)
+	}
+	if _, _, _, err := new(Verified).Open(); err == nil {
+		t.Fatal("a leg that has not been through the gate")
+	}
+	if legs, _ := x.Store.Legs(ctx); len(legs) != 1 {
+		t.Fatal("a held leg is looked at again")
+	}
+}
+
+// The gateway charges for `observed`. While nodes hide the run, the window seems to have passed, and it hears of a hold only.
+func TestNothingIsChargedBeforeTheEvidence(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Mine(cfdcEnd+1, 0)
+	w.s.Finish()
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m != "eth_getLogs" {
+			return r, nil
+		}
+		return simchain.Dropping(func(_ common.Address, topics []common.Hash) bool { return topics[0] == executed })(m, p, r)
+	})
+	wantHold(t, judge(t, x, l), "log_gap")
+	if s, _ := x.Store.State(ctx, l.Key); s.Status != rules.NotExecuted {
+		t.Fatalf("the test shows too little: %+v", s)
+	}
+	if got := phases(t, x.Store, l.Key); got != "held:log_gap" {
+		t.Fatal(got)
+	}
+	w.set(nil)
+	if s := judge(t, x, l); s.Status != rules.Executed {
+		t.Fatalf("%+v", s)
+	}
+	if got := phases(t, x.Store, l.Key); got != "held:log_gap observed evidence_built" {
+		t.Fatal(got)
+	}
+}

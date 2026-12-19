@@ -113,6 +113,21 @@ CREATE TABLE kernel_outcome_rulings (
     created_at     timestamptz NOT NULL DEFAULT now()
 );
 
+-- What the gateway is to hear of a leg, in the order of id. A row waits until end_state is set.
+CREATE TABLE kernel_status_pushes (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    chain_id   numeric(20,0) NOT NULL,
+    kernel     text NOT NULL,
+    kind       smallint NOT NULL,
+    tx_hash    text NOT NULL,
+    body       bytea NOT NULL,
+    end_state  text CHECK (end_state IN ('taken', 'refused')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    ended_at   timestamptz,
+    FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes
+);
+CREATE INDEX ON kernel_status_pushes (chain_id, kernel, kind, tx_hash, id);
+
 -- How far the logs of an address are read, the logs, and the transactions that moved a light client. These are a copy of the chain: when the
 -- chain's state shows that a log is missing, the copy is dropped and read again.
 CREATE TABLE kernel_log_cursors (

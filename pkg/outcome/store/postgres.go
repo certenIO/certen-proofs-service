@@ -37,10 +37,10 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 		OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
 			WHERE c.oid = to_regclass('kernel_evidence') AND pg_has_role(current_user, r.oid, 'MEMBER')),
 		(SELECT count(*) FROM unnest(ARRAY['kernel_leg_outcomes', 'kernel_evidence', 'kernel_state_additions', 'kernel_step_hops',
-			'kernel_control_receipts', 'kernel_log_cursors', 'kernel_logs', 'kernel_transactions']) t WHERE to_regclass(t) IS NOT NULL)`).Scan(&strong, &tables)
+			'kernel_control_receipts', 'kernel_log_cursors', 'kernel_logs', 'kernel_transactions', 'kernel_status_pushes']) t WHERE to_regclass(t) IS NOT NULL)`).Scan(&strong, &tables)
 	switch {
 	case err != nil:
-	case tables != 8:
+	case tables != 9:
 		err = errors.New("the database does not have the worker's tables")
 	case strong:
 		err = errors.New("the worker's login is a superuser or owns the tables")
@@ -105,7 +105,7 @@ func (p *Postgres) State(ctx context.Context, k Key) (s State, err error) {
 	return s, err
 }
 
-func (p *Postgres) SetState(ctx context.Context, k Key, s State) error {
+func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byte) (err error) {
 	var block, size any
 	if s.BlockHash != "" {
 		block = n(s.Block)
@@ -113,12 +113,68 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State) error {
 	if s.Evidence != "" {
 		size = s.Size
 	}
-	res, err := p.db.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	res, err := tx.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
 			status = nullif($8, ''), reason = nullif($9, ''), authorization_status = nullif($10, ''), effects = nullif($11, ''), deciding_block = $12,
 			deciding_block_hash = nullif($13, ''), evm_tx = nullif($14, ''), leaf = nullif($15, ''), evidence_sha256 = nullif($16, ''), evidence_size = $17,
 			updated_at = $18
 		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, s.Phase, s.Hold, s.Detail, s.Status,
 		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now())
+	if err != nil {
+		return err
+	}
+	c, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if c != 1 {
+		return ErrAbsent
+	}
+	for _, body := range pushes {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO kernel_status_pushes (chain_id, kernel, kind, tx_hash, body) VALUES ($1, $2, $3, $4, $5)`,
+			n(k.ChainID), k.Kernel, k.Kind, k.TxHash, body); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (p *Postgres) pushes(ctx context.Context, where string, args ...any) ([]Push, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT id, chain_id, kernel, kind, tx_hash, body, coalesce(end_state, '') FROM kernel_status_pushes p WHERE `+where+` ORDER BY id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Push{}
+	for rows.Next() {
+		var x Push
+		if err := rows.Scan(&x.ID, &x.ChainID, &x.Kernel, &x.Kind, &x.TxHash, &x.Body, &x.End); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) Pushes(ctx context.Context, k Key) ([]Push, error) {
+	return p.pushes(ctx, `chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash)
+}
+
+func (p *Postgres) WaitingPushes(ctx context.Context) ([]Push, error) {
+	return p.pushes(ctx, `end_state IS NULL AND NOT EXISTS (SELECT 1 FROM kernel_status_pushes r WHERE r.end_state = 'refused'
+		AND (r.chain_id, r.kernel, r.kind, r.tx_hash) = (p.chain_id, p.kernel, p.kind, p.tx_hash))`)
+}
+
+func (p *Postgres) EndPush(ctx context.Context, id int64, end string) error {
+	res, err := p.db.ExecContext(ctx, `UPDATE kernel_status_pushes SET end_state = $2, ended_at = $3 WHERE id = $1`, id, end, now())
 	if err != nil {
 		return err
 	}

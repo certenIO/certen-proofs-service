@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -169,7 +170,23 @@ func TestAdiriTimeRunsBack(t *testing.T) {
 
 	// An epoch that ended 3,591 seconds after the one before it
 	w, x = onAdiri(t, when{1, T + 5}, when{1, over - 1}, when{2, over + 9}, when{2, over + 3590}, when{3, over + 3600})
-	wantHold(t, judge(t, x, w.leg2017(cfdc, T)), "epoch_too_short")
+	alarms := 0
+	x.Log = func(f string, _ ...any) {
+		if strings.HasPrefix(f, "ALARM") {
+			alarms++
+		}
+	}
+	if err := x.Store.AddLeg(ctx, w.leg2017(cfdc, T)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // and the alarm is raised once
+		if err := x.Pass(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := x.Store.State(ctx, w.leg2017(cfdc, T).Key); s.Hold != "epoch_too_short" || alarms != 1 {
+			t.Fatalf("%+v, %d alarms", s, alarms)
+		}
+	}
 }
 
 func TestAdiriWaits(t *testing.T) {

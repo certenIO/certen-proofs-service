@@ -105,7 +105,7 @@ func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) 
 	default:
 		p.out.Phase, p.out.Hold, p.out.Detail = store.Held, h.name, h.detail
 	}
-	return p.out, w.Store.SetState(ctx, leg.Key, p.out)
+	return p.out, w.note(ctx, leg, p.out)
 }
 
 // doubt is for logs that do not fit the chain: the nodes left one out. They are dropped and read again in the next pass.
