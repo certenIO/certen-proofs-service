@@ -283,6 +283,7 @@ type Edit func(method string, params []json.RawMessage, result json.RawMessage) 
 type Provider struct {
 	URL   string
 	edit  atomic.Pointer[Edit]
+	ask   func(params []byte) []byte // changes a question before it goes to the chain
 	Asked atomic.Int64
 }
 
@@ -332,6 +333,9 @@ func (s *Sim) answer(p *Provider, body []byte) json.RawMessage {
 		ID     json.RawMessage
 		Method string
 		Params []json.RawMessage
+	}
+	if p.ask != nil {
+		body = p.ask(body)
 	}
 	_ = json.Unmarshal(body, &q)
 	args := make([]any, len(q.Params))

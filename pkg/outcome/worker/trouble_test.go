@@ -1,0 +1,465 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/simchain"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+// down is a node that answers a method with an error, or every one when method is empty.
+func down(method string) simchain.Edit {
+	return func(m string, _ []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+		if method == "" || m == method {
+			return nil, errors.New("the service is busy")
+		}
+		return result, nil
+	}
+}
+
+// pruned gives state for the newest block only, as free nodes do after some minutes.
+func (w *world) pruned() simchain.Edit {
+	return func(m string, params []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getProof" {
+			var n hexutil.Uint64
+			if err := json.Unmarshal(params[2], &n); err != nil || uint64(n) != w.s.Head() {
+				return nil, errors.New("missing trie node")
+			}
+		}
+		return result, nil
+	}
+}
+
+func (w *world) set(e ...simchain.Edit) {
+	for i, n := range w.nodes {
+		n.Set(e[i%len(e)])
+	}
+}
+
+// The run is undone before its block is final, and then the window passes. Nothing that was seen before may stay, a state proof of a block that is
+// gone above all.
+func TestReorganisation(t *testing.T) {
+	w := start(t)
+	w.without()
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	var id json.RawMessage
+	w.s.Do(&id, "evm_snapshot")
+	w.s.Send(cfdcEnd-100, w.s.Find(simchain.RunCfdc))
+	if s := judge(t, x, l); s.Phase != store.Open {
+		t.Fatalf("a run in a block that is not final: %+v", s)
+	}
+	w.s.Do(nil, "evm_revert", id)
+	w.s.Mine(cfdcEnd-50, 0)
+	D := w.s.Mine(cfdcEnd+10, 0)
+	w.s.Finish()
+
+	w.set(w.pruned())
+	w.s.Do(&id, "evm_snapshot")
+	w.s.Mine(w.s.Time()+5, 0)
+	wantHold(t, judge(t, x, l), "state_pending") // the proof is of the newest block
+	gone := x.taken[l.Key].Header
+	w.s.Do(nil, "evm_revert", id)
+	w.s.Mine(w.s.Time()+7, 0)
+	w.s.Finish()
+	wantHold(t, judge(t, x, l), "state_pending")
+	if now := x.taken[l.Key].Header; now.Hash() == gone.Hash() {
+		t.Fatal("the proof of a block that is gone was kept")
+	}
+	w.s.Finish()
+	s := judge(t, x, l)
+	built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, D)
+	adds, err := x.Store.Additions(ctx, s.Evidence)
+	if err != nil || len(adds) != 1 || adds[0].BlockHash != w.s.BlockHash(adds[0].Number).Hex() {
+		t.Fatalf("%d additions, %v", len(adds), err)
+	}
+}
+
+// Two workers that begin on different days write the same core to the byte, and each its own state addition.
+func TestTwoWorkers(t *testing.T) {
+	for name, i := range map[string]int{"did not run": cfdc, "epoch moved": old80b4} {
+		t.Run(name, func(t *testing.T) {
+			w := start(t)
+			at := uint64(cfdcTime)
+			if i == old80b4 {
+				at = old80b4Time
+				w.s.Until(simchain.ControlFirst, true)
+			} else {
+				w.without()
+				w.s.Mine(cfdcEnd+1, 0)
+			}
+			w.s.Finish()
+			l := w.leg(i, at)
+			early, late := w.worker(nil), w.worker(nil)
+			a := judge(t, early, l)
+			if i == old80b4 {
+				w.s.Until(simchain.Run27a6, true) // more CONTROLs, runs, proofs and headers
+			} else {
+				w.s.Mine(cfdcEnd+90_000, 0)
+			}
+			w.s.Finish()
+			b := judge(t, late, l)
+			built(t, early, a, rules.NotExecuted, b.Reason, b.Authorization, b.Block)
+			built(t, late, b, rules.NotExecuted, a.Reason, a.Authorization, a.Block)
+			if a != b {
+				t.Fatalf("%+v\n%+v", a, b)
+			}
+			p, _ := early.Store.Additions(ctx, a.Evidence)
+			q, _ := late.Store.Additions(ctx, b.Evidence)
+			if len(p) != 1 || len(q) != 1 || p[0].Number >= q[0].Number {
+				t.Fatal("the two did not take their states at different blocks")
+			}
+		})
+	}
+}
+
+// stopping is a store that ends the worker at its nth write, before the write or after it.
+type stopping struct {
+	store.Store
+	left  int
+	after bool
+	stop  context.CancelFunc
+}
+
+func (s *stopping) write(do func() error) error {
+	s.left--
+	if s.left == 0 {
+		if s.after {
+			_ = do()
+		}
+		s.stop()
+		return context.Canceled
+	}
+	if s.left < 0 {
+		return context.Canceled
+	}
+	return do()
+}
+
+func (s *stopping) SetState(c context.Context, k store.Key, v store.State) error {
+	return s.write(func() error { return s.Store.SetState(c, k, v) })
+}
+func (s *stopping) PutFile(c context.Context, h string, raw []byte) error {
+	return s.write(func() error { return s.Store.PutFile(c, h, raw) })
+}
+func (s *stopping) PutAddition(c context.Context, core string, a store.Addition) error {
+	return s.write(func() error { return s.Store.PutAddition(c, core, a) })
+}
+func (s *stopping) PutControl(c context.Context, id uint64, k, h string, raw []byte) error {
+	return s.write(func() error { return s.Store.PutControl(c, id, k, h, raw) })
+}
+func (s *stopping) PutHop(c context.Context, id uint64, l string, a, b uint64, raw []byte) error {
+	return s.write(func() error { return s.Store.PutHop(c, id, l, a, b, raw) })
+}
+
+// wrapped is the history with the header of cfdc0555 brought by another contract, and without the run.
+func wrapped(t *testing.T) *world {
+	w := start(t)
+	w.s.Until(simchain.HeaderCfdc, false)
+	tx, via := w.s.Find(simchain.HeaderCfdc), common.Address{0xaa}
+	w.s.Code(via, simchain.Hider)
+	w.s.Calls(tx.Time, simchain.Hidden(via, *tx.To, tx.Input))
+	w.s.Skip()
+	w.without()
+	w.s.Mine(cfdcEnd+1, 0)
+	w.s.Finish()
+	return w
+}
+
+// A worker that is stopped at any write, and one that goes on with its store, end with the same files. This leg needs every kind of file.
+func TestStopAnywhere(t *testing.T) {
+	w := wrapped(t)
+	l := w.leg(cfdc, cfdcTime)
+	whole := w.worker(nil)
+	want := judge(t, whole, l)
+	c := built(t, whole, want, rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, w.s.Head()-2)
+	if c.Authorization.Steps == nil {
+		t.Fatal("no steps")
+	}
+	file, err := Bundle(ctx, whole.Store, want.Evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"control", "hop", "records", "state"} {
+		if !bytes.Contains(file, []byte(`"kind":"`+kind+`"`)) {
+			t.Fatalf("the leg has no %s file: the test shows too little", kind)
+		}
+	}
+	first := w.worker(nil)
+	for _, after := range []bool{false, true} {
+		for n := 1; ; n++ {
+			kept := store.NewMemory()
+			c, stop := context.WithCancel(ctx)
+			s := &stopping{Store: kept, left: n, after: after, stop: stop}
+			first.Store, first.taken = s, nil
+			if err := kept.AddLeg(ctx, l); err != nil {
+				t.Fatal(err)
+			}
+			err := first.Pass(c)
+			stop()
+			if s.left > 0 {
+				if n < 10 {
+					t.Fatalf("only %d writes", n)
+				}
+				break
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("stopped at write %d: %v", n, err)
+			}
+			first.Store, first.taken = kept, nil
+			if err := first.Pass(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got, err := kept.State(ctx, l.Key)
+			if err != nil || got != want {
+				t.Fatalf("stopped at write %d: %+v, %v", n, got, err)
+			}
+			if again, err := Bundle(ctx, kept, got.Evidence); err != nil || !bytes.Equal(again, file) {
+				t.Fatalf("stopped at write %d: another file, %v", n, err)
+			}
+		}
+	}
+}
+
+// Run goes through the store on its own and stops when told to.
+func TestRun(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x := w.worker(nil)
+	l := w.leg(cfdc, cfdcTime)
+	if err := x.Store.AddLeg(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	c, stop := context.WithCancel(ctx)
+	x.Log = func(format string, args ...any) {
+		if s, _ := x.Store.State(ctx, l.Key); s.Phase == store.Built {
+			stop()
+		}
+	}
+	if err := x.Run(c, 1); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := x.Store.State(ctx, l.Key); s.Phase != store.Built {
+		t.Fatalf("%+v", s)
+	}
+}
+
+// Both operators tell the same lie. It may take time, and never becomes an answer.
+func TestLies(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.Run27a6, true)
+	w.s.Finish()
+	l, gone := w.leg(cfdc, cfdcTime), w.leg(old80b4, old80b4Time)
+	// swap changes the logs of one event: its topics and data are text here.
+	swap := func(topic common.Hash, from, to string) simchain.Edit {
+		return func(m string, _ []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+			if m != "eth_getLogs" {
+				return result, nil
+			}
+			var logs []json.RawMessage
+			_ = json.Unmarshal(result, &logs)
+			for i := range logs {
+				if bytes.Contains(logs[i], []byte(topic.Hex())) {
+					logs[i] = bytes.ReplaceAll(logs[i], []byte(from), []byte(to))
+				}
+			}
+			return json.Marshal(logs)
+		}
+	}
+	other := w.leg(run27, run27Time)
+	drop := func(a common.Address, topic common.Hash) simchain.Edit {
+		all := simchain.Dropping(func(b common.Address, topics []common.Hash) bool {
+			return a == b && (topic == common.Hash{} || topics[0] == topic)
+		})
+		return func(m string, params []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+			if m != "eth_getLogs" { // receipts without it have another root, so they are no answer at all
+				return result, nil
+			}
+			return all(m, params, result)
+		}
+	}
+	anchor := common.HexToAddress(w.list[0].On(base)[0].Anchor)
+	client := common.HexToAddress(w.list[0].On(base)[0].LightClient)
+	honest := w.worker(nil)
+	want, wantGone := judge(t, honest, l), judge(t, honest, gone)
+	leaf27 := judge(t, honest, other).Leaf
+	both := func(lies ...simchain.Edit) simchain.Edit {
+		return func(m string, params []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+			for _, e := range lies {
+				result, _ = e(m, params, result)
+			}
+			return result, nil
+		}
+	}
+	for name, c := range map[string]struct {
+		lie  simchain.Edit
+		leg  store.Leg
+		hold string
+	}{
+		"the receipt of another leg's run":       {both(swap(executed, l.TxHash, gone.TxHash), swap(executed, other.TxHash, l.TxHash)), l, "log_gap"},
+		"the same, with the right leaf":          {both(swap(executed, l.TxHash, gone.TxHash), swap(executed, other.TxHash, l.TxHash), swap(executed, leaf27, want.Leaf)), l, "log_gap"},
+		"another leaf":                           {swap(executed, want.Leaf, other.TxHash), l, "log_gap"},
+		"the kernel does not exist":              {drop(w.s.Kernel, common.Hash{}), l, "log_gap"},
+		"its creation is missing":                {drop(w.s.Kernel, kernelCreated), l, "log_gap"},
+		"another kernel":                         {swap(kernelCreated, "6b65726e656c", "6b65726e656d"), l, "log_gap"},
+		"no proof on the anchor":                 {drop(anchor, intentProven), l, "log_gap"},
+		"no header in the light client":          {drop(client, common.Hash{}), l, "log_gap"},
+		"a CONTROL is missing":                   {drop(w.s.Kernel, controlApplied), gone, "log_gap"},
+		"a CONTROL leaves the verifiers it adds": {drop(w.s.Kernel, verifierAdded), gone, "log_gap"},
+		"a CONTROL with another epoch":           {swap(controlApplied, "96d6bcec", "96d6bced"), gone, "control_salt_unknown"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := w.worker(nil)
+			w.set(c.lie)
+			for range 2 {
+				wantHold(t, judge(t, x, c.leg), c.hold)
+			}
+			w.set(nil)
+			s, answer := judge(t, x, c.leg), want
+			if c.leg.TxHash == gone.TxHash {
+				answer = wantGone
+			}
+			if s != answer {
+				t.Fatalf("after the lie\n%+v\nwant\n%+v", s, answer)
+			}
+		})
+	}
+	built(t, honest, want, rules.Executed, "", rules.ProvenOnChain, w.blockOf(simchain.RunCfdc))
+}
+
+// Outages: one node down, behind, pruned or slow to prove. The answer is late or the same.
+func TestOutages(t *testing.T) {
+	w := start(t)
+	w.without()
+	D := w.s.Mine(cfdcEnd+1, 0)
+	for range 4 {
+		w.s.Finish()
+	}
+	l := w.leg(cfdc, cfdcTime)
+	honest := w.worker(nil)
+	want := judge(t, honest, l)
+	built(t, honest, want, rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, D)
+	behind := func(m string, params []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getBlockByNumber" && string(params[0]) == `"finalized"` {
+			var h json.RawMessage
+			w.s.Do(&h, "eth_getBlockByNumber", hexutil.Uint64(D-1), false)
+			return h, nil
+		}
+		return result, nil
+	}
+	for name, c := range map[string]struct {
+		a, b simchain.Edit
+		hold string // "" is the same answer, "error" no answer and nothing written
+	}{
+		"one node down":              {nil, down(""), "error"},
+		"both down":                  {down(""), down(""), "error"},
+		"one has no logs":            {nil, down("eth_getLogs"), "error"},
+		"one is behind":              {nil, behind, "open"},
+		"one has pruned all state":   {down("eth_getProof"), nil, ""},
+		"both have pruned all state": {down("eth_getProof"), down("eth_getProof"), "state_pending"},
+		"one has no bodies":          {down("eth_getBlockByHash"), nil, ""},
+		"one has no receipts":        {nil, down("eth_getBlockReceipts"), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := w.worker(nil)
+			w.set(c.a, c.b)
+			if err := x.Store.AddLeg(ctx, l); err != nil {
+				t.Fatal(err)
+			}
+			s, err := x.Judge(ctx, l)
+			kept, _ := x.Store.State(ctx, l.Key)
+			switch {
+			case c.hold == "error":
+				if err == nil || kept != (store.State{}) {
+					t.Fatalf("%v, %+v", err, kept)
+				}
+			case err != nil:
+				t.Fatal(err)
+			case c.hold == "open":
+				if s != (store.State{}) {
+					t.Fatalf("%+v", s)
+				}
+			case c.hold != "":
+				wantHold(t, s, c.hold)
+			case s != want:
+				t.Fatalf("%+v", s)
+			}
+			w.set(nil)
+			if s := judge(t, x, l); s != want {
+				t.Fatalf("after the outage %+v", s)
+			}
+		})
+	}
+}
+
+// The reasons and authorisations that the history itself does not have, with legs made for them.
+func TestMadeLegs(t *testing.T) {
+	w := start(t)
+	control := w.s.Until(simchain.ControlCff7, true)
+	w.s.Until(simchain.LastLightDown, true)
+	const at, end = 1796886605, 1796895200
+	D := w.s.Mine(end+1, 0)
+	w.s.Until(simchain.Run27a6, true)
+	w.s.Finish()
+	now := w.epochOf(run27)
+	x := w.worker(nil)
+	leg := func(i int, at uint64, edit func(*derivation.Leg)) store.Leg {
+		return legOf(t, w.s.Intents[i], at, edit)
+	}
+	tx := func(i int) (h [32]byte) { copy(h[:], common.FromHex(w.leg(i, 0).TxHash)); return }
+	window := func(after [32]byte) func(*derivation.Leg) {
+		return func(g *derivation.Leg) { g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = now, at-60, end, after }
+	}
+	none := built(t, x, judge(t, x, leg(cfdc, at, window([32]byte{}))), rules.NotExecuted, rules.WindowPassed, rules.NotProvenOnChain, D)
+	if none.Outcome.AfterRun != nil {
+		t.Fatal("a run that nobody asked for")
+	}
+	built(t, x, judge(t, x, leg(cfdc, at, window([32]byte{1}))), rules.NotExecuted, rules.AfterTxUnused, rules.NotProvenOnChain, D)
+	if c := built(t, x, judge(t, x, leg(cfdc, at, window(tx(cfdc)))), rules.NotExecuted, rules.WindowPassed, rules.NotProvenOnChain, D); c.Outcome.AfterRun == nil {
+		t.Fatal("the run of afterTx is not shown")
+	}
+	// the run of afterTx comes after D: the reason stays what it was at D
+	built(t, x, judge(t, x, leg(cfdc, at, window(tx(run27)))), rules.NotExecuted, rules.AfterTxUnused, rules.NotProvenOnChain, D)
+	// an epoch that was over when the leg was written
+	built(t, x, judge(t, x, leg(cfdc, at, func(g *derivation.Leg) { window([32]byte{1})(g); g.Epoch = w.epochOf(cfdc) })), rules.NotExecuted, rules.EpochMoved,
+		rules.VerifierNotInRelease, control+1)
+	// a CONTROL that did not run
+	built(t, x, judge(t, x, leg(cff7, at, window([32]byte{}))), rules.NotExecuted, rules.WindowPassed, rules.NotProvenOnChain, D)
+
+	wantHold(t, judge(t, x, leg(cfdc, at, func(g *derivation.Leg) { g.Epoch, g.NotBefore, g.NotAfter = now, at+2*86400, at+8*86400 })), "window_too_far")
+	if s := judge(t, x, leg(cfdc, at, func(g *derivation.Leg) { g.Epoch, g.NotAfter = now, at+5*86400 })); s != (store.State{}) {
+		t.Fatalf("%+v", s)
+	}
+	wantHold(t, judge(t, x, leg(cfdc, at, func(g *derivation.Leg) { g.Kernel = [20]byte{1}; g.Epoch = now })), "kernel_not_deployed")
+	wantHold(t, judge(t, x, leg(cfdc, at, func(g *derivation.Leg) { g.Kind = 2; g.Epoch = now })), "not_the_kernels_account")
+}
+
+// epochOf is the epoch that an intent of the history names.
+func (w *world) epochOf(i int) [32]byte {
+	in, err := accumulate.Open(w.s.Intents[i])
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return in.Legs[0].Epoch
+}
+
+// A wrapped step whose proofs nobody can find holds the leg and says which file is missing; the file ends the wait.
+func TestHopMissing(t *testing.T) {
+	w := wrapped(t)
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	w.set(down("debug_traceTransaction"))
+	wantHold(t, judge(t, x, l), "step_hop_missing")
+	w.set(nil)
+	built(t, x, judge(t, x, l), rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, w.s.Head()-2)
+}

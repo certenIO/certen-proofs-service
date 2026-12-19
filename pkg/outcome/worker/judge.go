@@ -1,0 +1,681 @@
+// Package worker says of a kernel leg, with evidence, whether it ran or can never run (C07 DESIGN.md, phase 8 without the writing). It reads the
+// chain, lets pkg/outcome/rules decide, builds the files of zkev/1, and judges them by the same rules before it calls a leg finished. What it
+// cannot judge is held under a name of the design. Every pass starts from the chain again, so nothing it has written before can mislead it.
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/certen/proofs-service/lift/pkg/ethproof"
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/lights"
+	"github.com/certen/proofs-service/pkg/outcome/release"
+	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+// Committee stands in for the second operator on Adiri (DESIGN 4.2).
+type Committee interface {
+	// Certified says whether the committee's certificate covers the block, checked from the pinned genesis on. false: there is none yet.
+	Certified(ctx context.Context, h *types.Header) (bool, error)
+	// Last is the last block that a certificate covers; ok is false when there is none yet.
+	Last(ctx context.Context) (number uint64, hash common.Hash, ok bool, err error)
+}
+
+// Chain is a chain and where its contracts begin: no kernel, anchor or light client of the releases is in a block before From.
+type Chain struct {
+	*chain.Chain
+	From      uint64
+	Committee Committee // on Adiri only
+	step      uint64
+}
+
+// Worker judges legs. One worker uses a store at a time.
+type Worker struct {
+	Chains   map[uint64]*Chain
+	Releases release.List
+	Store    store.Store
+	Log      func(format string, args ...any)
+	// taken are state proofs at blocks that are not final yet. Losing them costs one more wait.
+	taken map[store.Key]chain.State
+}
+
+// hold is the named state of a leg that cannot be judged now.
+type hold struct{ name, detail string }
+
+func (h *hold) Error() string { return h.name + ": " + h.detail }
+
+func held(name, format string, args ...any) error { return &hold{name, fmt.Sprintf(format, args...)} }
+
+// pass is one look at one leg.
+type pass struct {
+	w        *Worker
+	chain    *Chain
+	leg      store.Leg
+	intent   accumulate.Intent
+	kernel   common.Address
+	rule     rules.Leg
+	releases []rules.Release
+	final    *types.Header
+	headers  map[uint64]*types.Header
+	blocks   map[uint64]*ethproof.Block
+
+	kernelLog []logged
+	events    []logged             // the kernel's and the proofs of this leg
+	controls  map[string]rules.Log // what each CONTROL's own receipt says
+	short     error                // an epoch of the chain that was too short
+	doubted   []common.Address     // whose logs are to be read again from the start when something is missing
+	rests     []*types.Header      // the blocks that the answer rests on
+	out       store.State
+}
+
+// Judge looks at a leg once and writes down what it found: files first, the state last. The error is for what is not an answer, such as a node
+// that is down; the leg then stays as it was.
+func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) {
+	p := &pass{w: w, leg: leg, headers: map[uint64]*types.Header{}, blocks: map[uint64]*ethproof.Block{}, controls: map[string]rules.Log{}}
+	err := p.judge(ctx)
+	var h *hold
+	switch {
+	case err == nil:
+	case errors.As(err, &h):
+	case errors.Is(err, chain.ErrDisagree):
+		h = &hold{"providers_disagree", err.Error()}
+	case errors.Is(err, chain.ErrReset):
+		h = &hold{"chain_reset", err.Error()}
+	case errors.Is(err, lights.ErrGap):
+		h = &hold{"log_gap", err.Error()}
+	default:
+		return store.State{}, err
+	}
+	switch {
+	case h == nil:
+	case h.name == "open":
+		p.out = store.State{}
+	default:
+		p.out.Phase, p.out.Hold, p.out.Detail = store.Held, h.name, h.detail
+	}
+	return p.out, w.Store.SetState(ctx, leg.Key, p.out)
+}
+
+// doubt is for logs that do not fit the chain: the nodes left one out. They are dropped and read again in the next pass.
+func (p *pass) doubt(ctx context.Context, name, format string, args ...any) error {
+	for _, a := range p.doubted {
+		if err := p.w.Store.DropLogs(ctx, p.leg.ChainID, a); err != nil {
+			return err
+		}
+	}
+	return held(name, format, args...)
+}
+
+// Key is the name of a leg of a transaction.
+func Key(g derivation.Leg, txHash [32]byte) store.Key {
+	return store.Key{ChainID: g.ChainID.Uint64(), Kernel: hx(g.Kernel[:]), Kind: g.Kind, TxHash: hx(txHash[:])}
+}
+
+// open reads the leg from its transaction.
+func (p *pass) open() error {
+	var ok bool
+	if p.chain, ok = p.w.Chains[p.leg.ChainID]; !ok {
+		return fmt.Errorf("chain %d is not configured", p.leg.ChainID)
+	}
+	in, err := accumulate.Open(p.leg.Record.Transaction)
+	if err != nil {
+		return err
+	}
+	if p.leg.Index >= len(in.Legs) || !in.Legs[p.leg.Index].ChainID.IsUint64() || Key(in.Legs[p.leg.Index], in.TxHash) != p.leg.Key {
+		return errors.New("the transaction has no such leg")
+	}
+	g := in.Legs[p.leg.Index]
+	account, err := derivation.PrincipalAccountID(in.Principal)
+	if err != nil {
+		return err
+	}
+	leaf := derivation.Leaf(g, account, in.TxHash)
+	p.intent, p.kernel, p.releases = in, g.Kernel, p.w.Releases.Rules(p.leg.ChainID)
+	p.rule = rules.Leg{TxHash: p.leg.TxHash, Kind: g.Kind, Leaf: hx(leaf[:]), Epoch: hx(g.Epoch[:]), NotAfter: g.NotAfter, Time: p.leg.Record.Time, ByEpoch: p.byEpoch()}
+	if g.Epoch == [32]byte{} {
+		p.rule.Epoch = "0"
+	}
+	if g.AfterTx != [32]byte{} {
+		p.rule.AfterTx = hx(g.AfterTx[:])
+	}
+	p.out.Leaf = p.rule.Leaf
+	return nil
+}
+
+func (p *pass) judge(ctx context.Context) error {
+	if err := p.open(); err != nil {
+		return err
+	}
+	if err := p.chain.CheckPin(ctx); err != nil {
+		return err
+	}
+	var err error
+	if p.final, err = p.chain.Final(ctx); err != nil {
+		return err
+	}
+	p.headers[p.final.Number.Uint64()] = p.final
+
+	// The kernel's logs and the anchors' logs say what happened. What they leave out, the state shows later.
+	p.doubted = []common.Address{p.kernel}
+	for _, r := range p.releases {
+		for _, x := range r.Rows {
+			if a := common.HexToAddress(x.Anchor); !slices.Contains(p.doubted, a) {
+				p.doubted = append(p.doubted, a)
+			}
+		}
+	}
+	logs, err := p.w.read(ctx, p.chain, p.final, false, p.doubted...)
+	if err != nil {
+		return err
+	}
+	if p.kernelLog, err = kernelEvents(slices.DeleteFunc(slices.Clone(logs), func(l types.Log) bool { return l.Address != p.kernel })); err != nil {
+		return err
+	}
+	if len(p.kernelLog) == 0 {
+		// Nodes that left its logs out would leave it so for good.
+		here := map[common.Address][]common.Hash{p.kernel: {slot(1)}}
+		if st, err := p.chain.StateAt(ctx, p.final, here); err == nil {
+			if _, _, err := st.Read(here); err == nil {
+				return p.doubt(ctx, "log_gap", "the kernel has code, and the nodes gave no log of it")
+			}
+		}
+		return held("kernel_not_deployed", "no block up to %d has it", p.final.Number)
+	}
+	created := p.kernelLog[0]
+	if created.event.Create == nil {
+		return p.doubt(ctx, "log_gap", "the kernel's first log is not its creation")
+	}
+	if _, _, err := p.fromReceipt(ctx, created); err != nil {
+		return err
+	}
+	kernel, err := launch(p.kernel, created, p.w.Releases)
+	if err != nil {
+		return err
+	}
+	if source := []string{kernel.PrincipalURL, kernel.ControlURL}[p.rule.Kind-1]; source != p.intent.Principal {
+		return held("not_the_kernels_account", "the intent is written to %s, and the kernel takes this kind from %s only", p.intent.Principal, source)
+	}
+	p.events = append(slices.Clone(p.kernelLog), proofs(slices.DeleteFunc(logs, func(l types.Log) bool { return l.Address == p.kernel }), p.leg.TxHash)...)
+	slices.SortStableFunc(p.events, func(a, b logged) int {
+		if a.before(b.log) {
+			return -1
+		}
+		return 1
+	})
+	marks, err := p.candidates(ctx, created.log.BlockNumber)
+	if err != nil {
+		return err
+	}
+	f, err := p.history(ctx, p.events, marks...)
+	if err != nil {
+		return err
+	}
+	d, err := rules.Decide(f.Facts)
+	if err != nil {
+		return p.doubt(ctx, "log_gap", "the events that the nodes gave are not the history of a kernel")
+	}
+	if d.Hold == "foreign_leaf" { // it lasts, so the receipt has to say it too
+		if _, _, err := p.included(ctx, p.kernelLog[p.ran()].log); err != nil {
+			return err
+		}
+	}
+	if d.Hold != "" {
+		return held(d.Hold, "up to block %d", p.final.Number)
+	}
+	if d.Status == rules.NotExecuted && p.short != nil {
+		return p.short
+	}
+	at := p.headers[f.number[d.Block]]
+	if d.Status == rules.NotExecuted && f.number[d.Block-1] != at.Number.Uint64()-1 {
+		return fmt.Errorf("block %d decides, and the one before it was not read", at.Number)
+	}
+	// Whatever is still missing, the answer of the chain is known now.
+	effect, _ := rules.EntryEffects(d.Status == rules.Executed, false) // no release of this format names an asserter
+	p.out = store.State{Phase: store.Observed, Status: d.Status, Reason: d.Reason, Authorization: d.Authorization, Effect: effect.Verdict,
+		Block: at.Number.Uint64(), BlockHash: at.Hash().Hex(), Leaf: p.rule.Leaf}
+	was, err := p.w.Store.State(ctx, p.leg.Key)
+	if err != nil {
+		return err
+	}
+	if was.Status == "" {
+		if err := p.w.Store.SetState(ctx, p.leg.Key, p.out); err != nil {
+			return err
+		}
+	}
+	return p.build(ctx, kernel, marks, d, at)
+}
+
+// ran is the place of the first log under the leg's kind and hash.
+func (p *pass) ran() int {
+	return slices.IndexFunc(p.kernelLog, func(e logged) bool {
+		return p.rule.Kind == 1 && e.event.Run != nil && e.event.Run.TxHash == p.leg.TxHash ||
+			p.rule.Kind == 2 && e.event.Control != nil && e.event.Control.TxHash == p.leg.TxHash
+	})
+}
+
+// build makes the files of a leg that the chain has decided in block `at`, which is D.
+func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, marks []uint64, d rules.Decision, at *types.Header) error {
+	rel := p.w.Releases.InForce(p.leg.ChainID, at.Time)
+	block, err := evidence.Header(at)
+	if err != nil {
+		return err
+	}
+	p.rests = append(p.rests, at)
+	core := evidence.Core{
+		Release: evidence.Release{ID: rel.ID, SHA256: rel.SHA256},
+		Leg: evidence.Leg{ChainID: strconv.FormatUint(p.leg.ChainID, 10), Kernel: p.leg.Kernel, Kind: p.leg.Kind, LegIndex: p.leg.Index,
+			Time: strconv.FormatUint(p.rule.Time, 10), TxHash: p.leg.TxHash},
+		Intent: evidence.Intent{Transaction: hx(p.leg.Record.Transaction)},
+		Kernel: *kernel, Authorization: evidence.Authorization{Status: d.Authorization},
+		Outcome: evidence.Outcome{Status: d.Status, Block: block, Epochs: []evidence.Epoch{}},
+	}
+	notRun := d.Status == rules.NotExecuted
+
+	var c rules.Core
+	before := p.events // the proofs that count
+	if notRun {
+		if c, err = p.notExecuted(ctx, &core, marks, at); err != nil {
+			return err
+		}
+	} else {
+		run := p.kernelLog[p.ran()].log
+		if core.Outcome.Event, _, err = p.included(ctx, run); err != nil {
+			return err
+		}
+		p.out.Tx = run.TxHash.Hex()
+		before = slices.DeleteFunc(slices.Clone(p.events), func(e logged) bool { return !e.before(run) })
+	}
+
+	var row release.Row
+	var way *path
+	if d.Authorization == rules.ProvenOnChain {
+		rows := rel.On(p.leg.ChainID)
+		row = rows[slices.IndexFunc(rows, func(r release.Row) bool { return r.Adapter == d.Adapter })]
+		i := slices.IndexFunc(before, func(e logged) bool {
+			return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor && e.log.BlockNumber <= at.Number.Uint64()
+		})
+		if i < 0 {
+			return p.doubt(ctx, "log_gap", "the adapter took a proof that no log of its anchor shows")
+		}
+		if way, err = p.proven(ctx, &core.Authorization, row, before[i].log); err != nil {
+			return err
+		}
+	} else {
+		core.Authorization.AccumulateReceipt = &p.leg.Record.Receipt
+	}
+
+	raw, err := evidence.Bytes(&core)
+	if err != nil {
+		return err
+	}
+	name := evidence.Hash(raw)
+	if way != nil {
+		for hash, segment := range way.segments {
+			if err := p.w.Store.PutFile(ctx, hash, segment); err != nil {
+				return err
+			}
+		}
+	}
+	if err := p.w.Store.PutFile(ctx, name, raw); err != nil {
+		return err
+	}
+
+	// What a later block W must show: the kernel and the anchors of a leg that did not run, and the headers of wrapped steps.
+	want, records := map[common.Address][]common.Hash{}, map[common.Address][]common.Hash{}
+	var rows []release.Row
+	if notRun {
+		want, rows = p.toShow(c, rel, d.Adapter)
+		if way != nil {
+			want[common.HexToAddress(row.LightClient)] = headerSlots(way.named)
+		}
+	}
+	if way != nil && len(way.wrapped) > 0 {
+		records[common.HexToAddress(row.LightClient)] = headerSlots(way.wrapped)
+	}
+	var shown map[common.Address]chain.Account
+	if len(want)+len(records) > 0 {
+		all := map[common.Address][]common.Hash{}
+		for _, m := range []map[common.Address][]common.Hash{want, records} {
+			for a, s := range m {
+				all[a] = append(all[a], s...)
+			}
+		}
+		st, err := p.stateAfter(ctx, name, at.Number.Uint64(), all)
+		if err != nil {
+			return err
+		}
+		p.rests = append(p.rests, st.Header)
+		if shown, _, err = st.Read(all); err != nil {
+			return err
+		}
+		if notRun {
+			if err := p.showState(ctx, name, c, marks, st, want, shown[p.kernel], shown, rows, d.Adapter); err != nil {
+				return err
+			}
+		}
+		if len(records) > 0 {
+			if err := p.keep(ctx, name, "records", st, records, func(block string, nodes []string) any {
+				return &evidence.Records{Block: block, Core: name, Nodes: nodes}
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if way != nil {
+		if err := p.checkPath(ctx, row, way, shown[common.HexToAddress(row.LightClient)], notRun); err != nil {
+			return err
+		}
+	}
+
+	// On Adiri the committee must have signed for every block that the answer rests on.
+	if p.chain.Committee != nil {
+		for _, h := range p.rests {
+			if ok, err := p.chain.Committee.Certified(ctx, h); err != nil {
+				return err
+			} else if !ok {
+				return held("awaiting_committee", "no certificate covers block %d yet", h.Number)
+			}
+		}
+	}
+	p.out.Phase, p.out.Evidence, p.out.Size = store.Built, name, len(raw)
+	return nil
+}
+
+// notExecuted fills in the outcome of a leg that can never run.
+func (p *pass) notExecuted(ctx context.Context, core *evidence.Core, marks []uint64, at *types.Header) (rules.Core, error) {
+	if err := p.openControls(ctx); err != nil {
+		return rules.Core{}, err
+	}
+	f, err := p.history(ctx, p.events, marks...) // again, now with the salts
+	if err != nil {
+		return rules.Core{}, err
+	}
+	c, ok, err := p.core(f)
+	if err != nil || !ok || c.Hash != at.Hash().Hex() {
+		return c, errors.Join(errors.New("the rules gave two answers for one history"), err)
+	}
+	parent, err := evidence.Header(p.headers[c.Number-1])
+	if err != nil {
+		return c, err
+	}
+	core.Outcome.Reason, core.Outcome.Parent = &c.Reason, &parent
+	core.Outcome.Epochs = p.epochs(c.Controls)
+	if core.Outcome.Created, err = p.show(ctx, c.Created); err == nil && c.AfterRun != nil {
+		core.Outcome.AfterRun, err = p.show(ctx, *c.AfterRun)
+	}
+	return c, err
+}
+
+// openControls finds the salt of every CONTROL and keeps its receipt.
+func (p *pass) openControls(ctx context.Context) error {
+	epoch := "0"
+	for _, e := range p.kernelLog {
+		c := e.event.Control
+		if c == nil {
+			continue
+		}
+		salt, err := p.salt(ctx, e.log, epoch, c)
+		var h *hold
+		if errors.As(err, &h) {
+			return p.doubt(ctx, h.name, "%s", h.detail) // it may be that the nodes left out the CONTROL before it
+		}
+		if err != nil {
+			return err
+		}
+		c.Salt, epoch = salt, c.NewEpoch
+		if err := p.keepControl(ctx, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *pass) epochs(steps []rules.ControlStep) []evidence.Epoch {
+	out := []evidence.Epoch{}
+	for _, x := range steps {
+		e := evidence.Epoch{BlockHash: x.Hash, BlockNumber: strconv.FormatUint(x.Number, 10), Changes: []evidence.Change{}, Salt: x.Salt, TxHash: x.TxHash}
+		for _, c := range x.Changes {
+			if c.Add != nil {
+				e.Changes = append(e.Changes, evidence.Change{Add: c.Add.Address, CodeHash: c.Add.CodeHash})
+			} else {
+				e.Changes = append(e.Changes, evidence.Change{Remove: c.Remove})
+			}
+		}
+		out = append(out, e)
+		p.rests = append(p.rests, p.headers[x.Number])
+	}
+	return out
+}
+
+// find is the node's log of an event that the rules named.
+func (p *pass) find(x rules.Log) types.Log {
+	return p.events[slices.IndexFunc(p.events, func(e logged) bool {
+		return e.log.BlockNumber == x.Number && e.event == x.Event // the members are pointers, so this is the same event
+	})].log
+}
+
+func (p *pass) show(ctx context.Context, x rules.Log) (*evidence.Inclusion, error) {
+	in, _, err := p.included(ctx, p.find(x))
+	p.rests = append(p.rests, p.headers[x.Number])
+	return in, err
+}
+
+// toShow is what the state addition has to show of a leg that did not run, and the rows of the release whose anchors are in it: those of the
+// verifiers of the leg's epoch, up to the one that holds the proof.
+func (p *pass) toShow(c rules.Core, rel release.Release, proven string) (map[common.Address][]common.Hash, []release.Row) {
+	slots := []common.Hash{usedSlot(p.rule.Kind, p.leg.TxHash)}
+	for i := uint64(1); i <= 9; i++ {
+		slots = append(slots, slot(i))
+	}
+	if p.rule.AfterTx != "" && c.Reason != rules.EpochMoved {
+		slots = append(slots, usedSlot(1, p.rule.AfterTx))
+	}
+	want, rows := map[common.Address][]common.Hash{p.kernel: slots}, []release.Row{}
+	set := rules.SetOf(p.rule, c)
+	for _, r := range rel.On(p.leg.ChainID) {
+		if !set.Has(rules.Row{Adapter: r.Adapter, CodeHash: r.AdapterCodeHash}) {
+			continue
+		}
+		rows = append(rows, r)
+		record, a := recordSlots(common.HexToHash(p.leg.TxHash), 0, 4), common.HexToAddress(r.Anchor)
+		if r.Adapter == proven {
+			want[a] = append(want[a], record...)
+			break
+		}
+		want[a] = append(want[a], record[3]) // the word that says whether there is a record
+	}
+	return want, rows
+}
+
+// stateAfter is the state at a final block W not before D: one that was taken before for this core, else one at the newest final block, else one at
+// the newest block of all, which waits here until it is final. Free nodes forget a state within minutes.
+func (p *pass) stateAfter(ctx context.Context, core string, D uint64, want map[common.Address][]common.Hash) (chain.State, error) {
+	fits := func(st chain.State) (bool, error) {
+		n := st.Header.Number.Uint64()
+		if n < D || n > p.final.Number.Uint64() {
+			return false, nil
+		}
+		h, err := p.header(ctx, n)
+		if err != nil {
+			return false, err
+		}
+		_, _, bad := st.Read(want)
+		return bad == nil && h.Hash() == st.Header.Hash(), nil
+	}
+	kept, err := p.w.Store.Additions(ctx, core)
+	if err != nil {
+		return chain.State{}, err
+	}
+	nodes := map[uint64][][]byte{} // the state and the records of one block were taken together
+	for _, a := range kept {
+		var x struct{ Nodes []string }
+		if err := json.Unmarshal(a.Bytes, &x); err != nil {
+			return chain.State{}, err
+		}
+		for _, n := range x.Nodes {
+			nodes[a.Number] = append(nodes[a.Number], common.FromHex(n))
+		}
+		if a.Number > p.final.Number.Uint64() {
+			continue
+		}
+		h, err := p.header(ctx, a.Number)
+		if err != nil {
+			return chain.State{}, err
+		}
+		st := chain.State{Header: h, Nodes: nodes[a.Number]}
+		if ok, err := fits(st); err != nil || ok {
+			return st, err
+		}
+	}
+	st, waiting := p.w.taken[p.leg.Key]
+	if waiting && st.Header.Number.Uint64() <= p.final.Number.Uint64() {
+		if ok, err := fits(st); err != nil || ok {
+			return st, err
+		}
+		delete(p.w.taken, p.leg.Key) // the chain has replaced the block
+		waiting = false
+	}
+	if final, err := p.chain.StateAt(ctx, p.final, want); err == nil {
+		if ok, err := fits(final); err != nil || ok {
+			return final, err
+		}
+	}
+	if !waiting {
+		if st, err = p.chain.StateAt(ctx, nil, want); err != nil {
+			if ctx.Err() != nil {
+				return st, err
+			}
+			return st, held("state_pending", "no node proves the state of its newest block: %v", err)
+		}
+		if p.w.taken == nil {
+			p.w.taken = map[store.Key]chain.State{}
+		}
+		p.w.taken[p.leg.Key] = st
+	}
+	return st, held("state_pending", "taken at block %d, which is not final yet", st.Header.Number)
+}
+
+// showState makes the state addition and judges the core with it. What the logs say of the state counts for nothing here: it is read from the
+// proof, and where the two do not fit, a log is missing.
+func (p *pass) showState(ctx context.Context, name string, c rules.Core, marks []uint64, st chain.State, want map[common.Address][]common.Hash,
+	k chain.Account, shown map[common.Address]chain.Account, rows []release.Row, proven string) error {
+	W := st.Header.Number.Uint64()
+	f, err := p.history(ctx, p.events, append(slices.Clone(marks), W)...)
+	if err != nil {
+		return err
+	}
+	s, err := p.state(f, W)
+	if err != nil {
+		return err
+	}
+	s.Used = k.Slots[usedSlot(p.rule.Kind, p.leg.TxHash)] != common.Hash{}
+	s.AfterUsed = p.rule.AfterTx != "" && k.Slots[usedSlot(1, p.rule.AfterTx)] != common.Hash{} // not asked for when the epoch moved
+	if s.Epoch = k.Slots[slot(1)].Hex(); s.Epoch == (common.Hash{}).Hex() {
+		s.Epoch = "0"
+	}
+	for i := range s.Slots {
+		s.Slots[i] = rules.Verifier{}
+		if a := k.Slots[slot(uint64(2+i))]; a != (common.Hash{}) {
+			s.Slots[i] = rules.Verifier{Address: hx(a[12:]), CodeHash: k.Slots[slot(uint64(6+i))].Hex()}
+		}
+	}
+	s.Records = []string{}
+	for _, r := range rows {
+		a := shown[common.HexToAddress(r.Anchor)]
+		if a.CodeHash.Hex() != r.AnchorCodeHash {
+			return held("evidence_refused:anchor_code", "the code of %s is not the release's", r.Anchor)
+		}
+		if a.Slots[recordSlots(common.HexToHash(p.leg.TxHash), 0, 4)[3]][7] == 1 {
+			s.Records = append(s.Records, r.Anchor)
+		}
+	}
+	// The file holds only what decides: the run of this leg's hash, the run of afterTx when that counts, and the first proof on an anchor shown.
+	s.Later = slices.DeleteFunc(s.Later, func(l rules.Log) bool {
+		if l.Event.Run != nil {
+			return !(p.rule.Kind == 1 && l.Event.Run.TxHash == p.leg.TxHash || l.Event.Run.TxHash == p.rule.AfterTx && c.Reason != rules.EpochMoved)
+		}
+		return !l.First || !slices.ContainsFunc(rows, func(r release.Row) bool { return r.Anchor == l.Event.Proof.Anchor && r.Adapter != proven })
+	})
+
+	final := map[string]uint64{}
+	for n, h := range p.headers {
+		final[h.Hash().Hex()] = n
+	}
+	bad := rules.CheckState(p.rule, p.releases, c, s, rules.StateSources{Final: final, NextEpoch: rules.NextEpoch,
+		Receipt: func(tx string) (rules.Log, bool) { l, ok := p.controls[tx]; return l, ok }})
+	switch bad {
+	case "":
+	case "epoch_history", "replay_slot_set", "after_tx_unproven", "proof_event_missing":
+		return p.doubt(ctx, "log_gap", "the state of block %d does not fit the logs: %s", W, bad)
+	default:
+		return held("evidence_refused:"+bad, "by our own rules, at block %d", c.Number)
+	}
+
+	x := evidence.State{Core: name, Later: evidence.Later{Epochs: p.epochs(s.Controls), Proofs: []evidence.LaterProof{}}}
+	for _, l := range s.Later {
+		switch r := l.Event.Run; {
+		case r != nil && p.rule.Kind == 1 && r.TxHash == p.leg.TxHash:
+			x.Later.LegRun, err = p.show(ctx, l)
+		case r != nil:
+			x.Later.AfterRun, err = p.show(ctx, l)
+		default:
+			a := rows[slices.IndexFunc(rows, func(r release.Row) bool { return r.Anchor == l.Event.Proof.Anchor })]
+			var in *evidence.Inclusion
+			in, _, err = p.firstProof(ctx, p.find(l), a.Anchor)
+			x.Later.Proofs = append(x.Later.Proofs, evidence.LaterProof{Adapter: a.Adapter, Event: in})
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if s.Edges != nil {
+		x.EpochEnds = &evidence.EpochEnds{}
+		for _, side := range []struct {
+			marks []rules.Mark
+			to    *[]string
+		}{{s.Edges.After, &x.EpochEnds.After}, {s.Edges.Before, &x.EpochEnds.Before}} {
+			*side.to = []string{}
+			for _, m := range side.marks {
+				raw, err := evidence.Header(p.headers[m.Number])
+				if err != nil {
+					return err
+				}
+				*side.to = append(*side.to, raw)
+				p.rests = append(p.rests, p.headers[m.Number])
+			}
+		}
+	}
+	return p.keep(ctx, name, "state", st, want, func(block string, nodes []string) any {
+		x.Block, x.Nodes = block, nodes
+		return &x
+	})
+}
+
+// keep writes an addition with the proof nodes that `want` needs.
+func (p *pass) keep(ctx context.Context, core, kind string, st chain.State, want map[common.Address][]common.Hash, file func(block string, nodes []string) any) error {
+	block, err := evidence.Header(st.Header)
+	if err != nil {
+		return err
+	}
+	_, nodes, err := st.Read(want)
+	if err != nil {
+		return err
+	}
+	raw, err := evidence.Bytes(file(block, evidence.Hexes(nodes)))
+	if err != nil {
+		return err
+	}
+	return p.w.Store.PutAddition(ctx, core, store.Addition{Kind: kind, BlockHash: st.Header.Hash().Hex(), Number: st.Header.Number.Uint64(), Bytes: raw})
+}

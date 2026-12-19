@@ -1,0 +1,415 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"reflect"
+	"slices"
+
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/certen/proofs-service/lift/pkg/ethproof"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/lights"
+	"github.com/certen/proofs-service/pkg/outcome/release"
+	"github.com/certen/proofs-service/pkg/outcome/rules"
+)
+
+// The events the rules know, of a kernel and of an anchor.
+var (
+	kernelCreated   = topic("KernelCreated(string,string,bytes32,bytes32)")
+	executed        = topic("Executed(bytes32,bytes32,address)")
+	controlApplied  = topic("ControlApplied(bytes32,bytes32,address,bytes32)")
+	verifierAdded   = topic("VerifierAdded(address,bytes32)")
+	verifierRemoved = topic("VerifierRemoved(address)")
+	intentProven    = topic("IntentProven(bytes32,bytes32,bytes32,uint64,uint64,uint32,uint32)")
+	intentHeaders   = topic("IntentLedgerHeaders(bytes32,uint64,bytes32,uint64,bytes32)")
+)
+
+func topic(s string) common.Hash { return crypto.Keccak256Hash([]byte(s)) }
+
+func typ(name string) abi.Argument {
+	t, err := abi.NewType(name, "", nil)
+	if err != nil {
+		panic(err)
+	}
+	return abi.Argument{Type: t}
+}
+
+var (
+	createdArgs = abi.Arguments{typ("string"), typ("string"), typ("bytes32"), typ("bytes32")}
+	launchArgs  = abi.Arguments{typ("string"), typ("string"), typ("address[]"), typ("bytes32[]")}
+)
+
+func hx(b []byte) string { return evidence.Hex(b) }
+
+// logged is a log and what it means to the rules.
+type logged struct {
+	log   types.Log
+	event rules.Event
+}
+
+func (a logged) before(b types.Log) bool {
+	return a.log.BlockNumber < b.BlockNumber || a.log.BlockNumber == b.BlockNumber && a.log.Index < b.Index
+}
+
+// errLogs: logs that the contract cannot have written.
+var errLogs = errors.New("these are not the logs of the contract")
+
+// kernelEvents reads a kernel's logs, in the order of the chain. The changes of a CONTROL are the changes of the verifiers before it in its
+// transaction, since the CONTROL or the creation before.
+func kernelEvents(logs []types.Log) ([]logged, error) {
+	var out []logged
+	var changes []rules.Change
+	var tx common.Hash
+	for _, l := range logs {
+		if l.TxHash != tx {
+			tx, changes = l.TxHash, nil
+		}
+		if len(l.Topics) == 0 {
+			return nil, errLogs
+		}
+		address := func(i int) string { return hx(l.Topics[i][12:]) }
+		word := func(i int) string { return hx(l.Data[32*i : 32*i+32]) }
+		var e rules.Event
+		switch t, n := l.Topics[0], len(l.Topics); {
+		case t == verifierAdded && n == 2 && len(l.Data) == 32:
+			changes = append(changes, rules.Change{Add: &rules.Verifier{Address: address(1), CodeHash: word(0)}})
+			continue
+		case t == verifierRemoved && n == 2 && len(l.Data) == 0:
+			changes = append(changes, rules.Change{Remove: address(1)})
+			continue
+		case t == kernelCreated:
+			set := []rules.Verifier{}
+			for _, c := range changes {
+				if c.Add == nil {
+					return nil, errLogs
+				}
+				set = append(set, *c.Add)
+			}
+			e.Create, changes = &rules.Create{Set: set}, nil
+		case t == controlApplied && n == 3 && len(l.Data) == 64:
+			e.Control = &rules.Control{TxHash: l.Topics[1].Hex(), Leaf: word(0), Verifier: address(2), NewEpoch: word(1), Changes: changes}
+			changes = nil
+		case t == executed && n == 3 && len(l.Data) == 32:
+			e.Run = &rules.Run{TxHash: l.Topics[1].Hex(), Leaf: word(0), Verifier: address(2)}
+		case t == verifierAdded || t == verifierRemoved || t == controlApplied || t == executed:
+			return nil, errLogs
+		default:
+			continue // a helper, an approved hash
+		}
+		out = append(out, logged{l, e})
+	}
+	return out, nil
+}
+
+// proofs are the IntentProven events for a transaction in the logs of anchors.
+func proofs(logs []types.Log, txHash string) []logged {
+	var out []logged
+	for _, l := range logs {
+		if len(l.Topics) == 3 && l.Topics[0] == intentProven && l.Topics[1].Hex() == txHash {
+			out = append(out, logged{l, rules.Event{Proof: &rules.Proof{Anchor: hx(l.Address[:]), TxHash: txHash}}})
+		}
+	}
+	return out
+}
+
+// launch checks that the kernel is the one of a release: its address is made of the release's creation code and its arguments, so only that
+// code can have written the log.
+func launch(kernel common.Address, created logged, list release.List) (*evidence.Kernel, error) {
+	v, err := createdArgs.Unpack(created.log.Data)
+	if err != nil {
+		return nil, errLogs
+	}
+	k := evidence.Kernel{PrincipalURL: v[0].(string), ControlURL: v[1].(string), LaunchVerifiers: []string{}, LaunchCodeHashes: []string{}}
+	var addresses []common.Address
+	var codes [][32]byte
+	for _, x := range created.event.Create.Set {
+		k.LaunchVerifiers, k.LaunchCodeHashes = append(k.LaunchVerifiers, x.Address), append(k.LaunchCodeHashes, x.CodeHash)
+		addresses, codes = append(addresses, common.HexToAddress(x.Address)), append(codes, common.HexToHash(x.CodeHash))
+	}
+	args, err := launchArgs.Pack(k.PrincipalURL, k.ControlURL, addresses, codes)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range list {
+		for _, b := range r.Kernels {
+			init := append(common.FromHex(b.CreationCode), args...)
+			if crypto.CreateAddress2(common.HexToAddress(b.Deployer), common.HexToHash(b.Salt), crypto.Keccak256(init)) == kernel {
+				k.CreationHash = b.CreationHash
+				return &k, nil
+			}
+		}
+	}
+	return nil, held("kernel_code_unknown", "no kernel build of the releases gives the address %s", hx(kernel[:]))
+}
+
+// salt finds the salt of a CONTROL. It is in no log. It is the word of the transaction's input, at any place, that makes the logged epoch
+// of the one before; else it is in a call of the trace.
+func (p *pass) salt(ctx context.Context, l types.Log, before string, c *rules.Control) (string, error) {
+	find := func(in []byte) string {
+		for i := 0; i+32 <= len(in); i++ {
+			if w := hx(in[i : i+32]); rules.NextEpoch(before, w, c.TxHash) == c.NewEpoch {
+				return w
+			}
+		}
+		return ""
+	}
+	raw, err := p.chain.Transaction(ctx, l.TxHash)
+	if err != nil {
+		return "", err
+	}
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(raw); err == nil {
+		if s := find(tx.Data()); s != "" {
+			return s, nil
+		}
+	}
+	top, err := p.chain.Trace(ctx, l.TxHash)
+	if err != nil {
+		return "", errors.Join(held("control_salt_unknown", "the CONTROL %s came through another contract, and no node gives its trace", c.TxHash), err)
+	}
+	frames := []chain.Frame{top}
+	for len(frames) > 0 {
+		f := frames[0]
+		if s := find(f.Input); s != "" {
+			return s, nil
+		}
+		frames = append(frames[1:], f.Calls...)
+	}
+	return "", held("control_salt_unknown", "no word of the CONTROL %s gives its epoch %s", c.TxHash, c.NewEpoch)
+}
+
+// receiptLogs brings a receipt into the form FirstProof reads.
+func receiptLogs(logs []*types.Log) []rules.ReceiptLog {
+	out := make([]rules.ReceiptLog, len(logs))
+	for i, l := range logs {
+		out[i].Address = hx(l.Address[:])
+		if len(l.Topics) > 1 {
+			out[i].TxHash = l.Topics[1].Hex()
+		}
+		if len(l.Topics) > 0 {
+			switch l.Topics[0] {
+			case intentProven:
+				out[i].Event = "IntentProven"
+			case intentHeaders:
+				out[i].Event = "IntentLedgerHeaders"
+			}
+		}
+	}
+	return out
+}
+
+// included proves a log, and requires the receipt to hold it. The nodes' logs are only a hint; this is where they are checked.
+func (p *pass) included(ctx context.Context, l types.Log) (*evidence.Inclusion, evidence.Receipt, error) {
+	b, err := p.block(ctx, l.BlockNumber)
+	if err != nil {
+		return nil, evidence.Receipt{}, err
+	}
+	if b.Header.Hash() != l.BlockHash {
+		return nil, evidence.Receipt{}, held("providers_disagree", "a log names another block %d than the chain has", l.BlockNumber)
+	}
+	r, err := evidence.Find(b, l)
+	if err != nil {
+		if errors.Is(err, evidence.ErrNoLog) {
+			err = p.doubt(ctx, "log_gap", "the receipts of block %d do not hold log %d", l.BlockNumber, l.Index)
+		}
+		return nil, r, err
+	}
+	in, err := evidence.Include(b, r)
+	return in, r, err
+}
+
+func (p *pass) block(ctx context.Context, n uint64) (*ethproof.Block, error) {
+	h, err := p.header(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+	if b, ok := p.blocks[n]; ok {
+		return b, nil
+	}
+	b, err := p.chain.Block(ctx, h)
+	if err == nil {
+		p.blocks[n] = b
+	}
+	return b, err
+}
+
+// fromReceipt is what the receipt itself says of a kernel's event, the changes of the verifiers before it included. It must be what the nodes'
+// logs said.
+func (p *pass) fromReceipt(ctx context.Context, c logged) (*evidence.Inclusion, rules.Event, error) {
+	in, r, err := p.included(ctx, c.log)
+	if err != nil {
+		return nil, rules.Event{}, err
+	}
+	var mine []types.Log
+	for i, l := range r.Logs[:r.At+1] {
+		if l.Address == p.kernel {
+			x := *l
+			x.TxHash, x.BlockNumber, x.BlockHash, x.Index = c.log.TxHash, c.log.BlockNumber, c.log.BlockHash, uint(i)
+			mine = append(mine, x)
+		}
+	}
+	es, err := kernelEvents(mine)
+	if err != nil || len(es) == 0 {
+		return nil, rules.Event{}, errors.Join(errLogs, err)
+	}
+	e := es[len(es)-1].event
+	if e.Control != nil && c.event.Control != nil {
+		e.Control.Salt = c.event.Control.Salt // it is in no log
+	}
+	if !reflect.DeepEqual(e, c.event) {
+		return nil, e, p.doubt(ctx, "log_gap", "the receipts of block %d have other changes of the verifiers", c.log.BlockNumber)
+	}
+	return in, e, nil
+}
+
+// keepControl keeps the receipt of a CONTROL as a file.
+func (p *pass) keepControl(ctx context.Context, c logged) error {
+	in, e, err := p.fromReceipt(ctx, c)
+	if err != nil {
+		return err
+	}
+	raw, err := evidence.Bytes(&evidence.Control{Event: in})
+	if err != nil {
+		return err
+	}
+	p.controls[c.event.Control.TxHash] = rules.Log{Number: c.log.BlockNumber, Hash: c.log.BlockHash.Hex(), Event: e}
+	return p.w.Store.PutControl(ctx, p.leg.ChainID, p.leg.Kernel, c.event.Control.TxHash, raw)
+}
+
+// read brings the logs of the addresses up to the final block: from the store, and from the chain what is new. Light clients on a chain with
+// one operator are read by the header walk, up to the last block that the committee has signed for.
+func (w *Worker) read(ctx context.Context, c *Chain, final *types.Header, walk bool, addresses ...common.Address) ([]types.Log, error) {
+	groups := map[lights.Cursor][]common.Address{}
+	for _, a := range addresses {
+		at, _, err := w.Store.Logs(ctx, c.ID, a)
+		if err != nil {
+			return nil, err
+		}
+		groups[at] = append(groups[at], a)
+	}
+	for len(groups) > 0 {
+		// the addresses that are furthest behind go first, until they meet the next
+		var at lights.Cursor
+		first := true
+		for x := range groups {
+			if first || x.Number < at.Number {
+				at, first = x, false
+			}
+		}
+		group := groups[at]
+		delete(groups, at)
+		end := final
+		for x := range groups {
+			if x.Number < end.Number.Uint64() {
+				h, err := c.Header(ctx, x.Number)
+				if err != nil {
+					return nil, err
+				}
+				if h.Hash() != x.Hash {
+					return nil, fmt.Errorf("%w: final block %d was another one before", chain.ErrReset, x.Number)
+				}
+				end = h
+			}
+		}
+		if at.Number >= end.Number.Uint64() {
+			continue
+		}
+		var err error
+		if walk {
+			err = lights.Walk(ctx, c.Chain, c.start(at), end, group, func(to lights.Cursor, logs []types.Log) error {
+				defer func() { at = to }()
+				return w.Store.AddLogs(ctx, c.ID, group, at, to, logs)
+			})
+		} else {
+			err = w.fetch(ctx, c, at, end, group)
+		}
+		if err != nil {
+			return nil, err
+		}
+		next := lights.Cursor{Number: end.Number.Uint64(), Hash: end.Hash()}
+		if rest, ok := groups[next]; ok {
+			groups[next] = append(rest, group...)
+		}
+	}
+	var out []types.Log
+	for _, a := range addresses {
+		_, logs, err := w.Store.Logs(ctx, c.ID, a)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, logs...)
+	}
+	slices.SortFunc(out, func(a, b types.Log) int {
+		if a.BlockNumber != b.BlockNumber {
+			return int(int64(a.BlockNumber) - int64(b.BlockNumber))
+		}
+		return int(a.Index) - int(b.Index)
+	})
+	return slices.DeleteFunc(out, func(l types.Log) bool { return l.BlockNumber > final.Number.Uint64() }), nil
+}
+
+// start is the cursor before the first block that can hold anything.
+func (c *Chain) start(at lights.Cursor) lights.Cursor {
+	if at == (lights.Cursor{}) {
+		at.Number = c.From - 1
+	}
+	return at
+}
+
+// Free nodes give the logs of few blocks at once. The step is halved when a request fails.
+const (
+	mostBlocks  = 50_000
+	fewestBlock = 500
+)
+
+func (w *Worker) fetch(ctx context.Context, c *Chain, at lights.Cursor, end *types.Header, group []common.Address) error {
+	for from := c.start(at).Number + 1; from <= end.Number.Uint64(); {
+		if c.step == 0 {
+			c.step = mostBlocks
+		}
+		last := min(from+c.step-1, end.Number.Uint64())
+		logs, err := c.Logs(ctx, from, last, group)
+		if err != nil {
+			if c.step > fewestBlock && errors.Is(err, chain.ErrTooFew) && ctx.Err() == nil {
+				c.step /= 2
+				continue
+			}
+			return err
+		}
+		h, err := c.Header(ctx, last)
+		if err != nil {
+			return err
+		}
+		to := lights.Cursor{Number: last, Hash: h.Hash()}
+		if err := w.Store.AddLogs(ctx, c.ID, group, at, to, logs); err != nil {
+			return err
+		}
+		at, from = to, last+1
+	}
+	return nil
+}
+
+// slot, usedSlot and recordSlots are the storage places of DESIGN 1.4.
+func slot(n uint64) common.Hash { return common.BigToHash(new(big.Int).SetUint64(n)) }
+
+func usedSlot(kind uint8, txHash string) common.Hash {
+	key := crypto.Keccak256(slot(uint64(kind)).Bytes(), common.HexToHash(txHash).Bytes())
+	return crypto.Keccak256Hash(key, slot(12).Bytes())
+}
+
+func recordSlots(key common.Hash, table uint64, n int) []common.Hash {
+	base := new(big.Int).SetBytes(crypto.Keccak256(key[:], slot(table).Bytes()))
+	out := make([]common.Hash, n)
+	for i := range out {
+		out[i] = common.BigToHash(new(big.Int).Add(base, new(big.Int).SetInt64(int64(i))))
+	}
+	return out
+}

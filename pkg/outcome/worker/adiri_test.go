@@ -1,0 +1,192 @@
+package worker
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"math/big"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	"github.com/certen/proofs-service/lift/pkg/supportedchains"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/release"
+	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/simchain"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+// signed is a committee that has signed for the blocks up to one.
+type signed struct {
+	c  *Chain
+	to uint64
+}
+
+func (s *signed) Certified(_ context.Context, h *types.Header) (bool, error) {
+	return h.Number.Uint64() <= s.to, nil
+}
+func (s *signed) Last(ctx context.Context) (uint64, common.Hash, bool, error) {
+	h, err := s.c.Header(ctx, s.to)
+	if err != nil {
+		return 0, common.Hash{}, false, err
+	}
+	return s.to, h.Hash(), true, nil
+}
+
+// adiriWorld is a chain 2017 with the kernel on it, and an epoch of the chain and a time for every block after the history.
+type adiriWorld struct {
+	*world
+	node *simchain.Provider
+	end  uint64 // the last block of the history
+	com  *signed
+}
+
+type when struct{ epoch, time uint64 }
+
+// onAdiri replays the history up to the kernel's second set of verifiers, and adds one block for each entry of after.
+func onAdiri(t *testing.T, after ...when) (*adiriWorld, *Worker) {
+	t.Helper()
+	s := simchain.Start(t, base) // the signatures of the history name this chain
+	list, err := release.Parse(simchain.Releases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Until(simchain.HeaderCfdc, true)
+	w := &adiriWorld{world: &world{t: t, s: s, list: list}, node: s.Provider(1), end: s.Head()}
+	for range after {
+		s.Mine(s.Time()+1, 0)
+	}
+	s.Finish()
+	last := after[len(after)-1]
+	s.Epochs(w.node, chain.Adiri, func(h *types.Header) {
+		n, e := h.Number.Uint64(), when{0, h.Time}
+		if n > w.end {
+			e = last
+			if i := n - w.end - 1; i < uint64(len(after)) {
+				e = after[i]
+			}
+		}
+		h.Time = e.time
+		binary.BigEndian.PutUint32(h.Nonce[:4], uint32(e.epoch))
+	})
+	return w, w.worker2017(nil)
+}
+
+func (w *adiriWorld) worker2017(s store.Store) *Worker {
+	w.t.Helper()
+	// Block 0 as the node shows it: the pin in the code is the one of the real Adiri.
+	r, err := rpc.Dial(w.node.URL)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer r.Close()
+	var b struct{ Hash common.Hash }
+	if err := r.Call(&b, "eth_getBlockByNumber", "0x0", false); err != nil {
+		w.t.Fatal(err)
+	}
+	w.t.Setenv(supportedchains.GenesisEnvFor(chain.Adiri), b.Hash.Hex())
+	c, err := chain.Dial(ctx, chain.Adiri, nil, []chain.Provider{{Operator: "telcoin", URL: w.node.URL}})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.t.Cleanup(c.Close)
+	x := &Chain{Chain: c, From: 1}
+	w.com = &signed{x, w.s.Head()}
+	x.Committee = w.com
+	if s == nil {
+		s = store.NewMemory()
+	}
+	return &Worker{Chains: map[uint64]*Chain{chain.Adiri: x}, Releases: w.list, Store: s, Log: w.t.Logf}
+}
+
+// Times after the history: the leg is on Accumulate at T, and its window ends at T + 10,000.
+const T, over = 1796880000, 1796890000
+
+func (w *adiriWorld) leg2017(epoch int, at uint64) store.Leg {
+	return legOf(w.t, w.s.Intents[cfdc], at, func(g *derivation.Leg) {
+		g.ChainID, g.Epoch, g.NotBefore, g.NotAfter = big.NewInt(chain.Adiri), w.epochOf(epoch), at-60, at+10_000
+	})
+}
+
+// stateOf is the state addition of a finished leg.
+func stateOf(t *testing.T, x *Worker, s store.State) evidence.State {
+	t.Helper()
+	adds, err := x.Store.Additions(ctx, s.Evidence)
+	if err != nil || len(adds) == 0 {
+		t.Fatalf("%d additions, %v", len(adds), err)
+	}
+	var out evidence.State
+	if err := json.Unmarshal(adds[0].Bytes, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// On a chain with epochs a block past the window decides only when the first block of the next epoch is past it as well, and only once the
+// committee has signed for all of it.
+func TestAdiriWindow(t *testing.T) {
+	w, x := onAdiri(t, when{1, T + 5}, when{1, over + 5}, when{1, over + 6}, when{2, over + 4000}, when{2, over + 4001})
+	s := judge(t, x, w.leg2017(cfdc, T))
+	D := w.end + 2
+	built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.VerifierNotInRelease, D)
+	ends := stateOf(t, x, s).EpochEnds
+	if ends == nil || len(ends.After) != 2 || len(ends.Before) != 0 {
+		t.Fatalf("%+v", ends)
+	}
+	// The certificate of D's own epoch is not enough: the first block of the next is part of the answer.
+	y := w.worker2017(nil)
+	w.com.to = w.end + 3
+	for range 2 {
+		wantHold(t, judge(t, y, w.leg2017(cfdc, T)), "awaiting_committee")
+	}
+	w.com.to = w.s.Head()
+	if again := judge(t, y, w.leg2017(cfdc, T)); again != s {
+		t.Fatalf("%+v\n%+v", s, again)
+	}
+	if adds, _ := y.Store.Additions(ctx, s.Evidence); len(adds) != 1 {
+		t.Fatalf("%d states were taken while it waited", len(adds))
+	}
+	if h, _, _, err := y.Chains[chain.Adiri].Committee.Last(ctx); err != nil || h != w.s.Head() {
+		t.Fatal(h, err)
+	}
+}
+
+// The next epoch begins before the end of the window: the leg can run again, and only a later block decides.
+func TestAdiriTimeRunsBack(t *testing.T) {
+	w, x := onAdiri(t, when{1, T + 5}, when{1, over + 5}, when{2, over - 5}, when{2, over + 1}, when{2, over + 3999}, when{3, over + 3990}, when{3, over + 4001})
+	s := judge(t, x, w.leg2017(cfdc, T))
+	built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.VerifierNotInRelease, w.end+4)
+
+	// D is the first block of its epoch, and earlier than its parent
+	w, x = onAdiri(t, when{1, T + 5}, when{1, over - 1}, when{2, over + 9}, when{3, over + 1}, when{3, over + 4001}, when{4, over + 8000})
+	_ = w
+	wantHold(t, judge(t, x, w.leg2017(cfdc, T)), "epoch_too_short")
+}
+
+func TestAdiriWaits(t *testing.T) {
+	w, x := onAdiri(t, when{1, T + 5}, when{1, over + 5}, when{1, over + 6})
+	wantHold(t, judge(t, x, w.leg2017(cfdc, T)), "awaiting_next_epoch")
+	w, x = onAdiri(t, when{1, T + 5}, when{1, over}, when{2, over - 2})
+	if s := judge(t, x, w.leg2017(cfdc, T)); s != (store.State{}) {
+		t.Fatalf("%+v", s)
+	}
+}
+
+// The kernel had left the epoch before the leg came: D is the first block at T, and the two blocks where D's epoch begins are shown.
+func TestAdiriEpochMoved(t *testing.T) {
+	w, x := onAdiri(t, when{1, T - 5}, when{1, T + 5}, when{1, T + 3000}, when{2, T + 5000}, when{2, T + 5001})
+	s := judge(t, x, w.leg2017(old80b4, T))
+	built(t, x, s, rules.NotExecuted, rules.EpochMoved, rules.VerifierNotInRelease, w.end+2)
+	ends := stateOf(t, x, s).EpochEnds
+	if ends == nil || len(ends.After) != 0 || len(ends.Before) != 2 {
+		t.Fatalf("%+v", ends)
+	}
+	// The epoch before ended after T, so its late blocks decide, not the first ones of the next.
+	w, x = onAdiri(t, when{1, T - 9000}, when{1, T + 5}, when{1, T + 3000}, when{2, T - 3}, when{2, T + 4}, when{2, T + 7001}, when{3, T + 7002})
+	built(t, x, judge(t, x, w.leg2017(old80b4, T)), rules.NotExecuted, rules.EpochMoved, rules.VerifierNotInRelease, w.end+2)
+}

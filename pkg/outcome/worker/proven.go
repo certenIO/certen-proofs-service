@@ -1,0 +1,268 @@
+package worker
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strconv"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/certen/proofs-service/pkg/outcome/chain"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/lights"
+	"github.com/certen/proofs-service/pkg/outcome/release"
+	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+// path is the header steps of a proven leg.
+type path struct {
+	steps    rules.Steps
+	segments map[string][]byte
+	named    []uint64                // the three heights of the statement, the first being N+1
+	wrapped  []uint64                // the ends of the wrapped steps
+	headers  map[uint64]rules.Header // what the light client's events say
+}
+
+func headerSlots(heights []uint64) []common.Hash {
+	var out []common.Hash
+	for _, h := range slices.Compact(slices.Sorted(slices.Values(heights))) {
+		out = append(out, recordSlots(slot(h), 3, 3)...)
+	}
+	return out
+}
+
+// firstProof includes an IntentProven and requires it to be the first for its hash on its anchor.
+func (p *pass) firstProof(ctx context.Context, l types.Log, anchor string) (*evidence.Inclusion, evidence.Receipt, error) {
+	in, r, err := p.included(ctx, l)
+	if err != nil {
+		return nil, r, err
+	}
+	p.rests = append(p.rests, p.headers[l.BlockNumber])
+	if !rules.FirstProof(receiptLogs(r.Logs), r.At, anchor, p.leg.TxHash) {
+		return nil, r, p.doubt(ctx, "log_gap", "the proof in block %d is not the first on its anchor", l.BlockNumber)
+	}
+	return in, r, nil
+}
+
+// proven fills in the authorisation of a leg whose proof the row's anchor has recorded, and finds the header steps below it.
+func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row release.Row, l types.Log) (*path, error) {
+	in, r, err := p.firstProof(ctx, l, row.Anchor)
+	if err != nil {
+		return nil, err
+	}
+	a.Event, a.Adapter, a.Anchor, a.LightClient = in, &row.Adapter, &row.Anchor, &row.LightClient
+	next := r.Logs[r.At+1] // FirstProof has required it
+	if len(l.Data) < 64 || len(next.Data) < 96 {
+		return nil, errLogs
+	}
+	height := func(data []byte, i int) uint64 { return binary.BigEndian.Uint64(data[32*i+24 : 32*i+32]) }
+	x := path{named: []uint64{height(l.Data, 1), height(next.Data, 0), height(next.Data, 2)}, headers: map[uint64]rules.Header{}}
+
+	lc, err := row.Light()
+	if err != nil {
+		return nil, err
+	}
+	events, err := p.w.lights(ctx, p.chain, row, p.final, &l)
+	if err != nil {
+		return nil, err
+	}
+	p.doubted = append(p.doubted, common.HexToAddress(row.LightClient))
+	if x.steps, x.segments, err = rules.StepsOf(lc, events, x.named); err != nil {
+		return nil, p.doubt(ctx, "log_gap", "the events of light client %s do not lead to the headers of the proof", row.LightClient)
+	}
+	x.headers[lc.Checkpoint.Height] = lc.Checkpoint
+	for _, e := range events {
+		x.headers[e.To.Height] = e.To
+	}
+	if t := x.headers[x.named[0]].Seconds; t != p.rule.Time {
+		return nil, held("providers_disagree", "the light client has time %d for the leg's header, Accumulate's nodes said %d", t, p.rule.Time)
+	}
+	err = x.each(func(s rules.Step) error {
+		if s.Kind != "wrapped" {
+			return nil
+		}
+		to, err := strconv.ParseUint(s.To, 10, 64)
+		x.wrapped = append(x.wrapped, to)
+		return err
+	})
+	a.Steps = &x.steps
+	return &x, err
+}
+
+// each goes over all steps of all paths, those in segment files too.
+func (x *path) each(f func(rules.Step) error) error {
+	for _, l := range append([]rules.StepList{x.steps.Updates}, x.steps.Backfills...) {
+		steps := []rules.Step{}
+		for _, name := range l.Segments {
+			var g struct{ Steps []rules.Step }
+			if err := json.Unmarshal(x.segments[name], &g); err != nil {
+				return err
+			}
+			steps = append(steps, g.Steps...)
+		}
+		for _, s := range append(steps, l.Rest...) {
+			if err := f(s); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkPath judges the steps by the rules, with the hops and the light client's records beside them. shown is the light client's account at W;
+// notRun says that the state addition has to show the named headers as well.
+func (p *pass) checkPath(ctx context.Context, row release.Row, x *path, shown chain.Account, notRun bool) error {
+	lc, err := row.Light()
+	if err != nil {
+		return err
+	}
+	record := func(height uint64) (rules.Header, bool) {
+		s := recordSlots(slot(height), 3, 3)
+		last, ok := shown.Slots[s[2]]
+		if !ok || shown.Slots[s[0]] == (common.Hash{}) {
+			return rules.Header{}, false
+		}
+		return rules.Header{Height: height, Hash: shown.Slots[s[0]].Hex(), NextVals: shown.Slots[s[1]].Hex(), Seconds: binary.BigEndian.Uint64(last[24:]),
+			Nanos: binary.BigEndian.Uint32(last[20:24])}, true
+	}
+	if notRun || len(x.wrapped) > 0 {
+		if got := shown.CodeHash.Hex(); got != row.LightClientCodeHash {
+			return held("evidence_refused:light_client_code", "the code of %s is not the release's", row.LightClient)
+		}
+	}
+	named := map[uint64]string{}
+	for _, h := range x.named {
+		named[h] = x.headers[h].Hash
+		if r, ok := record(h); notRun && (!ok || r.Hash != named[h]) {
+			return held("evidence_refused:header_fork", "the light client does not hold the header %d of its event", h)
+		}
+	}
+	var asked error
+	bad := rules.CheckSteps(lc, x.steps, named, rules.StepSources{
+		File: func(name string) []byte { return x.segments[name] },
+		// A direct step was accepted by the light client itself, which the event in an agreed block shows, and a hop was judged before it
+		// was kept. The separate verifier checks every proof again.
+		Prove:  func(rules.Step) bool { return true },
+		Record: record,
+		Hop: func(from, to string) []rules.Step {
+			a, _ := strconv.ParseUint(from, 10, 64)
+			b, _ := strconv.ParseUint(to, 10, 64)
+			raw, err := p.w.Store.Hop(ctx, p.leg.ChainID, row.LightClient, a, b)
+			var h evidence.Hop
+			if err == nil {
+				err = json.Unmarshal(raw, &h)
+			}
+			if err != nil && !errors.Is(err, store.ErrAbsent) {
+				asked = err
+			}
+			return h.Steps
+		},
+	})
+	switch {
+	case asked != nil:
+		return asked
+	case bad == "step_hop_missing", bad == "step_record_missing":
+		return held(bad, "for a header step of light client %s", row.LightClient)
+	case bad != "":
+		return p.doubt(ctx, "log_gap", "the events of light client %s are not one path: %s", row.LightClient, bad)
+	}
+	return nil
+}
+
+// lights gives the events of a row's light client up to the log `upTo`, or all when it is nil. What is seen for the first time is kept at once:
+// the transaction, and for a step that came through another contract its hop, because nodes forget traces and Accumulate forgets headers.
+func (w *Worker) lights(ctx context.Context, c *Chain, row release.Row, final *types.Header, upTo *types.Log) ([]rules.HeaderEvent, error) {
+	client := common.HexToAddress(row.LightClient)
+	walk := !c.Agreed()
+	if walk {
+		number, hash, ok, err := c.Committee.Last(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || upTo != nil && number < upTo.BlockNumber {
+			return nil, held("awaiting_committee", "the header walk stands before the proof, as no certificate covers it yet")
+		}
+		if number <= final.Number.Uint64() {
+			if final, err = c.Header(ctx, number); err != nil {
+				return nil, err
+			}
+			if final.Hash() != hash {
+				return nil, held("providers_disagree", "the committee signed for another block %d than the node has", number)
+			}
+		}
+	}
+	logs, err := w.read(ctx, c, final, walk, client)
+	if err != nil {
+		return nil, err
+	}
+	lc, err := row.Light()
+	if err != nil {
+		return nil, err
+	}
+	known, head := map[uint64]rules.Header{lc.Checkpoint.Height: lc.Checkpoint}, lc.Checkpoint
+	out := []rules.HeaderEvent{}
+	for _, l := range logs {
+		if upTo != nil && !(logged{log: l}).before(*upTo) {
+			break
+		}
+		raw, err := w.Store.Transaction(ctx, l.TxHash)
+		if errors.Is(err, store.ErrAbsent) {
+			if raw, err = c.Transaction(ctx, l.TxHash); err == nil {
+				err = w.Store.PutTransaction(ctx, l.TxHash, raw)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		e, ok, err := lights.Event(l, raw)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		from := head
+		if e.Backfill {
+			from, ok = known[e.From]
+		}
+		if known[e.To.Height] = e.To; !e.Backfill {
+			head = e.To
+		}
+		out = append(out, e)
+		if e.Call == nil && ok {
+			if err := w.keepHop(ctx, c, row, from, e, l.TxHash, raw); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+// keepHop finds and keeps the hop of a wrapped step once. Not finding it is no error here: only a leg that needs it waits.
+func (w *Worker) keepHop(ctx context.Context, c *Chain, row release.Row, from rules.Header, e rules.HeaderEvent, tx common.Hash, raw []byte) error {
+	if _, err := w.Store.Hop(ctx, c.ID, row.LightClient, from.Height, e.To.Height); !errors.Is(err, store.ErrAbsent) {
+		return err
+	}
+	h, err := lights.HopOf(ctx, c.Chain, row, from, e, tx, raw)
+	if err != nil {
+		if errors.Is(err, chain.ErrTooFew) && ctx.Err() == nil {
+			w.Log("no hop yet for header %d of light client %s on chain %d: %v", e.To.Height, row.LightClient, c.ID, err)
+			return nil
+		}
+		return err
+	}
+	if h == nil {
+		w.Log("ALARM no proof found for header %d of light client %s on chain %d: the hop must be proved again", e.To.Height, row.LightClient, c.ID)
+		return nil
+	}
+	file, err := evidence.Bytes(&evidence.Hop{From: strconv.FormatUint(h.From, 10), To: strconv.FormatUint(h.To, 10), Steps: h.Steps})
+	if err != nil {
+		return err
+	}
+	return w.Store.PutHop(ctx, c.ID, row.LightClient, h.From, h.To, file)
+}
