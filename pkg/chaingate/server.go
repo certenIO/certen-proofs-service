@@ -1,0 +1,308 @@
+package chaingate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/certen/proofs-service/lift/pkg/ethrpc"
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+)
+
+// Loopback refuses a listen address other machines could reach.
+func Loopback(listen string) error {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen %s: only a loopback address is allowed", listen)
+	}
+	return nil
+}
+
+// Handler serves /rpc/<chain>, /orders and /health.
+func (g *Gate) Handler() http.Handler {
+	m := http.NewServeMux()
+	m.HandleFunc("POST /rpc/{chain}", g.serveRPC)
+	m.HandleFunc("POST /orders", g.serveOrder)
+	m.HandleFunc("GET /orders/{id}", g.serveOrderState)
+	m.HandleFunc("GET /health", g.serveHealth)
+	return http.MaxBytesHandler(m, 4<<20)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func refuse(w http.ResponseWriter, code int, name, reason string) {
+	writeJSON(w, code, map[string]string{"error": name, "reason": reason})
+}
+
+// caller is the job whose token the request carries; without one it answers the request and returns "".
+func (g *Gate) caller(w http.ResponseWriter, r *http.Request) string {
+	if t, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		if job := g.jobOf(t); job != "" {
+			return job
+		}
+	}
+	refuse(w, http.StatusUnauthorized, "UNKNOWN_CALLER", "the token belongs to no job")
+	return ""
+}
+
+func (g *Gate) serveOrder(w http.ResponseWriter, r *http.Request) {
+	job := g.caller(w, r)
+	if job == "" {
+		return
+	}
+	var ask struct {
+		ID         string          `json:"id"`
+		Chain      int64           `json:"chain"`
+		To         *common.Address `json:"to"`
+		Data       hexutil.Bytes   `json:"data"`
+		GasFloor   uint64          `json:"gasFloor"`
+		GasCeiling uint64          `json:"gasCeiling"`
+		NotAfter   int64           `json:"notAfter"`
+	}
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields() // "value" among them: this gate moves no money of its own
+	if err := d.Decode(&ask); err != nil || ask.To == nil {
+		refuse(w, http.StatusBadRequest, "BAD_ORDER", fmt.Sprintf("the order cannot be read or has no address (%v)", err))
+		return
+	}
+	o, err := g.Place(&Order{ID: ask.ID, Chain: ask.Chain, Job: job, To: *ask.To, Data: ask.Data, GasFloor: ask.GasFloor,
+		GasCeiling: ask.GasCeiling, NotAfter: ask.NotAfter})
+	var no *RefusedError
+	switch {
+	case errors.As(err, &no):
+		refuse(w, http.StatusConflict, no.Code, no.Reason)
+	case err != nil:
+		refuse(w, http.StatusInternalServerError, "NOT_SAVED", err.Error())
+	default:
+		writeJSON(w, http.StatusOK, o)
+	}
+}
+
+func (g *Gate) serveOrderState(w http.ResponseWriter, r *http.Request) {
+	job := g.caller(w, r)
+	if job == "" {
+		return
+	}
+	o := g.orders.get(r.PathValue("id"))
+	if o == nil || o.Job != job {
+		refuse(w, http.StatusNotFound, "UNKNOWN_ORDER", "no such order")
+		return
+	}
+	writeJSON(w, http.StatusOK, o)
+}
+
+type jobHealth struct {
+	Address   common.Address `json:"address"`
+	Balance   string         `json:"balanceWei,omitempty"`
+	Open      map[State]int  `json:"open"`
+	OldestSec int64          `json:"oldestOpenSeconds"`
+	Waiting   string         `json:"waiting,omitempty"` // what the oldest open order waits for
+	LastError string         `json:"lastError,omitempty"`
+}
+
+func (g *Gate) serveHealth(w http.ResponseWriter, _ *http.Request) {
+	providers, jobs := map[int64][]string{}, map[int64]map[string]jobHealth{}
+	for id, c := range g.chains {
+		providers[id], jobs[id] = c.reader.Hosts(), map[string]jobHealth{}
+		for name, wk := range g.workers[id] {
+			v := jobHealth{Address: wk.from, Open: map[State]int{}}
+			wk.mu.Lock()
+			if wk.balance != nil {
+				v.Balance = wk.balance.String()
+			}
+			v.LastError = ethrpc.RedactText(wk.lastErr)
+			wk.mu.Unlock()
+			for i, o := range g.orders.list(func(o *Order) bool { return o.Chain == id && o.Job == name && o.open() }) {
+				if i == 0 {
+					v.OldestSec, v.Waiting = int64(time.Since(o.Created).Seconds()), ethrpc.RedactText(o.Reason)
+				}
+				v.Open[o.State]++
+			}
+			jobs[id][name] = v
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"stopNew": g.stopped(), "providers": providers, "jobs": jobs})
+}
+
+// =============================================================================
+// Reads: the JSON-RPC methods the proving and relaying programs use, each answered by two agreeing providers
+// =============================================================================
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    string `json:"data,omitempty"`
+}
+
+func (g *Gate) serveRPC(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID     json.RawMessage   `json:"id"`
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
+	}
+	answer := func(result interface{}, e *rpcError) {
+		out := map[string]interface{}{"jsonrpc": "2.0", "id": req.ID}
+		if e != nil {
+			out["error"] = e
+		} else {
+			out["result"] = result
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		answer(nil, &rpcError{Code: -32700, Message: "one request per call: " + err.Error()})
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("chain"), 10, 64)
+	c := g.chains[id]
+	if err != nil || c == nil {
+		answer(nil, &rpcError{Code: -32000, Message: "this gate does not serve that chain"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+	defer cancel()
+	res, err := c.read(ctx, req.Method, req.Params)
+	var rv *RevertError
+	switch {
+	case errors.As(err, &rv):
+		answer(nil, &rpcError{Code: 3, Message: rv.Message, Data: rv.Data.String()})
+	case err != nil:
+		answer(nil, &rpcError{Code: -32001, Message: ethrpc.RedactText(err.Error())})
+	default:
+		answer(res, nil)
+	}
+}
+
+// block resolves a block parameter. "latest" is a recent block every answering provider holds, "finalized" the lowest
+// block any of them calls final.
+func (c *chain) block(ctx context.Context, p json.RawMessage) (*types.Header, error) {
+	if len(p) == 0 || string(p) == "null" {
+		return c.reader.RecentAgreedHeader(ctx)
+	}
+	var s string
+	if json.Unmarshal(p, &s) == nil {
+		switch s {
+		case "latest":
+			return c.reader.RecentAgreedHeader(ctx)
+		case "finalized":
+			return c.finalized(ctx)
+		case "earliest":
+			s = "0x0"
+		}
+		n, err := hexutil.DecodeUint64(s)
+		if err != nil {
+			return nil, fmt.Errorf("block %q is not served: use latest, finalized, earliest, a number or a hash", s)
+		}
+		return c.reader.HeaderByNumber(ctx, new(big.Int).SetUint64(n))
+	}
+	var byHash struct {
+		Hash common.Hash `json:"blockHash"`
+	}
+	if err := json.Unmarshal(p, &byHash); err != nil || byHash.Hash == (common.Hash{}) {
+		return nil, errors.New("the block parameter is not understood")
+	}
+	return c.reader.HeaderByHash(ctx, byHash.Hash)
+}
+
+func (c *chain) read(ctx context.Context, method string, p []json.RawMessage) (interface{}, error) {
+	arg := func(i int) json.RawMessage {
+		if i < len(p) {
+			return p[i]
+		}
+		return nil
+	}
+	switch method {
+	case "eth_chainId":
+		return hexutil.Uint64(c.id), nil // every provider was checked for it before it was asked anything
+	case "eth_blockNumber":
+		h, err := c.reader.RecentAgreedHeader(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return hexutil.Uint64(h.Number.Uint64()), nil
+	case "eth_getBlockByNumber", "eth_getBlockByHash":
+		if string(arg(1)) == "true" {
+			return nil, errors.New("full transactions are not served")
+		}
+		if len(p) == 0 {
+			return nil, errors.New(method + " needs a block")
+		}
+		if method == "eth_getBlockByHash" {
+			return c.block(ctx, json.RawMessage(`{"blockHash":`+string(p[0])+`}`))
+		}
+		return c.block(ctx, p[0])
+	case "eth_call", "eth_getCode", "eth_getBalance", "eth_getStorageAt":
+		n := 1
+		if method == "eth_getStorageAt" {
+			n = 2
+		}
+		if len(p) < n {
+			return nil, fmt.Errorf("%s needs %d parameters", method, n)
+		}
+		h, err := c.block(ctx, arg(n))
+		if err != nil {
+			return nil, err
+		}
+		if method == "eth_call" {
+			return c.agreedCall(ctx, p[0], arg(2), h.Hash())
+		}
+		args := make([]interface{}, n)
+		for i := range args {
+			args[i] = p[i]
+		}
+		return c.agreedState(ctx, method, args, h.Hash())
+	case "eth_getTransactionReceipt":
+		var h common.Hash
+		if err := json.Unmarshal(arg(0), &h); err != nil {
+			return nil, fmt.Errorf("transaction hash: %w", err)
+		}
+		r, err := c.reader.TransactionReceipt(ctx, h)
+		if errors.Is(err, ethereum.NotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return r, nil
+	case "eth_getLogs":
+		var f map[string]interface{}
+		if err := json.Unmarshal(arg(0), &f); err != nil {
+			return nil, fmt.Errorf("log filter: %w", err)
+		}
+		if _, byHash := f["blockHash"]; !byHash { // a provider that lags would answer "none" for blocks it does not have
+			for _, k := range []string{"fromBlock", "toBlock"} {
+				if f[k] == nil {
+					return nil, fmt.Errorf("log filter: %s is required", k)
+				}
+				raw, err := json.Marshal(f[k])
+				if err != nil {
+					return nil, err
+				}
+				h, err := c.block(ctx, raw)
+				if err != nil {
+					return nil, fmt.Errorf("log filter %s: %w", k, err)
+				}
+				f[k] = hexutil.Uint64(h.Number.Uint64())
+			}
+		}
+		return c.agreedLogs(ctx, f)
+	}
+	return nil, fmt.Errorf("method %s is not served by this gate", method)
+}
