@@ -454,11 +454,11 @@ func (c *chain) receipt(ctx context.Context, h common.Hash) (*types.Receipt, err
 	return nil, tooFew(c, "receipt of "+h.Hex(), found+none, rs)
 }
 
-// agreedCall is eth_call at the block with this hash. params are the call object and, when given, the state override.
-func (c *chain) agreedCall(ctx context.Context, call, override json.RawMessage, block common.Hash) (hexutil.Bytes, error) {
+// agreedCall is eth_call at the block with this hash. overrides are, as the caller gave them, the state's and the block's.
+func (c *chain) agreedCall(ctx context.Context, call json.RawMessage, overrides []json.RawMessage, block common.Hash) (hexutil.Bytes, error) {
 	params := []interface{}{call, map[string]interface{}{"blockHash": block}}
-	if len(override) > 0 {
-		params = append(params, override)
+	for _, o := range overrides {
+		params = append(params, o)
 	}
 	type result struct {
 		refused bool

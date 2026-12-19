@@ -116,6 +116,7 @@ func (g *Gate) serveOrderState(w http.ResponseWriter, r *http.Request) {
 
 type jobHealth struct {
 	Address   common.Address `json:"address"`
+	MaxTxGas  uint64         `json:"maxTxGas"` // the most gas one of its transactions may have
 	Balance   string         `json:"balanceWei,omitempty"`
 	Open      map[State]int  `json:"open"`
 	OldestSec int64          `json:"oldestOpenSeconds"`
@@ -128,7 +129,7 @@ func (g *Gate) serveHealth(w http.ResponseWriter, _ *http.Request) {
 	for id, c := range g.chains {
 		providers[id], jobs[id] = c.health(), map[string]jobHealth{}
 		for name, wk := range g.workers[id] {
-			v := jobHealth{Address: wk.from, Open: map[State]int{}}
+			v := jobHealth{Address: wk.from, MaxTxGas: wk.maxTxGas, Open: map[State]int{}}
 			wk.mu.Lock()
 			if wk.balance != nil {
 				v.Balance = wk.balance.String()
@@ -277,7 +278,10 @@ func (c *chain) read(ctx context.Context, method string, p []json.RawMessage) (i
 			return nil, err
 		}
 		if method == "eth_call" {
-			return c.agreedCall(ctx, p[0], arg(2), h.Hash())
+			if len(p) > 4 {
+				return nil, errors.New("eth_call takes a call, a block, and the overrides of state and block")
+			}
+			return c.agreedCall(ctx, p[0], p[min(2, len(p)):], h.Hash())
 		}
 		args := make([]interface{}, n)
 		for i := range args {

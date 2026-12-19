@@ -700,6 +700,12 @@ func TestReadsAreAnswered(t *testing.T) {
 	if got := ask("eth_call", fmt.Sprintf(`[%s,"latest",{"%s":{"code":"0x60015f5260205ff3"}}]`, call, counter))["result"]; got != slot(1).Hex() {
 		t.Fatalf("with the code replaced: %v", got)
 	}
+	if got := ask("eth_call", fmt.Sprintf(`[%s,"latest",{"%s":{"code":"0x425f5260205ff3"}},{"time":"0x70000000"}]`, call, counter))["result"]; got != slot(0x70000000).Hex() {
+		t.Errorf("the block override is not used: %v", got)
+	}
+	if ask("eth_call", `[`+call+`,"latest",{},{},{}]`)["error"] == nil {
+		t.Error("a parameter nobody reads was passed over")
+	}
 	if out := ask("eth_getTransactionReceipt", fmt.Sprintf(`["%s"]`, slot(9))); out["result"] != nil || out["error"] != nil {
 		t.Fatalf("unknown receipt: %v", out)
 	}
