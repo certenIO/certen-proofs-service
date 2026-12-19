@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/certen/proofs-service/lift/pkg/ethrpc"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -347,7 +348,7 @@ func TestAnotherGenesisIsRefused(t *testing.T) {
 	good := c.Genesis
 	c.Genesis = slot(1)
 	r.cfg.Chains[31337] = c
-	if _, err := Open(context.Background(), r.cfg); err == nil || !strings.Contains(err.Error(), "the settings pin") {
+	if _, err := Open(context.Background(), r.cfg); err == nil || !strings.Contains(err.Error(), "as block 0, not") {
 		t.Fatalf("started on another genesis: %v", err)
 	}
 	c.Genesis = good
@@ -359,9 +360,9 @@ func TestAnotherGenesisIsRefused(t *testing.T) {
 	ch := g.chains[31337]
 	p.set(onTag("0x0", string(n.do("eth_getBlockByNumber", "0x1", false))))
 	for _, host := range ch.reader.Hosts() {
-		ch.provider(host).genesisAt = time.Time{} // the check is due again
+		ch.provider(host).pinnedAt = time.Time{} // the check is due again
 	}
-	if _, err := ch.latest(context.Background()); err == nil || !strings.Contains(err.Error(), "the settings pin") {
+	if _, err := ch.latest(context.Background()); err == nil || !strings.Contains(err.Error(), "as block 0, not") {
 		t.Fatalf("read from a chain that was reset: %v", err)
 	}
 	key, _ := crypto.GenerateKey()
@@ -372,6 +373,66 @@ func TestAnotherGenesisIsRefused(t *testing.T) {
 	_ = (backend{ch}).SendTransaction(context.Background(), tx)
 	if c := p.count("eth_sendRawTransaction"); c != 0 {
 		t.Fatal("a transaction was given to a provider of another chain")
+	}
+}
+
+// Providers that have pruned block 0 (two of three on Base Sepolia, 2026-12-19) are tied to the pinned chain by a shared block.
+func TestPrunedProviders(t *testing.T) {
+	n, strange := startNode(t, "--no-mining"), startNode(t, "--no-mining")
+	for _, x := range []*node{n, strange} {
+		x.do("evm_increaseTime", 1000*x.port) // the two chains differ after block 0
+		x.do("anvil_mine", "0x60")
+	}
+	pruned := func(m string, p []json.RawMessage, _ json.RawMessage) string {
+		if m == "eth_getBlockByNumber" && string(p[0]) == `"0x0"` {
+			return `"error":{"code":4444,"message":"pruned history unavailable"}`
+		}
+		return ""
+	}
+	r := newRig(t, n, "relayer")
+	a, b, other := startProxy(t, n, 2, pruned), startProxy(t, n, 3, pruned), startProxy(t, strange, 4, pruned)
+	ctx := context.Background()
+	due := func(c *chain) {
+		for _, h := range c.reader.Hosts() {
+			c.provider(h).pinnedAt = time.Time{}
+		}
+	}
+	open := func(u ...string) *chain {
+		r.rpcs(u...)
+		g, stop := r.open(nil)
+		stop()
+		return g.chains[31337]
+	}
+	full := startProxy(t, n, 5, nil)
+	c := open(full.url, a.url, b.url)
+	if _, err := c.latest(ctx); err != nil {
+		t.Fatalf("two pruned providers and a full one: %v", err)
+	}
+	full.set(func(string, []json.RawMessage, json.RawMessage) string { return "down" })
+	n.do("anvil_mine", "0x60")
+	for i := 0; i < 3; i++ { // the full one is gone; those tied before go on, each from the block it was tied by
+		due(c)
+		if _, err := c.latest(ctx); err != nil {
+			t.Fatalf("round %d without the full provider: %v", i, err)
+		}
+	}
+	if tie := c.provider("127.0.0.2").tie; tie == nil || tie.Number.Uint64() < 0x60 {
+		t.Fatalf("the shared block does not move up: %v", tie)
+	}
+	c.provider("127.0.0.2").tie.Extra = []byte("x") // what it was tied by is no longer what it serves
+	due(c)
+	for _, l := range c.reader.Locators() {
+		if err := c.pinned(ctx, l.Host, c.provider(l.Host), l.Client); l.Host == "127.0.0.2" && !errors.Is(err, ethrpc.ErrGenesisMismatch) {
+			t.Fatalf("a provider that changed its chain: %v", err)
+		}
+	}
+	full.set(nil)
+	if _, err := open(a.url, b.url).latest(ctx); err == nil || !strings.Contains(err.Error(), "does not show block 0") {
+		t.Fatalf("nobody shows block 0: %v", err)
+	}
+	r.rpcs(full.url, other.url)
+	if _, err := Open(ctx, r.cfg); !errors.Is(err, ethrpc.ErrGenesisMismatch) {
+		t.Fatalf("a pruned provider of another chain: %v", err)
 	}
 }
 

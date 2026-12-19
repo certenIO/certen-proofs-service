@@ -84,7 +84,8 @@ type provider struct {
 	reason    string
 	behind    time.Duration // how much older its head is, when that is too much
 	head      uint64
-	genesisAt time.Time
+	pinnedAt  time.Time     // when it was last seen to serve the pinned chain
+	tie       *types.Header // the block that shows it, for a provider without block 0
 }
 
 // chain is one target chain.
@@ -130,25 +131,80 @@ func (c *chain) provider(host string) *provider {
 	return p
 }
 
-// pinned refuses a provider that serves another genesis: a reset chain, or another chain with this id.
+// pinned refuses a provider of another chain than the settings pin: a reset chain, or another one with this id. Most show
+// block 0. One that has pruned it is tied to the pinned chain by a block it shares with a provider that does show block 0;
+// from then on it must keep serving the block it was tied by, which moves up with the chain.
 func (c *chain) pinned(ctx context.Context, host string, p *provider, cl *ethclient.Client) error {
 	p.mu.Lock()
-	fresh := time.Since(p.genesisAt) < genesisRecheck
+	fresh, tie := time.Since(p.pinnedAt) < genesisRecheck, p.tie
 	p.mu.Unlock()
 	if fresh {
 		return nil
 	}
-	h, err := cl.HeaderByNumber(ctx, new(big.Int))
-	if err != nil {
-		return fmt.Errorf("reading its genesis: %w", err)
+	want, number := c.genesis, new(big.Int)
+	if tie != nil {
+		want, number = tie.Hash(), tie.Number
 	}
-	if h.Hash() != c.genesis {
-		return fmt.Errorf("%w: chain %d provider %s serves %s, the settings pin %s", ethrpc.ErrGenesisMismatch, c.id, host, h.Hash(), c.genesis)
+	h, err := cl.HeaderByNumber(ctx, number)
+	switch {
+	case err == nil && h.Hash() != want:
+		p.mu.Lock()
+		p.tie, p.pinnedAt = nil, time.Time{}
+		p.mu.Unlock()
+		return fmt.Errorf("%w: chain %d provider %s serves %s as block %s, not %s", ethrpc.ErrGenesisMismatch, c.id, host, h.Hash(), number, want)
+	case err == nil && tie != nil:
+		if next, nerr := deep(ctx, cl); nerr == nil && next.Number.Cmp(tie.Number) > 0 {
+			tie = next
+		}
+	case err != nil && (ethrpc.IsTransient(err) || ctx.Err() != nil):
+		return fmt.Errorf("reading block %s: %w", number, err)
+	case err != nil:
+		if tie, err = c.tied(ctx, host, cl); err != nil {
+			return err
+		}
 	}
 	p.mu.Lock()
-	p.genesisAt = time.Now()
+	p.tie, p.pinnedAt = tie, time.Now()
 	p.mu.Unlock()
 	return nil
+}
+
+// tieDepth is how far below the head the shared block is: out of reach of an ordinary reorganisation.
+const tieDepth = 64
+
+func deep(ctx context.Context, cl *ethclient.Client) (*types.Header, error) {
+	n, err := cl.BlockNumber(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cl.HeaderByNumber(ctx, new(big.Int).SetUint64(n-min(n, tieDepth)))
+}
+
+// tied finds a block that the provider shares with one that shows the pinned block 0.
+func (c *chain) tied(ctx context.Context, host string, cl *ethclient.Client) (*types.Header, error) {
+	for _, l := range c.reader.Locators() {
+		if l.Host == host {
+			continue
+		}
+		zero, err := l.Client.HeaderByNumber(ctx, new(big.Int))
+		if err != nil || zero.Hash() != c.genesis {
+			continue
+		}
+		theirs, err := deep(ctx, l.Client)
+		if err != nil {
+			continue
+		}
+		ours, err := cl.HeaderByNumber(ctx, theirs.Number)
+		if err != nil {
+			return nil, fmt.Errorf("it does not show block 0, nor block %s to compare: %w", theirs.Number, err)
+		}
+		if ours.Hash() != theirs.Hash() {
+			return nil, fmt.Errorf("%w: chain %d provider %s serves %s as block %s, %s serves %s", ethrpc.ErrGenesisMismatch, c.id, host,
+				ours.Hash(), theirs.Number, l.Host, theirs.Hash())
+		}
+		return ours, nil
+	}
+	return nil, errors.New("it does not show block 0, and no other provider that does answers now")
 }
 
 type reply[T any] struct {
