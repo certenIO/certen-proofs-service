@@ -4,6 +4,7 @@
 package simchain
 
 import (
+	"bufio"
 	"bytes"
 	_ "embed"
 	"encoding/json"
@@ -69,14 +70,36 @@ type Sim struct {
 	next    int // the first transaction that was not sent yet
 }
 
-func free(t testing.TB) string {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+// listen starts an anvil, which takes a free port itself, and gives that port. One that ends before it listens is replaced.
+func listen(t testing.TB, args ...string) string {
+	t.Helper()
+	for try := 1; ; try++ {
+		cmd := exec.Command("anvil", append([]string{"--port", "0"}, args...)...)
+		cmd.Stderr = os.Stderr
+		said, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("these tests need anvil (foundry) on the PATH: %v", err)
+		}
+		stop := time.AfterFunc(time.Minute, func() { _ = cmd.Process.Kill() })
+		lines, all := bufio.NewScanner(said), ""
+		for lines.Scan() {
+			if _, port, ok := strings.Cut(lines.Text(), "Listening on 127.0.0.1:"); ok && stop.Stop() {
+				ended := make(chan struct{})
+				go func() { _, _ = io.Copy(io.Discard, said); close(ended) }()
+				t.Cleanup(func() { _ = cmd.Process.Kill(); <-ended; _ = cmd.Wait() })
+				return strings.TrimSpace(port)
+			}
+			all += lines.Text() + "\n"
+		}
+		err = cmd.Wait()
+		if try == 3 {
+			t.Fatalf("anvil does not listen: %v\n%s", err, all)
+		}
+		t.Logf("anvil ended before it listened, try %d: %v", try, err)
 	}
-	defer l.Close()
-	_, port, _ := net.SplitHostPort(l.Addr().String())
-	return port
 }
 
 // Start runs an anvil with this chain id until the test ends. The final block is two behind the newest.
@@ -105,30 +128,14 @@ func Start(t testing.TB, chainID uint64) *Sim {
 		}
 		s.History = append(s.History, v)
 	}
-	port := free(t)
-	cmd := exec.Command("anvil", "--port", port, "--chain-id", fmt.Sprint(chainID), "--timestamp", fmt.Sprint(s.History[0].Time-10),
-		"--block-base-fee-per-gas", "0", "--gas-limit", "100000000", "--hardfork", "prague", "--slots-in-an-epoch", "1", "--silent")
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("these tests need anvil (foundry) on the PATH: %v", err)
-	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	port := listen(t, "--chain-id", fmt.Sprint(chainID), "--timestamp", fmt.Sprint(s.History[0].Time-10),
+		"--block-base-fee-per-gas", "0", "--gas-limit", "100000000", "--hardfork", "prague", "--slots-in-an-epoch", "1")
 	s.URL = "http://127.0.0.1:" + port
 	var err error
 	if s.RPC, err = rpc.Dial(s.URL); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.RPC.Close)
-	for i := 0; ; i++ {
-		var id hexutil.Uint64
-		if err = s.RPC.Call(&id, "eth_chainId"); err == nil {
-			break
-		}
-		if i == 200 {
-			t.Fatalf("anvil did not answer: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
 	s.Do(nil, "evm_setAutomine", false)
 	s.Do(nil, "anvil_setBalance", s.Kernel, "0x64") // two early legs of the history send 1 wei each
 	return s
