@@ -310,9 +310,34 @@ func (c *Chain) Headers(ctx context.Context, from, to uint64) ([]*types.Header, 
 	})
 }
 
-// Final is the newest block that enough operators call final: the lowest of their answers, so a node that runs ahead moves nothing.
+// stale is how old the final block may be before every node is asked: each chain here makes blocks final within an hour.
+const stale = 2 * time.Hour
+
+// Final is the newest block that enough operators call final: the lowest of their answers, so a node that runs ahead moves nothing. One that lies far
+// behind would move it back, and seen from there a kernel of today does not exist. So when the block is old, all are asked, and it is the newest one
+// that enough of them call final.
 func (c *Chain) Final(ctx context.Context) (*types.Header, error) {
-	return c.lowest(ctx, "finalized", nil)
+	low, err := c.lowest(ctx, "finalized", nil)
+	if err != nil || time.Since(time.Unix(int64(low.Time), 0)) <= stale {
+		return low, err
+	}
+	all, done := make([]uint64, len(c.nodes)), sync.WaitGroup{}
+	short, cancel := context.WithTimeout(ctx, patience)
+	defer cancel()
+	for i := range c.nodes {
+		done.Go(func() {
+			defer func() { _ = recover() }() // an answer that cannot be read is none; here it would end the program
+			if h, err := header(short, c.nodes[i].rpc, "eth_getBlockByNumber", "finalized"); err == nil {
+				all[i] = h.Number.Uint64()
+			}
+		})
+	}
+	done.Wait()
+	slices.Sort(all) // a node without an answer counts as 0
+	if n := all[len(all)-c.need]; n > low.Number.Uint64() {
+		return c.Header(ctx, n)
+	}
+	return low, nil
 }
 
 // Newest is the newest block that enough operators have, with the header they agree on. It may still be replaced. A number that cannot be, seen from

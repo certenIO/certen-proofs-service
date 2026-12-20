@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -417,5 +418,50 @@ func TestCode(t *testing.T) {
 	})
 	if _, err := c.Code(ctx, s.Kernel, s.Head()); !errors.Is(err, chain.ErrTooFew) {
 		t.Error(err)
+	}
+}
+
+// A node whose final block lies days back (zan on Base, seen 2026-12-20) moves nothing while enough others are up to date. When none is, the chain
+// stands still at the newest block that enough of them call final.
+func TestFinalBlockOfANodeThatIsFarBehind(t *testing.T) {
+	s := simchain.Start(t, base)
+	s.Finish()
+	old := s.Head()
+	now := uint64(time.Now().Unix())
+	fresh := s.Mine(now-3600, 0)
+	s.Mine(now-60, 0)
+	s.Mine(now-30, 0)
+	var list []chain.Provider
+	says := map[string]uint64{}
+	var asked [3]atomic.Int64
+	for i, name := range []string{"a", "b", "c"} {
+		p := s.Provider(i + 1)
+		list = append(list, chain.Provider{Operator: name, URL: p.URL})
+		p.Set(func(m string, params []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+			if m == "eth_getBlockByNumber" && string(params[0]) == `"finalized"` {
+				asked[i].Add(1)
+				s.Do(&r, m, hexutil.Uint64(says[name]), false)
+			}
+			return r, nil
+		})
+	}
+	c, err := chain.Dial(ctx, base, &chain.Pin{Hash: s.BlockHash(0)}, list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, x := range []struct{ a, b, c, want uint64 }{
+		{fresh + 1, fresh, 1, fresh}, {1, fresh, fresh + 1, fresh}, {fresh, 1, fresh + 1, fresh}, // one far behind
+		{1, old, fresh, old}, {1, 1, fresh, 1}, {old - 1, old, 1, old - 1}, // too few are up to date: two must say it
+	} {
+		says["a"], says["b"], says["c"] = x.a, x.b, x.c
+		if h, err := c.Final(ctx); err != nil || h.Number.Uint64() != x.want {
+			t.Errorf("%+v: %v", x, err)
+		}
+	}
+	says["a"], says["b"] = fresh, fresh
+	before := asked[2].Load()
+	if _, err := c.Final(ctx); err != nil || asked[2].Load() != before {
+		t.Errorf("a third node was asked while two were up to date: %v", err)
 	}
 }
