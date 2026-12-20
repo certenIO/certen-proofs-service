@@ -996,8 +996,10 @@ func TestWhoUsesTheNonce(t *testing.T) {
 	if free() != 0 {
 		t.Fatal("b is about to take it")
 	}
-	if _, err := g.orders.change("relayer/b", func(o *Order) { o.NotAfter = 1 }); err != nil {
-		t.Fatal(err)
+	for _, k := range []string{"relayer/a", "relayer/b"} {
+		if _, err := g.orders.change(k, func(o *Order) { o.NotAfter = 1 }); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if free() != 1 {
 		t.Fatal("b has ended too")
