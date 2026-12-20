@@ -156,7 +156,7 @@ func StateOf(f Facts, c Core, w uint64) State {
 			if b.Number > c.Number && e.Control != nil {
 				s.Controls = append(s.Controls, controlStep(b, e.Control))
 			}
-			if b.Number > c.Number && (e.Run != nil && (e.Run.TxHash == f.Leg.TxHash || e.Run.TxHash == f.Leg.AfterTx) ||
+			if b.Number > c.Number && (e.Run != nil && (e.Run.TxHash == f.Leg.TxHash || e.Run.TxHash == f.Leg.AfterTx && c.Reason != EpochMoved) ||
 				e.Proof != nil && e.Proof.TxHash == f.Leg.TxHash) {
 				l := Log{Number: b.Number, Hash: b.Hash, Event: e}
 				l.First = e.Proof != nil && !k.proofs[e.Proof.Anchor+"/"+e.Proof.TxHash]
@@ -251,9 +251,11 @@ const (
 	badReason         = "outcome_reason"
 	badCanonical      = "canonical_choice"
 	badProofEvent     = "proof_event_missing"
+	badProofLog       = "intent_proven_log"
 	badAuthorization  = "authorization_status"
 	badControl        = "control_receipt"
 	badEdges          = "epoch_edges"
+	badEvents         = "state_events"
 
 	// These two say that something is missing, not that something is false.
 	controlMissing = "control_receipt_missing"
@@ -319,6 +321,11 @@ func (l Leg) checkEdges(c Core, e *Edges, left uint64) string {
 	return ""
 }
 
+// by says whether a block is the last one or before it. Two blocks of one number are not the same block.
+func by(number uint64, hash string, last uint64, lastHash string) bool {
+	return number < last || number == last && hash == lastHash
+}
+
 // CheckState judges a core with one addition.
 func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) string {
 	known := func(number uint64, hash string) bool { n, ok := src.Final[hash]; return ok && n == number }
@@ -346,13 +353,13 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 	if !known(c.Number, c.Hash) || !known(s.Number, s.Hash) {
 		return badAuthentication
 	}
-	if s.Number < c.Number {
+	if !by(c.Number, c.Hash, s.Number, s.Hash) {
 		return badBeforeBlock
 	}
 	if c.ParentTime > c.Time && (!l.ByEpoch || c.ChainEpoch == 0) {
 		return badBlockTime
 	}
-	if c.Created.Event.Create == nil || c.Created.Number > c.Number {
+	if c.Created.Event.Create == nil || !by(c.Created.Number, c.Created.Hash, c.Number, c.Hash) {
 		return badCreated
 	}
 
@@ -374,7 +381,7 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 	left := uint64(0) // the block in which the kernel left the leg's epoch, if it did by D
 	for _, x := range c.Controls {
 		had := k.epoch == l.Epoch
-		if x.Number > c.Number || !step(x) {
+		if !by(x.Number, x.Hash, c.Number, c.Hash) || !step(x) {
 			return badHistory
 		}
 		if had {
@@ -391,13 +398,13 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 	var laterLeg, laterAfter, ran bool // ran: the leg itself, not another leaf under its hash
 	laterProof := map[string]bool{}
 	for _, x := range s.Controls {
-		if x.Number <= c.Number || x.Number > s.Number || !step(x) {
+		if x.Number <= c.Number || !by(x.Number, x.Hash, s.Number, s.Hash) || !step(x) {
 			return badHistory
 		}
 		laterLeg = laterLeg || l.Kind == 2 && x.TxHash == l.TxHash
 	}
 	for _, x := range s.Later {
-		if x.Number <= c.Number || x.Number > s.Number {
+		if x.Number <= c.Number || !by(x.Number, x.Hash, s.Number, s.Hash) {
 			return badHistory
 		}
 		e := x.Event
@@ -435,7 +442,7 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 		return badUsed
 	}
 	if l.AfterTx != "" {
-		byD := c.AfterRun != nil && c.AfterRun.Event.Run != nil && c.AfterRun.Event.Run.TxHash == l.AfterTx && c.AfterRun.Number <= c.Number
+		byD := c.AfterRun != nil && c.AfterRun.Event.Run != nil && c.AfterRun.Event.Run.TxHash == l.AfterTx && by(c.AfterRun.Number, c.AfterRun.Hash, c.Number, c.Hash)
 		switch {
 		case byD && (!s.AfterUsed || laterAfter), c.AfterRun != nil && !byD, laterAfter && !s.AfterUsed:
 			return badAfterTx
@@ -443,6 +450,8 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 			atD.used[usedKey(1, l.AfterTx)] = true
 		case s.AfterUsed && !laterAfter && c.Reason != EpochMoved:
 			return badAfterTx
+		case laterAfter && c.Reason == EpochMoved && l.AfterTx != l.TxHash:
+			return badEvents // it says nothing about this leg any more
 		}
 	}
 	if c.Time < l.Time {
@@ -480,6 +489,9 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 			continue // no record at W: there was none at D
 		}
 		if c.Proof != nil && c.Proof.First && c.Proof.Event.Proof != nil && *c.Proof.Event.Proof == (Proof{row.Anchor, l.TxHash}) && c.Proof.Number <= c.Number {
+			if c.Proof.Number == c.Number && c.Proof.Hash != c.Hash {
+				return badProofLog
+			}
 			atD.proofs[row.Anchor+"/"+l.TxHash] = true
 			break
 		}
