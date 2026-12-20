@@ -352,7 +352,7 @@ func TestLies(t *testing.T) {
 		"no proof on the anchor":                 {drop(anchor, intentProven), l, "log_gap", ""},
 		"no header in the light client":          {drop(client, common.Hash{}), l, "log_gap", ""},
 		"a CONTROL is missing":                   {drop(w.s.Kernel, controlApplied), gone, "log_gap", ""},
-		"a CONTROL leaves the verifiers it adds": {drop(w.s.Kernel, verifierAdded), gone, "log_gap", ""},
+		"a CONTROL leaves the verifiers it adds": {drop(w.s.Kernel, verifierAdded), gone, "log_gap", "have other changes of the verifiers"},
 		"a run in another block":                 {swap(executed, block(w.blockOf(simchain.RunCfdc)), block(1)), l, "providers_disagree", ""},
 		"a CONTROL in another block":             {swap(controlApplied, block(control), block(1)), left, "providers_disagree", ""},
 		"only the second proof":                  {without(proof.Hash), l, "log_gap", "is not the first on its anchor"},
