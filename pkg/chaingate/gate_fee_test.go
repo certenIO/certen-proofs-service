@@ -1,11 +1,15 @@
 package chaingate
 
 import (
+	"context"
 	"encoding/json"
 	"math/big"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 )
 
@@ -91,6 +95,127 @@ func TestUnknownFee(t *testing.T) {
 	place(t, g, order("b", 2))
 	if o := until(t, g, "b", "final", is(Final)); o.FeeWei != "" || !strings.Contains(o.Unknown, "disagree") {
 		t.Fatalf("two providers disagree: %q %q", o.FeeWei, o.Unknown)
+	}
+}
+
+// The order became final while its cost was unknown: the gate goes on asking, also after a restart, and other orders go on.
+func TestCostIsAskedForAfterFinal(t *testing.T) {
+	for _, why := range []string{"one is down", "one says another price", "until a restart"} {
+		t.Run(why, func(t *testing.T) {
+			t.Parallel()
+			n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "1")
+			r := newRig(t, n, "relayer")
+			noPrice := spoil(map[string]interface{}{"effectiveGasPrice": nil})
+			p, q := startProxy(t, n, 2, nil), startProxy(t, n, 3, noPrice)
+			r.rpcs(n.urls()[0], p.url, q.url)
+			bad := answer("eth_getTransactionReceipt", `"error":{"code":-32603,"message":"busy"}`)
+			if why == "one says another price" {
+				bad = spoil(map[string]interface{}{"effectiveGasPrice": "0x1"})
+			}
+			p.set(bad)
+			g, stop := r.open(nil)
+			place(t, g, order("a", 1))
+			o := until(t, g, "a", "final", is(Final))
+			if o.FeeWei != "" || o.Unknown == "" || !strings.Contains(health(t, g), `"costUnknown":1`) {
+				t.Fatalf("%+v %s", o.Cost, health(t, g))
+			}
+			place(t, g, order("b", 2))
+			until(t, g, "b", "final", is(Final)) // held up by nothing
+			if why == "until a restart" {
+				stop()
+				g, _ = r.open(nil)
+			}
+			p.set(nil)
+			for _, id := range []string{"a", "b"} {
+				o := until(t, g, id, "priced", func(o *Order) bool { return o.FeeWei != "" })
+				if o.State != Final || o.Unknown != "" || o.GasPriceWei == "" {
+					t.Fatalf("%+v", o)
+				}
+			}
+			if strings.Contains(health(t, g), "costUnknown") {
+				t.Error("health still counts it")
+			}
+		})
+	}
+}
+
+// A receipt from another block than the final one says nothing about what the order cost.
+func TestCostIsThatOfTheFinalBlock(t *testing.T) {
+	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "1")
+	r := newRig(t, n, "relayer")
+	g, stop := r.open(nil)
+	place(t, g, order("a", 1))
+	o := until(t, g, "a", "final", is(Final))
+	stop()
+	w := g.workers[31337]["relayer"]
+	for _, b := range []common.Hash{slot(7), o.BlockID} {
+		if _, err := g.orders.change("relayer/a", func(o *Order) { o.BlockID, o.Cost = b, Cost{} }); err != nil {
+			t.Fatal(err)
+		}
+		delete(w.paused, "relayer/a")
+		w.askCost(context.Background())
+		if x := named(g, "a"); (x.FeeWei == "") != (b != o.BlockID) || (x.Unknown == "") != (b == o.BlockID) {
+			t.Errorf("%s: %+v", b, x.Cost)
+		}
+	}
+}
+
+// Nobody can say it: the gate asks ever more rarely, and says so in the log.
+func TestUnknownCostRaisesAnAlarm(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "1")
+	r := newRig(t, n, "relayer")
+	noPrice := spoil(map[string]interface{}{"effectiveGasPrice": nil})
+	p, q := startProxy(t, n, 2, noPrice), startProxy(t, n, 3, noPrice)
+	r.rpcs(p.url, q.url)
+	var alarms, asked atomic.Int64
+	g, _ := r.open(func(w *worker) {
+		w.maxPause = 100 * time.Millisecond
+		w.logf = func(f string, _ ...interface{}) {
+			if strings.HasPrefix(f, "ALARM") {
+				alarms.Add(1)
+			}
+		}
+	})
+	place(t, g, order("a", 1))
+	until(t, g, "a", "final", is(Final))
+	asked.Store(int64(p.count("eth_getTransactionReceipt")))
+	time.Sleep(6 * time.Second)
+	if c := int64(p.count("eth_getTransactionReceipt")) - asked.Load(); c < 5 || c > 15 || alarms.Load() < 2 { // at 50 ms, 100 ms, .. then each second
+		t.Fatalf("asked %d times, %d alarms", c, alarms.Load())
+	}
+}
+
+// The transaction moves to another block with another price, and nobody looked in between: the old cost does not stay.
+func TestCostFollowsTheBlock(t *testing.T) {
+	for _, silent := range []bool{false, true} {
+		n := startNode(t, "--no-mining", "--slots-in-an-epoch", "32")
+		r := newRig(t, n, "relayer")
+		p := startProxy(t, n, 2, nil)
+		r.rpcs(n.urls()[0], p.url)
+		g, stop := r.open(like)
+		place(t, g, order("a", 1))
+		inPool(t, n, g, "a")
+		raw := g.workers[31337]["relayer"].sender.outbox.record("relayer/a").Latest
+		snap := n.do("evm_snapshot")
+		n.do("anvil_mine", "0x1")
+		o := until(t, g, "a", "mined", func(o *Order) bool { return o.FeeWei != "" })
+		stop()
+		n.do("evm_revert", snap)
+		n.do("anvil_dropAllTransactions")
+		n.do("anvil_mine", "0x1")
+		n.do("eth_sendRawTransaction", raw)
+		n.do("anvil_mine", "0x1")
+		if silent {
+			p.set(spoil(map[string]interface{}{"effectiveGasPrice": nil}))
+		}
+		g, stop = r.open(like)
+		x := until(t, g, "a", "in its new block", func(x *Order) bool { return x.Block > 0 && x.BlockID != o.BlockID })
+		if x.FeeWei == o.FeeWei || silent != (x.FeeWei == "") {
+			t.Errorf("the new block's cost is hidden: %v; %q before, %q %q now", silent, o.FeeWei, x.FeeWei, x.Unknown)
+		}
+		stop()
+		once(t, n, 1)
 	}
 }
 

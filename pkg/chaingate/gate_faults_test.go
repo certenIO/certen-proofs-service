@@ -226,6 +226,23 @@ func TestShortLossOfAReceiptIsNotAReorganisation(t *testing.T) {
 	once(t, n, 1)
 }
 
+// Both providers give another transaction's receipt: it is none of this one.
+func TestReceiptOfAnotherTransaction(t *testing.T) {
+	n := startNode(t, "--block-time", "1")
+	r := newRig(t, n, "relayer")
+	a, b := startProxy(t, n, 2, nil), startProxy(t, n, 3, nil)
+	r.rpcs(a.url, b.url)
+	g, _ := r.open(nil)
+	place(t, g, order("a", 1))
+	o := until(t, g, "a", "mined", func(o *Order) bool { return o.Block > 0 })
+	theirs := answer("eth_getTransactionReceipt", `"result":`+string(n.do("eth_getTransactionReceipt", o.TxHash)))
+	a.set(theirs)
+	b.set(theirs)
+	if x, err := g.chains[31337].receipt(context.Background(), slot(7)); err == nil || errors.Is(err, ethereum.NotFound) {
+		t.Fatalf("%v %v", x, err)
+	}
+}
+
 func TestReceiptRules(t *testing.T) {
 	n := startNode(t)
 	r := newRig(t, n, "relayer")
@@ -390,6 +407,28 @@ func TestTheOddProviderIsNamed(t *testing.T) {
 	if h := providersOf(t, g); h["127.0.0.2"].State != "failing" || h["127.0.0.1"].State != "good" || h["localhost"].State != "good" {
 		t.Fatalf("%+v", h)
 	}
+}
+
+// A provider that lies about every nonce is shown as failing while there is work, though its other answers are good.
+func TestHealthOfALiarWhileWorking(t *testing.T) {
+	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "1")
+	r := newRig(t, n, "relayer")
+	p := startProxy(t, n, 2, answer("eth_getTransactionCount", `"result":"0x63"`))
+	r.rpcs(append(n.urls(), p.url)...)
+	g, _ := r.open(func(w *worker) { w.chain.oddFor = 10 * time.Second })
+	place(t, g, order("a", 1))
+	untilHealth(t, g, "127.0.0.2", "a liar", func(h providerHealth) bool { return h.State == "failing" })
+	for i := 0; i < 100; i++ {
+		if i%40 == 0 {
+			place(t, g, order(fmt.Sprint("o", i), 10+i))
+		}
+		if h := providersOf(t, g); h["127.0.0.2"].State != "failing" || !strings.Contains(h["127.0.0.2"].Reason, "eth_getTransactionCount") || h["127.0.0.1"].State != "good" || h["localhost"].State != "good" {
+			t.Fatalf("look %d: %+v", i, h)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	p.set(nil)
+	untilHealth(t, g, "127.0.0.2", "honest for long enough", func(h providerHealth) bool { return h.State == "good" })
 }
 
 // A provider whose chain was reset while the gate runs is noticed by the repeated check, is asked nothing more, and is named.

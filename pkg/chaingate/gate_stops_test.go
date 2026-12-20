@@ -29,7 +29,7 @@ type stopper struct {
 	diskOnly bool
 	target   int
 	trace    []string
-	refuse   int    // how many sends every provider refuses
+	refuse   int    // how many sends of a call every provider refuses
 	kept     string // the first transaction refused
 }
 
@@ -64,7 +64,7 @@ func (c *stoppedClient) SendTransaction(ctx context.Context, tx *types.Transacti
 		return errDead
 	}
 	c.s.mu.Lock()
-	no := c.s.refuse > 0
+	no := c.s.refuse > 0 && len(tx.Data()) > 0
 	if no {
 		c.s.refuse--
 		if c.s.kept == "" {
@@ -83,7 +83,9 @@ func (c *stoppedClient) SendTransaction(ctx context.Context, tx *types.Transacti
 	return err
 }
 
-// Whatever the point, the order runs once and becomes final: after a restart when the process was killed there, and in the
+// Whatever the point, the order runs once and becomes final. One that is refused until after its end time never runs, and one empty
+// transfer uses up the nonce it was signed for; unless the gate was stopped while it was sending: what it finds in flight it sends
+// on, and then it runs once, when it is taken at last: after a restart when the process was killed there, and in the
 // same process when the disk was full for a time from there on.
 func TestStoppedAtEveryPoint(t *testing.T) {
 	var stoppers sync.Map // state folder -> its stopper
@@ -110,7 +112,7 @@ func TestStoppedAtEveryPoint(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { writeFile = writeSynced })
-	for _, story := range []string{"replaced", "refused", "refused and kept", "reorganised"} {
+	for _, story := range []string{"replaced", "refused", "refused and kept", "reorganised", "ended"} {
 		for _, full := range []bool{false, true} {
 			what := map[bool]string{false: ", killed", true: ", disk full"}[full]
 			t.Run(story+what, func(t *testing.T) {
@@ -142,11 +144,18 @@ func stopAt(t *testing.T, n *node, stoppers *sync.Map, story string, full bool, 
 	if strings.HasPrefix(story, "refused") {
 		s.refuse = 2
 	}
+	ended := story == "ended"
+	if ended {
+		s.refuse = 1 << 30
+	}
 	r := newRig(t, n, "relayer")
 	tune := func(w *worker) {
 		w.sender.poll, w.sender.grace, w.sender.resumeWait = 20*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
 		w.sender.sendWait, w.sender.stuckAfter, w.every = 600*time.Millisecond, 150*time.Millisecond, 20*time.Millisecond
 		w.maxPause = 100 * time.Millisecond
+		if ended {
+			w.every = 300 * time.Millisecond // fewer sends before the end time
+		}
 		w.sender.client = &stoppedClient{w.sender.client, s}
 	}
 	block := func(fee string) {
@@ -162,7 +171,14 @@ func stopAt(t *testing.T, n *node, stoppers *sync.Map, story string, full bool, 
 	s.mu.Lock()
 	s.on = true
 	s.mu.Unlock()
-	_, _ = g.Place(order("a", i)) // it may fail: then its owner asks again
+	ask := func() *Order {
+		o := order("a", i)
+		if ended {
+			o.NotAfter = time.Now().Add(time.Second).Unix()
+		}
+		return o
+	}
+	_, _ = g.Place(ask()) // it may fail: then its owner asks again
 	var snap json.RawMessage
 	var deadAt time.Time
 	reorged, used := story != "reorganised", story != "refused and kept"
@@ -184,13 +200,18 @@ func stopAt(t *testing.T, n *node, stoppers *sync.Map, story string, full bool, 
 		}
 		o := named(g, "a")
 		if o == nil {
-			if _, err := g.Place(order("a", i)); err != nil && !errors.Is(err, errDead) {
+			if _, err := g.Place(ask()); err != nil && !errors.Is(err, errDead) {
 				t.Fatal(err)
 			}
 			continue
 		}
-		if o.State == Final {
+		if o.State == Final || ended && o.State == Failed {
 			break
+		}
+		if ended && time.Now().Unix() > o.NotAfter+3 {
+			s.mu.Lock()
+			s.refuse = 0
+			s.mu.Unlock()
 		}
 		s.mu.Lock()
 		kept := s.kept
@@ -222,7 +243,19 @@ func stopAt(t *testing.T, n *node, stoppers *sync.Map, story string, full bool, 
 	s.mu.Lock()
 	trace := s.trace
 	s.mu.Unlock()
-	if o == nil || o.State != Final || runs != 1 {
+	if ended && reached && o != nil && o.State == Final {
+		if runs != 1 || len(freedBy(t, g, "a")) != 0 {
+			t.Errorf("stopped at point %d: ran %d times; %v", target, runs, freedBy(t, g, "a"))
+		}
+	} else if ended {
+		used, want := n.num("eth_getTransactionCount", r.from["relayer"], "latest"), uint64(0)
+		if o != nil && len(o.Tries) > 0 {
+			want = 1
+		}
+		if f := freedBy(t, g, "a"); o == nil || o.State != Failed || runs != 0 || used != want || uint64(len(f)) != want || (want == 1 && f[0].State != Final) {
+			t.Errorf("stopped at point %d (%v): ran %d times, %d nonces used; %+v %v", target, trace[max(0, len(trace)-3):], runs, used, o, f)
+		}
+	} else if o == nil || o.State != Final || runs != 1 {
 		t.Errorf("stopped at point %d (%v): ran %d times; %s", target, trace[max(0, len(trace)-3):], runs, fmt.Sprintf("%+v", o))
 	}
 	if story == "replaced" && !reached && o != nil && len(o.Tries) < 2 {

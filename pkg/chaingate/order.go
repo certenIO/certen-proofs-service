@@ -57,6 +57,8 @@ type Order struct {
 	Cost
 	From    common.Address `json:"from"`            // the key it is sent with
 	Tries   []Try          `json:"tries,omitempty"` // everything ever signed for it, saved before it can leave this process
+	Frees   *uint64        `json:"frees,omitempty"` // the gate's own empty transfer: the nonce it uses up
+	For     string         `json:"for,omitempty"`   // and the order it does that for: the key of that order
 	Created time.Time      `json:"created"`
 	Updated time.Time      `json:"updated"`
 }
@@ -84,6 +86,17 @@ func (o *Order) clone() *Order {
 	c := *o
 	c.Tries = append([]Try(nil), o.Tries...)
 	return &c
+}
+
+// orderView is an order as its caller sees it, with the empty transfers the gate made for it. What those cost belongs to it, and
+// is not part of its own cost.
+type orderView struct {
+	*Order
+	FreedBy []*Order `json:"freedBy,omitempty"`
+}
+
+func (s *orderStore) view(o *Order) orderView {
+	return orderView{o, s.list(func(x *Order) bool { return x.For == o.key() })}
 }
 
 // orderStore keeps one file per order, written whole and synced before the change counts.

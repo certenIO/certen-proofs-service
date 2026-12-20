@@ -97,7 +97,7 @@ func (g *Gate) serveOrder(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		refuse(w, http.StatusInternalServerError, "NOT_SAVED", err.Error())
 	default:
-		writeJSON(w, http.StatusOK, o)
+		writeJSON(w, http.StatusOK, g.orders.view(o))
 	}
 }
 
@@ -111,7 +111,7 @@ func (g *Gate) serveOrderState(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusNotFound, "UNKNOWN_ORDER", "no such order")
 		return
 	}
-	writeJSON(w, http.StatusOK, o)
+	writeJSON(w, http.StatusOK, g.orders.view(o))
 }
 
 type jobHealth struct {
@@ -122,6 +122,7 @@ type jobHealth struct {
 	OldestSec int64          `json:"oldestOpenSeconds"`
 	Waiting   string         `json:"waiting,omitempty"` // what the oldest open order waits for
 	LastError string         `json:"lastError,omitempty"`
+	NoCost    int            `json:"costUnknown,omitempty"` // final orders whose cost is still being asked for: not zero for long is an alarm
 }
 
 func (g *Gate) serveHealth(w http.ResponseWriter, _ *http.Request) {
@@ -142,6 +143,7 @@ func (g *Gate) serveHealth(w http.ResponseWriter, _ *http.Request) {
 				}
 				v.Open[o.State]++
 			}
+			v.NoCost = len(g.orders.list(wk.withoutCost))
 			jobs[id][name] = v
 		}
 	}

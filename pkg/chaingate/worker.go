@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/certen/proofs-service/lift/pkg/ethrpc"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -143,6 +144,7 @@ func (w *worker) mine(s State) func(*Order) bool {
 func (w *worker) run(ctx context.Context) {
 	for {
 		err := w.pass(ctx)
+		w.askCost(ctx) // after the pass, however that ended: it holds up nothing, and nothing holds it up for good
 		msg := ""
 		if err != nil {
 			msg = err.Error()
@@ -312,6 +314,44 @@ func (w *worker) confirm(ctx context.Context) error {
 	return nil
 }
 
+// withoutCost: it is over, and nobody could say yet what it cost.
+func (w *worker) withoutCost(o *Order) bool { return w.mine(Final)(o) && o.FeeWei == "" }
+
+// askCost asks again what a final order cost: one order each time, with growing pauses for each, until it is known. Its block is
+// final, so the cost can only become known, not change.
+func (w *worker) askCost(ctx context.Context) {
+	for _, o := range w.orders.list(w.withoutCost) {
+		p := w.paused[o.key()]
+		if time.Now().Before(p.until) {
+			continue
+		}
+		p.wait = min(max(w.every, 2*p.wait), 10*w.maxPause)
+		p.until = time.Now().Add(p.wait)
+		w.paused[o.key()] = p
+		r, cost, err := w.chain.receiptAndCost(ctx, o.TxHash)
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			cost = Cost{Unknown: ethrpc.RedactText(err.Error())}
+		case r.BlockHash != o.BlockID:
+			cost = Cost{Unknown: "its receipt names another block than the final one"}
+		}
+		if cost.FeeWei != "" {
+			delete(w.paused, o.key())
+		} else if p.wait == 10*w.maxPause {
+			w.logf("ALARM chain %d %s: order %s is final since %s and its cost is still unknown: %s", w.chain.id, w.job, o.ID, stamp(o.Updated), cost.Unknown)
+		}
+		if cost.FeeWei == "" && o.Unknown != "" { // the first reason stays
+			return
+		}
+		if _, err := w.orders.change(o.key(), func(o *Order) { o.Cost = cost }); err != nil {
+			w.logf("order %s: its cost could not be saved: %v", o.ID, err)
+		}
+		return
+	}
+}
+
 // wait puts an order back in the queue with the reason it waits for, and leaves it alone for a while: twice as long each
 // time, up to limit, and not past its end time.
 func (w *worker) wait(o *Order, reason string, limit time.Duration) error {
@@ -329,17 +369,50 @@ func (w *worker) wait(o *Order, reason string, limit time.Duration) error {
 }
 
 // end ends an order that never ran, unless something signed for it can still run: a provider may have kept what it refused.
-// Then the order stays open until its nonce is used up, which the key's next order does. nonce is the key's next one; what was
+// Then the order stays open until its nonce is used up, by the key's next order or by free. nonce is the key's next one; what was
 // signed for an earlier one is known not to have run (earlier).
 func (w *worker) end(o *Order, nonce uint64, reason string) error {
 	for _, t := range o.Tries {
 		if t.Nonce >= nonce {
+			if err := w.free(o, nonce); err != nil {
+				return err
+			}
 			return w.wait(o, fmt.Sprintf("ended (%s), but nonce %d can still be used by what was signed for it", reason, t.Nonce), w.maxPause)
 		}
+	}
+	if len(w.orders.list(func(x *Order) bool { return x.For == o.key() && x.open() })) > 0 { // what it cost is not settled before
+		return w.wait(o, fmt.Sprintf("ended (%s); the empty transfer for its nonce is not final yet", reason), w.maxPause)
 	}
 	delete(w.paused, o.key())
 	_, err := w.orders.change(o.key(), func(o *Order) { o.State, o.Nonce, o.Reason = Failed, nil, reason })
 	return err
+}
+
+// free uses up a nonce that something signed for an ended order could still use: with an empty transfer to the key itself, when
+// no other order is about to take that nonce. The transfer is an order like any other, so every rule for sending holds for it
+// too, and of it and what was signed before only one can run. One transfer serves all orders that wait for the nonce.
+func (w *worker) free(o *Order, nonce uint64) error {
+	if o.Frees != nil {
+		return nil
+	}
+	if len(w.orders.list(func(x *Order) bool {
+		if x.Chain != w.chain.id || x.Job != w.job || x.key() == o.key() {
+			return false
+		}
+		if x.Frees != nil {
+			return *x.Frees == nonce && x.State != Failed // what took its nonce may have left the chain again
+		}
+		_, tried := w.paused[x.key()] // one that could not be sent may wait for days
+		return x.State == Queued && !tried && w.ended(x) == ""
+	})) > 0 {
+		return nil
+	}
+	now := time.Now()
+	w.logf("chain %d %s: an empty transfer uses up nonce %d, because %s has ended and could still run with it", w.chain.id, w.job, nonce, o.ID)
+	w.orders.mu.Lock()
+	defer w.orders.mu.Unlock()
+	return w.orders.write(&Order{ID: fmt.Sprintf("free/%d/%s", nonce, o.ID), Chain: o.Chain, Job: o.Job, To: w.from, // no caller may use a "/"
+		NotAfter: now.Add(maxAhead).Unix(), State: Queued, Frees: &nonce, For: o.key(), Created: now.UTC()})
 }
 
 // note saves what was just signed in its order, before the transaction can leave this process. Its nonce finds the order of a
@@ -372,6 +445,7 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 		_, err := w.chain.receipt(ctx, t.Hash)
 		if err == nil {
 			delete(w.spent, o.key())
+			delete(w.paused, o.key())
 			w.logf("chain %d %s: order %s was mined as %s, which had been refused", w.chain.id, w.job, o.ID, t.Hash)
 			_, err = w.orders.change(o.key(), func(o *Order) { o.State, o.Reason, o.Nonce, o.TxHash = Mined, "", &t.Nonce, t.Hash })
 			return false, err
@@ -381,6 +455,11 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 			return false, err
 		}
 		if t.Nonce > nonce { // it could still run after the new one
+			if w.ended(o) != "" {
+				if err := w.free(o, nonce); err != nil {
+					return false, err
+				}
+			}
 			return false, w.wait(o, w.ended(o)+signedAhead, w.maxPause)
 		}
 		if t.Nonce < nonce {
@@ -417,8 +496,9 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 
 const signedAhead = "it was signed for a later nonce than the key is at now; it waits until that nonce is reached"
 
+// ended is how the reason of an order past its end time begins. An empty transfer has none: its nonce must be used up.
 func (w *worker) ended(o *Order) string {
-	if time.Now().Unix() > o.NotAfter {
+	if o.Frees == nil && time.Now().Unix() > o.NotAfter {
 		return "ended, but "
 	}
 	return ""
@@ -450,7 +530,10 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 	if goOn, err := w.earlier(ctx, o, nonce); err != nil || !goOn {
 		return err
 	}
-	if time.Now().Unix() > o.NotAfter {
+	if o.Frees != nil && nonce > *o.Frees {
+		return w.end(o, nonce, "not needed: another transaction used the nonce")
+	}
+	if w.ended(o) != "" {
 		return w.end(o, nonce, "expired: it could not be sent before its end time")
 	}
 	if ok, err := w.grounded(ctx, nonce); err != nil {
@@ -462,6 +545,8 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 	if err != nil {
 		return err
 	}
+	// For nothing but /health: at one block all must give the same count, so whoever lies about it is named.
+	_, _ = w.chain.agreedState(ctx, "eth_getTransactionCount", []interface{}{w.from}, head.Hash())
 	if o.To != w.from || len(o.Data) != 0 { // an empty transfer to itself moves an idle chain's clock
 		code, err := w.chain.agreedState(ctx, "eth_getCode", []interface{}{o.To}, head.Hash())
 		if err != nil {
