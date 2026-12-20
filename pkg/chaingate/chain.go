@@ -179,6 +179,9 @@ func openChain(ctx context.Context, id int64, cc ChainConfig, folder string) (*c
 	if b, err := os.ReadFile(c.metFile()); err != nil || json.Unmarshal(b, &c.met) != nil || c.met.Genesis != c.genesis || c.met.Sum != c.met.sum() {
 		c.met = metBlock{}
 	}
+	if f := cc.Final; f != nil && f.Number > c.met.Number {
+		c.met = metBlock{Genesis: c.genesis, Number: f.Number, Hash: f.Hash} // the file follows with the next one that two agree on
+	}
 	for _, p := range ask(ctx, c, forHeads, providerBound, func(context.Context, *ethclient.Client) (bool, error) { return true, nil }) {
 		if errors.Is(p.err, ethrpc.ErrGenesisMismatch) {
 			return nil, p.err

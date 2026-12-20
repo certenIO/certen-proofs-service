@@ -13,6 +13,14 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 )
 
+func blockHash(n *node, number uint64) (h common.Hash) {
+	var b struct {
+		Hash common.Hash `json:"hash"`
+	}
+	_ = json.Unmarshal(n.do("eth_getBlockByNumber", fmt.Sprintf("0x%x", number), false), &b)
+	return b.Hash
+}
+
 // Who may say which chain is the pinned one (review 5 of the relayer: S-5, S-6, and rules that had no test).
 func TestWhoVouches(t *testing.T) {
 	ctx := context.Background()
@@ -182,6 +190,42 @@ func TestWhoVouches(t *testing.T) {
 	if _, err := c.finalized(ctx); err != nil {
 		t.Fatal(err)
 	}
+
+	// The first start, with no file, and nobody who shows block 0: only the final block of the settings says which chain it is.
+	alone := func(f *FinalBlock) error {
+		t.Helper()
+		if err := os.Remove(c.metFile()); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		r.rpcs(a.url, b.url)
+		cc := r.cfg.Chains[31337]
+		cc.Final = f
+		r.cfg.Chains[31337] = cc
+		up, err := openChain(ctx, 31337, cc, c.nonces)
+		if err != nil {
+			return err
+		}
+		c = up
+		_, err = c.finalized(ctx)
+		return err
+	}
+	ninth, tenth := blockHash(n, 9), blockHash(n, 10)
+	if err := alone(nil); err == nil {
+		t.Fatal("nobody said which chain it is")
+	}
+	if err := alone(&FinalBlock{Number: 9, Hash: tenth}); err == nil {
+		t.Fatal("another chain than the settings say")
+	}
+	if err := alone(&FinalBlock{Number: 9, Hash: ninth}); err != nil {
+		t.Fatalf("the final block of the settings does not do: %v", err)
+	}
+	if c.met.Number <= 9 || c.met.Sum != c.met.sum() {
+		t.Fatalf("the next final block is not kept: %+v", c.met)
+	}
+	if up, err := openChain(ctx, 31337, r.cfg.Chains[31337], c.nonces); err != nil || up.met != c.met {
+		t.Fatalf("the settings' older block wins over the kept one: %v", err)
+	}
+	c = open(full.url, a.url, b.url)
 
 	// A final block that could not be read is looked for again after a minute, not after ten.
 	a.set(func(m string, p []json.RawMessage, h json.RawMessage) string {

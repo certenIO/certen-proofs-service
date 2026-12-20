@@ -37,10 +37,17 @@ type Config struct {
 type ChainConfig struct {
 	RPCs       []string    `json:"rpcs"`       // at least two hosts; with two, one bad one stops the chain until it recovers
 	Genesis    common.Hash `json:"genesis"`    // hash of block 0: a provider of any other chain is refused, at the start and later
+	Final      *FinalBlock `json:"final"`      // a final block of that chain, if given: most public providers no longer show block 0, and few that do answer
 	MaxGwei    float64     `json:"maxGwei"`    // most this gate pays per gas
 	MaxCostUSD float64     `json:"maxCostUsd"` // most one transaction may cost at worst, without a rollup's fee for L1 data
 	NativeUSD  float64     `json:"nativeUsd"`  // price of the native token used for that
 	MaxTxGas   uint64      `json:"maxTxGas"`   // default 16,777,216
+}
+
+// FinalBlock is a block known to be final, from a source that is trusted as the block 0 above is.
+type FinalBlock struct {
+	Number uint64      `json:"number"`
+	Hash   common.Hash `json:"hash"`
 }
 
 // JobConfig is one sending key and who may use it.
@@ -81,6 +88,9 @@ func (c *Config) check() error {
 	for id, ch := range c.Chains {
 		if len(ethrpc.ProviderHosts(ch.RPCs)) < ethrpc.MinAgreeingProviders {
 			return fmt.Errorf("chain %d: rpcs needs %d different hosts", id, ethrpc.MinAgreeingProviders)
+		}
+		if ch.Final != nil && (ch.Final.Number == 0 || ch.Final.Hash == (common.Hash{})) {
+			return fmt.Errorf("chain %d: final needs the number and the hash of a block after block 0", id)
 		}
 		if ch.Genesis == (common.Hash{}) {
 			return fmt.Errorf("chain %d: genesis, the hash of its block 0, must be set", id)

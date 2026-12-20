@@ -634,16 +634,18 @@ func TestSettingsAreChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, spoil := range map[string]func(*Config, *ChainConfig, *JobConfig){
-		"one host":     func(_ *Config, c *ChainConfig, _ *JobConfig) { c.RPCs = []string{"http://a/1", "http://a/2"} },
-		"no genesis":   func(_ *Config, c *ChainConfig, _ *JobConfig) { c.Genesis = common.Hash{} },
-		"no gwei":      func(_ *Config, c *ChainConfig, _ *JobConfig) { c.MaxGwei = 0 },
-		"no cost":      func(_ *Config, c *ChainConfig, _ *JobConfig) { c.MaxCostUSD = 0 },
-		"no price":     func(_ *Config, c *ChainConfig, _ *JobConfig) { c.NativeUSD = 1e-9 },
-		"no state":     func(c *Config, _ *ChainConfig, _ *JobConfig) { c.StateDir = "" },
-		"no key":       func(_ *Config, _ *ChainConfig, j *JobConfig) { j.Keystore = "" },
-		"no password":  func(_ *Config, _ *ChainConfig, j *JobConfig) { j.PasswordFile = "" },
-		"no token":     func(_ *Config, _ *ChainConfig, j *JobConfig) { j.TokenFile = "" },
-		"strange home": func(_ *Config, _ *ChainConfig, j *JobConfig) { j.Chains = []int64{6} },
+		"one host":                       func(_ *Config, c *ChainConfig, _ *JobConfig) { c.RPCs = []string{"http://a/1", "http://a/2"} },
+		"a final block without a hash":   func(_ *Config, c *ChainConfig, _ *JobConfig) { c.Final = &FinalBlock{Number: 5} },
+		"a final block without a number": func(_ *Config, c *ChainConfig, _ *JobConfig) { c.Final = &FinalBlock{Hash: slot(1)} },
+		"no genesis":                     func(_ *Config, c *ChainConfig, _ *JobConfig) { c.Genesis = common.Hash{} },
+		"no gwei":                        func(_ *Config, c *ChainConfig, _ *JobConfig) { c.MaxGwei = 0 },
+		"no cost":                        func(_ *Config, c *ChainConfig, _ *JobConfig) { c.MaxCostUSD = 0 },
+		"no price":                       func(_ *Config, c *ChainConfig, _ *JobConfig) { c.NativeUSD = 1e-9 },
+		"no state":                       func(c *Config, _ *ChainConfig, _ *JobConfig) { c.StateDir = "" },
+		"no key":                         func(_ *Config, _ *ChainConfig, j *JobConfig) { j.Keystore = "" },
+		"no password":                    func(_ *Config, _ *ChainConfig, j *JobConfig) { j.PasswordFile = "" },
+		"no token":                       func(_ *Config, _ *ChainConfig, j *JobConfig) { j.TokenFile = "" },
+		"strange home":                   func(_ *Config, _ *ChainConfig, j *JobConfig) { j.Chains = []int64{6} },
 	} {
 		c := good()
 		ch, j := c.Chains[5], c.Jobs["j"]
