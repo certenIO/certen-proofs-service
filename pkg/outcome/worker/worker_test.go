@@ -6,9 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -104,10 +101,14 @@ func legOf(t *testing.T, raw []byte, at uint64, edit func(*derivation.Leg)) stor
 			t.Fatal(err)
 		}
 	}
+	return store.Leg{Key: Key(in.Legs[0], in.TxHash), Operators: 2, Record: recordOf(raw, in.TxHash, at)}
+}
+
+func recordOf(raw []byte, hash [32]byte, at uint64) accumulate.Record {
 	sibling := bytes.Repeat([]byte{0xbb}, 32)
-	anchor := sha256.Sum256(append(append([]byte{}, in.TxHash[:]...), sibling...))
-	return store.Leg{Key: Key(in.Legs[0], in.TxHash), Operators: 2, Record: accumulate.Record{Transaction: raw, Block: 1, Time: at,
-		Receipt: accumulate.Receipt{Anchor: hx(anchor[:]), Entries: []accumulate.Entry{{Hash: hx(sibling), Right: true}}}}}
+	anchor := sha256.Sum256(append(append([]byte{}, hash[:]...), sibling...))
+	return accumulate.Record{Transaction: raw, Block: 1, Time: at,
+		Receipt: accumulate.Receipt{Anchor: hx(anchor[:]), Entries: []accumulate.Entry{{Hash: hx(sibling), Right: true}}}}
 }
 
 func (w *world) leg(i int, at uint64) store.Leg { return legOf(w.t, w.s.Intents[i], at, nil) }
@@ -140,18 +141,15 @@ func fileOf(t *testing.T, w *Worker, s store.State) []byte {
 	return raw
 }
 
-// built requires finished evidence, and gives the core. With OUTCOME_DUMP set, the whole file goes there for another verifier to read.
+// built requires finished evidence, and gives the core. The reference verifier judges the whole file afterwards (TestMain).
 func built(t *testing.T, w *Worker, s store.State, status, reason, authorization string, block uint64) evidence.Core {
 	t.Helper()
 	if s.Phase != store.Built || s.Status != status || s.Reason != reason || s.Authorization != authorization || s.Block != block {
 		t.Fatalf("%+v\nwant %s %s %s in block %d", s, status, reason, authorization, block)
 	}
 	raw := fileOf(t, w, s)
-	if dir := os.Getenv("OUTCOME_DUMP"); dir != "" {
-		name := strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())
-		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s-%s.json", name, s.Evidence[2:10])), raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := keepFor(strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())+"-"+s.Evidence[2:10], raw, s); err != nil {
+		t.Fatal(err)
 	}
 	var f struct{ Core evidence.Core }
 	if err := json.Unmarshal(raw, &f); err != nil {

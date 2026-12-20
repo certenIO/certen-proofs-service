@@ -17,7 +17,6 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/lights"
-	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
 )
 
@@ -120,9 +119,51 @@ func proofs(logs []types.Log, txHash string) []logged {
 	return out
 }
 
-// launch checks that the kernel is the one of a release: its address is made of the release's creation code and its arguments, so only that
-// code can have written the log.
-func launch(kernel common.Address, created logged, list release.List) (*evidence.Kernel, error) {
+// called gives find the input of a transaction, and if that is not enough the input of each call in its trace: what a contract in between passed on
+// shows only there. find must prove what it takes.
+func (p *pass) called(ctx context.Context, hash common.Hash, find func(to common.Address, in []byte) bool) error {
+	raw, failed := p.chain.Transaction(ctx, hash)
+	var tx types.Transaction
+	if failed == nil && tx.UnmarshalBinary(raw) == nil {
+		var to common.Address
+		if tx.To() != nil {
+			to = *tx.To()
+		}
+		if find(to, tx.Data()) {
+			return nil
+		}
+	}
+	err := p.chain.Trace(ctx, hash, func(top chain.Frame) error {
+		for frames := []chain.Frame{top}; len(frames) > 0; frames = frames[1:] {
+			if find(frames[0].To, frames[0].Input) {
+				return nil
+			}
+			frames = append(frames, frames[0].Calls...)
+		}
+		return errors.New("no salt in it")
+	})
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return errors.Join(failed, err)
+}
+
+// keep remembers a salt, by the epoch or the kernel that it makes.
+func (c *Chain) keep(of, salt string) {
+	if c.salts == nil {
+		c.salts = map[string]string{}
+	}
+	c.salts[of] = salt
+}
+
+// launch checks that the kernel is the one of a release, and finds its salt, which is in no log. The input of the contract that deploys kernels is the
+// salt and then the creation code, and the kernel's address is made of both, so a word that gives the address is the salt, whoever shows it. And only
+// the release's creation code with the arguments of the log gives the address, so only that code can have written the log.
+func (p *pass) launch(ctx context.Context, created logged) (*evidence.Kernel, error) {
+	kernel := p.kernel
 	v, err := createdArgs.Unpack(created.log.Data)
 	if err != nil { // its own receipt says it
 		return nil, held("kernel_code_unknown", "the log of its creation is not the one of a kernel")
@@ -138,10 +179,25 @@ func launch(kernel common.Address, created logged, list release.List) (*evidence
 	if err != nil {
 		return nil, err
 	}
-	for _, r := range list {
+	if k.Salt = p.chain.salts[p.leg.Kernel]; k.Salt == "" {
+		if err := p.called(ctx, created.log.TxHash, func(to common.Address, in []byte) bool {
+			if len(in) < 32 || crypto.CreateAddress2(to, [32]byte(in), crypto.Keccak256(in[32:])) != kernel {
+				return false
+			}
+			k.Salt = hx(in[:32])
+			return true
+		}); err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			return nil, held("kernel_salt_unknown", "the transaction that made the kernel does not show its salt: %v", err)
+		}
+		p.chain.keep(p.leg.Kernel, k.Salt)
+	}
+	for _, r := range p.w.Releases {
 		for _, b := range r.Kernels {
 			init := append(common.FromHex(b.CreationCode), args...)
-			if crypto.CreateAddress2(common.HexToAddress(b.Deployer), common.HexToHash(b.Salt), crypto.Keccak256(init)) == kernel {
+			if crypto.CreateAddress2(common.HexToAddress(b.Deployer), common.HexToHash(k.Salt), crypto.Keccak256(init)) == kernel {
 				k.CreationHash = b.CreationHash
 				return &k, nil
 			}
@@ -157,49 +213,28 @@ func (p *pass) salt(ctx context.Context, l types.Log, before string, c *rules.Co
 	if s := p.chain.salts[c.NewEpoch]; s != "" && rules.NextEpoch(before, s, c.TxHash) == c.NewEpoch {
 		return s, nil
 	}
-	find := func(in []byte) bool {
+	find := func(_ common.Address, in []byte) bool {
 		for i := 0; i+32 <= len(in); i++ {
 			if w := hx(in[i : i+32]); rules.NextEpoch(before, w, c.TxHash) == c.NewEpoch {
-				if p.chain.salts == nil {
-					p.chain.salts = map[string]string{}
-				}
-				p.chain.salts[c.NewEpoch] = w
+				p.chain.keep(c.NewEpoch, w)
 				return true
 			}
 		}
 		return false
 	}
-	var errs []error
+	var failed error
 	if p.w.Payload != nil {
 		raw, err := p.w.Payload(ctx, common.HexToHash(c.TxHash))
-		if find(raw) {
+		if find(common.Address{}, raw) {
 			return p.chain.salts[c.NewEpoch], nil
 		}
-		errs = append(errs, err)
+		failed = err
 	}
-	raw, err := p.chain.Transaction(ctx, l.TxHash)
-	errs = append(errs, err)
-	var tx types.Transaction
-	if err == nil && tx.UnmarshalBinary(raw) == nil && find(tx.Data()) {
-		return p.chain.salts[c.NewEpoch], nil
+	err := p.called(ctx, l.TxHash, find)
+	if err == nil || ctx.Err() != nil {
+		return p.chain.salts[c.NewEpoch], err
 	}
-	err = p.chain.Trace(ctx, l.TxHash, func(top chain.Frame) error {
-		for frames := []chain.Frame{top}; len(frames) > 0; frames = frames[1:] {
-			if find(frames[0].Input) {
-				return nil
-			}
-			frames = append(frames, frames[0].Calls...)
-		}
-		return errors.New("no salt in it")
-	})
-	if err == nil {
-		return p.chain.salts[c.NewEpoch], nil
-	}
-	errs = append(errs, err)
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	return "", held("control_salt_unknown", "neither Accumulate nor the chain shows the salt of the CONTROL %s: %v", c.TxHash, errors.Join(errs...))
+	return "", held("control_salt_unknown", "neither Accumulate nor the chain shows the salt of the CONTROL %s: %v", c.TxHash, errors.Join(failed, err))
 }
 
 // receiptLogs brings a receipt into the form FirstProof reads.

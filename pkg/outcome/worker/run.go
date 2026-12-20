@@ -20,7 +20,7 @@ const budget = 5 * time.Minute
 
 // patience is how old a trouble may become before an operator is called. A name that does not stand here calls him at once.
 var patience = map[string]time.Duration{
-	"providers_disagree": time.Hour, "log_gap": time.Hour, "step_hop_missing": time.Hour, "step_record_missing": time.Hour, "control_salt_unknown": time.Hour,
+	"providers_disagree": time.Hour, "log_gap": time.Hour, "step_hop_missing": time.Hour, "step_record_missing": time.Hour, "control_salt_unknown": time.Hour, "kernel_salt_unknown": time.Hour,
 	"state_pending": 3 * time.Hour, "awaiting_committee": 14 * time.Hour, "awaiting_next_epoch": 14 * time.Hour, // two epochs of Adiri, and some
 	// Anybody can write such a leg. It is for a person to look at, and not at night.
 	"kernel_not_deployed": 24 * time.Hour, "kernel_code_unknown": 24 * time.Hour, "not_the_kernels_account": 24 * time.Hour, "window_too_far": 8 * 24 * time.Hour,

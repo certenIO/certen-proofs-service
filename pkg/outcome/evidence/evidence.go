@@ -84,6 +84,7 @@ type Kernel struct {
 	LaunchCodeHashes []string `json:"launchCodeHashes"`
 	LaunchVerifiers  []string `json:"launchVerifiers"`
 	PrincipalURL     string   `json:"principalUrl"`
+	Salt             string   `json:"salt"`
 }
 
 type Leg struct {

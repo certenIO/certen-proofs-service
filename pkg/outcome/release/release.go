@@ -40,12 +40,12 @@ type Row struct {
 	} `json:"checkpoint"`
 }
 
-// Build is a kernel's creation code and where it is deployed from.
+// Build is a kernel's creation code and where it is deployed from. The salt is each kernel's own (zkev/1 draft 9): a list that names one is older.
 type Build struct {
-	CreationCode string `json:"creationCode"`
-	CreationHash string `json:"creationHash"`
-	Deployer     string `json:"deployer"`
-	Salt         string `json:"salt"`
+	CreationCode string          `json:"creationCode"`
+	CreationHash string          `json:"creationHash"`
+	Deployer     string          `json:"deployer"`
+	Salt         json.RawMessage `json:"salt"`
 }
 
 // Release is one release. SHA256 is the hash of its canonical bytes, by which evidence names it.
@@ -88,6 +88,13 @@ func Parse(raw []byte) (List, error) {
 			return nil, fmt.Errorf("release %q names an effect asserter, which %s does not have", r.ID, format)
 		}
 		seen[from] = true
+		builds := map[string]bool{}
+		for _, b := range r.Kernels {
+			if b.Salt != nil || builds[b.CreationHash] {
+				return nil, fmt.Errorf("release %q: a kernel build has a salt, or stands there twice", r.ID)
+			}
+			builds[b.CreationHash] = true
+		}
 		bytes, err := canonical(x)
 		if err != nil {
 			return nil, err

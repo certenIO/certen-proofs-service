@@ -280,7 +280,7 @@ func (p *pass) judge(ctx context.Context) error {
 	if _, _, err := p.fromReceipt(ctx, created); err != nil {
 		return err
 	}
-	kernel, err := launch(p.kernel, created, p.w.Releases)
+	kernel, err := p.launch(ctx, created)
 	if err != nil {
 		return err
 	}

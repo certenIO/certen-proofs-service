@@ -650,8 +650,7 @@ func TestTwoLegs(t *testing.T) {
 		t.Fatal(err)
 	}
 	x := w.worker(nil)
-	record := w.leg(cfdc, cfdcTime).Record
-	record.Transaction = both
+	record := recordOf(both, in.TxHash, cfdcTime)
 	leg := func(of, index int) store.Leg {
 		return store.Leg{Key: Key(in.Legs[of], in.TxHash), Index: index, Operators: 2, Record: record}
 	}
