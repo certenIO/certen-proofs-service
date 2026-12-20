@@ -306,6 +306,12 @@ func conformance(t *testing.T, s store.Store) {
 	if at, err := s.Trouble(ctx, "c", "x", now, 0); err != nil || !at {
 		t.Fatal("no alarm at once", err)
 	}
+	alarms, err := s.Alarms(ctx) // not b and d with the kind x: nobody was called for d x, and what is over is gone
+	ok(err)
+	for i := range alarms {
+		alarms[i].Since = alarms[i].Since.UTC()
+	}
+	same(alarms, []store.Alarm{{Subject: "c", Kind: "x", Since: now.UTC()}, {Subject: "d", Kind: "y", Since: now.UTC()}, {Subject: "b", Kind: "x", Since: now.Add(25 * time.Hour).UTC()}})
 
 	ok(s.PutHop(ctx, 1, "0xl", 3, 5, []byte("h")))
 	got, err = s.Hop(ctx, 1, "0xl", 3, 5)

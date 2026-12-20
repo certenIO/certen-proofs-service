@@ -234,7 +234,9 @@ func (s *Sender) Pass(ctx context.Context) error {
 			end := store.Taken // also when it was known already
 			if code == http.StatusConflict {
 				// The gateway has another outcome for this leg. Saying it again changes nothing, and neither does what comes after it.
-				s.log("ALARM the gateway has other facts of leg %s on chain %d than this worker, whose messages for it stop here: %s", p.TxHash, p.ChainID, said)
+				if err := s.trouble(ctx, subject, "other_facts", "the gateway has others than this worker, whose messages for this leg stop here: "+said, 0); err != nil {
+					return err
+				}
 				stuck[p.Key], end = true, store.Refused
 			}
 			if err := s.store.EndPush(ctx, p.ID, end); err != nil {

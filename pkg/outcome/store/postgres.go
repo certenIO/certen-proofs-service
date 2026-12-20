@@ -284,6 +284,24 @@ func (p *Postgres) TroubleOver(ctx context.Context, subject string, but ...strin
 	return p.exec(ctx, `DELETE FROM kernel_troubles WHERE subject = $1 AND NOT kind = ANY ($2)`, subject, pq.Array(append([]string{}, but...)))
 }
 
+func (p *Postgres) Alarms(ctx context.Context) ([]Alarm, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT subject, kind, since FROM kernel_troubles WHERE alarmed_at IS NOT NULL ORDER BY since, subject COLLATE "C", kind COLLATE "C"`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Alarm
+	for rows.Next() {
+		var a Alarm
+		if err := rows.Scan(&a.Subject, &a.Kind, &a.Since); err != nil {
+			return nil, err
+		}
+		a.Since = a.Since.UTC()
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 func (p *Postgres) PutTransaction(ctx context.Context, hash common.Hash, raw []byte) error {
 	return p.exec(ctx, `INSERT INTO kernel_transactions (tx_hash, bytes) VALUES ($1, $2) ON CONFLICT DO NOTHING`, hash.Hex(), raw)
 }

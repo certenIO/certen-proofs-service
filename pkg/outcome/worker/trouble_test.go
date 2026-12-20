@@ -243,13 +243,21 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, stop := context.WithCancel(ctx)
+	var done time.Time
+	x.Now = time.Now
 	x.Log = func(format string, args ...any) {
-		if s, _ := x.Store.State(ctx, l.Key); s.Phase == store.Built {
+		if s, _ := x.Store.State(ctx, l.Key); s.Phase == store.Built && done.IsZero() {
+			done = time.Now()
 			stop()
 		}
 	}
 	if err := x.Run(c, 1); err != nil {
 		t.Fatal(err)
+	}
+	for _, c := range x.rounds() { // each chain, and the legs of none, has said that it lives; the one that was at work, when its round was over
+		if at, ok := x.beats.Load(c); !ok || c == x.Chains[l.ChainID] && at.(time.Time).Before(done) {
+			t.Errorf("the round of %v left no time: %v", c, at)
+		}
 	}
 	if s, _ := x.Store.State(ctx, l.Key); s.Phase != store.Built {
 		t.Fatalf("%+v", s)

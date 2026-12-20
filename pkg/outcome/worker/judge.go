@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -93,6 +94,8 @@ type Worker struct {
 	Build string
 	// Now is the clock; nil is the real one.
 	Now func() time.Time
+
+	beats sync.Map // *Chain: when its last round ended
 }
 
 func (w *Worker) now() time.Time {

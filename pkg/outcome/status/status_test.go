@@ -232,6 +232,11 @@ func TestSender(t *testing.T) {
 					t.Fatalf("pass %d: %s, %d alarms", i+1, got, alarms)
 				}
 			}
+			if name == "a conflict is the end" {
+				if list, _ := s.Alarms(ctx); len(list) != 1 || list[0].Kind != "other_facts" {
+					t.Errorf("nobody is called for it any more: %v", list)
+				}
+			}
 		})
 	}
 

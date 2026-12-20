@@ -237,7 +237,7 @@ func TestRunStartsAnyway(t *testing.T) {
 		}
 	}))
 	defer gateway.Close()
-	c.Gateway, c.Payments = gateway.URL, []feed.List{{Name: "a", Gateway: true}}
+	c.Gateway, c.Payments, c.Report = gateway.URL, []feed.List{{Name: "a", Gateway: true}}, filepath.Join(t.TempDir(), "report.json")
 	t.Setenv("OUTCOME_SERVICE_TOKEN_SECRET", "")
 	if err := run(context.Background(), c, m, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "SECRET is empty") {
 		t.Fatalf("without the credential: %v", err)
@@ -255,7 +255,7 @@ func TestRunStartsAnyway(t *testing.T) {
 	go func() { done <- run(ctx, c, m, &out, 10*time.Millisecond) }()
 	for ctx.Err() == nil {
 		is, _ := m.State(ctx, l.Key)
-		if is.Phase == store.Built && strings.Contains(out.String(), "ALARM chain 11155111: chain_reset") && strings.Contains(out.String(), "too_few_operators") {
+		if is.Phase == store.Built && strings.Contains(out.String(), "ALARM chain 11155111: chain_reset") && strings.Contains(out.String(), "too_few_operators") && strings.Contains(read(c.Report), "chain 11155111: chain_reset") {
 			break
 		}
 		select {
@@ -342,4 +342,9 @@ func (l *lockedBuffer) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()
+}
+
+func read(path string) string {
+	raw, _ := os.ReadFile(path)
+	return string(raw)
 }

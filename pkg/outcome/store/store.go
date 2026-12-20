@@ -3,12 +3,14 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -107,6 +109,12 @@ func goes(was, is State, said, pushes [][]byte) error {
 // Again is how long an alarm is silent after it was raised.
 const Again = 24 * time.Hour
 
+// Alarm is a trouble that somebody was called for, and that is not over.
+type Alarm struct {
+	Subject, Kind string
+	Since         time.Time
+}
+
 // Store is the worker's own database. A file's name is the hash of its bytes, so what a wrong answer once put there is never found under the name
 // of a right one.
 type Store interface {
@@ -129,6 +137,8 @@ type Store interface {
 	// those of the kinds in `but`.
 	Trouble(ctx context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error)
 	TroubleOver(ctx context.Context, subject string, but ...string) error
+	// Alarms are the troubles that last and of which an alarm was raised, the oldest first.
+	Alarms(ctx context.Context) ([]Alarm, error)
 
 	// Logs are all logs of an address up to the cursor. AddLogs adds those of the blocks after `from` up to `to` for several addresses that
 	// stand at `from`, and moves them there, or does nothing.
@@ -320,6 +330,21 @@ func (m *Memory) TroubleOver(_ context.Context, subject string, but ...string) e
 	defer m.mu.Unlock()
 	maps.DeleteFunc(m.troubles, func(k [2]string, _ *trouble) bool { return k[0] == subject && !slices.Contains(but, k[1]) })
 	return nil
+}
+
+func (m *Memory) Alarms(context.Context) ([]Alarm, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Alarm
+	for k, t := range m.troubles {
+		if !t.alarmed.IsZero() {
+			out = append(out, Alarm{k[0], k[1], t.since})
+		}
+	}
+	slices.SortFunc(out, func(a, b Alarm) int {
+		return cmp.Or(a.Since.Compare(b.Since), strings.Compare(a.Subject, b.Subject), strings.Compare(a.Kind, b.Kind))
+	})
+	return out, nil
 }
 
 func (m *Memory) Logs(_ context.Context, chainID uint64, a common.Address) (lights.Cursor, []types.Log, error) {

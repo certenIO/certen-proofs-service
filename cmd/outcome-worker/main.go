@@ -62,6 +62,8 @@ type Config struct {
 	Verifier string `json:"verifier"`
 	// Gateway hears how far each leg is, when it is set (https://host), and may be asked for a list of payments. Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
 	Gateway string `json:"gateway"`
+	// Report is the file that says, twice a minute, what a person must look at: for the watch that calls one.
+	Report string `json:"report"`
 }
 
 // every is the time between two looks.
@@ -206,6 +208,12 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		go func() { f.Run(feeding, every); close(fed) }()
 		defer func() { stop(); <-fed }() // before the store is closed
 	}
+	if c.Report != "" {
+		reporting, stop := context.WithCancel(ctx)
+		reported := make(chan struct{})
+		go func() { defer close(reported); report(reporting, w, c.Report, every) }()
+		defer func() { stop(); <-reported }() // before the store is closed
+	}
 	if c.Gateway == "" {
 		say("no gateway in the config: the status messages wait in the store")
 		return w.Run(ctx, every)
@@ -219,6 +227,26 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	err = w.Run(ctx, every)
 	<-ended // before the store is closed
 	return err
+}
+
+// report writes the worker's report, now and again. When it cannot, the file grows old, and that calls a person as well.
+func report(ctx context.Context, w *worker.Worker, path string, every time.Duration) {
+	for ctx.Err() == nil {
+		raw, err := w.Report(ctx)
+		if err == nil {
+			err = os.WriteFile(path+".new", raw, 0o644)
+		}
+		if err == nil {
+			err = os.Rename(path+".new", path)
+		}
+		if err != nil && ctx.Err() == nil {
+			w.Log("the report: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(every):
+		}
+	}
 }
 
 // open makes a worker for the chains of the config, or for one of them when only is not 0.

@@ -99,11 +99,13 @@ func (w *Worker) Pass(ctx context.Context) error {
 func (w *Worker) Run(ctx context.Context, every time.Duration) error {
 	var wait sync.WaitGroup
 	for _, c := range w.rounds() {
+		w.beats.Store(c, w.now())
 		wait.Go(func() {
 			for ctx.Err() == nil {
 				if err := w.round(ctx, c, budget); err != nil && ctx.Err() == nil {
 					w.Log("a round ended early: %v", err)
 				}
+				w.beats.Store(c, w.now())
 				select {
 				case <-ctx.Done():
 				case <-time.After(every):
