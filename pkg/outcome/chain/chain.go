@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -51,6 +54,39 @@ type Pin struct {
 type node struct {
 	operator string
 	rpc      *rpc.Client
+	traces   *rpc.Client // the same node, for answers that a stranger can make as long as he likes
+}
+
+// mostTrace is the longest trace that is read, in bytes of the answer. One that makes a kernel has some hundred thousand. Anybody can make a call
+// whose trace is longer than the memory here, for a cent.
+const mostTrace = 16 << 20
+
+// errLong is for an answer that is not read to its end.
+var errLong = fmt.Errorf("the trace is longer than %d bytes", mostTrace)
+
+// short is a transport that breaks off an answer that is too long.
+type short struct{}
+
+func (short) RoundTrip(r *http.Request) (*http.Response, error) {
+	a, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil {
+		a.Body = &cut{a.Body, mostTrace}
+	}
+	return a, err
+}
+
+type cut struct {
+	io.ReadCloser
+	left int
+}
+
+func (c *cut) Read(b []byte) (int, error) {
+	if c.left == 0 {
+		return 0, errLong
+	}
+	n, err := c.ReadCloser.Read(b[:min(len(b), c.left)])
+	c.left -= n
+	return n, err
 }
 
 // ahead is how many blocks a chain makes in three hours: so far its newest block may lie before the final one. It stands here because a node that
@@ -105,7 +141,12 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 		if err != nil {
 			return nil, err
 		}
-		c.nodes = append(c.nodes, node{p.Operator, r})
+		t, err := rpc.DialOptions(ctx, p.URL, rpc.WithHTTPClient(&http.Client{Transport: short{}}))
+		if err != nil {
+			r.Close()
+			return nil, ethrpc.RedactError(err)
+		}
+		c.nodes = append(c.nodes, node{p.Operator, r, t})
 	}
 	if len(c.nodes) < c.need {
 		return nil, fmt.Errorf("chain %d: %d operators, %d needed", id, len(c.nodes), c.need)
@@ -117,6 +158,7 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 func (c *Chain) Close() {
 	for _, n := range c.nodes {
 		n.rpc.Close()
+		n.traces.Close()
 	}
 }
 
@@ -408,8 +450,19 @@ type Frame struct {
 // node's trace is taken.
 func (c *Chain) Trace(ctx context.Context, hash common.Hash, use func(Frame) error) error {
 	_, err := anyOf(ctx, c, "trace of "+hash.Hex(), func(ctx context.Context, r *rpc.Client) (Frame, error) {
-		var f Frame
-		return f, r.CallContext(ctx, &f, "debug_traceTransaction", hash, map[string]any{"tracer": "callTracer"})
+		i := slices.IndexFunc(c.nodes, func(n node) bool { return n.rpc == r })
+		for wait := time.Second; ; wait *= 2 {
+			var f Frame
+			err := c.nodes[i].traces.CallContext(ctx, &f, "debug_traceTransaction", hash, map[string]any{"tracer": "callTracer"})
+			if err == nil || !ethrpc.IsTransient(err) {
+				return f, err
+			}
+			select { // a free node that has had enough of us for a moment
+			case <-ctx.Done():
+				return f, err
+			case <-time.After(wait):
+			}
+		}
 	}, use)
 	return err
 }

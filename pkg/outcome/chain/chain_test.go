@@ -1,12 +1,14 @@
 package chain_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -321,4 +323,55 @@ func TestThreeProviders(t *testing.T) {
 		}
 	}
 	t.Fatal("the two were not asked together")
+}
+
+// busy is the answer of a free node that has had enough questions for a moment.
+type busy struct{}
+
+func (busy) Error() string  { return "request rate exceeded" }
+func (busy) ErrorCode() int { return -32005 }
+
+// A stranger can make a trace as long as he likes. It is not read to its end, and another node is asked; a node that is busy is asked again.
+func TestLongTrace(t *testing.T) {
+	s := simchain.Start(t, base)
+	s.Until(simchain.DeployKernel, true)
+	tx := s.Find(simchain.DeployKernel).Hash
+	one, two := s.Provider(1), s.Provider(2)
+	c, err := chain.Dial(ctx, base, &chain.Pin{Hash: s.BlockHash(0)}, []chain.Provider{{Operator: "a", URL: one.URL}, {Operator: "b", URL: two.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	read := func() (f chain.Frame, err error) {
+		err = c.Trace(ctx, tx, func(x chain.Frame) error { f = x; return nil })
+		return f, err
+	}
+	want, err := read()
+	if err != nil || len(want.Input) == 0 {
+		t.Fatal(len(want.Input), err)
+	}
+	long := func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "debug_traceTransaction" {
+			return json.RawMessage(`{"input":"0x` + strings.Repeat("00", 9<<20) + `"}`), nil
+		}
+		return r, nil
+	}
+	one.Set(long)
+	if f, err := read(); err != nil || !bytes.Equal(f.Input, want.Input) {
+		t.Errorf("%d bytes, %v", len(f.Input), err)
+	}
+	two.Set(long)
+	if f, err := read(); err == nil || !strings.Contains(err.Error(), "longer than 16777216 bytes") {
+		t.Errorf("%d bytes, %v", len(f.Input), err)
+	}
+	n := 0
+	two.Set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if n++; n == 1 {
+			return nil, busy{}
+		}
+		return r, nil
+	})
+	if f, err := read(); err != nil || n != 2 || !bytes.Equal(f.Input, want.Input) {
+		t.Errorf("after %d questions: %d bytes, %v", n, len(f.Input), err)
+	}
 }
