@@ -9,8 +9,8 @@ import (
 	"net/url"
 	"os"
 	"reflect"
-	"strings"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -268,6 +268,14 @@ func conformance(t *testing.T, s store.Store) {
 	legs, err = s.Legs(ctx)
 	ok(err)
 	same(legs, []store.Leg{again})
+	more, fewer := again, again
+	more.Operators++
+	fewer.Record.Time++ // the word of fewer operators does not replace that of more
+	ok(s.AddLeg(ctx, more))
+	ok(s.AddLeg(ctx, fewer))
+	legs, err = s.Legs(ctx)
+	ok(err)
+	same(legs, []store.Leg{more})
 	all, err := s.All(ctx) // the finished ones as well
 	ok(err)
 	same([]bool{slices.ContainsFunc(all, func(l store.Leg) bool { return l.Key == a.Key }), slices.ContainsFunc(all, func(l store.Leg) bool { return l.Key == b.Key })}, []bool{true, true})

@@ -118,6 +118,12 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if need == 1 {
 		fmt.Fprintln(out, "NOTE: the config takes the word of one Accumulate operator for a leg's transaction and time.")
 	}
+	if err := accumulate.Check(c.Accumulate); err != nil {
+		return fmt.Errorf("the config: %w", err)
+	}
+	if err := feed.Check(c.Payments); err != nil {
+		return fmt.Errorf("the config: %w", err)
+	}
 	if args[0] == "run" {
 		if build() == "" {
 			return errors.New("this program does not know the commit it was made from, so no refusal would ever wait for another version: build it in the repository, or with -ldflags '-X main.commit=...'")
@@ -148,8 +154,8 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		defer p.Close()
 		return p.AddLeg(ctx, l)
 	}
-	if l.Operators < 2 {
-		fmt.Fprintln(out, "NOTE: one operator's Accumulate node gave the transaction and its time. An entry would need two.")
+	if l.Operators < need {
+		fmt.Fprintf(out, "NOTE: the Accumulate nodes of %d operators gave the transaction and its time. The config wants %d, and an entry would need them.\n", l.Operators, need)
 	}
 	fmt.Fprintln(out, "NOTE: the release list is read from a file, not from Accumulate. An entry would need the account.")
 	if dir == "" {
@@ -178,9 +184,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		return err
 	}
 	say("this is outcome-worker %s", w.Build)
-	if err := feed.Check(c.Payments); err != nil {
-		return fmt.Errorf("the config: %w", err)
-	}
+	w.Operators = operators(c)
 	if len(c.Payments) == 0 {
 		say("no list of payments in the config: legs come in by `outcome-worker add` only")
 	} else {

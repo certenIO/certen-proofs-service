@@ -372,3 +372,43 @@ func TestAListThatLeavesOneOut(t *testing.T) {
 		t.Fatalf("the time before counts: %v", r.log)
 	}
 }
+
+// The config wanted one operator and now wants two. What was taken with one is read again after the start, and only that.
+func TestMoreOperatorsAreWanted(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "l.json")
+	r := newRig(List{Name: "file", From: file})
+	a := r.p.add(t, 84532)
+	write(t, file, a)
+	r.Need, r.ops = 1, 1
+	r.rounds(t, 2, time.Minute)
+	r.ops = 2
+	for _, want := range []int{2, 2} {
+		r.Feed = r.feed(r.Lists...)
+		r.rounds(t, 2, time.Minute)
+		if l, err := r.m.All(context.Background()); err != nil || len(l) != 1 || l[0].Operators != 2 || r.asked[a] != want {
+			t.Fatalf("%v, asked %d times, %v", l, r.asked[a], err)
+		}
+	}
+}
+
+// What was the matter before a start ends after it as well: else the next time the alarm would come at once.
+func TestNamedAgainAfterAStart(t *testing.T) {
+	one, all := filepath.Join(t.TempDir(), "one.json"), filepath.Join(t.TempDir(), "all.json")
+	r := newRig(List{Name: "one", From: one}, List{Name: "all", From: all, Complete: true})
+	a := r.p.add(t, 84532)
+	write(t, one, a)
+	write(t, all)
+	r.rounds(t, 1, time.Hour)
+	r.Feed = r.feed(r.Lists...)
+	write(t, all, a)
+	r.rounds(t, 1, 48*time.Hour)
+	write(t, all)
+	r.rounds(t, 2, time.Hour)
+	if r.said("not_named") != 0 {
+		t.Fatal(r.log)
+	}
+	r.rounds(t, 24, time.Hour)
+	if r.said("not_named") != 1 {
+		t.Fatal(r.log)
+	}
+}

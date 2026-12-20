@@ -92,7 +92,8 @@ func (p *Postgres) AddLeg(ctx context.Context, l Leg) error {
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (chain_id, kernel, kind, tx_hash) DO UPDATE SET leg_index = excluded.leg_index, accumulate_record = excluded.accumulate_record,
 			accumulate_operators = excluded.accumulate_operators
-		WHERE kernel_leg_outcomes.phase IS NULL OR kernel_leg_outcomes.phase IN ('seen', 'observed', 'held')`, n(l.ChainID), l.Kernel, l.Kind, l.TxHash, l.Index, string(record), l.Operators)
+		WHERE (kernel_leg_outcomes.phase IS NULL OR kernel_leg_outcomes.phase IN ('seen', 'observed', 'held'))
+			AND excluded.accumulate_operators >= kernel_leg_outcomes.accumulate_operators`, n(l.ChainID), l.Kernel, l.Kind, l.TxHash, l.Index, string(record), l.Operators)
 }
 
 func (p *Postgres) Legs(ctx context.Context) ([]Leg, error) {

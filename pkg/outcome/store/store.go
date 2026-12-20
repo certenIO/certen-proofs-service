@@ -110,7 +110,7 @@ const Again = 24 * time.Hour
 // Store is the worker's own database. A file's name is the hash of its bytes, so what a wrong answer once put there is never found under the name
 // of a right one.
 type Store interface {
-	AddLeg(context.Context, Leg) error   // a leg without finished evidence takes the newer record
+	AddLeg(context.Context, Leg) error   // a leg without finished evidence takes the newer record, unless fewer operators gave it
 	Legs(context.Context) ([]Leg, error) // those without finished evidence, oldest first
 	All(context.Context) ([]Leg, error)  // every leg, oldest first
 	State(context.Context, Key) (State, error)
@@ -178,8 +178,8 @@ func (m *Memory) AddLeg(_ context.Context, l Leg) error {
 	was, ok := m.states[l.Key]
 	if !ok {
 		m.legs, m.states[l.Key] = append(m.legs, l), State{}
-	} else if unfinished(was.Phase) {
-		m.legs[slices.IndexFunc(m.legs, func(x Leg) bool { return x.Key == l.Key })] = l
+	} else if i := slices.IndexFunc(m.legs, func(x Leg) bool { return x.Key == l.Key }); unfinished(was.Phase) && l.Operators >= m.legs[i].Operators {
+		m.legs[i] = l
 	}
 	return nil
 }

@@ -224,3 +224,25 @@ func TestRareHeaderFields(t *testing.T) {
 		t.Fatalf("\n%x\n%s", raw, want)
 	}
 }
+
+// Two names for one host are one operator.
+func TestOneHostTwice(t *testing.T) {
+	n := func(name, api string, comet ...string) Node { return Node{name, api, comet} }
+	for name, x := range map[string]struct {
+		nodes []Node
+		want  string
+	}{
+		"two operators":      {[]Node{n("a", "https://a.example/v3", "http://a.example:1", "http://A.example:2"), n("b", "https://b.example/v3", "http://c.example")}, ""},
+		"none":               {nil, ""},
+		"one API":            {[]Node{n("a", "https://a.example/v3"), n("b", "http://A.EXAMPLE:8080/v3")}, "a and b are on one host"},
+		"one CometBFT":       {[]Node{n("a", "https://a.example/v3", "http://c.example:1"), n("b", "https://b.example/v3", "http://c.example:2")}, "a and b are on one host"},
+		"crosswise":          {[]Node{n("a", "https://a.example/v3", "http://b.example"), n("b", "https://b.example/v3")}, "a and b are on one host"},
+		"no name":            {[]Node{n("", "https://a.example/v3")}, "no operator"},
+		"no host":            {[]Node{n("a", "a.example/v3")}, "without a host"},
+		"a CometBFT of none": {[]Node{n("a", "https://a.example/v3", "x")}, "without a host"},
+	} {
+		if err := Check(x.nodes); (err == nil) != (x.want == "") || err != nil && !strings.Contains(err.Error(), x.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

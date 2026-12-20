@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -27,6 +28,25 @@ type Node struct {
 	Operator string   `json:"operator"`
 	API      string   `json:"api"`
 	Comet    []string `json:"comet"`
+}
+
+// Check refuses two nodes that share a host: they would count as two operators, and be one.
+func Check(nodes []Node) error {
+	of := map[string]int{}
+	for i, n := range nodes {
+		for _, at := range append([]string{n.API}, n.Comet...) {
+			u, err := url.Parse(at)
+			if err != nil || u.Hostname() == "" || n.Operator == "" {
+				return fmt.Errorf("the Accumulate node %d has no operator, or an address without a host", i+1)
+			}
+			host := strings.ToLower(u.Hostname())
+			if j, ok := of[host]; ok && j != i {
+				return fmt.Errorf("the Accumulate nodes of %s and %s are on one host", nodes[j].Operator, n.Operator)
+			}
+			of[host] = i
+		}
+	}
+	return nil
 }
 
 // Entry is one step of a receipt.

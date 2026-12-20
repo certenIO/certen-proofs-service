@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,7 +29,7 @@ import (
 )
 
 // node answers as Kermit did about the intent cfdc0555.
-func node(t *testing.T) string {
+func node(t *testing.T, host string) string {
 	raw, err := os.ReadFile("../../pkg/outcome/accumulate/testdata/kermit.json")
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func node(t *testing.T) string {
 	if err := json.Unmarshal(raw, &all); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		answer := all[0].Commits[r.URL.Query().Get("height")]
 		if r.Method == http.MethodPost {
 			var q struct {
@@ -57,6 +57,13 @@ func node(t *testing.T) string {
 		}
 		_, _ = w.Write(answer)
 	}))
+	l, err := net.Listen("tcp", host+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Listener.Close()
+	srv.Listener = l
+	srv.Start()
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
@@ -71,8 +78,9 @@ func TestLeg(t *testing.T) {
 	if err := os.WriteFile(list, simchain.Releases, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	url := node(t)
+	hosts := map[string]string{"a": node(t, "127.0.0.1"), "b": node(t, "127.0.0.2")}
 	operator := func(name string) map[string]any {
+		url := hosts[name]
 		return map[string]any{"operator": name, "api": url + "/v3", "comet": []string{url}}
 	}
 	config := func(edit func(map[string]any)) string {
@@ -103,7 +111,7 @@ func TestLeg(t *testing.T) {
 
 	files := filepath.Join(dir, "files")
 	said, err := leg(config(nil), "--kind", "1", "--out", files)
-	if err != nil || !strings.Contains(said, "executed: 2 files in") || strings.Contains(said, "one operator's") {
+	if err != nil || !strings.Contains(said, "executed: 2 files in") || strings.Contains(said, "would need them") {
 		t.Fatalf("%s\n%v", said, err)
 	}
 	found, _ := filepath.Glob(filepath.Join(files, "0x*.json"))
@@ -116,7 +124,11 @@ func TestLeg(t *testing.T) {
 	}
 
 	said, err = leg(config(func(c map[string]any) { c["accumulate"] = []any{operator("a")} }), "--out", files)
-	if err != nil || !strings.Contains(said, "NOTE: one operator's") {
+	if err != nil || !strings.Contains(said, "nodes of 1 operators gave the transaction and its time. The config wants 2,") {
+		t.Fatalf("%s\n%v", said, err)
+	}
+	said, err = leg(config(func(c map[string]any) { c["accumulateOperators"] = 3 }), "--out", files)
+	if err != nil || !strings.Contains(said, "nodes of 2 operators gave the transaction and its time. The config wants 3,") {
 		t.Fatalf("%s\n%v", said, err)
 	}
 	for name, x := range map[string]struct {
@@ -135,6 +147,14 @@ func TestLeg(t *testing.T) {
 		"another pin": {func(c map[string]any) {
 			c["chains"].([]any)[0].(map[string]any)["pin"] = map[string]any{"number": 2, "hash": s.BlockHash(1)}
 		}, nil, "pinned"},
+		"one host twice": {func(c map[string]any) {
+			b := operator("a")
+			b["operator"] = "b"
+			c["accumulate"] = []any{operator("a"), b}
+		}, nil, "on one host"},
+		"two lists of one name": {func(c map[string]any) {
+			c["payments"] = []any{map[string]any{"name": "a", "from": "x"}, map[string]any{"name": "a", "from": "y"}}
+		}, nil, "name of its own"},
 		"no verifier": {func(c map[string]any) { c["verifier"] = "nowhere" }, nil, "the verifier"},
 		"a salt that is none": {func(c map[string]any) {
 			c["chains"].([]any)[0].(map[string]any)["salts"] = map[string]any{s.Kernel.Hex(): "0x01"}
@@ -192,8 +212,8 @@ func TestRunStartsAnyway(t *testing.T) {
 	if err := os.WriteFile(list, simchain.Releases, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	url := node(t)
-	c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: url + "/v3", Comet: []string{url}}, {Operator: "b", API: url + "/v3", Comet: []string{url}}}}
+	one, two := node(t, "127.0.0.1"), node(t, "127.0.0.2")
+	c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: one + "/v3", Comet: []string{one}}, {Operator: "b", API: two + "/v3", Comet: []string{two}}}}
 	raw, _ := json.Marshal([]any{
 		map[string]any{"chainId": 84532, "from": 1, "salts": map[string]any{s.Kernel.Hex(): common.Hash{7}}, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(1).URL}, {Operator: "y", URL: s.Provider(2).URL}}},
 		map[string]any{"chainId": 421614, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: "http://127.0.0.1:1"}, {Operator: "y", URL: "http://127.0.0.2:1"}}},
@@ -211,11 +231,12 @@ func TestRunStartsAnyway(t *testing.T) {
 	if err := os.WriteFile(payments, []byte(`{"payments":[{"tx":"`+tx[2:]+`"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c.Payments = []feed.List{{Name: "a", From: payments}, {Name: "a", From: payments}}
-	if err := run(context.Background(), c, m, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "name of its own") {
-		t.Fatalf("two lists of one name: %v", err)
+	c.Payments = []feed.List{{Name: "a", From: payments}}
+	alone := l // of a payment that no list names, taken when the config wanted one operator
+	alone.TxHash, alone.Operators = "0x"+strings.Repeat("ab", 32), 1
+	if err := m.AddLeg(context.Background(), alone); err != nil {
+		t.Fatal(err)
 	}
-	c.Payments = c.Payments[:1]
 	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
 	defer stop()
 	var out lockedBuffer
@@ -223,7 +244,7 @@ func TestRunStartsAnyway(t *testing.T) {
 	go func() { done <- run(ctx, c, m, &out, 10*time.Millisecond) }()
 	for ctx.Err() == nil {
 		is, _ := m.State(ctx, l.Key)
-		if is.Phase == store.Built && strings.Contains(out.String(), "ALARM chain 11155111: chain_reset") {
+		if is.Phase == store.Built && strings.Contains(out.String(), "ALARM chain 11155111: chain_reset") && strings.Contains(out.String(), "too_few_operators") {
 			break
 		}
 		select {

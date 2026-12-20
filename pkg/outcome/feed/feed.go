@@ -52,7 +52,7 @@ type Feed struct {
 	done  map[string]bool // transactions whose legs are all in the store
 	again map[string]*wait
 
-	absent map[string]bool // what a complete list does not name
+	absent map[string]bool // whether a complete list leaves a payment out; nothing: not looked at since the start
 }
 
 type wait struct {
@@ -126,8 +126,8 @@ func (f *Feed) round(ctx context.Context) error {
 				continue
 			}
 			if slices.Contains(named[tx], l.Name) {
-				if f.absent[subject] {
-					delete(f.absent, subject)
+				if out, known := f.absent[subject]; out || !known { // the trouble may be from before the start
+					f.absent[subject] = false
 					if err := f.Store.TroubleOver(ctx, subject); err != nil {
 						return err
 					}
@@ -230,7 +230,7 @@ func (f *Feed) remember(ctx context.Context) error {
 	}
 	there, one := map[store.Key]bool{}, map[string]store.Leg{}
 	for _, l := range all {
-		there[l.Key] = true
+		there[l.Key] = l.Operators >= f.Need // else the config wanted fewer when it was taken
 		one[strings.TrimPrefix(l.TxHash, "0x")] = l
 	}
 	f.done, f.again, f.absent = map[string]bool{}, map[string]*wait{}, map[string]bool{}
