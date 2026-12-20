@@ -735,6 +735,52 @@ func (c *chain) agreedCall(ctx context.Context, call json.RawMessage, overrides 
 	return out.data, err
 }
 
+// estimate is eth_estimateGas at each provider's own latest block: not all take a block's hash there, and nodes search with different tolerances,
+// so equal answers cannot be asked for. It is the highest of at least two that lie within a factor of two. Only a price rests on it, never a send.
+func (c *chain) estimate(ctx context.Context, params []json.RawMessage) (hexutil.Uint64, error) {
+	args := make([]interface{}, len(params))
+	for i := range params {
+		args[i] = params[i]
+	}
+	type result struct {
+		gas    uint64
+		revert *RevertError
+	}
+	rs := ask(ctx, c, forReads, providerBound, func(cctx context.Context, cl *ethclient.Client) (result, error) {
+		var res hexutil.Uint64
+		err := cl.Client().CallContext(cctx, &res, "eth_estimateGas", args...)
+		if rv := asRevert(err); rv != nil {
+			return result{revert: rv}, nil
+		}
+		return result{gas: uint64(res)}, err
+	})
+	var low, high uint64
+	var revert *RevertError
+	n, runs := 0, 0
+	for _, r := range rs {
+		if r.err != nil {
+			continue
+		}
+		if n++; r.val.revert != nil {
+			revert = r.val.revert
+			continue
+		}
+		if runs++; runs == 1 || r.val.gas < low {
+			low = r.val.gas
+		}
+		high = max(high, r.val.gas)
+	}
+	switch {
+	case n < ethrpc.MinAgreeingProviders:
+		return 0, tooFew(c, "eth_estimateGas", n, rs)
+	case runs == 0:
+		return 0, revert
+	case runs < n || low == 0 || high/2 > low:
+		return 0, fmt.Errorf("%w: chain %d eth_estimateGas: %d of %d say that it runs, with %d to %d gas", ethrpc.ErrProvidersDisagree, c.id, runs, n, low, high)
+	}
+	return hexutil.Uint64(high), nil
+}
+
 // agreedState is a state read (eth_getCode, eth_getBalance, eth_getStorageAt) at the block with this hash.
 func (c *chain) agreedState(ctx context.Context, method string, args []interface{}, block common.Hash) (string, error) {
 	params := append(append([]interface{}{}, args...), map[string]interface{}{"blockHash": block})

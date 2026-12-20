@@ -737,6 +737,18 @@ func TestReadsAreAnswered(t *testing.T) {
 	if got := ask("eth_call", fmt.Sprintf(`[%s,"latest",{"%s":{"code":"0x425f5260205ff3"}},{"time":"0x70000000"}]`, call, counter))["result"]; got != slot(0x70000000).Hex() {
 		t.Errorf("the block override is not used: %v", got)
 	}
+	if e := ask("eth_estimateGas", `[`+call+`,"latest"]`)["error"].(map[string]interface{}); e["code"] != float64(3) {
+		t.Errorf("the estimate of a call that reverts: %v", e)
+	}
+	gas, _ := ask("eth_estimateGas", fmt.Sprintf(`[%s,"latest",{"%s":{"code":"0x60015f5260205ff3"}}]`, call, counter))["result"].(string)
+	if n, err := hexutil.DecodeUint64(gas); err != nil || n < 21000 || n > 40000 {
+		t.Errorf("estimate %q", gas)
+	}
+	for _, params := range []string{`[]`, `[` + call + `,"finalized"]`, `[` + call + `,"latest",{},{}]`} {
+		if ask("eth_estimateGas", params)["error"] == nil {
+			t.Errorf("eth_estimateGas %s was answered", params)
+		}
+	}
 	if ask("eth_call", `[`+call+`,"latest",{},{},{}]`)["error"] == nil {
 		t.Error("a parameter nobody reads was passed over")
 	}

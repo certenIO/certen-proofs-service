@@ -298,6 +298,11 @@ func (c *chain) read(ctx context.Context, method string, p []json.RawMessage) (i
 			args[i] = p[i]
 		}
 		return c.agreedState(ctx, method, args, h.Hash())
+	case "eth_estimateGas":
+		if len(p) < 1 || len(p) > 3 || (len(p) > 1 && string(p[1]) != `"latest"`) {
+			return nil, errors.New("eth_estimateGas takes a call, \"latest\", and the overrides of the state")
+		}
+		return c.estimate(ctx, p)
 	case "eth_getTransactionReceipt":
 		var h common.Hash
 		if err := json.Unmarshal(arg(0), &h); err != nil {

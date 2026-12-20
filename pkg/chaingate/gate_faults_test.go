@@ -474,6 +474,30 @@ func TestHeadFromTheFutureIsRefused(t *testing.T) {
 	}
 }
 
+// The estimate is the highest of two that are near each other: nodes do not give the same number.
+func TestEstimatesNeedNotBeEqual(t *testing.T) {
+	n := startNode(t)
+	r := newRig(t, n, "relayer")
+	p, q := startProxy(t, n, 2, nil), startProxy(t, n, 3, nil)
+	r.rpcs(p.url, q.url)
+	g, stop := r.open(nil)
+	stop()
+	for _, x := range []struct{ a, b, want string }{
+		{`"result":"0x186a0"`, `"result":"0x19000"`, "0x19000"}, {`"result":"0x186a0"`, `"result":"0x30d41"`, "0x30d41"},
+		{`"result":"0x186a0"`, `"result":"0x30d42"`, "disagree"}, {`"result":"0x0"`, `"result":"0x0"`, "disagree"},
+		{`"result":"0x186a0"`, `"error":{"code":3,"message":"execution reverted","data":"0xaa"}`, "disagree"},
+		{`"error":{"code":3,"message":"execution reverted","data":"0xaa"}`, `"error":{"code":3,"message":"execution reverted","data":"0xaa"}`, "execution reverted"},
+		{`"result":"0x186a0"`, `"error":{"code":-32000,"message":"busy"}`, "too few providers"},
+	} {
+		p.set(answer("eth_estimateGas", x.a))
+		q.set(answer("eth_estimateGas", x.b))
+		_, out := post(t, g.Handler(), "/rpc/31337", token("relayer"), fmt.Sprintf(`{"id":1,"method":"eth_estimateGas","params":[{"to":"%s"},"latest"]}`, counter))
+		if got := fmt.Sprint(out["result"], out["error"]); !strings.Contains(got, x.want) {
+			t.Errorf("%s and %s: %s; want %s", x.a, x.b, got, x.want)
+		}
+	}
+}
+
 func TestAnswersAreBounded(t *testing.T) {
 	n := startNode(t)
 	r := newRig(t, n, "relayer")
