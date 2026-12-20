@@ -204,6 +204,50 @@ func conformance(t *testing.T, s store.Store) {
 	same(said(s.Pushes(ctx, a.Key)), []string{"aa 1taken", "aa 2refused", "aa 4"})
 	absent(s.EndPush(ctx, 1<<40, store.Taken))
 
+	// After a decision nothing that comes before it is told, whoever is late. Another decision is told: the gateway then has two, and says so.
+	turn := leg("dd", 1)
+	ok(s.AddLeg(ctx, turn))
+	tell := func(phase string, more ...string) []byte {
+		return []byte(`{"phase":"` + phase + `"` + strings.Join(more, "") + `}`)
+	}
+	decided := func(x store.State, pushes ...[]byte) {
+		t.Helper()
+		was, err := s.State(ctx, turn.Key)
+		ok(err)
+		if err := s.SetState(ctx, turn.Key, x, pushes...); !errors.Is(err, store.ErrDecided) {
+			t.Fatalf("%+v after %+v: %v", x, was, err)
+		}
+		is, err := s.State(ctx, turn.Key)
+		ok(err)
+		same(is, was)
+	}
+	ok(s.SetState(ctx, turn.Key, held, tell("seen"), tell("held")))
+	ok(s.SetState(ctx, turn.Key, held, tell("seen", `,"final":true`)))
+	ok(s.SetState(ctx, turn.Key, built, tell("observed"), tell("evidence_built")))
+	decided(built, tell("held"), tell("seen"))
+	ok(s.SetState(ctx, turn.Key, held, tell("held")))
+	decided(held, tell("seen"))
+	ok(s.SetState(ctx, turn.Key, built, tell("observed", `,"blockNumber":6`)))
+	told := len(said(s.Pushes(ctx, turn.Key)))
+	same(told, 7)
+	// What is verified stays so for everybody but the gate, which holds it with its own evidence. What is written stays for good.
+	verified := built
+	verified.Phase = store.Verified
+	ok(s.SetState(ctx, turn.Key, verified, tell("verified")))
+	for _, x := range []store.State{{}, held, built} {
+		decided(x, tell("held"))
+	}
+	ok(s.SetState(ctx, turn.Key, verified))
+	ok(s.SetState(ctx, turn.Key, refused))
+	ok(s.SetState(ctx, turn.Key, verified))
+	written := verified
+	written.Phase = "written"
+	ok(s.SetState(ctx, turn.Key, written))
+	for _, x := range []store.State{{}, held, built, refused, verified} {
+		decided(x)
+	}
+	same(len(said(s.Pushes(ctx, turn.Key))), told+1)
+
 	late := a
 	late.Record.Time++
 	ok(s.AddLeg(ctx, late)) // a finished leg keeps the record that its evidence was made of

@@ -51,7 +51,8 @@ const MaxNumber = 1<<53 - 1
 
 // News are the messages that a state adds to those made before for the leg. `observed` settles what the customer pays, so it waits until the
 // evidence is built. That a leg ran is told before that, as `seen`, which charges nothing; with `final` once its block is certain. Of a leg that
-// seems not to have run nothing is told before the evidence: the state at W may still show that a node has hidden the run.
+// seems not to have run nothing is told before the evidence: the state at W may still show that a node has hidden the run. After the outcome itself
+// `seen` is not told any more, in whatever block.
 func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Push) ([][]byte, error) {
 	g := legs[leg.Index]
 	if g.NotAfter > MaxNumber {
@@ -82,7 +83,7 @@ func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Pu
 		m.Reason = s.Reason
 	}
 	done := s.Phase == store.Built || s.Phase == store.Verified
-	if s.Status == rules.Executed && s.Tx != "" && !has(body(m)) {
+	if s.Status == rules.Executed && s.Tx != "" && !slices.ContainsFunc(said, store.Decided) {
 		seen := m
 		seen.Phase = "seen"
 		now := body(seen)

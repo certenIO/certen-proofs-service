@@ -64,6 +64,8 @@ func TestNews(t *testing.T) {
 	likely.Phase, likelyHeld.Phase, likelyHeld.Hold = store.Observed, store.Held, "state_pending"
 	verified := ran
 	verified.Phase = store.Verified
+	moved := held("log_gap") // it is said to have run in another block
+	moved.Block, moved.BlockHash = 44, hash("b3")
 	for name, x := range map[string]struct {
 		states []store.State
 		want   string
@@ -81,6 +83,7 @@ func TestNews(t *testing.T) {
 		"a hold that ends":              {[]store.State{held("log_gap"), {}, {}, held("log_gap")}, "seen held:log_gap held: held:log_gap"},
 		"another hold between":          {[]store.State{held("log_gap"), held("state_pending"), held("log_gap")}, "seen held:log_gap held:state_pending held:log_gap"},
 		"held, then built":              {[]store.State{held("log_gap"), ran, ran, verified}, "seen held:log_gap observed evidence_built verified"},
+		"built, then in another block":  {[]store.State{ran, moved, ran}, "seen observed evidence_built held:log_gap held:"},
 		"built, held, and once again":   {[]store.State{ran, held("verifier_crashed"), ran, held("verifier_crashed")}, "seen observed evidence_built held:verifier_crashed held: held:verifier_crashed"},
 	} {
 		s := store.NewMemory()

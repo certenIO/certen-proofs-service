@@ -172,6 +172,10 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	}
 	var is store.State
 	err = w.safely(func() (err error) { is, err = w.Judge(ctx, l); return err })
+	if errors.Is(err, store.ErrDecided) { // the gate was faster, with the file that was there before
+		w.Log("%s: %v", subject(l.Key), err)
+		return false, nil
+	}
 	if err != nil {
 		w.Log("%s: %v", subject(l.Key), err)
 		kind := noAnswer

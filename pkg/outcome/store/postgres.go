@@ -150,7 +150,29 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 			_ = tx.Rollback()
 		}
 	}()
-	res, err := tx.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
+	var was State // the row stays locked until the end
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(phase, ''), coalesce(evidence_sha256, '') FROM kernel_leg_outcomes
+		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4 FOR UPDATE`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash).Scan(&was.Phase, &was.Evidence)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrAbsent
+	}
+	if err != nil {
+		return err
+	}
+	var said [][]byte
+	if len(pushes) > 0 {
+		var all []Push
+		if all, err = pushesIn(ctx, tx, ofLeg, n(k.ChainID), k.Kernel, k.Kind, k.TxHash); err != nil {
+			return err
+		}
+		for _, x := range all {
+			said = append(said, x.Body)
+		}
+	}
+	if err = goes(was, s, said, pushes); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
 			status = nullif($8, ''), reason = nullif($9, ''), authorization_status = nullif($10, ''), effects = nullif($11, ''), deciding_block = $12,
 			deciding_block_hash = nullif($13, ''), evm_tx = nullif($14, ''), leaf = nullif($15, ''), evidence_sha256 = nullif($16, ''), evidence_size = $17,
 			updated_at = $18, deciding_block_time = $19, file_sha256 = nullif($20, ''), refused_by = nullif($21, ''), final = $22, retry_at = $23
@@ -158,13 +180,6 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused, s.Final, retry)
 	if err != nil {
 		return err
-	}
-	c, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if c != 1 {
-		return ErrAbsent
 	}
 	for _, body := range pushes {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO kernel_status_pushes (chain_id, kernel, kind, tx_hash, body) VALUES ($1, $2, $3, $4, $5)`,
@@ -175,8 +190,12 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 	return tx.Commit()
 }
 
-func (p *Postgres) pushes(ctx context.Context, where string, args ...any) ([]Push, error) {
-	rows, err := p.db.QueryContext(ctx, `SELECT id, chain_id, kernel, kind, tx_hash, body, coalesce(end_state, '') FROM kernel_status_pushes p WHERE `+where+` ORDER BY id`, args...)
+const ofLeg = `chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`
+
+func pushesIn(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, where string, args ...any) ([]Push, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, chain_id, kernel, kind, tx_hash, body, coalesce(end_state, '') FROM kernel_status_pushes p WHERE `+where+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -193,11 +212,11 @@ func (p *Postgres) pushes(ctx context.Context, where string, args ...any) ([]Pus
 }
 
 func (p *Postgres) Pushes(ctx context.Context, k Key) ([]Push, error) {
-	return p.pushes(ctx, `chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash)
+	return pushesIn(ctx, p.db, ofLeg, n(k.ChainID), k.Kernel, k.Kind, k.TxHash)
 }
 
 func (p *Postgres) WaitingPushes(ctx context.Context) ([]Push, error) {
-	return p.pushes(ctx, `end_state IS NULL AND NOT EXISTS (SELECT 1 FROM kernel_status_pushes r WHERE r.end_state = 'refused'
+	return pushesIn(ctx, p.db, `end_state IS NULL AND NOT EXISTS (SELECT 1 FROM kernel_status_pushes r WHERE r.end_state = 'refused'
 		AND (r.chain_id, r.kernel, r.kind, r.tx_hash) = (p.chain_id, p.kernel, p.kind, p.tx_hash))`)
 }
 

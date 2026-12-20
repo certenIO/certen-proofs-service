@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -76,6 +77,33 @@ const (
 // ErrAbsent: there is no such row.
 var ErrAbsent = errors.New("not in the store")
 
+// ErrDecided: the leg has gone further than this. What is verified is changed by the gate only, and what is written by nobody; and a message that a
+// leg was seen is not told after its outcome. Somebody was late.
+var ErrDecided = errors.New("the leg has gone further")
+
+// Decided says whether a message tells the outcome of a leg for good, which is what a customer pays for.
+func Decided(body []byte) bool {
+	p := phase(body)
+	return p != "" && p != "seen" && p != Held
+}
+
+func phase(body []byte) string {
+	var m struct{ Phase string }
+	_ = json.Unmarshal(body, &m) // what is no message has none
+	return m.Phase
+}
+
+// goes is the rule of ErrDecided, for both stores. said are the messages made before.
+func goes(was, is State, said, pushes [][]byte) error {
+	last := []string{Verified, "writing", "written"}
+	gate := was.Phase == Verified && is.Phase == Held && is.Evidence != "" && is.Evidence == was.Evidence
+	if slices.Index(last, is.Phase) < slices.Index(last, was.Phase) && !gate ||
+		slices.ContainsFunc(said, Decided) && slices.ContainsFunc(pushes, func(b []byte) bool { return phase(b) == "seen" }) {
+		return ErrDecided
+	}
+	return nil
+}
+
 // Again is how long an alarm is silent after it was raised.
 const Again = 24 * time.Hour
 
@@ -85,7 +113,7 @@ type Store interface {
 	AddLeg(context.Context, Leg) error   // a leg without finished evidence takes the newer record
 	Legs(context.Context) ([]Leg, error) // those without finished evidence, oldest first
 	State(context.Context, Key) (State, error)
-	SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error // all or nothing
+	SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error // all or nothing; never back, see ErrDecided
 	Pushes(context.Context, Key) ([]Push, error)                          // all ever made for a leg, in order
 	WaitingPushes(context.Context) ([]Push, error)                        // in order, without the legs that have a refused one
 	EndPush(ctx context.Context, id int64, end string) error
@@ -141,13 +169,15 @@ func NewMemory() *Memory {
 	return &Memory{states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{}}
 }
 
+func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }
+
 func (m *Memory) AddLeg(_ context.Context, l Leg) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	was, ok := m.states[l.Key]
 	if !ok {
 		m.legs, m.states[l.Key] = append(m.legs, l), State{}
-	} else if was.Phase != Built && was.Phase != Verified {
+	} else if unfinished(was.Phase) {
 		m.legs[slices.IndexFunc(m.legs, func(x Leg) bool { return x.Key == l.Key })] = l
 	}
 	return nil
@@ -158,7 +188,7 @@ func (m *Memory) Legs(context.Context) ([]Leg, error) {
 	defer m.mu.Unlock()
 	var out []Leg
 	for _, l := range m.legs {
-		if p := m.states[l.Key].Phase; p != Built && p != Verified {
+		if unfinished(m.states[l.Key].Phase) {
 			out = append(out, l)
 		}
 	}
@@ -177,8 +207,18 @@ func (m *Memory) State(_ context.Context, k Key) (State, error) {
 func (m *Memory) SetState(_ context.Context, k Key, s State, pushes ...[]byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.states[k]; !ok {
+	was, ok := m.states[k]
+	if !ok {
 		return ErrAbsent
+	}
+	var said [][]byte
+	for _, p := range m.pushes {
+		if p.Key == k {
+			said = append(said, p.Body)
+		}
+	}
+	if err := goes(was, s, said, pushes); err != nil {
+		return err
 	}
 	m.states[k] = s
 	for _, body := range pushes {

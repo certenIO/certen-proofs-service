@@ -290,3 +290,34 @@ func TestNothingIsChargedBeforeTheEvidence(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// The gate comes back to a leg while the worker builds its evidence anew. What the gate has verified is for the writer, and the worker's answer is late.
+func TestGateIsFaster(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	s := judge(t, x, l)
+	s.Phase, s.Hold, s.Refused = store.Held, "evidence_unverifiable:state", "an older version"
+	if err := x.Store.SetState(ctx, l.Key, s); err != nil {
+		t.Fatal(err)
+	}
+	heard, fast := alarms(x), s
+	fast.Phase, fast.Hold, fast.Refused = store.Verified, "", ""
+	first := true
+	w.set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if first && m == "eth_getLogs" {
+			first = false
+			if err := x.Store.SetState(ctx, l.Key, fast); err != nil {
+				t.Error(err)
+			}
+		}
+		return r, nil
+	}, nil)
+	if err := x.Store.DropLogs(ctx, base, w.s.Kernel); err != nil {
+		t.Fatal(err)
+	}
+	if now := look(t, x, l); now != fast || first || len(*heard) != 0 {
+		t.Errorf("%+v %v", now, *heard)
+	}
+}
