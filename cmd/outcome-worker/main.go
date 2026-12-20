@@ -31,6 +31,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/feed"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -54,6 +55,8 @@ type Config struct {
 		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
 		Salts map[common.Address]common.Hash `json:"salts"`
 	} `json:"chains"`
+	// Payments are the lists that say which payments there are. Without one, legs come in by "add" only.
+	Payments []feed.List `json:"payments"`
 	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
 	Verifier string `json:"verifier"`
 	// Gateway hears how far each leg is, when it is set (https://host). Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
@@ -108,10 +111,7 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if err := d.Decode(&c); err != nil {
 		return fmt.Errorf("the config: %w", err)
 	}
-	need := 2
-	if c.AccumulateOperators != nil {
-		need = *c.AccumulateOperators
-	}
+	need := operators(c)
 	if need < 1 {
 		return errors.New("the config: accumulateOperators is the number of operators that must agree, so at least 1")
 	}
@@ -162,6 +162,14 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	return one(ctx, w, l, dir, out, every)
 }
 
+// operators is how many must give the same transaction.
+func operators(c Config) int {
+	if c.AccumulateOperators != nil {
+		return *c.AccumulateOperators
+	}
+	return 2
+}
+
 // run looks at the legs of the store and tells the gateway, until ctx ends.
 func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time.Duration) error {
 	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
@@ -170,6 +178,24 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		return err
 	}
 	say("this is outcome-worker %s", w.Build)
+	if err := feed.Check(c.Payments); err != nil {
+		return fmt.Errorf("the config: %w", err)
+	}
+	if len(c.Payments) == 0 {
+		say("no list of payments in the config: legs come in by `outcome-worker add` only")
+	} else {
+		f := &feed.Feed{Lists: c.Payments, Need: operators(c), Serves: map[uint64]bool{}, Store: s, Log: say, Now: time.Now,
+			Read: func(ctx context.Context, hash [32]byte) (accumulate.Record, int, error) {
+				return accumulate.Read(ctx, c.Accumulate, hash)
+			}}
+		for id := range w.Chains {
+			f.Serves[id] = true
+		}
+		feeding, stop := context.WithCancel(ctx)
+		fed := make(chan struct{})
+		go func() { f.Run(feeding, every); close(fed) }()
+		defer func() { stop(); <-fed }() // before the store is closed
+	}
 	if c.Gateway == "" {
 		say("no gateway in the config: the status messages wait in the store")
 		return w.Run(ctx, every)

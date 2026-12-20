@@ -1,0 +1,374 @@
+package feed
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+// payments are records of transactions with legs on these chains, by their hash.
+type payments map[string]accumulate.Record
+
+func (p payments) add(t *testing.T, chains ...int64) string {
+	t.Helper()
+	b := real(t)
+	in, err := accumulate.Open(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := derivation.EncodeIndex(in.Legs)
+	in.Legs[0].ChainID, in.Legs[0].NotBefore = big.NewInt(chains[0]), in.Legs[0].NotBefore+uint64(len(p)) // each is another transaction
+	for _, c := range chains[1:] {
+		g := in.Legs[0]
+		g.ChainID = big.NewInt(c)
+		in.Legs = append(in.Legs, g)
+	}
+	// 01 header, 02 body; the body is 01 05, 02 entry; the entry is 01 03 and an 02 for each item, the first of which is the index
+	part := func(n byte, x []byte) []byte { return append(binary.AppendUvarint([]byte{n}, uint64(len(x))), x...) }
+	n, w := binary.Uvarint(b[1:])
+	head, rest := b[1+w:1+w+int(n)], b[bytes.Index(b, was)+len(was):]
+	entry := slices.Concat([]byte{1, 3}, part(2, derivation.EncodeIndex(in.Legs)), rest)
+	b = append(part(1, head), part(2, append([]byte{1, 5}, part(2, entry)...))...)
+	if in, err = accumulate.Open(b); err != nil {
+		t.Fatal(err)
+	}
+	tx := hex.EncodeToString(in.TxHash[:])
+	p[tx] = accumulate.Record{Transaction: b, Block: 7}
+	return tx
+}
+
+// real is a payment on Kermit, as its node gave it.
+var real = func() func(*testing.T) []byte {
+	var kept []byte
+	return func(t *testing.T) []byte {
+		t.Helper()
+		if kept != nil {
+			return bytes.Clone(kept)
+		}
+		raw, err := os.ReadFile("../accumulate/testdata/kermit.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var all []struct {
+			Message json.RawMessage
+			Entry   json.RawMessage
+			Commits map[string]json.RawMessage
+		}
+		if err := json.Unmarshal(raw, &all); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			answer := all[0].Commits[r.URL.Query().Get("height")]
+			if r.Method == http.MethodPost {
+				var q struct {
+					Params struct{ Query map[string]any }
+				}
+				_ = json.NewDecoder(r.Body).Decode(&q)
+				result := all[0].Message
+				if q.Params.Query["queryType"] == "chain" {
+					result = all[0].Entry
+				}
+				answer, _ = json.Marshal(map[string]json.RawMessage{"result": result})
+			}
+			_, _ = w.Write(answer)
+		}))
+		defer srv.Close()
+		const tx = "cfdc0555a22ea4f6c6615fd1d315ea8344cd26a9f81b562b322ae0b6c7d3bcfe"
+		hash, _ := hex.DecodeString(tx)
+		record, _, err := accumulate.Read(context.Background(), []accumulate.Node{{Operator: "a", API: srv.URL + "/v3", Comet: []string{srv.URL}}}, [32]byte(hash))
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept = record.Transaction
+		return bytes.Clone(kept)
+	}
+}()
+
+type rig struct {
+	*Feed
+	m     *store.Memory
+	p     payments
+	now   time.Time
+	asked map[string]int
+	fails map[string]error
+	ops   int
+	log   []string
+}
+
+func newRig(lists ...List) *rig {
+	r := &rig{m: store.NewMemory(), p: payments{}, now: time.Unix(1_800_000_000, 0), asked: map[string]int{}, fails: map[string]error{}, ops: 2}
+	r.Feed = r.feed(lists...)
+	return r
+}
+
+// feed is the same worker after a start.
+func (r *rig) feed(lists ...List) *Feed {
+	return &Feed{Lists: lists, Need: 2, Serves: map[uint64]bool{84532: true}, Store: r.m, Now: func() time.Time { return r.now },
+		Log: func(f string, a ...any) { r.log = append(r.log, fmt.Sprintf(f, a...)) },
+		Read: func(_ context.Context, h [32]byte) (accumulate.Record, int, error) {
+			tx := hex.EncodeToString(h[:])
+			r.asked[tx]++
+			if err := r.fails[tx]; err != nil {
+				return accumulate.Record{}, 0, err
+			}
+			return r.p[tx], r.ops, nil
+		}}
+}
+
+func (r *rig) rounds(t *testing.T, n int, every time.Duration) {
+	t.Helper()
+	for range n {
+		if err := r.round(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		r.now = r.now.Add(every)
+	}
+}
+
+func (r *rig) said(what string) (n int) {
+	for _, l := range r.log {
+		if strings.Contains(l, what) {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *rig) legs(t *testing.T) int {
+	t.Helper()
+	l, err := r.m.All(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(l)
+}
+
+func write(t *testing.T, file string, txs ...string) {
+	t.Helper()
+	list := []map[string]any{}
+	for _, tx := range txs {
+		list = append(list, map[string]any{"tx": tx, "chain": 1}) // more than is needed may stand there
+	}
+	raw, _ := json.Marshal(map[string]any{"payments": list})
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPaymentsAreTakenOnce(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "l.json")
+	var answer func(http.ResponseWriter)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { answer(w) }))
+	defer srv.Close()
+	r := newRig(List{Name: "file", From: file}, List{Name: "address", From: srv.URL + "/?key=secret"})
+	a, b := r.p.add(t, 84532), r.p.add(t, 84532)
+	write(t, file, a)
+	answer = func(w http.ResponseWriter) {
+		fmt.Fprintf(w, `{"payments":[{"tx":"0x%s"},{"tx":"%s"}]}`, strings.ToUpper(b), a)
+	}
+	r.rounds(t, 3, time.Minute)
+	if r.legs(t) != 2 || r.asked[a] != 1 || r.asked[b] != 1 {
+		t.Fatalf("%d legs, asked %v, %v", r.legs(t), r.asked, r.log)
+	}
+	// After a start what is there whole is not read again.
+	r.Feed = r.feed(r.Lists...)
+	r.rounds(t, 2, time.Minute)
+	if r.asked[a] != 1 || r.asked[b] != 1 {
+		t.Fatalf("read again: %v", r.asked)
+	}
+	// One list is away: the other one goes on, and after a quarter of an hour there is an alarm, without the address.
+	answer = func(w http.ResponseWriter) { http.Error(w, "no", 503) }
+	c := r.p.add(t, 84532)
+	write(t, file, a, c)
+	r.rounds(t, 1, 14*time.Minute)
+	r.rounds(t, 1, 2*time.Minute)
+	if r.legs(t) != 3 || r.said("ALARM") != 0 {
+		t.Fatalf("%d legs, %v", r.legs(t), r.log)
+	}
+	r.rounds(t, 3, time.Minute)
+	if r.said("ALARM the list address: no_answer: HTTP 503") != 1 {
+		t.Fatal(r.log)
+	}
+	srv.Close()
+	if _, err := get(context.Background(), r.Lists[1].From); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("the address of a list would be in the log: %v", err)
+	}
+}
+
+func TestWhatIsNoList(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "l.json")
+	r := newRig(List{Name: "file", From: file})
+	a := r.p.add(t, 84532)
+	for name, text := range map[string]string{"nothing": "", "another form": `{"wanted":[]}`, "cut off": `{"payments":[{"tx":"` + a, "a bad entry": `{"payments":[{"tx":"` + a + `"},{"tx":"zz"}]}`,
+		"a short hash": `{"payments":[{"tx":"` + a[:62] + `"},{"tx":"` + a + `"}]}`} {
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := get(context.Background(), file); err == nil {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	write(t, file)
+	if got, err := get(context.Background(), file); err != nil || len(got) != 0 {
+		t.Errorf("an empty list is one: %v %v", got, err)
+	}
+	for name, l := range map[string][]List{"no name": {{From: "x"}}, "no place": {{Name: "x"}}, "twice": {{Name: "x", From: "a"}, {Name: "x", From: "b"}}} {
+		if Check(l) == nil {
+			t.Error(name)
+		}
+	}
+}
+
+func TestWhatCannotBeRead(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "l.json")
+	r := newRig(List{Name: "file", From: file})
+	a, b := r.p.add(t, 84532), r.p.add(t, 84532)
+	r.fails[a] = errors.New("not delivered")
+	write(t, file, a, b)
+	r.rounds(t, 60, time.Minute)
+	if r.legs(t) != 1 || r.asked[a] != 6 { // at 0, 1, 3, 7, 15 and 31 minutes
+		t.Fatalf("%d legs, asked %v", r.legs(t), r.asked)
+	}
+	r.rounds(t, 40, time.Hour)
+	if n := r.asked[a]; n < 10 || n > 16 || r.said("ALARM payment "+a+": cannot_be_taken: not delivered") != 1 {
+		t.Fatalf("asked %d times, %v", n, r.log)
+	}
+	delete(r.fails, a)
+	r.rounds(t, 7, time.Hour)
+	if r.legs(t) != 2 {
+		t.Fatal("it is never taken")
+	}
+
+	// A list that is away drops nothing: the wait for what cannot be read goes on.
+	r.fails[a] = errors.New("not delivered")
+	r.done[a] = false
+	r.rounds(t, 1, time.Second)
+	r.Lists = append(r.Lists, List{Name: "away", From: file + "x"})
+	write(t, file, b)
+	n := r.asked[a]
+	r.rounds(t, 1, time.Second)
+	write(t, file, a, b)
+	if r.rounds(t, 1, time.Hour); r.asked[a] != n {
+		t.Fatal("it is asked again at once")
+	}
+	r.Lists = r.Lists[:1]
+	delete(r.fails, a)
+	r.rounds(t, 1, time.Hour)
+
+	// One operator less than wanted, and bytes that end the program.
+	c, d := r.p.add(t, 84532), strings.Repeat("ab", 32)
+	write(t, file, a, b, c, d)
+	r.ops = 1
+	r.rounds(t, 1, time.Hour)
+	if r.legs(t) != 2 || r.asked[c] != 1 || r.asked[d] != 1 {
+		t.Fatalf("one operator's word is taken: %v", r.asked)
+	}
+	r.ops = 2
+	read := r.Read
+	r.Read = func(ctx context.Context, h [32]byte) (accumulate.Record, int, error) {
+		if hex.EncodeToString(h[:]) == d {
+			panic("planted")
+		}
+		return read(ctx, h)
+	}
+	r.rounds(t, 1, time.Hour)
+	if r.legs(t) != 3 {
+		t.Fatal("what cannot be read keeps the next one out")
+	}
+
+	// Many at once: the nodes of Accumulate are asked a few at a time.
+	var many []string
+	for range 45 {
+		many = append(many, r.p.add(t, 84532))
+	}
+	write(t, file, many...)
+	for _, want := range []int{23, 43, 48} {
+		if r.rounds(t, 1, time.Minute); r.legs(t) != want {
+			t.Fatalf("%d legs, want %d", r.legs(t), want)
+		}
+	}
+	if len(r.again) != 0 {
+		t.Fatalf("what no list names any more is kept: %v", r.again)
+	}
+}
+
+func TestALegThatIsNotServed(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "l.json")
+	r := newRig(List{Name: "file", From: file})
+	a := r.p.add(t, 1)
+	write(t, file, a)
+	r.rounds(t, 30, time.Hour)
+	if r.legs(t) != 0 || r.said("ALARM payment "+a+": cannot_be_taken: its leg 0 is on chain 1") != 1 {
+		t.Fatalf("%d legs, %v", r.legs(t), r.log)
+	}
+	// The leg beside it is taken, and after a start such a payment is looked at again: the config may have the chain now.
+	b := r.p.add(t, 84532, 1)
+	write(t, file, b)
+	r.rounds(t, 1, time.Hour)
+	r.Feed = r.feed(r.Lists...)
+	r.rounds(t, 1, time.Hour)
+	r.Serves[1] = true
+	r.rounds(t, 1, time.Hour)
+	if r.legs(t) != 2 || r.asked[b] != 3 {
+		t.Fatalf("%d legs, asked %v", r.legs(t), r.asked)
+	}
+	in, err := accumulate.Open(r.p[a].Transaction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(r.Serves, 1)
+	good := in.Legs[0]
+	good.ChainID = big.NewInt(84532)
+	late := good
+	late.NotAfter = 1 << 60
+	in.Legs = append(in.Legs, late, good)
+	if legs, err := r.served(in, 2, r.p[a]); err == nil || len(legs) != 1 || legs[0].Index != 2 {
+		t.Fatalf("the leg that is served comes without its place, or not at all: %v %v", legs, err)
+	}
+}
+
+func TestAListThatLeavesOneOut(t *testing.T) {
+	dir := t.TempDir()
+	all, part := filepath.Join(dir, "all.json"), filepath.Join(dir, "part.json")
+	r := newRig(List{Name: "all", From: all, Complete: true}, List{Name: "part", From: part})
+	a, b := r.p.add(t, 84532), r.p.add(t, 84532)
+	write(t, all, a)
+	write(t, part, b)
+	r.rounds(t, 24, time.Hour)
+	if r.legs(t) != 2 || r.said("ALARM") != 0 {
+		t.Fatalf("%d legs, %v", r.legs(t), r.log)
+	}
+	r.rounds(t, 2, time.Hour)
+	if r.said("ALARM payment "+b+" in the list all: not_named: only named by part") != 1 || r.said("ALARM") != 1 {
+		t.Fatal(r.log)
+	}
+	// While the complete list does not answer it leaves nothing out, and once it names the payment the trouble is over.
+	write(t, all, a, b)
+	r.rounds(t, 1, time.Hour)
+	if err := os.Remove(all); err != nil {
+		t.Fatal(err)
+	}
+	r.rounds(t, 30, time.Hour)
+	write(t, all, a)
+	r.rounds(t, 23, time.Hour)
+	if r.said("not_named") != 1 {
+		t.Fatalf("the time before counts: %v", r.log)
+	}
+}

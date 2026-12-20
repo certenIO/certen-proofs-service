@@ -96,8 +96,14 @@ func (p *Postgres) AddLeg(ctx context.Context, l Leg) error {
 }
 
 func (p *Postgres) Legs(ctx context.Context) ([]Leg, error) {
+	return p.legs(ctx, "WHERE phase IS NULL OR phase IN ('seen', 'observed', 'held')")
+}
+
+func (p *Postgres) All(ctx context.Context) ([]Leg, error) { return p.legs(ctx, "") }
+
+func (p *Postgres) legs(ctx context.Context, which string) ([]Leg, error) {
 	rows, err := p.db.QueryContext(ctx, `SELECT chain_id, kernel, kind, tx_hash, leg_index, accumulate_record, accumulate_operators FROM kernel_leg_outcomes
-		WHERE phase IS NULL OR phase IN ('seen', 'observed', 'held') ORDER BY created_at, tx_hash, chain_id, kernel, kind`)
+		`+which+` ORDER BY created_at, tx_hash, chain_id, kernel, kind`)
 	if err != nil {
 		return nil, err
 	}

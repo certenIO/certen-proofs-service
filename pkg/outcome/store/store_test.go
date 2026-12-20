@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -267,6 +268,9 @@ func conformance(t *testing.T, s store.Store) {
 	legs, err = s.Legs(ctx)
 	ok(err)
 	same(legs, []store.Leg{again})
+	all, err := s.All(ctx) // the finished ones as well
+	ok(err)
+	same([]bool{slices.ContainsFunc(all, func(l store.Leg) bool { return l.Key == a.Key }), slices.ContainsFunc(all, func(l store.Leg) bool { return l.Key == b.Key })}, []bool{true, true})
 
 	now := time.Unix(1797000000, 0)
 	raised := func(subject, kind string, after time.Duration, want bool) {

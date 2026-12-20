@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/feed"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -205,9 +207,15 @@ func TestRunStartsAnyway(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := store.NewMemory()
-	if err := m.AddLeg(context.Background(), l); err != nil {
+	payments := filepath.Join(t.TempDir(), "payments.json") // the only one who names the payment
+	if err := os.WriteFile(payments, []byte(`{"payments":[{"tx":"`+tx[2:]+`"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	c.Payments = []feed.List{{Name: "a", From: payments}, {Name: "a", From: payments}}
+	if err := run(context.Background(), c, m, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "name of its own") {
+		t.Fatalf("two lists of one name: %v", err)
+	}
+	c.Payments = c.Payments[:1]
 	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
 	defer stop()
 	var out lockedBuffer

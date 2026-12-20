@@ -112,6 +112,7 @@ const Again = 24 * time.Hour
 type Store interface {
 	AddLeg(context.Context, Leg) error   // a leg without finished evidence takes the newer record
 	Legs(context.Context) ([]Leg, error) // those without finished evidence, oldest first
+	All(context.Context) ([]Leg, error)  // every leg, oldest first
 	State(context.Context, Key) (State, error)
 	SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error // all or nothing; never back, see ErrDecided
 	Pushes(context.Context, Key) ([]Push, error)                          // all ever made for a leg, in order
@@ -193,6 +194,12 @@ func (m *Memory) Legs(context.Context) ([]Leg, error) {
 		}
 	}
 	return out, nil
+}
+
+func (m *Memory) All(context.Context) ([]Leg, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.legs), nil
 }
 
 func (m *Memory) State(_ context.Context, k Key) (State, error) {
