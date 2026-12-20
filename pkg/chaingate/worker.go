@@ -164,9 +164,22 @@ func (w *worker) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-w.wake:
-		case <-time.After(w.every):
+		case <-time.After(w.pace()):
 		}
 	}
+}
+
+// pace is the wait until the next pass. The public providers count requests, for all that runs on this machine together: the full pace is for
+// an order that waits or is in flight, a sixth of it for one that only has to become final, and a twelfth for a look at the balance. A new
+// order does not wait for any of them (wake).
+func (w *worker) pace() time.Duration {
+	if len(w.orders.list(w.mine(Queued)))+len(w.orders.list(w.mine(Sent)))+len(w.sender.outbox.entries()) > 0 {
+		return w.every
+	}
+	if len(w.orders.list(w.mine(Mined))) > 0 {
+		return 6 * w.every
+	}
+	return 12 * w.every
 }
 
 // pass moves every open order as far as the chain allows. Orders in flight come first: nothing new is sent behind them.
