@@ -90,6 +90,18 @@ func TestRead(t *testing.T) {
 		if _, n, err := Read(context.Background(), []Node{good, {"a", api, []string{comet}}}, hash); err != nil || n != 1 {
 			t.Errorf("one operator with two nodes counts as %d: %v", n, err)
 		}
+		if raw, err := Transaction(context.Background(), []Node{{"none", "http://127.0.0.1:1", nil}, good}, hash); err != nil || !bytes.Equal(raw, r.Transaction) {
+			t.Errorf("the transaction alone: %v", err)
+		}
+		if _, err := Transaction(context.Background(), []Node{good}, [32]byte{1}); err == nil {
+			t.Error("another transaction than asked for")
+		}
+		if i == 0 { // a second partition has a block of this height and time, and goes on otherwise
+			_, fork := serve(t, s, func(ask, a string) string { return strings.Replace(a, ":32.486685213Z", ":52.486685213Z", 1) })
+			if _, _, err := Read(context.Background(), []Node{{"a", api, []string{comet, fork}}}, hash); err == nil || !strings.Contains(err.Error(), "two partitions") {
+				t.Errorf("two partitions fit: %v", err)
+			}
+		}
 		for name, x := range map[string]struct {
 			edit func(ask, answer string) string
 			want error // nil: the node does not count

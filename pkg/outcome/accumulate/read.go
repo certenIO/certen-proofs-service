@@ -75,24 +75,42 @@ func Read(ctx context.Context, nodes []Node, txHash [32]byte) (r Record, operato
 	return r, len(seen), nil
 }
 
-func (n Node) read(ctx context.Context, txHash [32]byte) (Record, error) {
-	name := hex.EncodeToString(txHash[:])
+// Transaction gives the bytes of a transaction. Its hash proves them, so the first node that has it is enough.
+func Transaction(ctx context.Context, nodes []Node, txHash [32]byte) ([]byte, error) {
+	errs := []error{errors.New("no Accumulate node gave the transaction")}
+	for _, n := range nodes {
+		raw, _, err := n.transaction(ctx, txHash)
+		if err == nil {
+			return raw, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", n.Operator, err))
+	}
+	return nil, errors.Join(errs...)
+}
+
+func (n Node) transaction(ctx context.Context, txHash [32]byte) ([]byte, Intent, error) {
 	var m struct {
 		Message struct{ Transaction json.RawMessage }
 	}
-	if err := n.query(ctx, "acc://"+name+"@unknown", map[string]any{"queryType": "default"}, &m); err != nil {
-		return Record{}, err
+	if err := n.query(ctx, "acc://"+hex.EncodeToString(txHash[:])+"@unknown", map[string]any{"queryType": "default"}, &m); err != nil {
+		return nil, Intent{}, err
 	}
 	raw, err := encode(m.Message.Transaction)
 	if err != nil {
-		return Record{}, err
+		return nil, Intent{}, err
 	}
 	in, err := Open(raw)
+	if err == nil && in.TxHash != txHash {
+		err = errors.New("the transaction that the node gives has another hash")
+	}
+	return raw, in, err
+}
+
+func (n Node) read(ctx context.Context, txHash [32]byte) (Record, error) {
+	name := hex.EncodeToString(txHash[:])
+	raw, in, err := n.transaction(ctx, txHash)
 	if err != nil {
 		return Record{}, err
-	}
-	if in.TxHash != txHash {
-		return Record{}, errors.New("the transaction that the node gives has another hash")
 	}
 	var c struct {
 		Entry   string

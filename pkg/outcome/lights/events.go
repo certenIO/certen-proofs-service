@@ -188,7 +188,7 @@ func hopFrom(ctx context.Context, c *chain.Chain, row release.Row, from, to rule
 			Record: func(uint64) (rules.Header, bool) { return to, true },
 			Hop:    func(string, string) []rules.Step { return []rules.Step{s} },
 			Prove: func(s rules.Step) bool {
-				ok, err := accepted(ctx, c, row, s, v[0], v[1][:sizeA], v[2][:sizeB])
+				ok, err := Accepted(ctx, c, row, s)
 				asked = err
 				return ok
 			},
@@ -199,8 +199,9 @@ func hopFrom(ctx context.Context, c *chain.Chain, row release.Row, from, to rule
 	return &Hop{from.Height, to.Height, []rules.Step{s}}, nil
 }
 
-// accepted asks the release's two proof verifiers on the chain, as the light client does.
-func accepted(ctx context.Context, c *chain.Chain, row release.Row, s rules.Step, values, proofA, proofB []byte) (bool, error) {
+// Accepted asks the release's two proof verifiers on the chain about a direct step, as the light client does.
+func Accepted(ctx context.Context, c *chain.Chain, row release.Row, s rules.Step) (bool, error) {
+	values, proofA, proofB := common.FromHex(s.PublicValues), common.FromHex(s.ProofA), common.FromHex(s.ProofB)
 	a, err := askA.Pack(common.HexToHash(s.ProgramA), values, proofA)
 	if err != nil {
 		return false, err
