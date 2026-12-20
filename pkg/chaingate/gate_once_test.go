@@ -533,11 +533,6 @@ func TestKeyWithoutMoneySignsNothing(t *testing.T) {
 	if o := until(t, g, "a", "still waiting for money", poor); len(o.Tries) != 0 {
 		t.Fatalf("%d signatures", len(o.Tries))
 	}
-	n.do("anvil_setBalance", r.from["relayer"], "0xe8d4a51000") // enough for one gas, not for all of it
-	time.Sleep(2 * time.Second)
-	if o := until(t, g, "a", "still waiting for money", poor); len(o.Tries) != 0 {
-		t.Fatalf("%d signatures", len(o.Tries))
-	}
 	if c := p.count("eth_getTransactionReceipt") + p.count("eth_sendRawTransaction"); c != 0 {
 		t.Fatalf("%d needless requests", c)
 	}
@@ -1007,6 +1002,10 @@ func TestWhoUsesTheNonce(t *testing.T) {
 	if free() != 1 {
 		t.Fatal("b has ended too")
 	}
+	f := freedBy(t, g, "a")[0]
+	if err := w.free(f, 0); err != nil || len(freedBy(t, g, f.ID)) != 0 {
+		t.Fatal("a transfer for a transfer", err)
+	}
 	place(t, g, order("c", 3))
 	if err := w.free(named(g, "a"), 1); err != nil || len(freedBy(t, g, "a")) != 1 {
 		t.Fatal("c is about to take it", err)
@@ -1037,10 +1036,43 @@ func TestEveryNonceUpToTheSignedOne(t *testing.T) {
 	}
 }
 
-// Without the key's balance nothing is signed.
-func TestUnknownBalanceIsNotEnough(t *testing.T) {
-	if _, err := new(worker).affordable(func(_, bid *big.Int, _ uint64) (*big.Int, error) { return bid, nil })(common.Big1, common.Big1, 1); err == nil {
-		t.Fatal("signed without knowing the balance")
+// The balance must be known, and enough for all the gas at the bid.
+func TestWhatIsEnough(t *testing.T) {
+	w := new(worker)
+	for _, c := range []struct {
+		have *big.Int
+		gas  uint64
+		ok   bool
+	}{{nil, 1, false}, {common.Big2, 3, false}, {common.Big2, 2, true}} {
+		w.balance = c.have
+		_, err := w.affordable(func(_, bid *big.Int, _ uint64) (*big.Int, error) { return bid, nil })(common.Big1, common.Big1, c.gas)
+		if (err == nil) != c.ok {
+			t.Errorf("%v for %d gas: %v", c.have, c.gas, err)
+		}
+	}
+}
+
+// An ended order is over only when what its empty transfer cost is settled too.
+func TestEndWaitsForTheTransfer(t *testing.T) {
+	n := startNode(t)
+	r := newRig(t, n, "relayer")
+	g, stop := r.open(nil)
+	stop()
+	place(t, g, order("a", 1))
+	w := g.workers[31337]["relayer"]
+	if err := w.free(named(g, "a"), 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []State{Queued, Sent, Mined, Final} {
+		if _, err := g.orders.change(freedBy(t, g, "a")[0].key(), func(o *Order) { o.State = s }); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.end(named(g, "a"), 1, "expired"); err != nil {
+			t.Fatal(err)
+		}
+		if o := named(g, "a"); (o.State == Failed) != (s == Final) {
+			t.Errorf("the transfer is %s, the order %s", s, o.State)
+		}
 	}
 }
 

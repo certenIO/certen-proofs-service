@@ -160,6 +160,26 @@ func TestCostIsThatOfTheFinalBlock(t *testing.T) {
 	}
 }
 
+// A transaction that does not get into a block holds back the sends of its key, not the question what an older order cost.
+func TestCostIsAskedForBesideOneInFlight(t *testing.T) {
+	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
+	r := newRig(t, n, "relayer")
+	g, stop := r.open(nil)
+	place(t, g, order("a", 1))
+	finalWhileMining(t, n, g, "a")
+	place(t, g, order("b", 2))
+	until(t, g, "b", "in flight", func(*Order) bool { return n.num("eth_getTransactionCount", r.from["relayer"], "pending") == 2 })
+	stop()
+	if _, err := g.orders.change("relayer/a", func(o *Order) { o.Cost = Cost{Unknown: "one was down"} }); err != nil {
+		t.Fatal(err)
+	}
+	g, _ = r.open(nil)
+	until(t, g, "a", "priced", func(o *Order) bool { return o.FeeWei != "" })
+	if o := named(g, "b"); o.State != Sent {
+		t.Fatal(o.State)
+	}
+}
+
 // Nobody can say it: the gate asks ever more rarely, and says so in the log.
 func TestUnknownCostRaisesAnAlarm(t *testing.T) {
 	t.Parallel()
