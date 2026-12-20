@@ -130,6 +130,9 @@ type worker struct {
 	spent    map[string]time.Time // queued order -> since when every nonce it was signed for is spent for good and no receipt exists
 	paused   map[string]pause
 	maxPause time.Duration
+	flying   map[string]time.Time // orders in flight -> since when this process has seen them so; under mu
+	stuck    time.Duration        // how long that may last before a person is called, and again after each such time
+	called   map[string]time.Time
 	signing  string // the order a first transaction is being signed for
 	freeing  string // the empty transfer being signed for a nonce at which another order is in flight
 
@@ -182,6 +185,7 @@ func (w *worker) pass(ctx context.Context) error {
 	if err := w.settle(); err != nil {
 		return err
 	}
+	w.watchFlight()
 	if err := w.confirm(ctx); err != nil {
 		return err
 	}
@@ -206,6 +210,31 @@ func (w *worker) pass(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// watchFlight calls a person when an order has long been in flight: one provider that says it took a transaction and did nothing with
+// it, or a refusal in words nobody knows, is enough to hold the key until the order's end time, which may be days away.
+func (w *worker) watchFlight() {
+	now, seen := time.Now(), map[string]time.Time{}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, o := range w.orders.list(w.mine(Sent)) {
+		k := o.key()
+		if seen[k] = w.flying[k]; seen[k].IsZero() {
+			seen[k] = now
+		}
+		if since := now.Sub(seen[k]); since >= w.stuck && now.Sub(w.called[k]) >= w.stuck {
+			w.called[k] = now
+			w.logf("ALARM chain %d %s: order %s has been in flight for %s and the orders behind it wait; what was last said about it: %s",
+				w.chain.id, w.job, o.ID, since.Round(time.Second), ethrpc.RedactText(w.lastErr))
+		}
+	}
+	for k := range w.called {
+		if seen[k].IsZero() {
+			delete(w.called, k)
+		}
+	}
+	w.flying = seen
 }
 
 // useUp ends the sending of an order that is in flight past its end time: an empty transfer takes its nonce, so that it and the
@@ -305,7 +334,7 @@ func (w *worker) refused(o *Order, why error) error {
 	if isDefinitiveRejection(strings.ToLower(msg)) {
 		most *= 10
 	}
-	if isHopeless(strings.ToLower(msg)) {
+	if isHopeless(w.chain.id, strings.ToLower(msg)) {
 		msg = noGood + msg
 		w.logf("ALARM chain %d %s: order %s: %s", w.chain.id, w.job, o.ID, msg)
 	}
@@ -652,6 +681,9 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 	nonce := max(onChain, w.sender.outbox.next())
 	if goOn, err := w.earlier(ctx, o, nonce); err != nil || !goOn {
 		return err
+	}
+	if o.Frees != nil && nonce < *o.Frees { // a reorganisation gave a lower one back, which gets a transfer of its own (earlier)
+		return w.wait(o, fmt.Sprintf("nonce %d comes first", nonce), w.maxPause)
 	}
 	if o.Frees != nil && nonce > *o.Frees {
 		return w.end(o, nonce, "not needed: another transaction used the nonce")

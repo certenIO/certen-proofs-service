@@ -120,7 +120,8 @@ type jobHealth struct {
 	Balance   string         `json:"balanceWei,omitempty"`
 	Open      map[State]int  `json:"open"`
 	OldestSec int64          `json:"oldestOpenSeconds"`
-	Waiting   string         `json:"waiting,omitempty"` // what the oldest open order waits for
+	InFlight  int64          `json:"inFlightSeconds,omitempty"` // how long the one in flight has been so: over 900 is an alarm
+	Waiting   string         `json:"waiting,omitempty"`         // what the oldest open order waits for
 	LastError string         `json:"lastError,omitempty"`
 	NoGood    int            `json:"refusedForGood,omitempty"` // queued orders that no provider will ever take as they are: an alarm
 	NoCost    int            `json:"costUnknown,omitempty"`    // final orders whose cost is still being asked for: not zero for long is an alarm
@@ -137,6 +138,9 @@ func (g *Gate) serveHealth(w http.ResponseWriter, _ *http.Request) {
 				v.Balance = wk.balance.String()
 			}
 			v.LastError = ethrpc.RedactText(wk.lastErr)
+			for _, since := range wk.flying {
+				v.InFlight = max(v.InFlight, int64(time.Since(since).Seconds()))
+			}
 			wk.mu.Unlock()
 			for i, o := range g.orders.list(func(o *Order) bool { return o.Chain == id && o.Job == name && o.open() }) {
 				if i == 0 {

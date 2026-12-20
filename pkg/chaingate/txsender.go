@@ -545,6 +545,11 @@ func isDefinitiveRejection(msg string) bool {
 	for _, s := range []string{
 		"insufficient funds",
 		"intrinsic gas too low",
+		"insufficient gas for floor data gas cost",
+		"transaction gas limit too high",
+		"transaction gas price below minimum",
+		"account limit exceeded",
+		"sender not an eoa",
 		"exceeds block gas limit",
 		"gas limit reached",
 		"invalid sender",
@@ -573,8 +578,11 @@ func isDefinitiveRejection(msg string) bool {
 
 // isHopeless is the part of isDefinitiveRejection that neither time nor money nor another price changes: what is wrong is the
 // transaction itself. Anything else, an unknown refusal too, can get better.
-func isHopeless(msg string) bool {
-	for _, s := range []string{"intrinsic gas too low", "exceeds block gas limit", "invalid sender", "invalid chain id", "chain id mismatch",
+func isHopeless(chain int64, msg string) bool {
+	if (chain == 42161 || chain == 421614) && strings.Contains(msg, "intrinsic gas too low") {
+		return false // there the gas also pays for the data on L1, whose price moves: the next estimate may be enough
+	}
+	for _, s := range []string{"intrinsic gas too low", "insufficient gas for floor data gas cost", "transaction gas limit too high", "sender not an eoa", "exceeds block gas limit", "invalid sender", "invalid chain id", "chain id mismatch",
 		"oversized data", "gas uint64 overflow", "negative value"} {
 		if strings.Contains(msg, s) {
 			return true

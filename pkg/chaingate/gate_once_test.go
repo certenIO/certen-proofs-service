@@ -764,12 +764,17 @@ func TestWhichRefusalsCanGetBetter(t *testing.T) {
 	for msg, want := range map[string][2]bool{ // refused for sure, refused for good
 		"intrinsic gas too low": {true, true}, "exceeds block gas limit": {true, true}, "invalid sender": {true, true}, "invalid chain id": {true, true},
 		"chain id mismatch": {true, true}, "oversized data": {true, true}, "gas uint64 overflow": {true, true}, "negative value": {true, true},
+		"insufficient gas for floor data gas cost: gas 1, minimum needed 2": {true, true}, "transaction gas limit too high": {true, true}, "sender not an eoa: address": {true, true},
+		"transaction gas price below minimum: gas tip cap 1": {true, false}, "account limit exceeded": {true, false},
 		"insufficient funds for gas * price + value": {true, false}, "transaction underpriced": {true, false}, "nonce too high": {true, false},
 		"replacement transaction underpriced": {false, false}, "internal error": {false, false}, "something new": {false, false},
 	} {
-		if got := [2]bool{isDefinitiveRejection(msg), isHopeless(msg)}; got != want {
+		if got := [2]bool{isDefinitiveRejection(msg), isHopeless(1, msg)}; got != want {
 			t.Errorf("%s: %v", msg, got)
 		}
+	}
+	if isHopeless(421614, "intrinsic gas too low") || !isHopeless(421614, "oversized data") {
+		t.Error("on Arbitrum a new estimate can cure the first, and nothing the second")
 	}
 }
 
@@ -780,9 +785,10 @@ func TestOneTransferForOneNonce(t *testing.T) {
 	r := newRig(t, n, "relayer")
 	x := refuseAll(t, n, r)
 	g, _ := r.open(nil)
+	end := time.Now().Add(4 * time.Second).Unix() // one for both, or the second goes on after the first has been freed
 	for i, id := range []string{"a", "b"} {
 		o := order(id, i+1)
-		o.NotAfter = time.Now().Add(3 * time.Second).Unix()
+		o.NotAfter = end
 		place(t, g, o)
 		until(t, g, id, "refused", isRefused)
 	}
@@ -1462,5 +1468,84 @@ func TestRestartsDuringTheFinalWait(t *testing.T) {
 	stop()
 	if v, err := g.chains[31337].finalNonce(context.Background(), r.from["relayer"]); err != nil || v != 0 {
 		t.Fatalf("%d %v", v, err)
+	}
+}
+
+// A reorganisation gives a lower nonce back while an ended order still waits for its transfer: the transfer keeps the nonce it was
+// made for, or the gate would believe that one used up and the order would stand for ever.
+func TestTransferKeepsItsNonce(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "16")
+	r := newRig(t, n, "relayer")
+	x := refuseAll(t, n, r)
+	x.on = false
+	key := r.from["relayer"]
+	money := func(v string) { n.do("anvil_setBalance", key, v); n.do("anvil_mine", "0x5") }
+	g, _ := r.open(func(w *worker) { w.maxPause = 2 * time.Second })
+	snap := n.do("evm_snapshot")
+	place(t, g, order("p", 1))
+	inPool(t, n, g, "p")
+	n.do("anvil_mine", "0x1")
+	until(t, g, "p", "mined", func(o *Order) bool { return o.Block > 0 })
+	x.mu.Lock()
+	x.on = true
+	x.mu.Unlock()
+	a := order("a", 2)
+	a.NotAfter = time.Now().Add(2 * time.Second).Unix()
+	place(t, g, a)
+	until(t, g, "a", "refused", isRefused)
+	n.do("anvil_setBalance", key, "0x1")
+	n.mine(4, 10*time.Millisecond)
+	until(t, g, "a", "waiting for its transfer", func(*Order) bool {
+		f := freedBy(t, g, "a")
+		return len(f) == 1 && strings.Contains(f[0].Reason, "too little")
+	})
+	n.do("evm_revert", snap)
+	n.do("anvil_dropAllTransactions")
+	money("0x1")
+	n.do("anvil_mine", "0x4")
+	until(t, g, "p", "refused", func(o *Order) bool { return o.State == Queued })
+	x.refuseCalls()
+	money("0xde0b6b3a7640000")
+	until(t, g, "a", "over", func(o *Order) bool { n.mine(1, 50*time.Millisecond); return o.State == Failed })
+	for _, f := range freedBy(t, g, "a") {
+		if f.Nonce == nil || *f.Nonce != *f.Frees {
+			t.Errorf("%s was made for nonce %d and sent with %v", f.ID, *f.Frees, f.Nonce)
+		}
+	}
+}
+
+// One provider says it took the order and did nothing: a person hears of it, again and again, and not any more once it is mined.
+func TestLongInFlightIsAnAlarm(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
+	r := newRig(t, n, "relayer")
+	var alarms atomic.Int64
+	g, _ := r.open(func(w *worker) {
+		w.stuck = 1200 * time.Millisecond
+		w.logf = func(f string, _ ...interface{}) {
+			if strings.HasPrefix(f, "ALARM") && strings.Contains(f, "in flight") {
+				alarms.Add(1)
+			}
+		}
+	})
+	place(t, g, order("a", 1))
+	inPool(t, n, g, "a")
+	if alarms.Load() != 0 {
+		t.Fatal("at once")
+	}
+	for end := time.Now().Add(30 * time.Second); alarms.Load() < 2; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d alarms", alarms.Load())
+		}
+	}
+	if !strings.Contains(health(t, g), `"inFlightSeconds":`) {
+		t.Error(health(t, g))
+	}
+	finalWhileMining(t, n, g, "a")
+	was := alarms.Load()
+	time.Sleep(1500 * time.Millisecond)
+	if alarms.Load() != was || strings.Contains(health(t, g), `"inFlightSeconds":`) {
+		t.Error("it is still called in flight")
 	}
 }

@@ -236,7 +236,8 @@ func (g *Gate) openJob(c *Config, name string, j JobConfig, keys map[common.Addr
 		}
 		w := &worker{chain: ch, job: name, from: from, orders: g.orders, maxTxGas: gas, logf: g.logf,
 			wake: make(chan struct{}, 1), every: 5 * time.Second, missing: map[string]time.Time{}, spent: map[string]time.Time{},
-			paused: map[string]pause{}, maxPause: defaultMaxPause}
+			paused: map[string]pause{}, maxPause: defaultMaxPause,
+			stuck: 15 * time.Minute, called: map[string]time.Time{}}
 		w.sender = &txSender{client: backend{ch}, from: from, chainID: big.NewInt(id), outbox: box, logf: g.logf,
 			sign: func(tx *types.Transaction) (*types.Transaction, error) {
 				signed, err := types.SignTx(tx, signer, key.PrivateKey)
