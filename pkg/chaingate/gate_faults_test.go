@@ -680,7 +680,7 @@ func TestPrunedProviders(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if asked["eth_getBlockByNumber"] > 3 || asked["eth_blockNumber"] > 1 { // block 0 for itself, perhaps once for the others, and one block to share
+	if asked["eth_getBlockByNumber"] > 4 || asked["eth_blockNumber"] > 1 { // block 0 for itself, perhaps once for the others, the final block that is kept, and one block to share
 		t.Fatalf("the full provider was asked too often: %v", asked)
 	}
 	full.set(func(string, []json.RawMessage, json.RawMessage) string { return "down" })

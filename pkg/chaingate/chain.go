@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 )
@@ -175,7 +176,7 @@ func openChain(ctx context.Context, id int64, cc ChainConfig, folder string) (*c
 	c := &chain{id: id, nonces: folder, genesis: cc.Genesis, depth: ethrpc.RecentStateDepthFor(id), hosts: ethrpc.ProviderHosts(cc.RPCs), reader: r,
 		maxLag: defaultMaxLag, restBase: defaultRestBase, restMax: defaultRestMax, retryWait: defaultRetryWait, recheck: defaultRecheck, oddFor: defaultOddFor, maxLogs: defaultMaxLogs,
 		fees: feeRules[id], known: map[string]*provider{}, spent: map[common.Address]*spentNonces{}, reads: make(chan struct{}, maxReads)}
-	if b, err := os.ReadFile(c.metFile()); err != nil || json.Unmarshal(b, &c.met) != nil || c.met.Genesis != c.genesis {
+	if b, err := os.ReadFile(c.metFile()); err != nil || json.Unmarshal(b, &c.met) != nil || c.met.Genesis != c.genesis || c.met.Sum != c.met.sum() {
 		c.met = metBlock{}
 	}
 	for _, p := range ask(ctx, c, forHeads, providerBound, func(context.Context, *ethclient.Client) (bool, error) { return true, nil }) {
@@ -257,6 +258,11 @@ type metBlock struct {
 	Genesis common.Hash `json:"genesis"`
 	Number  uint64      `json:"number"`
 	Hash    common.Hash `json:"hash"`
+	Sum     common.Hash `json:"sum"` // of the others: a damaged file must not turn honest providers away
+}
+
+func (m metBlock) sum() common.Hash {
+	return crypto.Keccak256Hash(m.Genesis[:], new(big.Int).SetUint64(m.Number).Bytes(), m.Hash[:])
 }
 
 // metEvery is how often the block that is kept moves up. Providers that keep little history must still have it after a pause.
@@ -271,14 +277,16 @@ func (c *chain) meet(h *types.Header) {
 	if h.Number.Uint64() <= c.met.Number {
 		return
 	}
-	c.met, c.metAt = metBlock{c.genesis, h.Number.Uint64(), h.Hash()}, time.Now()
+	c.met, c.metAt = metBlock{Genesis: c.genesis, Number: h.Number.Uint64(), Hash: h.Hash()}, time.Now()
+	c.met.Sum = c.met.sum()
 	if b, err := json.Marshal(c.met); err == nil && os.MkdirAll(c.nonces, 0o700) == nil {
 		_ = writeFile(c.metFile(), b)
 	}
 }
 
 // vouch is a block of a provider that shows the pinned block 0, and its name. One answer serves all who need it for a while: such
-// providers are few, and a public one that is asked for each of the others at each try refuses to answer at all.
+// providers are few, and a public one that is asked for each of the others at each try refuses to answer at all. Block 0 is public, so
+// showing it is not enough: one that does not show the last final block that two agreed on speaks for nobody.
 func (c *chain) vouch(ctx context.Context, not string) (*types.Header, string) {
 	c.vouching.Lock()
 	defer c.vouching.Unlock()
@@ -286,6 +294,9 @@ func (c *chain) vouch(ctx context.Context, not string) (*types.Header, string) {
 		return c.vouched, c.voucher
 	}
 	c.vouched = nil
+	c.mu.Lock()
+	met := c.met
+	c.mu.Unlock()
 	for _, l := range c.reader.Locators() {
 		if l.Host == not {
 			continue
@@ -299,6 +310,11 @@ func (c *chain) vouch(ctx context.Context, not string) (*types.Header, string) {
 		}
 		if !shown {
 			if zero, err := l.Client.HeaderByNumber(ctx, new(big.Int)); err != nil || zero.Hash() != c.genesis {
+				continue
+			}
+		}
+		if met.Number > 0 {
+			if h, err := l.Client.HeaderByNumber(ctx, new(big.Int).SetUint64(met.Number)); err != nil || h.Hash() != met.Hash {
 				continue
 			}
 		}
