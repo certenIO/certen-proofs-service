@@ -15,7 +15,7 @@ sys.path.insert(0, HERE)
 import zkev_lib  # noqa: E402
 import zkev_ref  # noqa: E402
 
-ADIRI, adiri, need, good = 2017, False, zkev_ref.need, 0
+ADIRI, adiri, need, good = 2017, False, zkev_ref.need, set()
 for c in list(vars(zkev_lib).values()):
     if isinstance(c, type) and "slot" in vars(c):
         def slot(self, account, key, real=c.slot):
@@ -37,5 +37,5 @@ for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
     if got != ["verified"] + want:
         print("%s: %s, want %s: %s %s" % (os.path.basename(path), got, want, r["reason"], r["detail"]))
     elif not adiri:
-        good += 1
-print("verified %d" % good)
+        good.add(raw)
+print("verified %d" % len(good))

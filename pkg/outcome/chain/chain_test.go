@@ -190,6 +190,7 @@ func TestOneBadProvider(t *testing.T) {
 	// One node alone does not say what is final.
 	bad.Set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
 		if m == "eth_getBlockByNumber" && string(p[0]) == `"finalized"` {
+			time.Sleep(300 * time.Millisecond) // the other one has answered by then
 			return nil, errors.New("not supported")
 		}
 		return r, nil

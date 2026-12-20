@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -77,6 +78,7 @@ func TestReorganisation(t *testing.T) {
 	w.s.Do(&id, "evm_snapshot")
 	w.s.Mine(w.s.Time()+5, 0)
 	wantHold(t, judge(t, x, l), "state_pending") // the proof is of the newest block
+	later(x, -7*time.Hour)
 	wantHold(t, judge(t, x, l), "state_pending") // and that block is not final the second time either
 	gone := x.Chains[base].taken[l.Key].Header
 	w.s.Do(nil, "evm_revert", id)
