@@ -130,6 +130,9 @@ type gateway struct {
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/elsewhere" { // such as a login page: it answers 200 to everything
+		return
+	}
 	raw, _ := io.ReadAll(r.Body)
 	var m struct{ TxHash, Phase string }
 	_ = json.Unmarshal(raw, &m)
