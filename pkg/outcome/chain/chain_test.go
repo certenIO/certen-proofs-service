@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -185,6 +186,32 @@ func TestOneBadProvider(t *testing.T) {
 		}
 	}
 
+	// One node alone does not say what is final.
+	bad.Set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getBlockByNumber" && string(p[0]) == `"finalized"` {
+			return nil, errors.New("not supported")
+		}
+		return r, nil
+	})
+	if _, err := c.Final(ctx); !errors.Is(err, chain.ErrTooFew) {
+		t.Errorf("one node says what is final: %v", err)
+	}
+	// Nodes that do not mind the range give logs that would be read twice.
+	all := func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m != "eth_getLogs" {
+			return r, nil
+		}
+		var out json.RawMessage
+		return out, s.RPC.Call(&out, m, map[string]any{"fromBlock": "0x0", "toBlock": "latest", "address": s.Kernel})
+	}
+	bad.Set(all)
+	good.Set(all)
+	if l, err := c.Logs(ctx, s.Head()-1, s.Head(), []common.Address{s.Kernel}); err == nil {
+		t.Errorf("%d logs of blocks that nobody asked for", len(l))
+	}
+	bad.Set(nil)
+	good.Set(nil)
+
 	// A reset chain is refused even when all nodes agree on it.
 	other, err := chain.Dial(ctx, base, &chain.Pin{Number: 1, Hash: s.BlockHash(0)}, []chain.Provider{{Operator: "bad", URL: bad.URL}, {Operator: "good", URL: good.URL}})
 	if err != nil {
@@ -194,4 +221,64 @@ func TestOneBadProvider(t *testing.T) {
 	if err := other.CheckPin(ctx); !errors.Is(err, chain.ErrReset) {
 		t.Errorf("another chain: %v", err)
 	}
+}
+
+// Two that answer are enough: a third that hangs, lies or stands still costs a moment, and an answer that cannot be right is asked of others.
+func TestThreeProviders(t *testing.T) {
+	s := simchain.Start(t, base)
+	s.Until(simchain.DeployKernel, true)
+	s.Finish()
+	var list []chain.Provider
+	var nodes []*simchain.Provider
+	for i, name := range []string{"a", "b", "c"} {
+		nodes = append(nodes, s.Provider(i+1))
+		list = append(list, chain.Provider{Operator: name, URL: nodes[i].URL})
+	}
+	c, err := chain.Dial(ctx, base, &chain.Pin{Hash: s.BlockHash(0)}, list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	logs := func() (int, error) {
+		l, err := c.Logs(ctx, 1, s.Head(), []common.Address{s.Kernel})
+		return len(l), err
+	}
+	want, err := logs()
+	if err != nil || want == 0 || nodes[2].Asked.Load() != 0 {
+		t.Fatalf("%d logs, %v, and the third node was asked %d times", want, err, nodes[2].Asked.Load())
+	}
+	hang := make(chan struct{})
+	defer close(hang)
+	nodes[0].Set(func(string, []json.RawMessage, json.RawMessage) (json.RawMessage, error) {
+		<-hang
+		return nil, errors.New("late")
+	})
+	began := time.Now()
+	if n, err := logs(); err != nil || n != want || time.Since(began) > 20*time.Second {
+		t.Fatalf("%d logs, %v after %s: one node that hangs holds up the two that answer", n, err, time.Since(began))
+	}
+	if _, err := c.StateAt(ctx, nil, map[common.Address][]common.Hash{s.Kernel: {{31: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	hidden := simchain.Dropping(func(common.Address, []common.Hash) bool { return true })
+	nodes[0].Set(hidden)
+	if _, err := logs(); !errors.Is(err, chain.ErrDisagree) {
+		t.Fatalf("one of two lies: %v", err)
+	}
+	if n, err := logs(); err != nil || n != want {
+		t.Fatalf("the two others: %d, %v", n, err)
+	}
+	// Two lie alike. They are believed, until somebody sees that it cannot be.
+	nodes[1].Set(hidden)
+	nodes[2].Set(nil)
+	for range 3 {
+		if n, err := logs(); err == nil && n == 0 {
+			c.Turn()
+			if _, err := logs(); !errors.Is(err, chain.ErrDisagree) {
+				t.Fatalf("after the turn: %v", err)
+			}
+			return
+		}
+	}
+	t.Fatal("the two were not asked together")
 }

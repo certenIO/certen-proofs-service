@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -32,6 +33,7 @@ var (
 	ErrDisagree = errors.New("providers disagree")
 	ErrTooFew   = errors.New("too few providers answered")
 	ErrReset    = errors.New("the chain is not the pinned one")
+	ErrNoTx     = errors.New("no such transaction")
 )
 
 // Provider is one node and who runs it.
@@ -57,10 +59,14 @@ type Chain struct {
 	need  int
 	pin   Pin
 	nodes []node
+	turn  atomic.Uint32 // which node is asked first
 }
 
-// readTimeout bounds one question to one node, retries included.
-const readTimeout = 45 * time.Second
+// readTimeout bounds one question to one node, retries included. patience is how long the nodes that are asked first have for themselves.
+const (
+	readTimeout = 45 * time.Second
+	patience    = 3 * time.Second
+)
 
 // Dial opens the providers. They must be of two operators, one on Adiri; two names for one host are one operator.
 func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chain, error) {
@@ -110,10 +116,13 @@ func (c *Chain) Close() {
 	}
 }
 
+// Turn puts another node first from the next question on. It is for an answer that all who were asked agreed on, and that cannot be right.
+func (c *Chain) Turn() { c.turn.Add(1) }
+
 // Agreed says that the chain is read from nodes of two operators.
 func (c *Chain) Agreed() bool { return c.need > 1 }
 
-// CheckPin refuses a chain with another id or another pinned block on any node that answers.
+// CheckPin refuses a chain with another id or another pinned block.
 func (c *Chain) CheckPin(ctx context.Context) error {
 	id, err := agree(ctx, c, "chain id", func(ctx context.Context, r *rpc.Client) (hexutil.Uint64, error) {
 		var id hexutil.Uint64
@@ -132,8 +141,9 @@ func (c *Chain) CheckPin(ctx context.Context) error {
 	return err
 }
 
-// ask puts one question to every node and gives the answers, by node; err tells of those that gave none.
-func ask[T any](ctx context.Context, c *Chain, read func(context.Context, *rpc.Client) (T, error)) (map[int]T, error) {
+// ask puts one question to as many nodes as are needed, and to another one for each that fails. Those that take long do not hold it up: after a
+// while all are asked, and the first answers are enough. err tells of the nodes that gave none.
+func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Context, *rpc.Client) (T, error)) ([]T, error) {
 	type answer struct {
 		i   int
 		v   T
@@ -142,27 +152,42 @@ func ask[T any](ctx context.Context, c *Chain, read func(context.Context, *rpc.C
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	ch := make(chan answer, len(c.nodes))
-	for i, n := range c.nodes {
-		go func() {
-			v, err := read(ctx, n.rpc)
-			ch <- answer{i, v, err}
-		}()
+	asked, first := 0, int(c.turn.Load())
+	more := func(n int) {
+		for ; n > 0 && asked < len(c.nodes); n-- {
+			i := (first + asked) % len(c.nodes)
+			asked++
+			go func() {
+				v, err := read(ctx, c.nodes[i].rpc)
+				ch <- answer{i, v, err}
+			}()
+		}
 	}
-	got, errs := map[int]T{}, []error{}
-	for range c.nodes {
-		if a := <-ch; a.err != nil {
+	more(need)
+	slow := time.NewTimer(patience)
+	defer slow.Stop()
+	var got []T
+	errs := []error{}
+	for len(got) < need && len(got)+len(errs) < asked {
+		select {
+		case <-slow.C:
+			more(len(c.nodes))
+		case a := <-ch:
+			if a.err == nil {
+				got = append(got, a.v)
+				continue
+			}
 			errs = append(errs, fmt.Errorf("%s: %w", c.nodes[a.i].operator, ethrpc.RedactError(a.err)))
-		} else {
-			got[a.i] = a.v
+			more(1)
 		}
 	}
 	return got, errors.Join(errs...)
 }
 
-// agree is ask, where enough operators must answer and all who do must say the same.
+// agree is ask, where enough operators must answer and say the same. When they do not, others are asked the next time.
 func agree[T any](ctx context.Context, c *Chain, what string, read func(context.Context, *rpc.Client) (T, error)) (T, error) {
 	var zero, first T
-	got, err := ask(ctx, c, read)
+	got, err := ask(ctx, c, c.need, read)
 	said := ""
 	for _, v := range got {
 		raw, err := json.Marshal(v)
@@ -170,6 +195,7 @@ func agree[T any](ctx context.Context, c *Chain, what string, read func(context.
 			return zero, err
 		}
 		if said != "" && said != string(raw) {
+			c.Turn()
 			return zero, fmt.Errorf("%w: chain %d, %s", ErrDisagree, c.ID, what)
 		}
 		said, first = string(raw), v
@@ -183,17 +209,11 @@ func agree[T any](ctx context.Context, c *Chain, what string, read func(context.
 // anyOf gives the first answer that ok takes. It is for what proves itself.
 func anyOf[T any](ctx context.Context, c *Chain, what string, read func(context.Context, *rpc.Client) (T, error)) (T, error) {
 	var zero T
-	errs := []error{}
-	for _, n := range c.nodes {
-		ctx, cancel := context.WithTimeout(ctx, readTimeout)
-		v, err := read(ctx, n.rpc)
-		cancel()
-		if err == nil {
-			return v, nil
-		}
-		errs = append(errs, fmt.Errorf("%s: %w", n.operator, ethrpc.RedactError(err)))
+	got, err := ask(ctx, c, 1, read)
+	if len(got) == 0 {
+		return zero, fmt.Errorf("%w: chain %d, %s: %w", ErrTooFew, c.ID, what, errors.Join(err))
 	}
-	return zero, fmt.Errorf("%w: chain %d, %s: %w", ErrTooFew, c.ID, what, errors.Join(errs...))
+	return got[0], nil
 }
 
 // header reads a header and requires that it hashes to the hash beside it: a field that is not known here must not be lost silently.
@@ -259,7 +279,7 @@ func (c *Chain) Headers(ctx context.Context, from, to uint64) ([]*types.Header, 
 
 // Final is the newest block that enough operators call final: the lowest of their answers, so a node that runs ahead moves nothing.
 func (c *Chain) Final(ctx context.Context) (*types.Header, error) {
-	got, err := ask(ctx, c, func(ctx context.Context, r *rpc.Client) (uint64, error) {
+	got, err := ask(ctx, c, c.need, func(ctx context.Context, r *rpc.Client) (uint64, error) {
 		h, err := header(ctx, r, "eth_getBlockByNumber", "finalized")
 		if err != nil {
 			return 0, err
@@ -325,7 +345,7 @@ func (c *Chain) Transaction(ctx context.Context, hash common.Hash) ([]byte, erro
 			return nil, err
 		}
 		if len(raw) == 0 || string(raw) == "null" {
-			return nil, errors.New("no such transaction")
+			return nil, ErrNoTx
 		}
 		enc, _, err := ethproof.EncodeTxJSON(raw)
 		if err == nil && crypto.Keccak256Hash(enc) != hash {
