@@ -440,7 +440,7 @@ func TestNewestBlockIsNear(t *testing.T) {
 	w.s.Until(simchain.HeaderCfdc, true)
 	c := w.worker(nil).Chains[base]
 	final := mustFinal(t, c)
-	for after, want := range map[uint64]bool{5_400: false, 5_401: true} {
+	for after, want := range map[uint64]bool{54_000: false, 54_001: true} {
 		one, two := w.s.Ahead(w.nodes[0], final.Number.Uint64()+after), w.s.Ahead(w.nodes[1], final.Number.Uint64()+after)
 		_, err := c.Newest(ctx, final)
 		one()

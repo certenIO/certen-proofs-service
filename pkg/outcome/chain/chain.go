@@ -65,8 +65,8 @@ func (c *Chain) node(r *rpc.Client) *node {
 }
 
 // ahead is how many blocks a chain makes in three hours: so far its newest block may lie before the final one. It stands here because a node that
-// makes up a newest block would make this up as well.
-var ahead = map[uint64]uint64{11155111: 900, 84532: 5_400, 421614: 43_200, Adiri: 10_800}
+// makes up a newest block would make this up as well. Base makes five blocks a second since it went from 2 s to 200 ms.
+var ahead = map[uint64]uint64{11155111: 900, 84532: 54_000, 421614: 43_200, Adiri: 10_800}
 
 // Chain is a chain and its providers.
 type Chain struct {

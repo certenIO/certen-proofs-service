@@ -270,7 +270,7 @@ func TestThreeProviders(t *testing.T) {
 		t.Fatalf("the node that hangs is asked again, %d times", n-asked)
 	}
 	// Seen from a final block that is after the newest one, or too far before it, the newest block cannot be.
-	for _, n := range []uint64{s.Head() + 1, 1<<64 - 1 - 5_400 + s.Head()} {
+	for _, n := range []uint64{s.Head() + 1, 1<<64 - 1 - 54_000 + s.Head()} {
 		if _, err := c.Newest(ctx, &types.Header{Number: new(big.Int).SetUint64(n)}); !errors.Is(err, chain.ErrTooFew) {
 			t.Fatalf("the newest block before block %d: %v", n, err)
 		}

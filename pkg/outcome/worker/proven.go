@@ -187,7 +187,7 @@ func (p *pass) checkPath(ctx context.Context, row release.Row, x *path, shown ch
 	case bad == "step_hop_missing", bad == "step_record_missing":
 		return held(bad, "for a header step of light client %s", row.LightClient)
 	case bad != "":
-		return p.doubt(ctx, common.HexToAddress(row.LightClient), "log_gap", "the events of light client %s are not one path: %s", row.LightClient, bad)
+		return p.doubt(ctx, common.HexToAddress(row.LightClient), "log_gap", "the events of light client %s are not one path (the search begins at block %d of the config): %s", row.LightClient, p.chain.From, bad)
 	}
 	return nil
 }
