@@ -422,8 +422,15 @@ func TestEndedOrderThatCanStillRun(t *testing.T) {
 			case "it runs beside the transfer":
 				x.refuseCalls()
 				until(t, g, "a", "being freed", func(*Order) bool { return n.num("eth_getTransactionCount", r.from["relayer"], "pending") == 1 })
-				n.do("anvil_dropAllTransactions")
-				n.do("eth_sendRawTransaction", x.first())
+				for i := 0; ; i++ { // the gate may send its transfer again between the two calls
+					n.do("anvil_dropAllTransactions")
+					var h string
+					if err := n.c.Call(&h, "eth_sendRawTransaction", x.first()); err == nil {
+						break
+					} else if i == 20 {
+						t.Fatal(err)
+					}
+				}
 				finalWhileMining(t, n, g, "a")
 				once(t, n, 1)
 				for _, f := range freedBy(t, g, "a") { // the transfer lost its nonce, so it is not needed and does not run after that
@@ -1457,7 +1464,7 @@ func TestRestartsDuringTheFinalWait(t *testing.T) {
 	}
 	once(t, n, 1)
 	// A file that cannot be read costs time only.
-	files, _ := filepath.Glob(filepath.Join(r.cfg.StateDir, "nonces", "*.json"))
+	files, _ := filepath.Glob(filepath.Join(r.cfg.StateDir, "nonces", "31337-*.json"))
 	if len(files) != 1 {
 		t.Fatal(files)
 	}

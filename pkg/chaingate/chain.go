@@ -158,16 +158,21 @@ type chain struct {
 	known map[string]*provider
 	spent map[common.Address]*spentNonces
 	reads chan struct{}
+	met   metBlock  // the last final block that two providers agreed on
+	metAt time.Time // when one was last looked for
 }
 
-func openChain(ctx context.Context, id int64, cc ChainConfig) (*chain, error) {
+func openChain(ctx context.Context, id int64, cc ChainConfig, folder string) (*chain, error) {
 	r, err := ethrpc.NewAgreeingReader(ctx, id, cc.RPCs, 0)
 	if err != nil {
 		return nil, err
 	}
-	c := &chain{id: id, genesis: cc.Genesis, depth: ethrpc.RecentStateDepthFor(id), hosts: ethrpc.ProviderHosts(cc.RPCs), reader: r,
+	c := &chain{id: id, nonces: folder, genesis: cc.Genesis, depth: ethrpc.RecentStateDepthFor(id), hosts: ethrpc.ProviderHosts(cc.RPCs), reader: r,
 		maxLag: defaultMaxLag, restBase: defaultRestBase, restMax: defaultRestMax, retryWait: defaultRetryWait, recheck: defaultRecheck, oddFor: defaultOddFor, maxLogs: defaultMaxLogs,
 		fees: feeRules[id], known: map[string]*provider{}, spent: map[common.Address]*spentNonces{}, reads: make(chan struct{}, maxReads)}
+	if b, err := os.ReadFile(c.metFile()); err != nil || json.Unmarshal(b, &c.met) != nil || c.met.Genesis != c.genesis {
+		c.met = metBlock{}
+	}
 	for _, p := range ask(ctx, c, forHeads, providerBound, func(context.Context, *ethclient.Client) (bool, error) { return true, nil }) {
 		if errors.Is(p.err, ethrpc.ErrGenesisMismatch) {
 			return nil, p.err
@@ -188,7 +193,8 @@ func (c *chain) provider(host string) *provider {
 }
 
 // pinned refuses a provider of another chain than the settings pin: a reset chain, or another one with this id. Most show
-// block 0. One that has pruned it is tied to the pinned chain by a block it shares with a provider that does show block 0;
+// block 0. One that has pruned it is tied to the pinned chain by a block it shares with a provider that does show block 0, or,
+// while no such provider answers, by the last final block that two providers of the pinned chain agreed on (kept on the disk);
 // from then on it must keep serving the block it was tied by, which moves up with the chain.
 func (c *chain) pinned(ctx context.Context, host string, p *provider, cl *ethclient.Client) error {
 	p.mu.Lock()
@@ -236,6 +242,31 @@ func deep(ctx context.Context, cl *ethclient.Client) (*types.Header, error) {
 	return cl.HeaderByNumber(ctx, new(big.Int).SetUint64(n-min(n, tieDepth)))
 }
 
+// metBlock is a final block of the chain with this block 0. A file with it that is lost costs nothing while a provider shows block 0.
+type metBlock struct {
+	Genesis common.Hash `json:"genesis"`
+	Number  uint64      `json:"number"`
+	Hash    common.Hash `json:"hash"`
+}
+
+// metEvery is how often the block that is kept moves up. Providers that keep little history must still have it after a pause.
+const metEvery = 10 * time.Minute
+
+func (c *chain) metFile() string { return filepath.Join(c.nonces, fmt.Sprintf("met-%d.json", c.id)) }
+
+// meet keeps a block that two providers call final and agree on.
+func (c *chain) meet(h *types.Header) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if h.Number.Uint64() <= c.met.Number {
+		return
+	}
+	c.met, c.metAt = metBlock{c.genesis, h.Number.Uint64(), h.Hash()}, time.Now()
+	if b, err := json.Marshal(c.met); err == nil && os.MkdirAll(c.nonces, 0o700) == nil {
+		_ = writeFile(c.metFile(), b)
+	}
+}
+
 // tied finds a block that the provider shares with one that shows the pinned block 0.
 func (c *chain) tied(ctx context.Context, host string, cl *ethclient.Client) (*types.Header, error) {
 	for _, l := range c.reader.Locators() {
@@ -260,7 +291,20 @@ func (c *chain) tied(ctx context.Context, host string, cl *ethclient.Client) (*t
 		}
 		return ours, nil
 	}
-	return nil, errors.New("it does not show block 0, and no other provider that does answers now")
+	c.mu.Lock()
+	met := c.met
+	c.mu.Unlock()
+	if met.Number == 0 {
+		return nil, errors.New("it does not show block 0, and no other provider that does answers now")
+	}
+	ours, err := cl.HeaderByNumber(ctx, new(big.Int).SetUint64(met.Number))
+	if err != nil {
+		return nil, fmt.Errorf("it does not show block 0, no other provider that does answers now, and block %d, known to be final, it does not show either: %w", met.Number, err)
+	}
+	if ours.Hash() != met.Hash {
+		return nil, fmt.Errorf("%w: chain %d provider %s serves %s as block %d, which was final as %s", ethrpc.ErrGenesisMismatch, c.id, host, ours.Hash(), met.Number, met.Hash)
+	}
+	return ours, nil
 }
 
 type reply[T any] struct {
@@ -479,6 +523,23 @@ func headAt(tag rpc.BlockNumber) func(context.Context, *ethclient.Client) (*type
 
 // latest is the newest block two providers have reached, less depth, held by all that answer. It notes who is behind.
 func (c *chain) latest(ctx context.Context) (*types.Header, error) {
+	h, err := c.newest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	due := time.Since(c.metAt) >= metEvery
+	if due {
+		c.metAt = time.Now()
+	}
+	c.mu.Unlock()
+	if due {
+		_, _ = c.finalized(ctx) // keeps it; when that fails, the next time will do
+	}
+	return h, nil
+}
+
+func (c *chain) newest(ctx context.Context) (*types.Header, error) {
 	rs := ask(ctx, c, forHeads, providerBound, headAt(rpc.LatestBlockNumber))
 	highest, ref, n := second(rs)
 	if ref == nil {
@@ -512,7 +573,11 @@ func (c *chain) finalized(ctx context.Context) (*types.Header, error) {
 	if ref == nil {
 		return nil, tooFew(c, "finalized head", n, rs)
 	}
-	return c.headerAt(ctx, ref.Number.Uint64())
+	h, err := c.headerAt(ctx, ref.Number.Uint64())
+	if err == nil {
+		c.meet(h)
+	}
+	return h, err
 }
 
 // nonceAt is how many nonces of a key were spent at a block.

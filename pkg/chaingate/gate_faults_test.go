@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -681,9 +682,33 @@ func TestPrunedProviders(t *testing.T) {
 		}
 	}
 	full.set(nil)
-	if _, err := open(a.url, b.url).latest(ctx); err == nil || !strings.Contains(err.Error(), "does not show block 0") {
-		t.Fatalf("nobody shows block 0: %v", err)
+	// A new start while nobody shows block 0: the last final block that two agreed on vouches, for this chain and no other.
+	c = open(a.url, b.url)
+	if _, err := c.latest(ctx); err != nil || c.met.Number == 0 {
+		t.Fatalf("nobody shows block 0, and a final block is known: %+v %v", c.met, err)
 	}
+	kept := c.metFile()
+	strange.do("anvil_mine", "0x100")
+	r.rpcs(a.url, other.url)
+	if _, err := Open(ctx, r.cfg); !errors.Is(err, ethrpc.ErrGenesisMismatch) {
+		t.Fatalf("another chain at the height of the final block: %v", err)
+	}
+	b0, err := os.ReadFile(kept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, text := range map[string]string{"gone": "", "cut short": "{", "of another block 0": strings.Replace(string(b0), n.genesis().Hex()[2:], strings.Repeat("ab", 32), 1)} {
+		if err := os.WriteFile(kept, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := open(a.url, b.url).latest(ctx); err == nil || !strings.Contains(err.Error(), "does not show block 0") {
+			t.Fatalf("nobody shows block 0, and the file is %s: %v", what, err)
+		}
+	}
+	strange = startNode(t, "--no-mining")
+	strange.do("evm_increaseTime", 2000)
+	strange.do("anvil_mine", "0x60")
+	other = startProxy(t, strange, 6, pruned)
 	r.rpcs(full.url, other.url)
 	if g, err := Open(ctx, r.cfg); err != nil { // too short to compare: not known to be foreign, and not asked either
 		t.Fatal(err)
