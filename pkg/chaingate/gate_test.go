@@ -744,7 +744,8 @@ func TestReadsAreAnswered(t *testing.T) {
 	if n, err := hexutil.DecodeUint64(gas); err != nil || n < 21000 || n > 40000 {
 		t.Errorf("estimate %q", gas)
 	}
-	for _, params := range []string{`[]`, `[` + call + `,"finalized"]`, `[` + call + `,"latest",{},{}]`} {
+	runs := fmt.Sprintf(`{"%s":{"code":"0x60015f5260205ff3"}}`, counter)
+	for _, params := range []string{`[]`, `[` + call + `,"finalized",` + runs + `]`, `[` + call + `,"latest",` + runs + `,{}]`} { // the same call, which runs
 		if ask("eth_estimateGas", params)["error"] == nil {
 			t.Errorf("eth_estimateGas %s was answered", params)
 		}

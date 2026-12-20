@@ -648,6 +648,7 @@ func TestPrunedProviders(t *testing.T) {
 	a, b, other := startProxy(t, n, 2, pruned), startProxy(t, n, 3, pruned), startProxy(t, strange, 4, pruned)
 	ctx := context.Background()
 	due := func(c *chain) {
+		c.vouched = nil
 		for _, h := range c.reader.Hosts() {
 			c.provider(h).pinnedAt = time.Time{}
 		}
@@ -662,6 +663,25 @@ func TestPrunedProviders(t *testing.T) {
 	c := open(full.url, a.url, b.url)
 	if _, err := c.latest(ctx); err != nil {
 		t.Fatalf("two pruned providers and a full one: %v", err)
+	}
+	// One answer of the full one serves both.
+	due(c)
+	asked := map[string]int{}
+	var mu sync.Mutex
+	full.set(func(m string, p []json.RawMessage, _ json.RawMessage) string {
+		mu.Lock()
+		defer mu.Unlock()
+		asked[m]++
+		return ""
+	})
+	c.provider("127.0.0.2").tie, c.provider("127.0.0.3").tie = nil, nil
+	for _, l := range c.reader.Locators() {
+		if err := c.pinned(ctx, l.Host, c.provider(l.Host), l.Client); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if asked["eth_getBlockByNumber"] > 3 || asked["eth_blockNumber"] > 1 { // block 0 for itself, perhaps once for the others, and one block to share
+		t.Fatalf("the full provider was asked too often: %v", asked)
 	}
 	full.set(func(string, []json.RawMessage, json.RawMessage) string { return "down" })
 	n.do("anvil_mine", "0x60")

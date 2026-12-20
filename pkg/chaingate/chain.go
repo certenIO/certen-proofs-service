@@ -160,6 +160,11 @@ type chain struct {
 	reads chan struct{}
 	met   metBlock  // the last final block that two providers agreed on
 	metAt time.Time // when one was last looked for
+
+	vouching sync.Mutex // one asks, the others wait for its answer
+	voucher  string     // the provider that showed the pinned block 0
+	vouched  *types.Header
+	vouchAt  time.Time
 }
 
 func openChain(ctx context.Context, id int64, cc ChainConfig, folder string) (*chain, error) {
@@ -213,6 +218,11 @@ func (c *chain) pinned(ctx context.Context, host string, p *provider, cl *ethcli
 		p.mu.Lock()
 		p.tie, p.pinnedAt = nil, time.Time{}
 		p.mu.Unlock()
+		c.vouching.Lock()
+		if c.voucher == host {
+			c.vouched = nil
+		}
+		c.vouching.Unlock()
 		return fmt.Errorf("%w: chain %d provider %s serves %s as block %s, not %s", ethrpc.ErrGenesisMismatch, c.id, host, h.Hash(), number, want)
 	case err == nil && tie != nil:
 		if next, nerr := deep(ctx, cl); nerr == nil && next.Number.Cmp(tie.Number) > 0 {
@@ -267,27 +277,49 @@ func (c *chain) meet(h *types.Header) {
 	}
 }
 
+// vouch is a block of a provider that shows the pinned block 0, and its name. One answer serves all who need it for a while: such
+// providers are few, and a public one that is asked for each of the others at each try refuses to answer at all.
+func (c *chain) vouch(ctx context.Context, not string) (*types.Header, string) {
+	c.vouching.Lock()
+	defer c.vouching.Unlock()
+	if c.vouched != nil && time.Since(c.vouchAt) < c.recheck {
+		return c.vouched, c.voucher
+	}
+	c.vouched = nil
+	for _, l := range c.reader.Locators() {
+		if l.Host == not {
+			continue
+		}
+		p := c.provider(l.Host)
+		p.mu.Lock()
+		shown, resting := p.tie == nil && time.Since(p.pinnedAt) < c.recheck, time.Now().Before(p.restUntil)
+		p.mu.Unlock()
+		if resting {
+			continue
+		}
+		if !shown {
+			if zero, err := l.Client.HeaderByNumber(ctx, new(big.Int)); err != nil || zero.Hash() != c.genesis {
+				continue
+			}
+		}
+		if h, err := deep(ctx, l.Client); err == nil {
+			c.vouched, c.voucher, c.vouchAt = h, l.Host, time.Now()
+			return h, l.Host
+		}
+	}
+	return nil, ""
+}
+
 // tied finds a block that the provider shares with one that shows the pinned block 0.
 func (c *chain) tied(ctx context.Context, host string, cl *ethclient.Client) (*types.Header, error) {
-	for _, l := range c.reader.Locators() {
-		if l.Host == host {
-			continue
-		}
-		zero, err := l.Client.HeaderByNumber(ctx, new(big.Int))
-		if err != nil || zero.Hash() != c.genesis {
-			continue
-		}
-		theirs, err := deep(ctx, l.Client)
-		if err != nil {
-			continue
-		}
+	if theirs, by := c.vouch(ctx, host); theirs != nil {
 		ours, err := cl.HeaderByNumber(ctx, theirs.Number)
 		if err != nil {
 			return nil, fmt.Errorf("it does not show block 0, nor block %s to compare: %w", theirs.Number, err)
 		}
 		if ours.Hash() != theirs.Hash() {
 			return nil, fmt.Errorf("%w: chain %d provider %s serves %s as block %s, %s serves %s", ethrpc.ErrGenesisMismatch, c.id, host,
-				ours.Hash(), theirs.Number, l.Host, theirs.Hash())
+				ours.Hash(), theirs.Number, by, theirs.Hash())
 		}
 		return ours, nil
 	}
