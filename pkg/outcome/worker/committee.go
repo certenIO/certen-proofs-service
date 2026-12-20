@@ -1,9 +1,13 @@
 package worker
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -22,9 +26,39 @@ type AdiriCommittee struct {
 	last   adiri.NumHash
 }
 
-// NewAdiriCommittee reads the certificates from the node at url.
+// NewAdiriCommittee reads the certificates from the node at url. Adiri's nodes refuse more than 100 questions at once.
 func NewAdiriCommittee(url string, pins *finality.Pins) *AdiriCommittee {
-	return &AdiriCommittee{prover: &adiri.Prover{Endpoints: []string{url}, Pins: pins}, signed: map[common.Hash]bool{}}
+	client := &http.Client{Timeout: time.Minute, Transport: whole{}}
+	return &AdiriCommittee{prover: &adiri.Prover{Endpoints: []string{url}, Pins: pins, BatchSize: 100, Client: client}, signed: map[common.Hash]bool{}}
+}
+
+// whole is a transport that gives a node's error about a batch as a whole as an error. The prover expects a list, and would only say that it has none.
+type whole struct{}
+
+func (whole) RoundTrip(r *http.Request) (*http.Response, error) {
+	a, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil || a.StatusCode != http.StatusOK {
+		return a, err
+	}
+	b := bufio.NewReader(a.Body)
+	if first, _ := b.Peek(1); string(first) == "{" {
+		defer a.Body.Close()
+		var m struct {
+			Error struct {
+				Code    int
+				Message string
+			}
+		}
+		if err := json.NewDecoder(io.LimitReader(b, 1<<16)).Decode(&m); err != nil {
+			return nil, fmt.Errorf("one object for a batch: %w", err)
+		}
+		return nil, fmt.Errorf("the node answers the batch with error %d: %.200s", m.Error.Code, m.Error.Message)
+	}
+	a.Body = struct {
+		io.Reader
+		io.Closer
+	}{b, a.Body}
+	return a, nil
 }
 
 func (a *AdiriCommittee) covers(ctx context.Context, b finality.BlockRef) (bool, *finality.PendingState, error) {

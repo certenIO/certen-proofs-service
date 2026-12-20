@@ -22,8 +22,8 @@ var (
 	checkpoint       = crypto.Keccak256Hash([]byte("Checkpoint(uint64,bytes32,bytes32,uint64,uint32)"))
 )
 
-// batch is how many headers one request asks for.
-const batch = 250
+// batch is how many headers one request asks for. The nodes of Adiri take no more than 100 questions at once.
+const batch = 100
 
 // ErrGap: a header or a list of receipts did not come, or does not fit. The cursor stays before it.
 var ErrGap = errors.New("gap in the header walk")

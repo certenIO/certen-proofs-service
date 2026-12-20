@@ -295,6 +295,9 @@ type Provider struct {
 	Asked atomic.Int64
 }
 
+// TooLarge is the answer of Adiri's nodes to a batch of more than 100 questions.
+const TooLarge = `{"jsonrpc":"2.0","id":null,"error":{"code":-32010,"message":"The batch request was too large","data":"Exceeded max limit of 100"}}`
+
 // Set puts an edit in place; nil makes the provider honest.
 func (p *Provider) Set(e Edit) {
 	if e == nil {
@@ -328,6 +331,10 @@ func (s *Sim) Provider(host int) *Provider {
 		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
 			var batch []json.RawMessage
 			_ = json.Unmarshal(body, &batch)
+			if len(batch) > 100 { // as the nodes of Adiri do, with one object in place of a list
+				_, _ = io.WriteString(w, TooLarge)
+				return
+			}
 			out := make([]json.RawMessage, len(batch))
 			for i, b := range batch {
 				out[i] = s.answer(p, b)

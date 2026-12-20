@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/lift/pkg/finality/adiri"
+	"github.com/certen/proofs-service/pkg/outcome/simchain"
 )
 
 // The real certificates of Adiri's epochs 0 to 651, as the finality package recorded them, behind a node that can withhold or change them.
@@ -76,6 +78,7 @@ func TestAdiriCommittee(t *testing.T) {
 			"final_consensus": map[string]any{"number": r.FinalConsensus.Number, "hash": base58.Encode(r.FinalConsensus.Hash[:])}},
 			map[string]any{"epoch_hash": base58.Encode(digests[e][:]), "signature": base58.Encode(r.Signature[:]), "signed_authorities": base58.Encode(adiri.EncodeRoaring(signers))}}
 	}
+	most := 100
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		type ask struct {
@@ -86,6 +89,10 @@ func TestAdiriCommittee(t *testing.T) {
 		var asks []ask
 		if json.Unmarshal(raw, &asks) != nil {
 			http.Error(w, "not a batch", http.StatusBadRequest)
+			return
+		}
+		if len(asks) > most {
+			_, _ = io.WriteString(w, simchain.TooLarge)
 			return
 		}
 		out := []map[string]any{}
@@ -161,5 +168,10 @@ func TestAdiriCommittee(t *testing.T) {
 	known, forged = 652, 651
 	if _, _, ok, err := NewAdiriCommittee(srv.URL, pins).Last(ctx); ok || err == nil {
 		t.Fatal("a changed record is certified")
+	}
+	// What the node says of a whole batch is in the error.
+	most, forged = 50, -1
+	if _, _, ok, err := NewAdiriCommittee(srv.URL, pins).Last(ctx); ok || err == nil || !strings.Contains(err.Error(), "error -32010: The batch request was too large") {
+		t.Fatal(ok, err)
 	}
 }
