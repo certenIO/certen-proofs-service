@@ -78,6 +78,9 @@ func look(t *testing.T, x *Worker, l store.Leg) store.State {
 		}
 	}
 	defer func() { x.Log = log }()
+	for _, c := range x.Chains {
+		c.said = nil // a trouble that goes on is an error of this look too
+	}
 	s := glance(t, x, l)
 	if failed != nil {
 		t.Fatalf("the worker got no answer:\n%s", strings.Join(failed, "\n"))

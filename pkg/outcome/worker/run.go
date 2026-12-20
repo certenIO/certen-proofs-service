@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -220,6 +221,22 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	return false, w.Store.TroubleOver(after, subject(l.Key))
 }
 
+var numbers = regexp.MustCompile(`0x[0-9a-f]+|-?[0-9][0-9.]*`)
+
+// gist is what stays the same in an error while its cause does: not the newest block, nor how long it took, nor which nodes it names and
+// how many (their names stand before a colon). The codes of JSON-RPC (below zero) and HTTP (three digits) count.
+func gist(err error) string {
+	words := strings.Fields(numbers.ReplaceAllStringFunc(err.Error(), func(n string) string {
+		if n[0] == '-' || len(n) == 3 {
+			return n
+		}
+		return "N"
+	}))
+	words = slices.DeleteFunc(words, func(s string) bool { return strings.HasSuffix(s, ":") })
+	slices.Sort(words)
+	return strings.Join(slices.Compact(words), " ")
+}
+
 // follow asks for the newest final block, and reads every light client up to it, so that the hops behind wrapped steps are kept while nodes still
 // have them. answers is false when the chain says nothing at all: then its legs need not be asked about one by one.
 func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error) {
@@ -264,13 +281,23 @@ func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error)
 			seen = append(seen, row.LightClient)
 			client := fmt.Sprintf("light client %s on %s", row.LightClient, name)
 			if _, err := w.lights(ctx, c, row, final, nil); err != nil {
-				w.Log("%s: %v", client, err)
+				// The same trouble is said again once an hour, and not in every round.
+				if old, now := c.said[client], gist(err); old.gist != now || w.now().Sub(old.at) >= time.Hour {
+					w.Log("%s: %v", client, err)
+					if c.said == nil {
+						c.said = map[string]said{}
+					}
+					c.said[client] = said{now, w.now()}
+				}
 				err = w.trouble(after, client, noAnswer, err.Error())
 				if err != nil {
 					return false, err
 				}
-			} else if err := w.Store.TroubleOver(after, client); err != nil {
-				return false, err
+			} else {
+				delete(c.said, client)
+				if err := w.Store.TroubleOver(after, client); err != nil {
+					return false, err
+				}
 			}
 		}
 	}

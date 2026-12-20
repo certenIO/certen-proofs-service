@@ -50,8 +50,15 @@ type Chain struct {
 	dropped    map[common.Address]doubts // whose logs were thrown away
 	salts      map[string]string         // by the epoch or the kernel that they made
 	vain       map[string]vain           // searches for such a salt that found none
+	said       map[string]said           // the troubles of its light clients that are in the log
 	last       store.Key                 // the leg that was looked at last
 	final      uint64
+}
+
+// said is a line in the log about a trouble that lasts, and when it was written.
+type said struct {
+	gist string
+	at   time.Time
 }
 
 type taken struct {

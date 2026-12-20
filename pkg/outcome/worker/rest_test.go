@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -284,6 +285,42 @@ func TestWhenAnOperatorIsCalled(t *testing.T) {
 	}
 	if len(*heard) != 1 || !strings.Contains((*heard)[0], "light client") {
 		t.Errorf("a light client that cannot be read for three hours: %v", *heard)
+	}
+}
+
+// A trouble of a light client that lasts is said when it begins, when it changes, and once an hour.
+func TestLastingTroubleIsSaidNowAndThen(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.HeaderCfdc, true)
+	w.s.Finish()
+	x := w.worker(nil)
+	client, said := w.list[0].On(base)[0].LightClient, 0
+	x.Log = func(f string, a ...any) {
+		if line := fmt.Sprintf(f, a...); strings.HasPrefix(line, "light client "+client) {
+			said++
+		}
+	}
+	lie := func(what string) simchain.Edit {
+		return func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+			if what != "" && m == "eth_getLogs" && bytes.Contains(p[0], []byte(client)) {
+				return nil, errors.New(what)
+			}
+			return r, nil
+		}
+	}
+	for i, c := range []struct {
+		lie   string
+		after time.Duration
+		want  int
+	}{{"one", 0, 1}, {"one", 30 * time.Second, 0}, {"one", 59 * time.Minute, 0}, {"one", time.Minute, 1}, {"one", time.Minute, 0}, {"two", time.Minute, 1},
+		{"two", time.Minute, 0}, {"", time.Minute, 0}, {"two", time.Minute, 1}, {"HTTP 503", time.Minute, 1}, {"HTTP 500", time.Minute, 1},
+		{"code -32010", time.Minute, 1}, {"code -32000", time.Minute, 1}} {
+		later(x, c.after)
+		w.set(lie(c.lie))
+		w.s.Finish()
+		if said = 0; x.Pass(ctx) != nil || said != c.want {
+			t.Errorf("look %d: said %d times, not %d", i, said, c.want)
+		}
 	}
 }
 
