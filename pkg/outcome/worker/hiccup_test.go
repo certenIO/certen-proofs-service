@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,14 +88,17 @@ func TestDoubtOfAnotherLegStays(t *testing.T) {
 	}
 }
 
-// dropping counts how often logs are thrown away.
+// dropping counts how often logs are thrown away, of one address or of all.
 type dropping struct {
 	store.Store
-	n int
+	of common.Address
+	n  int
 }
 
 func (d *dropping) DropLogs(c context.Context, id uint64, a common.Address) error {
-	d.n++
+	if d.of == (common.Address{}) || d.of == a {
+		d.n++
+	}
 	return d.Store.DropLogs(c, id, a)
 }
 
@@ -116,6 +120,89 @@ func TestDoubtOfAnAnswerStays(t *testing.T) {
 	if d.n != 1 {
 		t.Errorf("thrown away %d times in five minutes", d.n)
 	}
+}
+
+// The same for two troubles that are told in other ways: a log of the light client with a transaction that no node has, and a proof that the state
+// shows and no log.
+func TestTheseDoubtsStayToo(t *testing.T) {
+	five := func(w *world, lie simchain.Edit, part string, a common.Address) {
+		t.Helper()
+		d := &dropping{Store: store.NewMemory(), of: a}
+		x, l := w.worker(d), w.leg(cfdc, cfdcTime)
+		w.set(lie)
+		add(t, x, l)
+		for range 5 {
+			s, err := x.Judge(ctx, l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wantHold(t, s, "log_gap"); !strings.Contains(s.Detail, part) {
+				t.Fatal(s.Detail)
+			}
+			later(x, time.Minute)
+		}
+		if d.n != 1 {
+			t.Errorf("%s: thrown away %d times in five minutes", part, d.n)
+		}
+	}
+	w := start(t)
+	row := w.list[0].On(base)[0]
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	five(w, func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m != "eth_getLogs" {
+			return r, nil
+		}
+		return bytes.ReplaceAll(r, []byte(w.s.Find(simchain.HeaderCfdc).Hash.Hex()), []byte(common.Hash{7}.Hex())), nil
+	}, "no such transaction", common.HexToAddress(row.LightClient))
+	w = start(t)
+	w.without()
+	w.s.Mine(cfdcEnd+1, 0)
+	w.s.Finish()
+	five(w, onlyLogs(func(_ common.Address, topics []common.Hash) bool { return topics[0] == intentProven }), "proof_event_missing", common.HexToAddress(row.Anchor))
+}
+
+// Anybody can write a leg for a kernel that is not there yet. What was doubted for it ends when it is held as a leg of another account: a doubt of weeks
+// ago would let the logs of the kernel wait for hours after a hiccup.
+func TestDoubtOfAStrangerEnds(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.DeployKernel, false)
+	w.s.Finish()
+	raw := []byte(strings.Replace(string(w.s.Intents[cfdc]), "79009d", "79009e", 1))
+	x, l := w.worker(nil), legOf(t, raw, cfdcTime, nil)
+	add(t, x, l)
+	wantHold(t, look(t, x, l), "kernel_not_deployed")
+	if len(x.Chains[base].dropped) != 1 {
+		t.Fatal("the test shows too little")
+	}
+	w.s.Until(simchain.HeaderCfdc, true)
+	w.s.Finish()
+	later(x, 10*24*time.Hour)
+	look(t, x, l) // throws the logs away
+	wantHold(t, look(t, x, l), "not_the_kernels_account")
+	if n := len(x.Chains[base].dropped); n != 0 {
+		t.Errorf("%d doubts are left", n)
+	}
+}
+
+// Money can be sent to an address before anything is there. That is no code, and no log is missing.
+func TestMoneyIsNoCode(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.DeployKernel, false)
+	w.s.Finish()
+	x := w.worker(nil)
+	c := x.Chains[base]
+	here := map[common.Address][]common.Hash{w.s.Kernel: {}} // the history sends it 1 wei early, so the simulation has given it some
+	if st, err := c.StateAt(ctx, mustFinal(t, c), here); err != nil {
+		t.Fatal(err)
+	} else if _, _, err := st.Read(here); err != nil {
+		t.Fatal("the test shows too little: ", err)
+	}
+	wantHold(t, judge(t, x, w.leg(cfdc, cfdcTime)), "kernel_not_deployed")
+	w.s.Until(simchain.HeaderCfdc, true)
+	w.s.Finish()
+	w.set(onlyLogs(func(a common.Address, _ []common.Hash) bool { return a == w.s.Kernel }))
+	wantHold(t, judge(t, x, w.leg(cfdc, cfdcTime)), "log_gap")
 }
 
 // Its window is over and no final block says so, and in every second look the nodes contradict each other. Neither name lasts, and an operator must hear.

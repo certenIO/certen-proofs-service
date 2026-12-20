@@ -316,7 +316,7 @@ func TestShortTroublesAreOver(t *testing.T) {
 			}
 			return trace(m, p, r)
 		})
-		look(t, x, l)
+		glance(t, x, l)
 		w.set(trace)
 		later(x, time.Minute)
 		wantHold(t, look(t, x, l), "step_hop_missing")

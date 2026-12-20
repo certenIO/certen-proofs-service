@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -61,8 +62,31 @@ func add(t *testing.T, x *Worker, l store.Leg) {
 	}
 }
 
-// look is one pass over all legs, and gives the state of this one.
+// look is one pass over all legs, and gives the state of this one. A leg, chain or light client that got no answer ends the test with the worker's own
+// error: else the pass would show nothing, and the test would blame the worker for it.
 func look(t *testing.T, x *Worker, l store.Leg) store.State {
+	t.Helper()
+	var lock sync.Mutex // the chains are looked at side by side
+	var failed []string
+	log := x.Log
+	x.Log = func(f string, a ...any) {
+		lock.Lock()
+		defer lock.Unlock()
+		log(f, a...)
+		if err, ok := a[len(a)-1].(error); ok && f == "%s: %v" && !errors.Is(err, store.ErrDecided) {
+			failed = append(failed, fmt.Sprintf(f, a...))
+		}
+	}
+	defer func() { x.Log = log }()
+	s := glance(t, x, l)
+	if failed != nil {
+		t.Fatalf("the worker got no answer:\n%s", strings.Join(failed, "\n"))
+	}
+	return s
+}
+
+// glance is a look in which the worker may get no answer, because the test is about that.
+func glance(t *testing.T, x *Worker, l store.Leg) store.State {
 	t.Helper()
 	if err := x.Pass(ctx); err != nil {
 		t.Fatal(err)
@@ -200,14 +224,14 @@ func TestNoLogHoldsForGood(t *testing.T) {
 			x := w.worker(nil)
 			add(t, x, l)
 			w.set(lie)
-			s := look(t, x, l)
+			s := glance(t, x, l)
 			if s.Phase != store.Held {
 				t.Errorf("the leg stands still without a name: %+v", s)
 			}
 			w.set(w.pruned()) // honest, and without old states, as free nodes are
 			for range 3 {
 				later(x, 7*time.Hour)
-				s = look(t, x, l)
+				s = glance(t, x, l) // the first of them may still meet the false logs
 			}
 			if s != want {
 				t.Fatalf("after three honest passes\n%+v\nwant\n%+v", s, want)
@@ -266,8 +290,11 @@ func TestSaltIsOnAccumulate(t *testing.T) {
 	add(t, y, l)
 	look(t, y, l)
 	look(t, y, l)
-	from := 0
+	from, traces := 0, 0
 	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "debug_traceTransaction" {
+			traces++
+		}
 		var q struct{ FromBlock hexutil.Uint64 }
 		if m == "eth_getLogs" && json.Unmarshal(p[0], &q) == nil && q.FromBlock == 1 {
 			from++
@@ -279,6 +306,9 @@ func TestSaltIsOnAccumulate(t *testing.T) {
 	}
 	if from > 0 {
 		t.Errorf("five passes read the logs %d times from the start", from)
+	}
+	if traces > 0 {
+		t.Errorf("five passes ask for a trace %d times", traces)
 	}
 }
 

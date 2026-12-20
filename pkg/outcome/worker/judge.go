@@ -49,6 +49,7 @@ type Chain struct {
 	begun      map[store.Key]begun       // what was agreed on for a leg when the time of a round was over
 	dropped    map[common.Address]doubts // whose logs were thrown away
 	salts      map[string]string         // by the epoch or the kernel that they made
+	vain       map[string]vain           // searches for such a salt that found none
 	last       store.Key                 // the leg that was looked at last
 	final      uint64
 }
@@ -138,16 +139,16 @@ func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) 
 		}
 	}
 	err := p.judge(ctx)
-	if p.judged && !p.doubted && !errors.Is(err, lights.ErrGap) {
-		// The logs have led to an answer, if only that the leg can still run, so the next doubt is a new one. The doubts of another leg stay: it may
-		// have them for good, and would else read the chain again in every pass.
+	var h *hold
+	if (p.judged || errors.As(err, &h)) && !p.doubted && !errors.Is(err, lights.ErrGap) {
+		// The logs have led to an answer, if only that the leg can still run, or is held for something else. So the next doubt is a new one. The doubts
+		// of another leg stay: it may have them for good, and would else read the chain again in every pass.
 		for _, a := range p.sources {
 			if by := c.dropped[a].by; by == leg.Key || by == (store.Key{}) {
 				delete(c.dropped, a)
 			}
 		}
 	}
-	var h *hold
 	switch {
 	case err == nil:
 	case errors.As(err, &h):
@@ -186,7 +187,7 @@ func (w *Worker) doubt(ctx context.Context, c *Chain, by store.Key, addresses ..
 	now := w.now()
 	for _, a := range addresses {
 		at, again := c.dropped[a]
-		if again && now.Sub(at.last) < min(max(now.Sub(at.first)/4, 10*time.Minute), 6*time.Hour) {
+		if again && tooSoon(at.first, at.last, now) {
 			continue
 		}
 		if err := w.Store.DropLogs(ctx, c.ID, a); err != nil {
@@ -199,6 +200,11 @@ func (w *Worker) doubt(ctx context.Context, c *Chain, by store.Key, addresses ..
 		c.dropped[a] = at
 	}
 	return nil
+}
+
+// tooSoon is for work that was in vain since `first`, the last time at `last`: the older that is, the longer the next try waits.
+func tooSoon(first, last, now time.Time) bool {
+	return now.Sub(last) < min(max(now.Sub(first)/4, 10*time.Minute), 6*time.Hour)
 }
 
 func (p *pass) doubt(ctx context.Context, a common.Address, name, format string, args ...any) error {
@@ -284,7 +290,7 @@ func (p *pass) judge(ctx context.Context) error {
 		// The nodes may have left its logs out, and may not have the state that would show it.
 		here := map[common.Address][]common.Hash{p.kernel: {slot(1)}}
 		if st, err := p.chain.StateAt(ctx, p.final, here); err == nil {
-			if _, _, err := st.Read(here); err == nil {
+			if a, _, err := st.Read(here); err == nil && a[p.kernel].CodeHash != types.EmptyCodeHash { // anybody can send money there
 				return p.doubt(ctx, p.kernel, "log_gap", "the kernel has code, and the nodes gave no log of it")
 			}
 		}
@@ -367,14 +373,16 @@ func (p *pass) judge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if was.Status == "" || p.out.Final && !was.Final {
-		if err := p.w.note(ctx, p.leg, p.out); err != nil {
+	// No node may show the salt. That keeps the file back, and not the news that the leg ran. But until the address is proved to be a kernel's, any
+	// contract may have written these logs, so the news is not told as final: the gateway would take that for the outcome, for good.
+	launched := p.launch(ctx, created, kernel, args)
+	if p.out.Final = p.out.Final && launched == nil; was.Status == "" || p.out.Final && !was.Final {
+		if err := p.w.note(context.WithoutCancel(ctx), p.leg, p.out); err != nil {
 			return err
 		}
 	}
-	// Only now, because no node may show the salt: that keeps the file back, and not the news that the leg ran.
-	if err := p.launch(ctx, created, kernel, args); err != nil {
-		return err
+	if launched != nil {
+		return launched
 	}
 	return p.build(ctx, kernel, run, marks, d, at)
 }

@@ -86,8 +86,8 @@ func TestMissingLogsAreReadAgain(t *testing.T) {
 	})
 	wantHold(t, judge(t, x, left), "control_salt_unknown")
 	w.set(nil)
-	if s := judge(t, x, left); s.Phase != store.Built || s.Reason != rules.EpochMoved {
-		t.Fatalf("%+v", s)
+	if s, err := x.Judge(ctx, left); err != nil || s.Phase != store.Built || s.Reason != rules.EpochMoved { // at once: it is another search now
+		t.Fatalf("%+v %v", s, err)
 	}
 
 	w = start(t)
@@ -142,7 +142,7 @@ func TestDisagreementIsTold(t *testing.T) {
 		return r, nil
 	})
 	add(t, x, l)
-	wantHold(t, look(t, x, l), "providers_disagree")
+	wantHold(t, glance(t, x, l), "providers_disagree")
 }
 
 // A hop that is there, and that no node can be asked about now, is not missing. The leg has no answer in this pass, and keeps the hop.
@@ -253,7 +253,7 @@ func TestWhenAnOperatorIsCalled(t *testing.T) {
 			return r, nil
 		})
 		w.s.Finish()
-		look(t, x, l)
+		glance(t, x, l)
 		w.set(nil)
 		later(x, time.Minute)
 		if s := look(t, x, l); s != (store.State{}) {
@@ -279,7 +279,7 @@ func TestWhenAnOperatorIsCalled(t *testing.T) {
 	})
 	for range 3 {
 		w.s.Finish()
-		look(t, x, l)
+		glance(t, x, l)
 		later(x, time.Hour)
 	}
 	if len(*heard) != 1 || !strings.Contains((*heard)[0], "light client") {
@@ -323,6 +323,13 @@ func (s strict) Trouble(c context.Context, a, b string, now time.Time, d time.Du
 		return false, c.Err()
 	}
 	return s.Store.Trouble(c, a, b, now, d)
+}
+
+func (s strict) SetState(c context.Context, k store.Key, v store.State, p ...[]byte) error {
+	if c.Err() != nil {
+		return c.Err()
+	}
+	return s.Store.SetState(c, k, v, p...)
 }
 
 // The trouble of a leg that takes all the time of a round is written down although the time is over.
@@ -373,7 +380,7 @@ func TestFaultInOneLeg(t *testing.T) {
 	add(t, x, l)
 	add(t, x, good)
 	for range 2 {
-		look(t, x, l)
+		glance(t, x, l)
 	}
 	if s, _ := x.Store.State(ctx, good.Key); s.Phase != store.Built {
 		t.Errorf("%+v", s)

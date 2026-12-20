@@ -2,10 +2,12 @@ package worker
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -13,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -204,5 +207,150 @@ func TestSaltAlone(t *testing.T) {
 	x := w.worker(nil)
 	if c := built(t, x, judge(t, x, w.leg(cfdc, cfdcTime)), rules.Executed, "", rules.ProvenOnChain, w.blockOf(simchain.RunCfdc)); c.Kernel.Salt != salt.Hex() {
 		t.Error(c.Kernel.Salt)
+	}
+}
+
+// imitate makes a contract that writes the logs of a kernel and is none, and gives the leg that seems to have run on it. While it is made it calls
+// an address n times with size bytes of its memory, which costs it next to nothing.
+func (w *world) imitate(n, size int) store.Leg {
+	w.t.Helper()
+	three := func(n int) []byte { return []byte{0x62, byte(n >> 16), byte(n >> 8), byte(n)} }
+	via, any := common.Address{0xad}, common.Address{9}
+	in, err := accumulate.Open(w.s.Intents[cfdc])
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	data, err := createdArgs.Pack(in.Principal, "acc://y.acme", [32]byte{}, [32]byte{})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	// LOG2(VerifierAdded), LOG1(KernelCreated; the input)
+	code := append(append([]byte{0x73}, any[:]...), append([]byte{0x7f}, verifierAdded[:]...)...)
+	code = append(append(code, common.FromHex("0x60205fa2365f5f377f")...), kernelCreated[:]...)
+	code = append(append(code, common.FromHex("0x365fa1")...), three(n)...)
+	loop := byte(len(code))
+	code = append(append(code, 0x5b, 0x5f, 0x5f), three(size)...)
+	code = append(code, 0x5f, 0x5f, 0x61, 0xde, 0xad, 0x5a, 0xf1, 0x50, 0x60, 1, 0x90, 0x03, 0x80, 0x60, loop, 0x57, 0)
+	w.s.Code(via, code)
+	w.s.Calls(w.s.Time()+10, simchain.Call{To: via, Data: data})
+	at := w.s.Time()
+	l := legOf(w.t, w.s.Intents[cfdc], at, func(g *derivation.Leg) {
+		g.Kernel, g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = via, [32]byte{}, at, at+3600, [32]byte{}
+	})
+	p := &pass{w: w.worker(nil), leg: l}
+	if err := p.open(); err != nil {
+		w.t.Fatal(err)
+	}
+	// LOG3(Executed, txHash, verifier; leaf)
+	code = append(append([]byte{0x7f}, common.FromHex(p.out.Leaf)...), 0x5f, 0x52, 0x73)
+	code = append(append(append(code, any[:]...), 0x7f), common.FromHex(l.TxHash)...)
+	code = append(append(append(code, 0x7f), executed[:]...), 0x60, 0x20, 0x5f, 0xa3, 0)
+	w.s.Code(via, code)
+	w.s.Calls(at+10, simchain.Call{To: via})
+	return l
+}
+
+// tracing counts the traces that are asked for.
+func tracing(n *int) simchain.Edit {
+	return func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "debug_traceTransaction" {
+			*n++
+		}
+		return r, nil
+	}
+}
+
+// Anybody can write the logs of a kernel, behind a trace of any length. The search in it has an end, is not made again in every pass, and keeps no other
+// leg waiting. The gateway does not hear that such a run is final, and an operator hears what to do.
+func TestImitationOfAKernel(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	l, good := w.imitate(15, 100_000), w.leg(cfdc, cfdcTime)
+	w.s.Finish()
+	x, asked := w.worker(nil), 0
+	heard := alarms(x)
+	w.set(tracing(&asked))
+	add(t, x, l)
+	add(t, x, good)
+	s := look(t, x, l)
+	if wantHold(t, s, "kernel_salt_unknown"); !strings.Contains(s.Detail, "there are more") {
+		t.Error(s.Detail)
+	}
+	if s, _ := x.Store.State(ctx, good.Key); s.Phase != store.Built {
+		t.Errorf("another leg: %+v", s)
+	}
+	if asked == 0 {
+		t.Fatal("the test shows too little")
+	}
+	asked = 0
+	for range 5 {
+		later(x, time.Minute)
+		if again := look(t, x, l); again != s {
+			t.Errorf("%+v", again)
+		}
+	}
+	if asked != 0 {
+		t.Errorf("its trace is asked for %d times in five minutes", asked)
+	}
+	later(x, 24*time.Hour)
+	if look(t, x, l); asked == 0 {
+		t.Error("its trace is not asked for a day later")
+	}
+	said, err := x.Store.Pushes(ctx, l.Key)
+	if err != nil || len(said) != 2 || !strings.Contains(string(said[0].Body), `"phase":"seen"`) || !strings.Contains(string(said[1].Body), "kernel_salt_unknown") {
+		t.Errorf("%v %+v", err, said)
+	}
+	for _, m := range said {
+		if strings.Contains(string(m.Body), `"final"`) {
+			t.Errorf("the gateway hears that it is final: %s", m.Body)
+		}
+	}
+	all := strings.Join(*heard, "\n")
+	for _, part := range []string{"leg " + l.TxHash, l.Kernel, "`salts` of the chain"} {
+		if !strings.Contains(all, part) {
+			t.Errorf("an operator does not hear %q: %s", part, all)
+		}
+	}
+}
+
+// The time of the round is over while a salt is looked for. That is no hold, and the run is told.
+func TestTimeIsOverInTheSearch(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	l := w.imitate(1, 100_000)
+	w.s.Finish()
+	x := w.worker(strict{store.NewMemory()})
+	add(t, x, l)
+	c, stop := context.WithCancel(ctx)
+	defer stop()
+	w.set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "debug_traceTransaction" {
+			stop()
+		}
+		return r, nil
+	})
+	if s, err := x.Judge(c, l); err == nil || c.Err() == nil {
+		t.Fatalf("%+v %v", s, err)
+	}
+	if s, _ := x.Store.State(ctx, l.Key); s.Phase != store.Observed || s.Hold != "" || s.Final {
+		t.Errorf("%+v", s)
+	}
+	if got := phases(t, x.Store, l.Key); got != "seen" {
+		t.Error(got)
+	}
+	if n := len(x.Chains[base].vain); n != 0 {
+		t.Errorf("%d searches that did not end count as made", n)
+	}
+	// The search itself looks at the time.
+	c, stop = context.WithCancel(ctx)
+	n, left := 0, mostWords
+	ok, err := search(c, &left, make([]byte, 100_000), func([]byte) bool {
+		if n++; n == 5000 {
+			stop()
+		}
+		return false
+	})
+	if ok || err == nil || n > 7000 {
+		t.Errorf("%v %v after %d places", ok, err, n)
 	}
 }
