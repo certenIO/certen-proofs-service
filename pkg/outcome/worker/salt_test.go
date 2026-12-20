@@ -67,6 +67,10 @@ func TestSaltOfTheKernel(t *testing.T) {
 			t.Errorf("%s, want %s", c.Kernel.Salt, salt)
 		}
 	}
+	// No node gives the transaction itself, and one gives its trace.
+	y := w.worker(nil)
+	w.set(down("eth_getTransactionByHash"))
+	built(t, y, judge(t, y, leg(hidden)), rules.NotExecuted, rules.WindowPassed, rules.VerifierNotInRelease, D)
 	w.set(down("debug_traceTransaction")) // it is known now
 	if s := judge(t, x, leg(hidden)); s.Phase != store.Built {
 		t.Errorf("%+v", s)

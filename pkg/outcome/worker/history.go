@@ -201,8 +201,9 @@ func (p *pass) launch(ctx context.Context, created logged, k *evidence.Kernel, a
 		}
 		return false
 	}
+	known := common.HexToHash(p.chain.salts[p.leg.Kernel]) // zero when there is none
 	given, isGiven := p.chain.Salts[p.kernel]
-	if fits(make([]byte, 32)) || fits(given[:]) || fits(common.HexToHash(p.chain.salts[p.leg.Kernel]).Bytes()) {
+	if fits(known[:]) || fits(given[:]) {
 		return nil
 	}
 	other := false

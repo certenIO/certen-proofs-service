@@ -87,6 +87,37 @@ func TestDoubtOfAnotherLegStays(t *testing.T) {
 	}
 }
 
+// dropping counts how often logs are thrown away.
+type dropping struct {
+	store.Store
+	n int
+}
+
+func (d *dropping) DropLogs(c context.Context, id uint64, a common.Address) error {
+	d.n++
+	return d.Store.DropLogs(c, id, a)
+}
+
+// The logs give an answer in every look, and the state never fits it. That does not end the doubt, and the chain is not read again each time.
+func TestDoubtOfAnAnswerStays(t *testing.T) {
+	w := start(t)
+	w.without()
+	w.s.Mine(cfdcEnd+1, 0)
+	w.s.Do(nil, "anvil_setStorageAt", w.s.Kernel, slot(1), common.Hash{1})
+	w.s.Finish()
+	w.s.Finish()
+	d := &dropping{Store: store.NewMemory()}
+	x, l := w.worker(d), w.leg(cfdc, cfdcTime)
+	add(t, x, l)
+	for range 5 {
+		wantHold(t, look(t, x, l), "log_gap")
+		later(x, time.Minute)
+	}
+	if d.n != 1 {
+		t.Errorf("thrown away %d times in five minutes", d.n)
+	}
+}
+
 // Its window is over and no final block says so, and in every second look the nodes contradict each other. Neither name lasts, and an operator must hear.
 func TestOpenAndHeldInTurn(t *testing.T) {
 	w := start(t)

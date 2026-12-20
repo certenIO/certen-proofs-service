@@ -320,4 +320,7 @@ func TestGateIsFaster(t *testing.T) {
 	if now := look(t, x, l); now != fast || first || len(*heard) != 0 {
 		t.Errorf("%+v %v", now, *heard)
 	}
+	if now, err := x.Store.Trouble(ctx, subject(l.Key), noAnswer, x.now().Add(2*time.Hour), time.Hour); err != nil || now {
+		t.Error("that somebody was late counts as a chain without an answer", err)
+	}
 }

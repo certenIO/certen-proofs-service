@@ -234,7 +234,9 @@ func conformance(t *testing.T, s store.Store) {
 	verified := built
 	verified.Phase = store.Verified
 	ok(s.SetState(ctx, turn.Key, verified, tell("verified")))
-	for _, x := range []store.State{{}, held, built} {
+	other := refused
+	other.Evidence = "0x" + strings.Repeat("99", 32)
+	for _, x := range []store.State{{}, held, built, other} {
 		decided(x, tell("held"))
 	}
 	ok(s.SetState(ctx, turn.Key, verified))
