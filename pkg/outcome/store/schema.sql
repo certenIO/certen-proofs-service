@@ -37,6 +37,9 @@ CREATE TABLE kernel_leg_outcomes (
     evidence_size       bigint,
     file_sha256         text REFERENCES kernel_evidence (sha256),
     refused_by          text,
+    -- true: the deciding block is certain. retry_at: when the gate may be asked again about a file that it could not judge.
+    final               boolean NOT NULL DEFAULT false,
+    retry_at            numeric(20,0),
     created_at          timestamptz NOT NULL DEFAULT now(),
     updated_at          timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (chain_id, kernel, kind, tx_hash),

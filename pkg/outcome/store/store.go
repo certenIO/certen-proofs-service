@@ -54,7 +54,9 @@ type State struct {
 	Evidence              string // the hash of the core
 	Size                  int
 	File                  string // the hash of the whole zkev-file/1, as it was judged
+	Final                 bool   // the deciding block is certain: on a chain with one operator the committee has signed for it
 	Refused               string // the versions of worker and verifier when the gate refused the file
+	Retry                 uint64 // when the gate may be asked again about a file that it could not judge, in seconds
 }
 
 // Push is a message for the gateway about a leg. ID gives the order in which they were made.
@@ -94,9 +96,10 @@ type Store interface {
 	Hop(ctx context.Context, chainID uint64, client string, from, to uint64) ([]byte, error)
 
 	// Trouble remembers since when a subject has had a trouble of this kind. It says true when that is `limit` ago or longer and no alarm of it was
-	// raised for a day: then the caller raises one. TroubleOver forgets all troubles of the subject.
+	// raised for a day: then the caller raises one. TroubleOver forgets the troubles of the subject, but not
+	// those of the kinds in `but`.
 	Trouble(ctx context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error)
-	TroubleOver(ctx context.Context, subject string) error
+	TroubleOver(ctx context.Context, subject string, but ...string) error
 
 	// Logs are all logs of an address up to the cursor. AddLogs adds those of the blocks after `from` up to `to` for several addresses that
 	// stand at `from`, and moves them there, or does nothing.
@@ -237,7 +240,7 @@ func (m *Memory) File(_ context.Context, hash string) ([]byte, error) { return m
 func (m *Memory) PutHop(_ context.Context, chainID uint64, client string, from, to uint64, raw []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.files[hopName(chainID, client, from, to)] = raw
+	m.files[hopName(chainID, client, from, to)] = append([]byte{}, raw...)
 	return nil
 }
 func (m *Memory) Hop(_ context.Context, chainID uint64, client string, from, to uint64) ([]byte, error) {
@@ -265,10 +268,10 @@ func (m *Memory) Trouble(_ context.Context, subject, kind string, now time.Time,
 	return true, nil
 }
 
-func (m *Memory) TroubleOver(_ context.Context, subject string) error {
+func (m *Memory) TroubleOver(_ context.Context, subject string, but ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	maps.DeleteFunc(m.troubles, func(k [2]string, _ *trouble) bool { return k[0] == subject })
+	maps.DeleteFunc(m.troubles, func(k [2]string, _ *trouble) bool { return k[0] == subject && !slices.Contains(but, k[1]) })
 	return nil
 }
 

@@ -163,7 +163,8 @@ func conformance(t *testing.T, s store.Store) {
 	built := store.State{Phase: store.Built, Status: "executed", Authorization: "proven_on_chain", Effect: "no_effect_declared", Block: 5, Time: 99, BlockHash: "0x03", Tx: "0x05",
 		Leaf: "0x04", Evidence: name, Size: len(core), File: name}
 	refused := built
-	refused.Phase, refused.Hold, refused.Refused = store.Held, "evidence_refused:x", "v1"
+	refused.Phase, refused.Hold, refused.Refused, refused.Retry = store.Held, "evidence_refused:x", "v1", 1797000000
+	built.Final = true
 	for _, x := range []store.State{held, {}, held, refused, built} {
 		ok(s.SetState(ctx, a.Key, x))
 		st, err := s.State(ctx, a.Key)
@@ -203,6 +204,16 @@ func conformance(t *testing.T, s store.Store) {
 	same(said(s.Pushes(ctx, a.Key)), []string{"aa 1taken", "aa 2refused", "aa 4"})
 	absent(s.EndPush(ctx, 1<<40, store.Taken))
 
+	late := a
+	late.Record.Time++
+	ok(s.AddLeg(ctx, late)) // a finished leg keeps the record that its evidence was made of
+	st, err := s.State(ctx, a.Key)
+	ok(err)
+	ok(s.SetState(ctx, a.Key, store.State{}))
+	legs, err = s.Legs(ctx)
+	ok(err)
+	same(legs, []store.Leg{a, b})
+	ok(s.SetState(ctx, a.Key, st))
 	ok(s.AddLeg(ctx, a)) // a second intake does not begin again
 	again := b
 	again.Record.Time++ // the first record was wrong, and nothing is finished
@@ -229,6 +240,11 @@ func conformance(t *testing.T, s store.Store) {
 	ok(s.TroubleOver(ctx, "a"))
 	raised("a", "x", 60*time.Hour, false)
 	raised("b", "x", 60*time.Hour, true)
+	raised("d", "x", 0, false)
+	raised("d", "y", 0, false)
+	ok(s.TroubleOver(ctx, "d", "y", "z"))
+	raised("d", "x", time.Hour, false)
+	raised("d", "y", time.Hour, true)
 	if at, err := s.Trouble(ctx, "c", "x", now, 0); err != nil || !at {
 		t.Fatal("no alarm at once", err)
 	}
@@ -241,6 +257,10 @@ func conformance(t *testing.T, s store.Store) {
 	got, err = s.Hop(ctx, 1, "0xl", 3, 5)
 	ok(err)
 	same(got, []byte("i"))
+	ok(s.PutHop(ctx, 1, "0xl", 3, 5, nil)) // a bad one is thrown out
+	got, err = s.Hop(ctx, 1, "0xl", 3, 5)
+	ok(err)
+	same(got, []byte{})
 	_, err = s.Hop(ctx, 1, "0xl", 4, 5)
 	absent(err)
 	ok(s.PutTransaction(ctx, common.Hash{1}, []byte("t")))

@@ -13,7 +13,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	_ "github.com/lib/pq" // the PostgreSQL driver
+	"github.com/lib/pq" // also the PostgreSQL driver
 
 	"github.com/certen/proofs-service/pkg/outcome/lights"
 )
@@ -121,9 +121,9 @@ func (p *Postgres) State(ctx context.Context, k Key) (s State, err error) {
 	err = p.db.QueryRowContext(ctx, `SELECT coalesce(phase, ''), coalesce(hold_reason, ''), coalesce(hold_detail, ''), coalesce(status, ''), coalesce(reason, ''),
 			coalesce(authorization_status, ''), coalesce(effects, ''), coalesce(deciding_block, 0), coalesce(deciding_block_hash, ''), coalesce(evm_tx, ''),
 			coalesce(leaf, ''), coalesce(evidence_sha256, ''), coalesce(evidence_size, 0), coalesce(deciding_block_time, 0), coalesce(file_sha256, ''),
-			coalesce(refused_by, '')
+			coalesce(refused_by, ''), final, coalesce(retry_at, 0)
 		FROM kernel_leg_outcomes WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash).
-		Scan(&s.Phase, &s.Hold, &s.Detail, &s.Status, &s.Reason, &s.Authorization, &s.Effect, &s.Block, &s.BlockHash, &s.Tx, &s.Leaf, &s.Evidence, &s.Size, &s.Time, &s.File, &s.Refused)
+		Scan(&s.Phase, &s.Hold, &s.Detail, &s.Status, &s.Reason, &s.Authorization, &s.Effect, &s.Block, &s.BlockHash, &s.Tx, &s.Leaf, &s.Evidence, &s.Size, &s.Time, &s.File, &s.Refused, &s.Final, &s.Retry)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrAbsent
 	}
@@ -131,12 +131,15 @@ func (p *Postgres) State(ctx context.Context, k Key) (s State, err error) {
 }
 
 func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byte) (err error) {
-	var block, at, size any
+	var block, at, size, retry any
 	if s.BlockHash != "" {
 		block, at = n(s.Block), n(s.Time)
 	}
 	if s.Evidence != "" {
 		size = s.Size
+	}
+	if s.Retry != 0 {
+		retry = n(s.Retry)
 	}
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -150,9 +153,9 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 	res, err := tx.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
 			status = nullif($8, ''), reason = nullif($9, ''), authorization_status = nullif($10, ''), effects = nullif($11, ''), deciding_block = $12,
 			deciding_block_hash = nullif($13, ''), evm_tx = nullif($14, ''), leaf = nullif($15, ''), evidence_sha256 = nullif($16, ''), evidence_size = $17,
-			updated_at = $18, deciding_block_time = $19, file_sha256 = nullif($20, ''), refused_by = nullif($21, '')
+			updated_at = $18, deciding_block_time = $19, file_sha256 = nullif($20, ''), refused_by = nullif($21, ''), final = $22, retry_at = $23
 		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, s.Phase, s.Hold, s.Detail, s.Status,
-		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused)
+		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused, s.Final, retry)
 	if err != nil {
 		return err
 	}
@@ -229,7 +232,7 @@ func (p *Postgres) File(ctx context.Context, hash string) ([]byte, error) {
 func (p *Postgres) PutHop(ctx context.Context, chainID uint64, client string, from, to uint64, raw []byte) error {
 	return p.exec(ctx, `INSERT INTO kernel_step_hops (chain_id, light_client, from_height, to_height, bytes) VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (chain_id, light_client, from_height, to_height) DO UPDATE SET bytes = excluded.bytes`,
-		n(chainID), client, n(from), n(to), raw)
+		n(chainID), client, n(from), n(to), append([]byte{}, raw...)) // nil would be NULL
 }
 
 func (p *Postgres) Hop(ctx context.Context, chainID uint64, client string, from, to uint64) ([]byte, error) {
@@ -251,8 +254,8 @@ func (p *Postgres) Trouble(ctx context.Context, subject, kind string, now time.T
 	return c == 1, err
 }
 
-func (p *Postgres) TroubleOver(ctx context.Context, subject string) error {
-	return p.exec(ctx, `DELETE FROM kernel_troubles WHERE subject = $1`, subject)
+func (p *Postgres) TroubleOver(ctx context.Context, subject string, but ...string) error {
+	return p.exec(ctx, `DELETE FROM kernel_troubles WHERE subject = $1 AND NOT kind = ANY ($2)`, subject, pq.Array(append([]string{}, but...)))
 }
 
 func (p *Postgres) PutTransaction(ctx context.Context, hash common.Hash, raw []byte) error {
