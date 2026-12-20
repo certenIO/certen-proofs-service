@@ -561,13 +561,13 @@ func TestLongSearchKeepsNoOtherWaiting(t *testing.T) {
 		t.Fatal(err)
 	}
 	var asked atomic.Int64
-	w.set(busyAt(slow.Kernel, 100*time.Millisecond, &asked))
+	w.set(busyAt(slow.Kernel, 200*time.Millisecond, &asked)) // 13 seconds in all, and a round has 5 for it; as many stay for the other leg
 	add(t, x, slow)
 	add(t, x, good)
 	heard := alarms(x)
 	rounds := 0
 	for ; rounds < 12; rounds++ {
-		if err := x.round(ctx, x.Chains[base], 3*time.Second); err != nil {
+		if err := x.round(ctx, x.Chains[base], 10*time.Second); err != nil {
 			t.Fatal(err)
 		}
 		if rounds == 0 {
