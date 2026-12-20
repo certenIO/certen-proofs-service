@@ -148,10 +148,32 @@ func TestLeg(t *testing.T) {
 	}
 	commit = "abc"
 	defer func() { commit = "" }()
-	one := config(func(c map[string]any) { c["accumulate"] = []any{operator("a")} })
-	if err := command(context.Background(), []string{"add", "--config", one, "--chain", "84532", "--kernel", s.Kernel.Hex(), "--tx", tx}, &bytes.Buffer{}, 1); err == nil ||
-		!strings.Contains(err.Error(), "only one operator") {
-		t.Errorf("a leg whose time one operator gave: %v", err)
+	// How many operators must agree before a leg goes into the database, which is not there: to get as far as that is to be let in.
+	for _, x := range []struct {
+		nodes []any
+		need  any
+		want  string
+	}{
+		{[]any{operator("a")}, nil, "of 1 operators gave the transaction, and the config wants 2"},
+		{[]any{operator("a"), operator("b")}, nil, "database"},
+		{[]any{operator("a"), operator("b")}, 3, "of 2 operators gave the transaction, and the config wants 3"},
+		{[]any{operator("a")}, 1, "database"},
+		{[]any{operator("a")}, 0, "at least 1"},
+	} {
+		file := config(func(c map[string]any) {
+			c["accumulate"] = x.nodes
+			if x.need != nil {
+				c["accumulateOperators"] = x.need
+			}
+		})
+		var said bytes.Buffer
+		err := command(context.Background(), []string{"add", "--config", file, "--chain", "84532", "--kernel", s.Kernel.Hex(), "--tx", tx}, &said, 1)
+		if err == nil || !strings.Contains(err.Error(), x.want) && !(x.want == "database" && !strings.Contains(err.Error(), "operators")) {
+			t.Errorf("%d nodes, %v wanted: %v", len(x.nodes), x.need, err)
+		}
+		if told := strings.Contains(said.String(), "word of one Accumulate operator"); told != (x.need == 1) {
+			t.Errorf("%d nodes, %v wanted: said %q", len(x.nodes), x.need, said.String())
+		}
 	}
 	if err := command(context.Background(), []string{"run", "--config", config(nil)}, &bytes.Buffer{}, 1); err == nil {
 		t.Error("run without a database")

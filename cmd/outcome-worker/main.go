@@ -41,7 +41,10 @@ import (
 type Config struct {
 	ReleaseList string            `json:"releaseList"` // a file of the form certen-release-list/1
 	Accumulate  []accumulate.Node `json:"accumulate"`
-	Chains      []struct {
+	// AccumulateOperators is how many operators' nodes must give the same transaction and time before a leg goes into the database. Missing: 2.
+	// 1 is for a network whose nodes all belong to one party, where a second address of the same party shows nothing more.
+	AccumulateOperators *int `json:"accumulateOperators"`
+	Chains              []struct {
 		ID uint64 `json:"chainId"`
 		// From is a block not after the first kernel, anchor and light client of the releases.
 		From uint64 `json:"from"`
@@ -105,6 +108,16 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if err := d.Decode(&c); err != nil {
 		return fmt.Errorf("the config: %w", err)
 	}
+	need := 2
+	if c.AccumulateOperators != nil {
+		need = *c.AccumulateOperators
+	}
+	if need < 1 {
+		return errors.New("the config: accumulateOperators is the number of operators that must agree, so at least 1")
+	}
+	if need == 1 {
+		fmt.Fprintln(out, "NOTE: the config takes the word of one Accumulate operator for a leg's transaction and time.")
+	}
 	if args[0] == "run" {
 		if build() == "" {
 			return errors.New("this program does not know the commit it was made from, so no refusal would ever wait for another version: build it in the repository, or with -ldflags '-X main.commit=...'")
@@ -125,8 +138,8 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		return err
 	}
 	if args[0] == "add" {
-		if l.Operators < 2 {
-			return errors.New("only one operator's Accumulate node gave the transaction, and the time of a leg needs two")
+		if l.Operators < need {
+			return fmt.Errorf("the Accumulate nodes of %d operators gave the transaction, and the config wants %d", l.Operators, need)
 		}
 		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
 		if err != nil {
