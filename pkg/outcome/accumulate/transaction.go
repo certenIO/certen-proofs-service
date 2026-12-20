@@ -54,6 +54,9 @@ func Open(raw []byte) (Intent, error) {
 	if err != nil {
 		return Intent{}, err
 	}
+	if len(items) != len(legs)+1 { // ZKEV1 7.1: no evidence of such a transaction can be verified
+		return Intent{}, errForm
+	}
 	return Intent{derivation.TxHash(head, plain, derivation.EntryHash(items)), principal, legs}, nil
 }
 

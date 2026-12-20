@@ -254,18 +254,23 @@ func TestRun(t *testing.T) {
 	}
 }
 
+// secondProof makes the anchor of cfdc0555 write a second IntentProven for it, as it does for another statement of the same transaction. The history
+// has none, so for one block the anchor's code is one that writes the log in its input.
+func (w *world) secondProof() {
+	anchor := *w.s.Find(simchain.ProveCfdc).To
+	var code hexutil.Bytes
+	w.s.Do(&code, "eth_getCode", anchor, "latest")
+	w.s.Code(anchor, common.FromHex("606036036060600037604035602035600035606036036000a300"))
+	w.s.Calls(w.s.Time()+1, simchain.Call{To: anchor, Data: slices.Concat(intentProven[:], common.FromHex(w.leg(cfdc, 0).TxHash), make([]byte, 96))})
+	w.s.Code(anchor, code)
+}
+
 // Both operators tell the same lie. It may take time, and never becomes an answer.
 func TestLies(t *testing.T) {
 	w := start(t)
 	w.s.Until(simchain.ProveCfdc, true)
 	proof := w.s.Find(simchain.ProveCfdc)
-	// A second IntentProven of the anchor, as it writes one for another statement of the same transaction. The history has none, so for one block
-	// the anchor's code is one that writes the log in its input.
-	var code hexutil.Bytes
-	w.s.Do(&code, "eth_getCode", proof.To, "latest")
-	w.s.Code(*proof.To, common.FromHex("606036036060600037604035602035600035606036036000a300"))
-	w.s.Calls(w.s.Time()+1, simchain.Call{To: *proof.To, Data: slices.Concat(intentProven[:], common.FromHex(w.leg(cfdc, 0).TxHash), make([]byte, 96))})
-	w.s.Code(*proof.To, code)
+	w.secondProof()
 	control := w.s.Until(simchain.ControlCff7, true)
 	w.s.Until(simchain.Run27a6, true)
 	w.s.Finish()
@@ -389,6 +394,7 @@ func TestOutages(t *testing.T) {
 	w := start(t)
 	w.without()
 	D := w.s.Mine(cfdcEnd+1, 0)
+	w.secondProof()
 	for range 4 {
 		w.s.Finish()
 	}
@@ -396,6 +402,9 @@ func TestOutages(t *testing.T) {
 	honest := w.worker(nil)
 	want := judge(t, honest, l)
 	built(t, honest, want, rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, D)
+	if x := stateOf(t, honest, want); len(x.Later.Proofs) != 0 { // a fact that decides nothing is no part of the file
+		t.Fatalf("%+v", x.Later)
+	}
 	behind := func(m string, params []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
 		if m == "eth_getBlockByNumber" && string(params[0]) == `"finalized"` {
 			var h json.RawMessage
@@ -632,7 +641,11 @@ func TestTwoLegs(t *testing.T) {
 	}
 	g := in.Legs[0]
 	g.Kernel = [20]byte{7}
-	both := withIndex(raw, derivation.EncodeIndex(in.Legs), derivation.EncodeIndex([]derivation.Leg{g, in.Legs[0]}))
+	one, two := derivation.EncodeIndex(in.Legs), derivation.EncodeIndex([]derivation.Leg{g, in.Legs[0]})
+	if _, err := accumulate.Open(withIndex(raw, one, two, false)); err == nil {
+		t.Fatal("two legs and the payload of one")
+	}
+	both := withIndex(raw, one, two, true)
 	if in, err = accumulate.Open(both); err != nil || len(in.Legs) != 2 {
 		t.Fatal(err)
 	}
@@ -656,8 +669,8 @@ func TestTwoLegs(t *testing.T) {
 	}
 }
 
-// withIndex puts another leg index into a transaction: 1 header 2 body; body = type 2 entry …; entry = type (2 item)*.
-func withIndex(raw, old, now []byte) []byte {
+// withIndex puts another leg index into a transaction, and the last payload once more when twice is set. The form: 1 header 2 body; body = type 2 entry …; entry = type (2 item)*.
+func withIndex(raw, old, now []byte, twice bool) []byte {
 	take := func(b []byte) (value, rest []byte) { // a field number, a length, and so many bytes
 		n, k := binary.Uvarint(b[1:])
 		end := 1 + k + int(n)
@@ -675,7 +688,9 @@ func withIndex(raw, old, now []byte) []byte {
 		if item, q = take(q); bytes.Equal(item, old) {
 			item = now
 		}
-		e = put(e, item)
+		if e = put(e, item); twice && len(q) == 0 {
+			e = put(e, item)
+		}
 	}
 	return put(bytes.Clone(raw[:len(raw)-len(rest)]), append(put(bytes.Clone(body[:2]), e), tail...))
 }

@@ -167,6 +167,26 @@ func TestAdiriTimeRunsBack(t *testing.T) {
 	s := judge(t, x, w.leg2017(cfdc, T))
 	built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.VerifierNotInRelease, w.end+4)
 
+	// A state that was taken when the window seemed to be over, before the next epoch opened it again, shows nothing of what came after.
+	y, l := w.worker2017(nil), w.leg2017(cfdc, T)
+	h, err := y.Chains[chain.Adiri].Header(ctx, w.end+2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &pass{w: y, leg: l}
+	if err := p.open(); err != nil {
+		t.Fatal(err)
+	}
+	soon, err := y.Chains[chain.Adiri].StateAt(ctx, h, map[common.Address][]common.Hash{w.s.Kernel: p.kernelSlots(p.rule.AfterTx != ""),
+		common.HexToAddress(w.list[0].On(chain.Adiri)[0].Anchor): recordSlots(common.HexToHash(l.TxHash), 0, 4)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	y.Chains[chain.Adiri].keep(l.Key, soon)
+	if again := judge(t, y, l); again != s {
+		t.Fatalf("%+v\n%+v", s, again)
+	}
+
 	// An epoch that ended 3,591 seconds after the one before it
 	w, x = onAdiri(t, when{1, T + 5}, when{1, over - 1}, when{2, over + 9}, when{2, over + 3590}, when{3, over + 3600})
 	alarms := 0
@@ -233,9 +253,19 @@ func TestAdiriProven(t *testing.T) {
 		t.Fatalf("%+v\n%+v", s, again)
 	}
 
+	client := common.HexToAddress(w.list[0].On(base)[0].LightClient)
+	w.node.Also(func(m string, params []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+		if m != "eth_getLogs" {
+			return result, nil
+		}
+		return simchain.Dropping(func(a common.Address, _ []common.Hash) bool { return a == client })(m, params, result)
+	})
+	if again := judge(t, there(w.worker2017(nil)), l); again != s {
+		t.Fatalf("%+v\n%+v", s, again)
+	}
+
 	// The node leaves a header of the light client out of a block's receipts: the walk stops there.
 	z := there(w.worker2017(nil))
-	client := common.HexToAddress(w.list[0].On(base)[0].LightClient)
 	w.node.Also(func(m string, params []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
 		return simchain.Dropping(func(a common.Address, _ []common.Hash) bool { return a == client })(m, params, result)
 	})
