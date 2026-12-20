@@ -642,8 +642,8 @@ func TestTwoLegs(t *testing.T) {
 	g := in.Legs[0]
 	g.Kernel = [20]byte{7}
 	one, two := derivation.EncodeIndex(in.Legs), derivation.EncodeIndex([]derivation.Leg{g, in.Legs[0]})
-	if _, err := accumulate.Open(withIndex(raw, one, two, false)); err == nil {
-		t.Fatal("two legs and the payload of one")
+	if in, err := accumulate.Open(withIndex(raw, one, two, false)); err != nil || in.Payloads != 1 || len(in.Legs) != 2 {
+		t.Fatal("two legs and the payload of one: ", in.Payloads, err)
 	}
 	both := withIndex(raw, one, two, true)
 	if in, err = accumulate.Open(both); err != nil || len(in.Legs) != 2 {

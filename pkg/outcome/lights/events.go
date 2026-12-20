@@ -118,10 +118,6 @@ func HopOf(ctx context.Context, c *chain.Chain, row release.Row, from rules.Head
 			}
 		}
 	}
-	top, err := c.Trace(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
 	client := common.HexToAddress(row.LightClient)
 	var walk func(chain.Frame) (*Hop, error)
 	walk = func(f chain.Frame) (*Hop, error) {
@@ -139,7 +135,30 @@ func HopOf(ctx context.Context, c *chain.Chain, row release.Row, from rules.Head
 		}
 		return nil, nil
 	}
-	return walk(top)
+	var found *Hop
+	var asked error
+	judged := false
+	err := c.Trace(ctx, tx, func(top chain.Frame) error {
+		h, err := walk(top)
+		switch {
+		case err != nil:
+			asked = err
+		case h == nil:
+			judged, err = true, errors.New("no proof in it")
+		default:
+			found = h
+		}
+		return err
+	})
+	switch {
+	case found != nil:
+		return found, nil
+	case asked != nil:
+		return nil, asked
+	case judged:
+		return nil, nil
+	}
+	return nil, err
 }
 
 // arguments reads (bytes,bytes,bytes) by the rules of the ABI, whatever else the data holds.

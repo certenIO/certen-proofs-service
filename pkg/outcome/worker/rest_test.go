@@ -1,0 +1,480 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
+	"github.com/certen/proofs-service/pkg/outcome/lights"
+	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/simchain"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+// Rules of the worker that the review found no test for.
+
+// onlyLogs is a lie about eth_getLogs, and nothing else.
+func onlyLogs(hide func(a common.Address, topics []common.Hash) bool) simchain.Edit {
+	drop := simchain.Dropping(hide)
+	return func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m != "eth_getLogs" {
+			return r, nil
+		}
+		return drop(m, p, r)
+	}
+}
+
+// Two of four operators lie alike. What they say cannot be, so the next question goes to others first.
+func TestDoubtAsksOthers(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	list := []chain.Provider{{Operator: "c"}, {Operator: "d"}, {Operator: "a", URL: w.nodes[0].URL}, {Operator: "b", URL: w.nodes[1].URL}}
+	for i := range 2 {
+		bad := w.s.Provider(3 + i)
+		bad.Set(onlyLogs(func(a common.Address, _ []common.Hash) bool { return a == w.s.Kernel }))
+		list[i].URL = bad.URL
+	}
+	c, err := chain.Dial(ctx, base, &chain.Pin{Hash: w.s.BlockHash(0)}, list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	x.Chains[base].Chain = c
+	for range 4 {
+		if judge(t, x, l).Phase == store.Built {
+			return
+		}
+	}
+	t.Fatal("the two that lie are asked again and again")
+}
+
+// Logs that were left out show only later: by a salt that does not fit, or by a record on the anchor that no log tells of. They are read again.
+func TestMissingLogsAreReadAgain(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.ControlCff7, true)
+	w.s.Mine(1796895200, 0)
+	w.s.Finish()
+	first := w.blockOf(simchain.ControlFirst)
+	const at = 1796886605
+	left := legOf(t, w.s.Intents[cfdc], at, func(g *derivation.Leg) {
+		g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = w.epochOf(cfdc), at-60, at+60, [32]byte{1}
+	})
+	x := w.worker(nil)
+	w.set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		var all, out []map[string]any
+		if m != "eth_getLogs" || json.Unmarshal(r, &all) != nil {
+			return r, nil
+		}
+		for _, l := range all {
+			if l["blockNumber"] != hexutil.EncodeUint64(first) || common.HexToAddress(l["address"].(string)) != w.s.Kernel {
+				out = append(out, l)
+			}
+		}
+		return json.Marshal(out)
+	})
+	wantHold(t, judge(t, x, left), "control_salt_unknown")
+	w.set(nil)
+	if s := judge(t, x, left); s.Phase != store.Built || s.Reason != rules.EpochMoved {
+		t.Fatalf("%+v", s)
+	}
+
+	w = start(t)
+	w.without()
+	D := w.s.Mine(cfdcEnd+1, 0)
+	w.s.Finish()
+	x = w.worker(nil)
+	w.set(onlyLogs(func(_ common.Address, topics []common.Hash) bool { return topics[0] == intentProven }))
+	if s := judge(t, x, w.leg(cfdc, cfdcTime)); s.Hold != "log_gap" || !strings.Contains(s.Detail, "proof_event_missing") {
+		t.Fatalf("%+v", s)
+	}
+	w.set(nil)
+	built(t, x, judge(t, x, w.leg(cfdc, cfdcTime)), rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, D)
+}
+
+// One of three operators stands still, and the lowest final block counts. When nothing moves, others are asked.
+func TestStandingNodeIsLeft(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, false)
+	w.s.Finish()
+	old := w.s.Head() - 2
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	w.before(x, func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getBlockByNumber" && string(p[0]) == `"finalized"` {
+			var h json.RawMessage
+			w.s.Do(&h, "eth_getBlockByNumber", hexutil.Uint64(old), false)
+			return h, nil
+		}
+		return r, nil
+	})
+	add(t, x, l)
+	for range 3 {
+		if look(t, x, l).Phase == store.Built {
+			return
+		}
+	}
+	t.Fatal("the node that stands still is asked again and again")
+}
+
+// Nodes that disagree about the chain itself hold each leg under that name, so that the customer hears it.
+func TestDisagreementIsTold(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	w.nodes[1].Set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_chainId" {
+			return json.RawMessage(`"0x1"`), nil
+		}
+		return r, nil
+	})
+	add(t, x, l)
+	wantHold(t, look(t, x, l), "providers_disagree")
+}
+
+// A hop that is there, and that no node can be asked about now, is not missing. The leg has no answer in this pass, and keeps the hop.
+func TestHopThatNobodyJudges(t *testing.T) {
+	w := wrapped(t)
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	want := judge(t, x, l)
+	if err := x.Store.SetState(ctx, l.Key, store.State{}); err != nil {
+		t.Fatal(err)
+	}
+	w.set(down("eth_call"))
+	if s, err := x.Judge(ctx, l); err == nil {
+		t.Fatalf("%+v", s)
+	}
+	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		return down("debug_traceTransaction")(m, p, r)
+	})
+	if s := judge(t, x, l); s != want {
+		t.Fatalf("%+v", s)
+	}
+}
+
+// A log of the light client with a transaction that no node has: the log is wrong, and is read again.
+func TestLogOfNoTransaction(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	w.set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m != "eth_getLogs" {
+			return r, nil
+		}
+		return bytes.ReplaceAll(r, []byte(w.s.Find(simchain.HeaderCfdc).Hash.Hex()), []byte(common.Hash{7}.Hex())), nil
+	})
+	wantHold(t, judge(t, x, l), "log_gap")
+	w.set(nil)
+	if s := judge(t, x, l); s.Phase != store.Built {
+		t.Fatalf("%+v", s)
+	}
+}
+
+// The state that was taken early lacks what came to be known after: it is taken again. And it has what a proof behind another contract needs, so a leg
+// with such a proof has its answer after one finality from nodes that forget.
+func TestEarlyState(t *testing.T) {
+	w := start(t)
+	w.without()
+	D := w.s.Mine(cfdcEnd+1, 0) // the proof is not final yet
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	if s := judge(t, x, l); s != (store.State{}) || x.Chains[base].taken[l.Key].Header == nil {
+		t.Fatalf("%+v", s)
+	}
+	w.s.Finish()
+	later(x, -6*time.Hour)
+	built(t, x, judge(t, x, l), rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, D)
+
+	w = start(t)
+	w.s.Until(simchain.HeaderCfdc, false)
+	tx, via := w.s.Find(simchain.HeaderCfdc), common.Address{0xaa}
+	w.s.Code(via, simchain.Hider)
+	w.s.Calls(tx.Time, simchain.Hidden(via, *tx.To, tx.Input))
+	w.s.Skip()
+	w.without()
+	w.s.Mine(cfdcEnd-2, 0)
+	w.s.Mine(cfdcEnd-1, 0)
+	D = w.s.Mine(cfdcEnd+1, 0)
+	w.set(w.pruned())
+	x = w.worker(nil)
+	if s := judge(t, x, l); s != (store.State{}) {
+		t.Fatalf("%+v", s)
+	}
+	w.s.Finish()
+	built(t, x, judge(t, x, l), rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, D)
+}
+
+// How long each trouble lasts before an operator is called, and that a second one of the same name does not begin where the first one ended.
+func TestWhenAnOperatorIsCalled(t *testing.T) {
+	for kind, hours := range map[string]int{"log_gap": 1, "providers_disagree": 1, "state_pending": 3, "awaiting_committee": 14, "kernel_not_deployed": 24,
+		"evidence_unverifiable:state": 3, "evidence_refused:format": 0, "chain_reset": 0, "epoch_too_short": 0} {
+		x := &Worker{Store: store.NewMemory(), Now: func() time.Time { return after }}
+		heard := alarms(x)
+		for h := range hours + 1 {
+			if len(*heard) != 0 {
+				t.Errorf("%s: after %d hours", kind, h-1)
+			}
+			if err := x.trouble(ctx, "s", kind, ""); err != nil {
+				t.Fatal(err)
+			}
+			later(x, time.Hour)
+		}
+		if len(*heard) != 1 {
+			t.Errorf("%s: not after %d hours", kind, hours)
+		}
+	}
+
+	w := start(t)
+	w.s.Until(simchain.HeaderCfdc, true)
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	x.Now = func() time.Time { return time.Unix(cfdcTime, 0) } // its window is open
+	heard := alarms(x)
+	add(t, x, l)
+	client := w.list[0].On(base)[0].LightClient
+	outage := func(part string) {
+		t.Helper()
+		w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+			if m == "eth_getLogs" && bytes.Contains(p[0], []byte(part)) {
+				return nil, errors.New("busy")
+			}
+			return r, nil
+		})
+		w.s.Finish()
+		look(t, x, l)
+		w.set(nil)
+		later(x, time.Minute)
+		if s := look(t, x, l); s != (store.State{}) {
+			t.Fatalf("%+v", s)
+		}
+	}
+	for _, part := range []string{l.Kernel, client} {
+		for range 3 {
+			outage(part)
+			later(x, 5*time.Hour)
+			w.s.Finish()
+			look(t, x, l)
+		}
+	}
+	if len(*heard) != 0 {
+		t.Errorf("outages of a minute: %v", *heard)
+	}
+	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getLogs" && bytes.Contains(p[0], []byte(client)) {
+			return nil, errors.New("busy")
+		}
+		return r, nil
+	})
+	for range 3 {
+		w.s.Finish()
+		look(t, x, l)
+		later(x, time.Hour)
+	}
+	if len(*heard) != 1 || !strings.Contains((*heard)[0], "light client") {
+		t.Errorf("a light client that cannot be read for three hours: %v", *heard)
+	}
+}
+
+// A leg that goes from one hold to the next never has one of them for long. After a day somebody hears of it.
+func TestHoldsInTurn(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	heard := alarms(x)
+	add(t, x, l)
+	hide := onlyLogs(func(a common.Address, _ []common.Hash) bool { return a == w.s.Kernel })
+	for i := range 60 {
+		w.set(nil, hide)
+		if i%2 == 0 {
+			w.set(hide)
+		}
+		if err := x.Store.DropLogs(ctx, base, w.s.Kernel); err != nil {
+			t.Fatal(err)
+		}
+		w.s.Finish()
+		if s := look(t, x, l); s.Phase != store.Held {
+			t.Fatalf("%+v", s)
+		}
+		later(x, 30*time.Minute)
+	}
+	if len(*heard) != 1 || !strings.Contains((*heard)[0], stillHeld) {
+		t.Fatalf("%v", *heard)
+	}
+}
+
+// strict fails as a database does when its context is over.
+type strict struct{ store.Store }
+
+func (s strict) Trouble(c context.Context, a, b string, now time.Time, d time.Duration) (bool, error) {
+	if c.Err() != nil {
+		return false, c.Err()
+	}
+	return s.Store.Trouble(c, a, b, now, d)
+}
+
+// The trouble of a leg that takes all the time of a round is written down although the time is over.
+func TestTroubleAtTheEndOfARound(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(strict{store.NewMemory()}), w.leg(cfdc, cfdcTime)
+	heard := alarms(x)
+	add(t, x, l)
+	end := make(chan struct{})
+	defer close(end)
+	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getLogs" && bytes.Contains(p[0], []byte(l.Kernel)) {
+			<-end
+		}
+		return r, nil
+	})
+	for range 2 {
+		if err := x.round(ctx, x.Chains[base], time.Second); err != nil {
+			t.Fatal(err)
+		}
+		later(x, 2*time.Hour)
+	}
+	if len(*heard) != 1 || !strings.Contains((*heard)[0], noAnswer) {
+		t.Fatalf("%v", *heard)
+	}
+}
+
+type faulty struct{ store.Store }
+
+func (faulty) Legs(context.Context) ([]store.Leg, error) { panic("a fault") }
+
+// A fault of this program in one leg calls an operator and keeps no other leg waiting.
+func TestFaultInOneLeg(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.ControlCff7, true)
+	w.s.Mine(cfdcEnd+1, 0)
+	w.s.Finish()
+	x := w.worker(nil)
+	const at = 1796886605
+	l := legOf(t, w.s.Intents[cfdc], at, func(g *derivation.Leg) {
+		g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = w.epochOf(cfdc), at-60, at+60, [32]byte{1}
+	})
+	good := w.leg(cfdc, cfdcTime)
+	x.Payload = func(context.Context, [32]byte) ([]byte, error) { panic("a fault") }
+	heard := alarms(x)
+	add(t, x, l)
+	add(t, x, good)
+	for range 2 {
+		look(t, x, l)
+	}
+	if s, _ := x.Store.State(ctx, good.Key); s.Phase != store.Built {
+		t.Errorf("%+v", s)
+	}
+	if len(*heard) != 1 || !strings.Contains((*heard)[0], panicked) {
+		t.Errorf("%v", *heard)
+	}
+	x.Store = faulty{x.Store} // and one that is not in a leg
+	*heard = nil
+	if err := x.Pass(ctx); !errors.Is(err, errPanic) || !strings.Contains(strings.Join(*heard, "\n"), "the round of chain 84532") {
+		t.Errorf("%v %v", err, *heard)
+	}
+}
+
+// A pause between two readings of doubted logs grows with the age of the doubt, and never over six hours.
+func TestDoubtIsNeverOlderThanSixHours(t *testing.T) {
+	w := start(t)
+	x := w.worker(nil)
+	c, a := x.Chains[base], common.Address{1}
+	at := lights.Cursor{Number: 5, Hash: common.Hash{5}}
+	dropped := func() bool {
+		if err := x.doubt(ctx, c, a); err != nil {
+			t.Fatal(err)
+		}
+		was, _, err := x.Store.Logs(ctx, base, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if was == (lights.Cursor{}) {
+			if err := x.Store.AddLogs(ctx, base, []common.Address{a}, lights.Cursor{}, at, nil); err != nil {
+				t.Fatal(err)
+			}
+			return true
+		}
+		return false
+	}
+	if err := x.Store.AddLogs(ctx, base, []common.Address{a}, lights.Cursor{}, at, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !dropped() || dropped() {
+		t.Fatal("at once, and not twice")
+	}
+	later(x, 10*time.Minute)
+	if !dropped() {
+		t.Fatal("after ten minutes")
+	}
+	later(x, 90*24*time.Hour)
+	if !dropped() {
+		t.Fatal("after three months")
+	}
+	later(x, 5*time.Hour)
+	if dropped() {
+		t.Fatal("again after five hours")
+	}
+	later(x, time.Hour)
+	if !dropped() {
+		t.Fatal("not after six hours")
+	}
+	// A request for logs never spans more than nodes give.
+	c.step, c.good = mostBlocks, 7
+	w.s.Finish()
+	if _, err := x.read(ctx, c, mustFinal(t, c), false, a, common.Address{2}); err != nil || c.step != mostBlocks {
+		t.Fatal(c.step, err)
+	}
+}
+
+func mustFinal(t *testing.T, c *Chain) *types.Header {
+	t.Helper()
+	h, err := c.Final(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// Where the logs of Adiri's only node were read on a block that was never signed for, they are read again, whatever way they were read. Another block
+// than the one that the committee has signed for is another chain.
+func TestCursorOnAdiri(t *testing.T) {
+	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
+	on := func(x *Worker) *Worker { x.Chains[base] = x.Chains[chain.Adiri]; return x }
+	l := w.leg(cfdc, cfdcTime)
+	want := judge(t, on(x), l)
+	row := w.list[0].On(base)[0]
+	for name, a := range map[string]common.Address{"the kernel": w.s.Kernel, "the light client": common.HexToAddress(row.LightClient), "the anchor": common.HexToAddress(row.Anchor)} {
+		y := on(w.worker2017(nil))
+		if err := y.Store.AddLogs(ctx, chain.Adiri, []common.Address{a}, lights.Cursor{}, lights.Cursor{Number: 5, Hash: common.Hash{1}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		wantHold(t, judge(t, y, l), "log_gap")
+		if s := judge(t, y, l); s != want {
+			t.Errorf("%s: %+v", name, s)
+		}
+	}
+	y := on(w.worker2017(nil))
+	w.com.to = w.blockOf(simchain.RunCfdc)
+	w.com.hash = w.shown(y, w.com.to)
+	honest := simchain.Forge(w.node, w.com.hash, stamped)
+	judge(t, y, l) // the first time the node itself learns the hash
+	wantHold(t, judge(t, y, l), "chain_reset")
+	honest()
+	if s := judge(t, y, l); s != want {
+		t.Errorf("%+v", s)
+	}
+}

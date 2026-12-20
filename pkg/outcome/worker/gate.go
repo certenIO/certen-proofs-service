@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/status"
@@ -104,16 +105,20 @@ func (a *verdict) read(line []byte) error {
 // crashed is the hold of a leg whose evidence got no answer. The gate may ask again at any time.
 const crashed = "verifier_crashed"
 
+// again is when the gate may ask a second time about a file that the verifier could not judge.
+const again = time.Hour
+
 var plain = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
 // Gate runs the separate verifier over the evidence of a built leg. With any answer but `verified` for the same evidence, leg and outcome the leg
-// is held, with an alarm, and there is nothing to write from. What was refused is not asked about again until worker or verifier is another one.
+// is held, with an alarm, and there is nothing to write from. What was refused is not asked about again until worker or verifier is another one. What
+// could not be judged may be asked about again after a while: what is missing, such as a certificate, may come.
 func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified, error) {
 	s, err := w.Store.State(ctx, leg.Key)
 	if err != nil {
 		return nil, err
 	}
-	if s.Phase != store.Built && s.Phase != store.Verified && s.Hold != crashed {
+	if s.Phase != store.Built && s.Phase != store.Verified && s.Hold != crashed && (s.Retry == 0 || uint64(w.now().Unix()) < s.Retry) {
 		return nil, fmt.Errorf("leg %s on chain %d has no finished evidence", leg.TxHash, leg.ChainID)
 	}
 	file, err := w.Store.File(ctx, s.File)
@@ -134,12 +139,12 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 		detail = err.Error()
 	case a.Verdict == "refused" || a.Verdict == "unverifiable":
 		if a.Reason != nil && plain.MatchString(*a.Reason) {
-			name, detail = "evidence_refused:"+*a.Reason, "the separate verifier says "+a.Verdict
+			name, detail = "evidence_"+a.Verdict+":"+*a.Reason, "the separate verifier says "+a.Verdict
 		}
 	case a.Verdict == "verified":
 		if a.says(leg, s) {
-			s.Phase, s.Hold, s.Detail = store.Verified, "", ""
-			return &Verified{leg, s, file}, w.note(ctx, leg, s)
+			s.Phase, s.Hold, s.Detail, s.Refused, s.Retry = store.Verified, "", "", "", 0
+			return &Verified{leg, s, file}, errors.Join(w.note(ctx, leg, s), w.Store.TroubleOver(ctx, subject(leg.Key)))
 		}
 		name, detail = "evidence_refused:gate_mismatch", "the separate verifier has verified something else than this leg's outcome"
 	}
@@ -147,6 +152,9 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 	s.Phase, s.Hold, s.Detail = store.Held, h.name, h.detail
 	if name != crashed {
 		s.Refused = w.Build
+	}
+	if s.Retry = 0; a.Verdict == "unverifiable" && name != crashed {
+		s.Retry = uint64(w.now().Add(again).Unix())
 	}
 	if err := errors.Join(w.note(ctx, leg, s), w.trouble(ctx, subject(leg.Key), s.Hold, s.Detail)); err != nil {
 		return nil, err

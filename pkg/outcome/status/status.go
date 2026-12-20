@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -49,7 +50,7 @@ type message struct {
 const MaxNumber = 1<<53 - 1
 
 // News are the messages that a state adds to those made before for the leg. `observed` settles what the customer pays, so it waits until the
-// evidence is built. That a leg ran is told before that, as soon as its block is final: `seen` with `final`, which charges nothing. Of a leg that
+// evidence is built. That a leg ran is told before that, as `seen`, which charges nothing; with `final` once its block is certain. Of a leg that
 // seems not to have run nothing is told before the evidence: the state at W may still show that a node has hidden the run.
 func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Push) ([][]byte, error) {
 	g := legs[leg.Index]
@@ -83,9 +84,14 @@ func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Pu
 	done := s.Phase == store.Built || s.Phase == store.Verified
 	if s.Status == rules.Executed && s.Tx != "" && !has(body(m)) {
 		seen := m
-		seen.Phase, seen.Final = "seen", true
-		if raw := body(seen); !has(raw) {
-			said = append(said, raw)
+		seen.Phase = "seen"
+		now := body(seen)
+		seen.Final = true
+		if certain := body(seen); s.Final || has(certain) {
+			now = certain
+		}
+		if !has(now) {
+			said = append(said, now)
 		}
 	}
 	if done {
@@ -125,10 +131,11 @@ type Sender struct {
 	failed int            // how many in a row got no answer that is about them
 }
 
-// wait is when a message is sent again, and how long it waited the last time.
+// wait is when a message is sent again, how long it waited the last time, and whether the gateway refused the message itself.
 type wait struct {
-	until time.Time
-	last  time.Duration
+	until   time.Time
+	last    time.Duration
+	refused bool
 }
 
 // A message that was not taken waits longer each time.
@@ -188,6 +195,9 @@ func (s *Sender) Pass(ctx context.Context) error {
 		}
 		if err == nil && code == http.StatusOK || code == http.StatusConflict {
 			delete(s.later, p.ID)
+			if s.failed >= inRow { // the gateway was away and is there again, so nobody waits for that
+				maps.DeleteFunc(s.later, func(_ int64, w wait) bool { return !w.refused })
+			}
 			s.failed = 0
 			if err := errors.Join(s.store.TroubleOver(ctx, subject), s.store.TroubleOver(ctx, "the gateway")); err != nil {
 				return err
@@ -205,7 +215,7 @@ func (s *Sender) Pass(ctx context.Context) error {
 		}
 		stuck[p.Key] = true
 		w := min(max(2*s.later[p.ID].last, firstWait), longest)
-		s.later[p.ID] = wait{s.now().Add(w), w}
+		s.later[p.ID] = wait{s.now().Add(w), w, err == nil && refused(code)}
 		why := fmt.Sprintf("status %d: %s", code, said)
 		if err != nil {
 			why = err.Error()

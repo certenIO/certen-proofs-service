@@ -53,6 +53,10 @@ type node struct {
 	rpc      *rpc.Client
 }
 
+// ahead is how many blocks a chain makes in three hours: so far its newest block may lie before the final one. It stands here because a node that
+// makes up a newest block would make this up as well.
+var ahead = map[uint64]uint64{11155111: 900, 84532: 5_400, 421614: 43_200, Adiri: 10_800}
+
 // Chain is a chain and its providers.
 type Chain struct {
 	ID    uint64
@@ -74,7 +78,7 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 	if id == Adiri {
 		c.need = 1
 	}
-	if _, ok := supportedchains.Lookup(int64(id)); !ok {
+	if _, ok := supportedchains.Lookup(int64(id)); !ok || ahead[id] == 0 {
 		return nil, fmt.Errorf("chain %d is not served", id)
 	}
 	if genesis, pinned, err := ethrpc.PinnedGenesis(int64(id)); err != nil {
@@ -141,9 +145,10 @@ func (c *Chain) CheckPin(ctx context.Context) error {
 	return err
 }
 
-// ask puts one question to as many nodes as are needed, and to another one for each that fails. Those that take long do not hold it up: after a
-// while all are asked, and the first answers are enough. err tells of the nodes that gave none.
-func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Context, *rpc.Client) (T, error)) ([]T, error) {
+// ask puts one question to as many nodes as are needed, and to another one for each that fails, or whose answer `fits` refuses. Those that take long
+// do not hold it up: after a while all are asked, and the first answers are enough; the next questions begin behind the node that took long. err tells
+// of the nodes that gave none.
+func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Context, *rpc.Client) (T, error), fits func(T) error) ([]T, error) {
 	type answer struct {
 		i   int
 		v   T
@@ -158,8 +163,14 @@ func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Conte
 			i := (first + asked) % len(c.nodes)
 			asked++
 			go func() {
-				v, err := read(ctx, c.nodes[i].rpc)
-				ch <- answer{i, v, err}
+				a := answer{i: i}
+				defer func() {
+					if x := recover(); x != nil { // in a goroutine of its own it would end the program
+						a.err = fmt.Errorf("the answer cannot be read: %v", x)
+					}
+					ch <- a
+				}()
+				a.v, a.err = read(ctx, c.nodes[i].rpc)
 			}()
 		}
 	}
@@ -167,12 +178,21 @@ func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Conte
 	slow := time.NewTimer(patience)
 	defer slow.Stop()
 	var got []T
-	errs := []error{}
-	for len(got) < need && len(got)+len(errs) < asked {
+	errs, told := []error{}, map[int]bool{}
+	for len(got) < need && len(got)+len(errs) < asked && len(c.nodes)-len(errs) >= need { // else the nodes that are left are too few
 		select {
 		case <-slow.C:
+			for n := range asked {
+				if i := (first + n) % len(c.nodes); !told[i] {
+					c.turn.Store(uint32(i + 1))
+				}
+			}
 			more(len(c.nodes))
 		case a := <-ch:
+			told[a.i] = true
+			if a.err == nil && fits != nil {
+				a.err = fits(a.v)
+			}
 			if a.err == nil {
 				got = append(got, a.v)
 				continue
@@ -187,7 +207,7 @@ func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Conte
 // agree is ask, where enough operators must answer and say the same. When they do not, others are asked the next time.
 func agree[T any](ctx context.Context, c *Chain, what string, read func(context.Context, *rpc.Client) (T, error)) (T, error) {
 	var zero, first T
-	got, err := ask(ctx, c, c.need, read)
+	got, err := ask(ctx, c, c.need, read, nil)
 	said := ""
 	for _, v := range got {
 		raw, err := json.Marshal(v)
@@ -206,10 +226,11 @@ func agree[T any](ctx context.Context, c *Chain, what string, read func(context.
 	return first, nil
 }
 
-// anyOf gives the first answer that ok takes. It is for what proves itself.
-func anyOf[T any](ctx context.Context, c *Chain, what string, read func(context.Context, *rpc.Client) (T, error)) (T, error) {
+// anyOf gives the first answer that fits. It is for what one node may say alone: what proves itself in `read`, and what `fits` proves with other
+// questions to the chain. No two calls of `fits` run at the same time.
+func anyOf[T any](ctx context.Context, c *Chain, what string, read func(context.Context, *rpc.Client) (T, error), fits func(T) error) (T, error) {
 	var zero T
-	got, err := ask(ctx, c, 1, read)
+	got, err := ask(ctx, c, 1, read, fits)
 	if len(got) == 0 {
 		return zero, fmt.Errorf("%w: chain %d, %s: %w", ErrTooFew, c.ID, what, errors.Join(err))
 	}
@@ -279,15 +300,31 @@ func (c *Chain) Headers(ctx context.Context, from, to uint64) ([]*types.Header, 
 
 // Final is the newest block that enough operators call final: the lowest of their answers, so a node that runs ahead moves nothing.
 func (c *Chain) Final(ctx context.Context) (*types.Header, error) {
+	return c.lowest(ctx, "finalized", nil)
+}
+
+// Newest is the newest block that enough operators have, with the header they agree on. It may still be replaced. A number that cannot be, seen from
+// the final block, is no answer.
+func (c *Chain) Newest(ctx context.Context, final *types.Header) (*types.Header, error) {
+	from := final.Number.Uint64()
+	return c.lowest(ctx, "latest", func(n uint64) error {
+		if n < from || n-from > ahead[c.ID] {
+			return fmt.Errorf("its newest block is said to be %d, and block %d is final", n, from)
+		}
+		return nil
+	})
+}
+
+func (c *Chain) lowest(ctx context.Context, tag string, fits func(uint64) error) (*types.Header, error) {
 	got, err := ask(ctx, c, c.need, func(ctx context.Context, r *rpc.Client) (uint64, error) {
-		h, err := header(ctx, r, "eth_getBlockByNumber", "finalized")
+		h, err := header(ctx, r, "eth_getBlockByNumber", tag)
 		if err != nil {
 			return 0, err
 		}
 		return h.Number.Uint64(), nil
-	})
+	}, fits)
 	if len(got) < c.need {
-		return nil, fmt.Errorf("%w: chain %d, the final block: %w", ErrTooFew, c.ID, errors.Join(err))
+		return nil, fmt.Errorf("%w: chain %d, the %s block: %w", ErrTooFew, c.ID, tag, errors.Join(err))
 	}
 	low := ^uint64(0)
 	for _, n := range got {
@@ -314,6 +351,11 @@ func (c *Chain) Logs(ctx context.Context, from, to uint64, addresses []common.Ad
 			a, b := logs[i], logs[j]
 			return a.BlockNumber < b.BlockNumber || a.BlockNumber == b.BlockNumber && a.Index < b.Index
 		})
+		for i := 1; i < len(logs); i++ {
+			if logs[i].BlockNumber == logs[i-1].BlockNumber && logs[i].Index == logs[i-1].Index {
+				return nil, errors.New("the same log twice")
+			}
+		}
 		return logs, nil
 	})
 }
@@ -334,7 +376,7 @@ func (o oneNode) AgreedLists(ctx context.Context, _ string, read func(context.Co
 func (c *Chain) Block(ctx context.Context, h *types.Header) (*ethproof.Block, error) {
 	return anyOf(ctx, c, "bodies of block "+h.Number.String(), func(ctx context.Context, r *rpc.Client) (*ethproof.Block, error) {
 		return ethproof.ReadBlock(ctx, oneNode{h, r}, h.Hash())
-	})
+	}, nil)
 }
 
 // Transaction is the consensus encoding of a transaction, checked against its hash.
@@ -352,7 +394,7 @@ func (c *Chain) Transaction(ctx context.Context, hash common.Hash) ([]byte, erro
 			err = errors.New("another transaction than asked for")
 		}
 		return enc, err
-	})
+	}, nil)
 }
 
 // Frame is a call of a trace.
@@ -362,12 +404,14 @@ type Frame struct {
 	Calls []Frame        `json:"calls"`
 }
 
-// Trace is the tree of calls of a transaction. Nothing proves it: what is found in it must be.
-func (c *Chain) Trace(ctx context.Context, hash common.Hash) (Frame, error) {
-	return anyOf(ctx, c, "trace of "+hash.Hex(), func(ctx context.Context, r *rpc.Client) (Frame, error) {
+// Trace looks into the tree of calls of a transaction. Nothing proves it, so `use` must prove what it finds there; while it gives an error, the next
+// node's trace is taken.
+func (c *Chain) Trace(ctx context.Context, hash common.Hash, use func(Frame) error) error {
+	_, err := anyOf(ctx, c, "trace of "+hash.Hex(), func(ctx context.Context, r *rpc.Client) (Frame, error) {
 		var f Frame
 		return f, r.CallContext(ctx, &f, "debug_traceTransaction", hash, map[string]any{"tracer": "callTracer"})
-	})
+	}, use)
+	return err
 }
 
 // Accepts says whether a call to a contract succeeds in the state of the newest final block.
@@ -389,17 +433,10 @@ type State struct {
 	Nodes  [][]byte
 }
 
-// StateAt asks for the proof of every slot in want at the block h, or at each node's newest block when h is nil. The header of a newest
-// block is one node's word until the chain has made it final; the nodes are not checked here either.
+// StateAt asks for the proof of every slot in want at the block h.
 func (c *Chain) StateAt(ctx context.Context, h *types.Header, want map[common.Address][]common.Hash) (State, error) {
 	return anyOf(ctx, c, "state proofs", func(ctx context.Context, r *rpc.Client) (State, error) {
 		s := State{Header: h}
-		if h == nil {
-			var err error
-			if s.Header, err = header(ctx, r, "eth_getBlockByNumber", "latest"); err != nil {
-				return s, err
-			}
-		}
 		for a, slots := range want {
 			var p struct {
 				AccountProof []hexutil.Bytes `json:"accountProof"`
@@ -407,7 +444,7 @@ func (c *Chain) StateAt(ctx context.Context, h *types.Header, want map[common.Ad
 					Proof []hexutil.Bytes `json:"proof"`
 				} `json:"storageProof"`
 			}
-			if err := r.CallContext(ctx, &p, "eth_getProof", a, slots, (*hexutil.Big)(new(big.Int).Set(s.Header.Number))); err != nil {
+			if err := r.CallContext(ctx, &p, "eth_getProof", a, slots, (*hexutil.Big)(new(big.Int).Set(h.Number))); err != nil {
 				return s, err
 			}
 			for _, n := range p.AccountProof {
@@ -423,5 +460,5 @@ func (c *Chain) StateAt(ctx context.Context, h *types.Header, want map[common.Ad
 			return s, err // another node may do better
 		}
 		return s, nil
-	})
+	}, nil)
 }

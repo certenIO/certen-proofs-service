@@ -52,6 +52,11 @@ func (a *AdiriCommittee) Certified(ctx context.Context, h *types.Header) (bool, 
 
 // Last is Committee's: the end of the last epoch before the first one without a certificate.
 func (a *AdiriCommittee) Last(ctx context.Context) (uint64, common.Hash, bool, error) {
+	if a.open != 0 { // each leg asks, and the way from the first committee is long: while there is no newer record the answer stays
+		if _, err := a.prover.RawCall(ctx, "tn_epochRecord", a.open); err != nil {
+			return a.last.Number, a.last.Hash, true, ctx.Err()
+		}
+	}
 	// No block has this number, so the answer names the first epoch that no certificate covers.
 	_, pending, err := a.covers(ctx, finality.BlockRef{Number: 1 << 62})
 	if err != nil {

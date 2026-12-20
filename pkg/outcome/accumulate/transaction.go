@@ -13,22 +13,38 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 )
 
-// Intent is what a transaction's bytes say. Index is the leg's place in Legs when one leg is meant.
+// Intent is what a transaction's bytes say. Payloads is how many items stand behind the index: where that is not one for each leg, no evidence of
+// the transaction can be verified (ZKEV1 7.1).
 type Intent struct {
 	TxHash    [32]byte
 	Principal string
 	Legs      []derivation.Leg
+	Payloads  int
 }
 
 var errForm = errors.New("not a WriteData of a double hash entry in its own encoding")
 
-// Open reads the bytes of a transaction: 01 header, 02 body, each with its length.
+// Open reads the bytes of an intent.
 func Open(raw []byte) (Intent, error) {
+	in, items, err := open(raw)
+	if err != nil {
+		return Intent{}, err
+	}
+	in.Legs, err = derivation.ParseIndex(items[0])
+	if err != nil {
+		return Intent{}, err
+	}
+	in.Payloads = len(items) - 1
+	return in, nil
+}
+
+// open reads the bytes of a transaction: 01 header, 02 body, each with its length. It gives the items of the entry.
+func open(raw []byte) (Intent, [][]byte, error) {
 	r := reader{b: raw}
 	head := r.field(1).bytes()
 	body := reader{b: r.field(2).bytes()}
 	if r.bad || len(r.b) > 0 {
-		return Intent{}, errForm
+		return Intent{}, nil, errForm
 	}
 	h := reader{b: head}
 	principal := string(h.field(1).bytes()) // what follows is hashed and not read
@@ -38,7 +54,7 @@ func Open(raw []byte) (Intent, error) {
 	entry := reader{b: body.field(2).bytes()}
 	if len(body.b) > 0 {
 		if body.field(4).uvarint() != 1 {
-			return Intent{}, errForm
+			return Intent{}, nil, errForm
 		}
 		plain = append(plain, 4, 1)
 	}
@@ -48,16 +64,9 @@ func Open(raw []byte) (Intent, error) {
 		items = append(items, entry.field(2).bytes())
 	}
 	if h.bad || body.bad || entry.bad || len(body.b) > 0 || kind != 5 || double != 3 || len(items) == 0 || len(head) == 64 {
-		return Intent{}, errForm
+		return Intent{}, nil, errForm
 	}
-	legs, err := derivation.ParseIndex(items[0])
-	if err != nil {
-		return Intent{}, err
-	}
-	if len(items) != len(legs)+1 { // ZKEV1 7.1: no evidence of such a transaction can be verified
-		return Intent{}, errForm
-	}
-	return Intent{derivation.TxHash(head, plain, derivation.EntryHash(items)), principal, legs}, nil
+	return Intent{TxHash: derivation.TxHash(head, plain, derivation.EntryHash(items)), Principal: principal}, items, nil
 }
 
 // reader takes fields off the front. Once something does not fit, bad stays set.

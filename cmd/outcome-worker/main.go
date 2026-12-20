@@ -100,6 +100,9 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		return fmt.Errorf("the config: %w", err)
 	}
 	if args[0] == "run" {
+		if build() == "" {
+			return errors.New("this program does not know the commit it was made from, so no refusal would ever wait for another version: build it in the repository, or with -ldflags '-X main.commit=...'")
+		}
 		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
 		if err != nil {
 			return err
@@ -168,7 +171,7 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 	if err != nil {
 		return nil, err
 	}
-	w := &worker.Worker{Chains: map[uint64]*worker.Chain{}, Store: s, Log: say, Build: build(),
+	w := &worker.Worker{Chains: map[uint64]*worker.Chain{}, Store: s, Log: say, Build: build() + " " + evidence.Hash(raw), // the release list judges as well
 		Payload: func(ctx context.Context, txHash [32]byte) ([]byte, error) {
 			return accumulate.Transaction(ctx, c.Accumulate, txHash)
 		}}
@@ -187,8 +190,11 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 			return nil, err
 		}
 		context.AfterFunc(ctx, to.Close)
-		if err := to.CheckPin(ctx); err != nil {
-			return nil, err
+		// For one leg a wrong chain is the end. Else it is found in each round, and a chain that is away keeps no other waiting.
+		if only != 0 {
+			if err := to.CheckPin(ctx); err != nil {
+				return nil, err
+			}
 		}
 		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From}
 		if x.ID == chain.Adiri {
@@ -205,16 +211,26 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 	return w, nil
 }
 
-// build names the commit that this program was made from.
+// commit is set by a build outside of the repository.
+var commit string
+
+// build names the commit that this program was made from, and says when there were changes beside it. "": nobody knows.
 func build() string {
+	out, changed := commit, ""
 	if b, ok := debug.ReadBuildInfo(); ok {
 		for _, x := range b.Settings {
-			if x.Key == "vcs.revision" {
-				return x.Value
+			switch {
+			case x.Key == "vcs.revision" && out == "":
+				out = x.Value
+			case x.Key == "vcs.modified" && x.Value == "true":
+				changed = "+changed"
 			}
 		}
 	}
-	return "unknown"
+	if out == "" {
+		return ""
+	}
+	return out + changed
 }
 
 // find reads the transaction from Accumulate and gives its leg with this key.
@@ -227,6 +243,11 @@ func find(ctx context.Context, c Config, k store.Key) (store.Leg, error) {
 	if err != nil {
 		return store.Leg{}, err
 	}
+	return legOf(record, operators, k)
+}
+
+// legOf is the leg of the transaction with this key.
+func legOf(record accumulate.Record, operators int, k store.Key) (store.Leg, error) {
 	in, err := accumulate.Open(record.Transaction)
 	if err != nil {
 		return store.Leg{}, err

@@ -68,6 +68,7 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 	if err != nil {
 		return nil, err
 	}
+	p.sources = append(p.sources, common.HexToAddress(row.LightClient))
 	events, err := p.w.lights(ctx, p.chain, row, p.final, &l)
 	if err != nil {
 		return nil, err
@@ -197,21 +198,14 @@ func (w *Worker) lights(ctx context.Context, c *Chain, row release.Row, final *t
 	client := common.HexToAddress(row.LightClient)
 	walk := !c.Agreed()
 	if walk {
-		number, hash, ok, err := c.Committee.Last(ctx)
+		sure, err := w.signed(ctx, c, final)
 		if err != nil {
 			return nil, err
 		}
-		if !ok || upTo != nil && number < upTo.BlockNumber {
+		if sure == nil || upTo != nil && sure.Number.Uint64() < upTo.BlockNumber {
 			return nil, held("awaiting_committee", "the header walk stands before the proof, as no certificate covers it yet")
 		}
-		if number <= final.Number.Uint64() {
-			if final, err = c.Header(ctx, number); err != nil {
-				return nil, err
-			}
-			if final.Hash() != hash {
-				return nil, held("providers_disagree", "the committee signed for another block %d than the node has", number)
-			}
-		}
+		final = sure
 	}
 	logs, err := w.read(ctx, c, final, walk, client)
 	if err != nil {
@@ -278,12 +272,13 @@ func (w *Worker) keepHop(ctx context.Context, c *Chain, row release.Row, from ru
 		}
 		return err
 	}
+	header := fmt.Sprintf("header %d of light client %s on chain %d", e.To.Height, row.LightClient, c.ID)
 	if h == nil {
-		return w.trouble(ctx, fmt.Sprintf("header %d of light client %s on chain %d", e.To.Height, row.LightClient, c.ID), "hop_to_be_proved", "its proof cannot be found")
+		return w.trouble(ctx, header, "hop_to_be_proved", "its proof cannot be found")
 	}
 	file, err := evidence.Bytes(&evidence.Hop{From: strconv.FormatUint(h.From, 10), To: strconv.FormatUint(h.To, 10), Steps: h.Steps})
 	if err != nil {
 		return err
 	}
-	return w.Store.PutHop(ctx, c.ID, row.LightClient, h.From, h.To, file)
+	return errors.Join(w.Store.PutHop(ctx, c.ID, row.LightClient, h.From, h.To, file), w.Store.TroubleOver(ctx, header))
 }

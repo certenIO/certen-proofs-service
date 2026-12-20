@@ -21,8 +21,8 @@ var (
 	ctx  = context.Background()
 	hash = func(b string) string { return "0x" + strings.Repeat(b, 32) }
 	legs = []derivation.Leg{{}, {PayloadHash: [32]byte{0xab}, NotAfter: 1797811199}}
-	ran  = store.State{Phase: store.Built, Status: "executed", Authorization: "proven_on_chain", Block: 42, BlockHash: hash("b1"), Tx: hash("c1"), Evidence: hash("e1")}
-	not  = store.State{Phase: store.Built, Status: "not_executed", Reason: "window_passed", Block: 43, BlockHash: hash("b2"), Evidence: hash("e2")}
+	ran  = store.State{Phase: store.Built, Final: true, Status: "executed", Authorization: "proven_on_chain", Block: 42, BlockHash: hash("b1"), Tx: hash("c1"), Evidence: hash("e1")}
+	not  = store.State{Phase: store.Built, Final: true, Status: "not_executed", Reason: "window_passed", Block: 43, BlockHash: hash("b2"), Evidence: hash("e2")}
 )
 
 func leg(tx string) store.Leg {
@@ -58,6 +58,8 @@ func TestNews(t *testing.T) {
 	}
 	observed := ran
 	observed.Phase = store.Observed
+	soon := held("awaiting_committee")
+	soon.Final = false
 	likely, likelyHeld := not, not
 	likely.Phase, likelyHeld.Phase, likelyHeld.Hold = store.Observed, store.Held, "state_pending"
 	verified := ran
@@ -74,6 +76,8 @@ func TestNews(t *testing.T) {
 		"the same, and held":            {[]store.State{likelyHeld}, "held:state_pending"},
 		"held with a likely answer":     {[]store.State{held("state_pending")}, "seen held:state_pending"},
 		"the same hold in a row":        {[]store.State{held("log_gap"), held("log_gap")}, "seen held:log_gap"},
+		"its block is not certain yet":  {[]store.State{soon, soon, ran}, "seen held:awaiting_committee seen! observed evidence_built"},
+		"it was certain before":         {[]store.State{held("log_gap"), soon}, "seen! held:log_gap held:awaiting_committee"},
 		"a hold that ends":              {[]store.State{held("log_gap"), {}, {}, held("log_gap")}, "seen held:log_gap held: held:log_gap"},
 		"another hold between":          {[]store.State{held("log_gap"), held("state_pending"), held("log_gap")}, "seen held:log_gap held:state_pending held:log_gap"},
 		"held, then built":              {[]store.State{held("log_gap"), ran, ran, verified}, "seen held:log_gap observed evidence_built verified"},
@@ -95,6 +99,9 @@ func TestNews(t *testing.T) {
 				}
 				name, _ := m["holdReason"].(string)
 				phase += ":" + name
+			}
+			if m["final"] == true && strings.Contains(x.want, "!") {
+				phase += "!"
 			}
 			got = append(got, phase)
 			if dir := os.Getenv("OUTCOME_DUMP"); dir != "" {
@@ -194,6 +201,7 @@ func TestSender(t *testing.T) {
 		"one that is not understood":  {map[string]int{"aa seen": 400}, "aa seen," + b, "", a, 1},
 		"one that breaks the gateway": {map[string]int{"aa observed": 500}, "aa seen,aa observed," + b, "", "aa observed,aa evidence_built", 0},
 		"the credential is not taken": {map[string]int{"aa seen": 401, "bb observed": 401}, "aa seen,bb observed", "", a + "," + b, 0},
+		"the address is wrong":        {map[string]int{"aa seen": 404}, "aa seen," + b, "", a, 0},
 		"a redirect is no answer":     {map[string]int{"aa seen": 307}, "aa seen," + b, "", a, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -255,6 +263,83 @@ func TestSender(t *testing.T) {
 	}
 	if n := len(g.got); n > 4*32 { // each waits 30 s, 1 min, 2 min, and at most an hour
 		t.Fatalf("%d tries in a day", n)
+	}
+
+	// A success ends what was the matter: with the leg, with the gateway, and the count of failures.
+	s, alarms = store.NewMemory(), nil
+	put(t, s, leg("aa"), ran)
+	x, _ = NewSender(srv.URL, "k", s, func(f string, a ...any) {
+		if strings.HasPrefix(f, "ALARM") {
+			alarms = append(alarms, fmt.Sprintf(f, a...))
+		}
+	})
+	x.now = func() time.Time { return now }
+	pass := func(after time.Duration, codes map[string]int) {
+		now = now.Add(after)
+		g.codes = codes
+		_ = x.Pass(ctx)
+	}
+	pass(0, map[string]int{"aa seen": 500})
+	pass(55*time.Minute, map[string]int{"aa observed": 500})
+	pass(15*time.Minute, map[string]int{"aa observed": 500})
+	if len(alarms) != 0 {
+		t.Errorf("two troubles of one leg count as one: %v", alarms)
+	}
+	pass(2*time.Hour, nil)
+	alarms = nil
+	away := map[string]int{"a1 observed": 500, "a2 observed": 500, "a3 observed": 500}
+	for _, tx := range []string{"a1", "a2", "a3"} {
+		put(t, s, leg(tx), not)
+	}
+	pass(0, away)
+	pass(time.Minute, nil)
+	pass(time.Minute, nil)
+	for _, tx := range []string{"b1", "b2", "b3"} {
+		put(t, s, leg(tx), not)
+	}
+	pass(20*time.Hour, map[string]int{"b1 observed": 500, "b2 observed": 500, "b3 observed": 500})
+	if len(alarms) != 0 {
+		t.Errorf("two short outages of the gateway count as one: %v", alarms)
+	}
+	s = store.NewMemory()
+	for _, tx := range []string{"a1", "a2", "a3", "a4", "a5", "a6"} {
+		put(t, s, leg(tx), not)
+	}
+	x, _ = NewSender(srv.URL, "k", s, t.Logf)
+	g.codes, g.got = map[string]int{"a1 observed": 500, "a2 observed": 500, "a4 observed": 500, "a5 observed": 500}, nil
+	if err := x.Pass(ctx); err != nil || g.got[len(g.got)-1] != "a6 evidence_built" {
+		t.Errorf("four failures with a success between them are not three in a row: %v %v", err, g.got)
+	}
+
+	// The gateway was away for a night and is there again: everything is told within two passes. A message that it refuses goes on waiting.
+	s = store.NewMemory()
+	for _, tx := range []string{"a1", "a2", "a3", "a4"} {
+		put(t, s, leg(tx), not)
+	}
+	x, _ = NewSender(srv.URL, "k", s, t.Logf)
+	x.now = func() time.Time { return now }
+	g.codes = map[string]int{"a1 observed": 400, "a2 observed": 500, "a3 observed": 500, "a4 observed": 500}
+	for range 12 * 120 {
+		now = now.Add(30 * time.Second)
+		_ = x.Pass(ctx)
+	}
+	delete(g.codes, "a2 observed")
+	delete(g.codes, "a3 observed")
+	delete(g.codes, "a4 observed")
+	for left := 8; left > 2; { // until the first of the waits is over
+		now = now.Add(30 * time.Second)
+		g.got = nil
+		if err := x.Pass(ctx); err != nil {
+			t.Fatal(err)
+		}
+		all, _ := s.WaitingPushes(ctx)
+		if len(all) < left && left < 8 && len(all) > 2 {
+			t.Fatalf("%d messages still wait after the second pass", len(all))
+		}
+		left = len(all)
+	}
+	if w := x.later[1]; !w.refused || w.last != longest {
+		t.Errorf("the message that the gateway refuses: %+v", w)
 	}
 
 	// Nobody is there, and the message stays.

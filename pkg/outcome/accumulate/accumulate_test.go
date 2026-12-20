@@ -136,6 +136,46 @@ func TestRead(t *testing.T) {
 	}
 }
 
+// A transaction with a payload too many is no intent that anybody can prove, and its hash proves its bytes all the same: the salt of a CONTROL may stand
+// in it.
+func TestTransactionIsProvenByItsHash(t *testing.T) {
+	s := samples(t)[0]
+	var m map[string]any
+	if err := json.Unmarshal(s.Message, &m); err != nil {
+		t.Fatal(err)
+	}
+	whole := m["message"].(map[string]any)
+	entry := whole["transaction"].(map[string]any)["body"].(map[string]any)["entry"].(map[string]any)
+	entry["data"] = append(entry["data"].([]any), "aabb")
+	s.Message, _ = json.Marshal(m)
+	tx, _ := json.Marshal(whole["transaction"])
+	want, err := encode(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := Open(want)
+	if err != nil || in.Payloads != len(in.Legs)+1 {
+		t.Fatalf("%+v %v", in, err)
+	}
+	api, _ := serve(t, s, nil)
+	if raw, err := Transaction(context.Background(), []Node{{"a", api, nil}}, in.TxHash); err != nil || !bytes.Equal(raw, want) {
+		t.Fatalf("%d bytes, %v", len(raw), err)
+	}
+	// and one that is no intent at all
+	entry["data"] = []any{"aabb"}
+	s.Message, _ = json.Marshal(m)
+	tx, _ = json.Marshal(whole["transaction"])
+	want, _ = encode(tx)
+	in, _, err = open(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, _ = serve(t, s, nil)
+	if raw, err := Transaction(context.Background(), []Node{{"a", api, nil}}, in.TxHash); err != nil || !bytes.Equal(raw, want) {
+		t.Fatalf("%d bytes, %v", len(raw), err)
+	}
+}
+
 // Every byte counts: what Open takes has one hash, and a change of any byte gives another or none.
 func TestOpen(t *testing.T) {
 	for _, s := range samples(t) {

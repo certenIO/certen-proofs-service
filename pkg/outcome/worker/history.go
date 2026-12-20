@@ -183,14 +183,19 @@ func (p *pass) salt(ctx context.Context, l types.Log, before string, c *rules.Co
 	if err == nil && tx.UnmarshalBinary(raw) == nil && find(tx.Data()) {
 		return p.chain.salts[c.NewEpoch], nil
 	}
-	top, err := p.chain.Trace(ctx, l.TxHash)
-	errs = append(errs, err)
-	for frames := []chain.Frame{top}; len(frames) > 0; frames = frames[1:] {
-		if find(frames[0].Input) {
-			return p.chain.salts[c.NewEpoch], nil
+	err = p.chain.Trace(ctx, l.TxHash, func(top chain.Frame) error {
+		for frames := []chain.Frame{top}; len(frames) > 0; frames = frames[1:] {
+			if find(frames[0].Input) {
+				return nil
+			}
+			frames = append(frames, frames[0].Calls...)
 		}
-		frames = append(frames, frames[0].Calls...)
+		return errors.New("no salt in it")
+	})
+	if err == nil {
+		return p.chain.salts[c.NewEpoch], nil
 	}
+	errs = append(errs, err)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
@@ -281,9 +286,53 @@ func (p *pass) fromReceipt(ctx context.Context, c logged) (*evidence.Inclusion, 
 	return in, e, nil
 }
 
-// read brings the logs of the addresses up to the final block: from the store, and from the chain what is new. Light clients on a chain with
-// one operator are read by the header walk, up to the last block that the committee has signed for.
+// signed is the last block that is certain: the final one, and on a chain with one operator the last one up to it that the committee has signed for.
+// nil: there is none yet.
+func (w *Worker) signed(ctx context.Context, c *Chain, final *types.Header) (*types.Header, error) {
+	if c.Committee == nil {
+		return final, nil
+	}
+	number, hash, ok, err := c.Committee.Last(ctx)
+	if err != nil || !ok {
+		return nil, err
+	}
+	if number > final.Number.Uint64() { // the node stands behind the committee
+		if ok, err := c.Committee.Certified(ctx, final); err != nil || !ok {
+			return nil, err
+		}
+		return final, nil
+	}
+	h, err := c.Header(ctx, number)
+	if err == nil && h.Hash() != hash {
+		err = fmt.Errorf("%w: the committee has signed for another block %d than the node has", chain.ErrReset, number)
+	}
+	return h, err
+}
+
+// moved is for a cursor whose block is not the one that the chain has now. Where two operators agreed on both, the chain is another one. With one
+// operator the cursor's block may have been made up, on the way to one that the committee has signed for: if it has signed for the one that is there
+// now, the logs are read again.
+func (w *Worker) moved(ctx context.Context, c *Chain, now *types.Header, group []common.Address) error {
+	if c.Committee != nil {
+		if ok, err := c.Committee.Certified(ctx, now); err != nil {
+			return err
+		} else if ok {
+			return errors.Join(fmt.Errorf("%w: the logs up to block %s were read on another one", lights.ErrGap, now.Number), w.doubt(ctx, c, group...))
+		}
+	}
+	return fmt.Errorf("%w: final block %s was another one before", chain.ErrReset, now.Number)
+}
+
+// read gives the logs of the addresses up to the final block: from the store, and from the chain what is new. What goes into the store ends at a
+// block that is certain, so that one wrong answer of the only operator does not stay there. Light clients on such a chain are read by the header walk,
+// and `final` is that block already.
 func (w *Worker) read(ctx context.Context, c *Chain, final *types.Header, walk bool, addresses ...common.Address) ([]types.Log, error) {
+	sure, err := final, error(nil)
+	if !walk {
+		if sure, err = w.signed(ctx, c, final); err != nil {
+			return nil, err
+		}
+	}
 	groups := map[lights.Cursor][]common.Address{}
 	for _, a := range addresses {
 		at, _, err := w.Store.Logs(ctx, c.ID, a)
@@ -292,7 +341,7 @@ func (w *Worker) read(ctx context.Context, c *Chain, final *types.Header, walk b
 		}
 		groups[at] = append(groups[at], a)
 	}
-	for len(groups) > 0 {
+	for sure != nil && len(groups) > 0 {
 		// the addresses that are furthest behind go first, until they meet the next
 		var at lights.Cursor
 		first := true
@@ -303,7 +352,7 @@ func (w *Worker) read(ctx context.Context, c *Chain, final *types.Header, walk b
 		}
 		group := groups[at]
 		delete(groups, at)
-		end := final
+		end := sure
 		for x := range groups {
 			if x.Number < end.Number.Uint64() {
 				h, err := c.Header(ctx, x.Number)
@@ -311,7 +360,7 @@ func (w *Worker) read(ctx context.Context, c *Chain, final *types.Header, walk b
 					return nil, err
 				}
 				if h.Hash() != x.Hash {
-					return nil, fmt.Errorf("%w: final block %d was another one before", chain.ErrReset, x.Number)
+					return nil, w.moved(ctx, c, h, groups[x])
 				}
 				end = h
 			}
@@ -319,14 +368,19 @@ func (w *Worker) read(ctx context.Context, c *Chain, final *types.Header, walk b
 		if at.Number >= end.Number.Uint64() {
 			continue
 		}
+		put := func(to lights.Cursor, logs []types.Log) error {
+			from := at
+			at = to
+			return w.Store.AddLogs(ctx, c.ID, group, from, to, logs)
+		}
 		var err error
 		if walk {
-			err = lights.Walk(ctx, c.Chain, c.start(at), end, group, func(to lights.Cursor, logs []types.Log) error {
-				defer func() { at = to }()
-				return w.Store.AddLogs(ctx, c.ID, group, at, to, logs)
-			})
+			err = lights.Walk(ctx, c.Chain, c.start(at), end, group, put)
+			if errors.Is(err, lights.ErrGap) && !errors.Is(err, chain.ErrTooFew) && !errors.Is(err, chain.ErrDisagree) {
+				err = errors.Join(err, w.doubt(ctx, c, group...)) // where the walk began may be what is wrong
+			}
 		} else {
-			err = w.fetch(ctx, c, at, end, group)
+			err = w.fetch(ctx, c, c.start(at).Number+1, end, group, put)
 		}
 		if err != nil {
 			return nil, err
@@ -343,6 +397,19 @@ func (w *Worker) read(ctx context.Context, c *Chain, final *types.Header, walk b
 			return nil, err
 		}
 		out = append(out, logs...)
+	}
+	if sure != final { // nobody has signed for these blocks, so the logs are not kept
+		from := c.start(lights.Cursor{}).Number + 1
+		if sure != nil {
+			from = sure.Number.Uint64() + 1
+		}
+		out = slices.DeleteFunc(out, func(l types.Log) bool { return l.BlockNumber >= from })
+		if err := w.fetch(ctx, c, from, final, addresses, func(_ lights.Cursor, logs []types.Log) error {
+			out = append(out, logs...)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
 	}
 	slices.SortFunc(out, func(a, b types.Log) int {
 		if a.BlockNumber != b.BlockNumber {
@@ -368,8 +435,8 @@ const (
 	fewestBlock = 500
 )
 
-func (w *Worker) fetch(ctx context.Context, c *Chain, at lights.Cursor, end *types.Header, group []common.Address) error {
-	for from := c.start(at).Number + 1; from <= end.Number.Uint64(); {
+func (w *Worker) fetch(ctx context.Context, c *Chain, from uint64, end *types.Header, group []common.Address, put func(lights.Cursor, []types.Log) error) error {
+	for from <= end.Number.Uint64() {
 		if c.step == 0 {
 			c.step = mostBlocks
 		}
@@ -386,11 +453,10 @@ func (w *Worker) fetch(ctx context.Context, c *Chain, at lights.Cursor, end *typ
 		if err != nil {
 			return err
 		}
-		to := lights.Cursor{Number: last, Hash: h.Hash()}
-		if err := w.Store.AddLogs(ctx, c.ID, group, at, to, logs); err != nil {
+		if err := put(lights.Cursor{Number: last, Hash: h.Hash()}, logs); err != nil {
 			return err
 		}
-		at, from = to, last+1
+		from = last + 1
 		if c.good++; c.good == 8 {
 			c.step, c.good = min(2*c.step, mostBlocks), 0
 		}

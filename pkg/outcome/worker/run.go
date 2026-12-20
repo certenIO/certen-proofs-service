@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -23,15 +24,33 @@ var patience = map[string]time.Duration{
 	"state_pending": 3 * time.Hour, "awaiting_committee": 14 * time.Hour, "awaiting_next_epoch": 14 * time.Hour, // two epochs of Adiri, and some
 	// Anybody can write such a leg. It is for a person to look at, and not at night.
 	"kernel_not_deployed": 24 * time.Hour, "kernel_code_unknown": 24 * time.Hour, "not_the_kernels_account": 24 * time.Hour, "window_too_far": 8 * 24 * time.Hour,
+	"payloads_do_not_match": 24 * time.Hour,
+	// A certificate or another file beside the evidence may be what is missing.
+	"evidence_unverifiable": 3 * time.Hour,
 	// These are no holds, but standstills.
-	noAnswer: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour,
+	noAnswer: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
 
 const (
 	noAnswer   = "no_answer"
 	stillOpen  = "open_after_its_window"
 	stillFinal = "does_not_move"
+	stillHeld  = "held_under_changing_names"
+	panicked   = "panicked"
 )
+
+var errPanic = errors.New("a fault of this program")
+
+// safely ends a fault of this program where it is. One leg, or one chain, must not end the work for all.
+func (w *Worker) safely(do func() error) (err error) {
+	defer func() {
+		if x := recover(); x != nil {
+			w.Log("%v\n%s", x, debug.Stack())
+			err = fmt.Errorf("%w: %v", errPanic, x)
+		}
+	}()
+	return do()
+}
 
 // trouble calls an operator when the subject has had this trouble for too long: once, and once a day after that.
 func (w *Worker) trouble(ctx context.Context, subject, kind, detail string) error {
@@ -89,8 +108,20 @@ func (w *Worker) Run(ctx context.Context, every time.Duration) error {
 	return nil
 }
 
-// round looks at one chain and its legs. The error is of the store only.
+// round looks at one chain and its legs. The error is of the store only, or a fault of this program.
 func (w *Worker) round(all context.Context, c *Chain, budget time.Duration) error {
+	name := "the legs of no chain"
+	if c != nil {
+		name = fmt.Sprintf("the round of chain %d", c.ID)
+	}
+	err := w.safely(func() error { return w.roundOf(all, c, budget) })
+	if errors.Is(err, errPanic) {
+		return errors.Join(err, w.trouble(context.WithoutCancel(all), name, panicked, err.Error()))
+	}
+	return err
+}
+
+func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) error {
 	legs, err := w.Store.Legs(all)
 	if err != nil {
 		return err
@@ -136,16 +167,30 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	if was.Refused != "" && was.Refused == w.Build || was.Hold == crashed {
 		return false, w.trouble(after, subject(l.Key), was.Hold, was.Detail)
 	}
-	is, err := w.Judge(ctx, l)
+	var is store.State
+	err = w.safely(func() (err error) { is, err = w.Judge(ctx, l); return err })
 	if err != nil {
 		w.Log("%s: %v", subject(l.Key), err)
-		return ctx.Err() != nil, w.trouble(after, subject(l.Key), noAnswer, err.Error())
+		kind := noAnswer
+		if errors.Is(err, errPanic) {
+			kind = panicked
+		}
+		return ctx.Err() != nil, w.trouble(after, subject(l.Key), kind, err.Error())
 	}
 	if is.Phase != was.Phase || is.Hold != was.Hold || is.Status != was.Status {
 		w.Log("%s: %s %s %s %s %s", subject(l.Key), is.Phase, is.Status, is.Reason, is.Hold, is.Detail)
 	}
+	// An answer ends what was the matter before. A leg that goes from one hold to the next is a trouble of its own, or nobody would ever hear of it.
 	switch is.Phase {
 	case store.Held:
+		if err := w.Store.TroubleOver(after, subject(l.Key), is.Hold, stillHeld); err != nil {
+			return false, err
+		}
+		if was.Phase != store.Held || was.Hold != is.Hold {
+			if err := w.trouble(after, subject(l.Key), stillHeld, "now "+is.Hold+": "+is.Detail); err != nil {
+				return false, err
+			}
+		}
 		return false, w.trouble(after, subject(l.Key), is.Hold, is.Detail)
 	case store.Open:
 		in, err := accumulate.Open(l.Record.Transaction)
@@ -153,11 +198,11 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 			return false, err
 		}
 		if uint64(w.now().Unix()) > in.Legs[l.Index].NotAfter {
-			return false, w.trouble(after, subject(l.Key), stillOpen, "its window is over, and no final block says so")
+			return false, errors.Join(w.Store.TroubleOver(after, subject(l.Key), stillOpen),
+				w.trouble(after, subject(l.Key), stillOpen, "its window is over, and no final block says so"))
 		}
-		return false, w.Store.TroubleOver(after, subject(l.Key))
 	}
-	return false, nil
+	return false, w.Store.TroubleOver(after, subject(l.Key))
 }
 
 // follow asks for the newest final block, and reads every light client up to it, so that the hops behind wrapped steps are kept while nodes still

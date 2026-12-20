@@ -44,11 +44,22 @@ type Chain struct {
 	Committee Committee // on Adiri only
 
 	step, good uint64                          // how many blocks one request for logs spans, and how many such requests went well
-	taken      map[store.Key]chain.State       // state proofs for legs that are not finished
+	taken      map[store.Key]taken             // state proofs for legs that are not finished
+	begun      map[store.Key]begun             // what was agreed on for a leg when the time of a round was over
 	dropped    map[common.Address][2]time.Time // when the logs of an address were thrown away: first, last
 	salts      map[string]string               // by the epoch that they made
 	last       store.Key                       // the leg that was looked at last
 	final      uint64
+}
+
+type taken struct {
+	chain.State
+	at time.Time
+}
+
+type begun struct {
+	headers map[uint64]*types.Header
+	blocks  map[uint64]*ethproof.Block
 }
 
 // Worker judges legs. One worker uses a store at a time.
@@ -99,6 +110,7 @@ type pass struct {
 	kernelLog []logged
 	events    []logged             // the kernel's and the proofs of this leg
 	controls  map[string]rules.Log // what each CONTROL's own receipt says
+	sources   []common.Address     // whose logs the answer is made of
 	short     error                // an epoch of the chain that was too short
 	rests     []*types.Header      // the blocks that the answer rests on
 	files     files                // what stands beside the core
@@ -109,10 +121,20 @@ type pass struct {
 // is not an answer, such as a node that is down; the leg then stays as it was.
 func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) {
 	p := &pass{w: w, leg: leg, headers: map[uint64]*types.Header{}, blocks: map[uint64]*ethproof.Block{}, controls: map[string]rules.Log{}}
+	c := w.Chains[leg.ChainID]
+	if c != nil {
+		if b, ok := c.begun[leg.Key]; ok {
+			p.headers, p.blocks = b.headers, b.blocks
+			delete(c.begun, leg.Key) // whatever comes out now, the next look reads all of it again
+		}
+	}
 	err := p.judge(ctx)
 	var h *hold
 	switch {
 	case err == nil:
+		for _, a := range p.sources { // they have led to an answer
+			delete(c.dropped, a)
+		}
 	case errors.As(err, &h):
 	case errors.Is(err, chain.ErrDisagree):
 		h = held("providers_disagree", "%v", err)
@@ -121,6 +143,12 @@ func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) 
 	case errors.Is(err, lights.ErrGap):
 		h = held("log_gap", "%v", err)
 	default:
+		if c != nil && ctx.Err() != nil { // only its time was over, so the next round goes on from here
+			if c.begun == nil {
+				c.begun = map[store.Key]begun{}
+			}
+			c.begun[leg.Key] = begun{p.headers, p.blocks}
+		}
 		return store.State{}, err
 	}
 	switch {
@@ -182,6 +210,9 @@ func (p *pass) open() error {
 	if p.leg.Index >= len(in.Legs) || !in.Legs[p.leg.Index].ChainID.IsUint64() || Key(in.Legs[p.leg.Index], in.TxHash) != p.leg.Key {
 		return errors.New("the transaction has no such leg")
 	}
+	if in.Payloads != len(in.Legs) {
+		return held("payloads_do_not_match", "%d legs and %d payloads: no evidence of this transaction can be verified", len(in.Legs), in.Payloads)
+	}
 	g := in.Legs[p.leg.Index]
 	if g.NotAfter > status.MaxNumber {
 		return held("window_too_far", "the window ends at %d, which no JSON number holds", g.NotAfter)
@@ -217,15 +248,15 @@ func (p *pass) judge(ctx context.Context) error {
 	p.headers[p.final.Number.Uint64()] = p.final
 
 	// The kernel's logs and the anchors' logs say what happened. What they leave out, the state shows later.
-	sources := []common.Address{p.kernel}
+	p.sources = []common.Address{p.kernel}
 	for _, r := range p.releases {
 		for _, x := range r.Rows {
-			if a := common.HexToAddress(x.Anchor); !slices.Contains(sources, a) {
-				sources = append(sources, a)
+			if a := common.HexToAddress(x.Anchor); !slices.Contains(p.sources, a) {
+				p.sources = append(p.sources, a)
 			}
 		}
 	}
-	logs, err := p.w.read(ctx, p.chain, p.final, false, sources...)
+	logs, err := p.w.read(ctx, p.chain, p.final, false, p.sources...)
 	if err != nil {
 		return err
 	}
@@ -301,6 +332,11 @@ func (p *pass) judge(ctx context.Context) error {
 	effect, _ := rules.EntryEffects(d.Status == rules.Executed, false) // no release of this format names an asserter
 	p.out = store.State{Phase: store.Observed, Status: d.Status, Reason: d.Reason, Authorization: d.Authorization, Effect: effect.Verdict,
 		Block: at.Number.Uint64(), BlockHash: at.Hash().Hex(), Time: at.Time, Leaf: p.rule.Leaf}
+	if p.out.Final = p.chain.Committee == nil; !p.out.Final {
+		// Where this fails, the same question is asked again below, before anything is kept.
+		ok, err := p.chain.Committee.Certified(ctx, at)
+		p.out.Final = ok && err == nil
+	}
 	var run *evidence.Inclusion
 	if d.Status == rules.Executed {
 		l := p.kernelLog[p.ran()].log
@@ -313,7 +349,7 @@ func (p *pass) judge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if was.Status == "" {
+	if was.Status == "" || p.out.Final && !was.Final {
 		if err := p.w.note(ctx, p.leg, p.out); err != nil {
 			return err
 		}
@@ -449,7 +485,7 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 		}
 	}
 	delete(p.chain.taken, p.leg.Key)
-	p.out.Phase, p.out.Evidence, p.out.Size, p.out.File = store.Built, name, len(raw), evidence.Hash(file)
+	p.out.Phase, p.out.Final, p.out.Evidence, p.out.Size, p.out.File = store.Built, true, name, len(raw), evidence.Hash(file)
 	return nil
 }
 
@@ -576,11 +612,15 @@ func (p *pass) kernelSlots(afterTx bool) []common.Hash {
 // that did not run would wait for two blocks to become final, one after the other. It takes all that may be asked for. Where it fails, stateAfter
 // takes the state later, so a failure here says nothing.
 func (p *pass) early(ctx context.Context) {
-	if st, ok := p.chain.taken[p.leg.Key]; ok && st.Header.Number.Uint64() > p.final.Number.Uint64() {
+	if st, ok := p.waiting(ctx); ok && st.Header.Number.Uint64() > p.final.Number.Uint64() {
+		return
+	}
+	newest, err := p.chain.Newest(ctx, p.final)
+	if err != nil {
 		return
 	}
 	first := map[common.Address][]common.Hash{p.kernel: {slot(1)}}
-	head, err := p.chain.StateAt(ctx, nil, first)
+	head, err := p.chain.StateAt(ctx, newest, first)
 	if err != nil {
 		return
 	}
@@ -588,7 +628,7 @@ func (p *pass) early(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	epoch, now := got[p.kernel].Slots[slot(1)].Hex(), head.Header.Time
+	epoch, now := got[p.kernel].Slots[slot(1)].Hex(), newest.Time
 	if epoch == (common.Hash{}).Hex() {
 		epoch = "0"
 	}
@@ -614,9 +654,9 @@ func (p *pass) early(ctx context.Context) {
 			want[common.HexToAddress(row.LightClient)] = headerSlots(append(way.named, way.wrapped...))
 		}
 	}
-	st, err := p.chain.StateAt(ctx, nil, want)
+	st, err := p.chain.StateAt(ctx, newest, want)
 	if err == nil {
-		p.chain.keep(p.leg.Key, st)
+		p.keep(st)
 	}
 }
 
@@ -631,11 +671,29 @@ func (p *pass) knows(adapter string) bool {
 	})
 }
 
-func (c *Chain) keep(k store.Key, st chain.State) {
-	if c.taken == nil {
-		c.taken = map[store.Key]chain.State{}
+func (p *pass) keep(st chain.State) {
+	if p.chain.taken == nil {
+		p.chain.taken = map[store.Key]taken{}
 	}
-	c.taken[k] = st
+	p.chain.taken[p.leg.Key] = taken{st, p.w.now()}
+}
+
+// longest is how long a state waits for its block to become final.
+const longest = 3 * time.Hour
+
+// waiting is the state that was taken for the leg. While its block is not final it is thrown away when the chain has another block of that number, and
+// when it has waited too long: on a chain with one operator the node may have made the block up.
+func (p *pass) waiting(ctx context.Context) (chain.State, bool) {
+	st, ok := p.chain.taken[p.leg.Key]
+	if !ok || st.Header.Number.Uint64() <= p.final.Number.Uint64() {
+		return st.State, ok
+	}
+	h, err := p.chain.Header(ctx, st.Header.Number.Uint64())
+	if p.w.now().Sub(st.at) > longest || err == nil && h.Hash() != st.Header.Hash() {
+		delete(p.chain.taken, p.leg.Key)
+		return chain.State{}, false
+	}
+	return st.State, true
 }
 
 // stateAfter is the state at a final block W not before D: the one that was taken before, else one at the newest final block, else one at the
@@ -654,7 +712,7 @@ func (p *pass) stateAfter(ctx context.Context, D uint64, want map[common.Address
 		_, _, bad := st.Read(want)
 		return bad == nil && h.Hash() == st.Header.Hash(), nil
 	}
-	st, waiting := p.chain.taken[p.leg.Key]
+	st, waiting := p.waiting(ctx)
 	if waiting && st.Header.Number.Uint64() <= p.final.Number.Uint64() {
 		if ok, err := fits(st); err != nil || ok {
 			return st, err
@@ -664,19 +722,22 @@ func (p *pass) stateAfter(ctx context.Context, D uint64, want map[common.Address
 	}
 	if final, err := p.chain.StateAt(ctx, p.final, want); err == nil {
 		if ok, err := fits(final); err != nil || ok {
-			p.chain.keep(p.leg.Key, final)
+			p.keep(final)
 			return final, err
 		}
 	}
 	if !waiting {
-		var err error
-		if st, err = p.chain.StateAt(ctx, nil, want); err != nil {
+		newest, err := p.chain.Newest(ctx, p.final)
+		if err == nil {
+			st, err = p.chain.StateAt(ctx, newest, want)
+		}
+		if err != nil {
 			if ctx.Err() != nil {
 				return st, err
 			}
 			return st, held("state_pending", "no node proves the state of its newest block: %v", err)
 		}
-		p.chain.keep(p.leg.Key, st)
+		p.keep(st)
 	}
 	return st, held("state_pending", "taken at block %d, which is not final yet", st.Header.Number)
 }

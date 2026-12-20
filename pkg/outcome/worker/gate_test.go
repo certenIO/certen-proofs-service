@@ -67,7 +67,7 @@ func TestGate(t *testing.T) {
 	}{
 		"verified":             {func(m map[string]any) {}, ""},
 		"refused":              {func(m map[string]any) { m["verdict"], m["reason"] = "refused", "addition_unused" }, "evidence_refused:addition_unused"},
-		"unverifiable":         {func(m map[string]any) { m["verdict"], m["reason"] = "unverifiable", "segment_missing" }, "evidence_refused:segment_missing"},
+		"unverifiable":         {func(m map[string]any) { m["verdict"], m["reason"] = "unverifiable", "segment_missing" }, "evidence_unverifiable:segment_missing"},
 		"a reason in no form":  {func(m map[string]any) { m["verdict"], m["reason"] = "refused", "Bad Reason" }, "verifier_crashed"},
 		"another word":         {func(m map[string]any) { m["verdict"] = "ok" }, "verifier_crashed"},
 		"verified, but why":    {func(m map[string]any) { m["reason"] = "state" }, "evidence_refused:gate_mismatch"},
@@ -124,7 +124,11 @@ func TestGate(t *testing.T) {
 				}
 				return
 			}
-			if v != nil || err == nil || now.Hold != x.hold || now.Evidence != st.Evidence || alarms != 1 {
+			want := 1
+			if strings.HasPrefix(x.hold, "evidence_unverifiable") { // what is missing may come, so an operator is called after some hours
+				want = 0
+			}
+			if v != nil || err == nil || now.Hold != x.hold || now.Evidence != st.Evidence || alarms != want {
 				t.Fatalf("%+v %v, %d alarms", now, err, alarms)
 			}
 			if _, _, _, err := v.Open(); err == nil {
@@ -150,7 +154,7 @@ func TestGate(t *testing.T) {
 	if v, err := x.Gate(ctx, verifier(func([]byte) ([]byte, error) { return nil, errors.New("exit status 1") }), l); v != nil || err == nil {
 		t.Fatal("a verifier that crashed")
 	}
-	if s, _ := x.Store.State(ctx, l.Key); s.Hold != "verifier_crashed" {
+	if s, _ := x.Store.State(ctx, l.Key); s.Hold != "verifier_crashed" || s.Retry != 0 {
 		t.Fatalf("%+v", s)
 	}
 	if _, _, _, err := new(Verified).Open(); err == nil {
@@ -209,6 +213,48 @@ func TestRefusalWaitsForAnotherVersion(t *testing.T) {
 	}
 	if got := phases(t, x.Store, l.Key); !strings.HasSuffix(got, "held:evidence_refused:format held held:verifier_crashed") {
 		t.Fatal("told again in each pass:", got)
+	}
+}
+
+// What the verifier could not judge is asked about again after a while, with the same file: the customer hears of one hold, and an operator only when it
+// lasts. What it refused is not asked about again.
+func TestUnverifiableIsAskedAgain(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	x.Build = "worker 1, verifier 1"
+	add(t, x, l)
+	look(t, x, l)
+	heard, asked := alarms(x), 0
+	answer := `{"verdict":"unverifiable","reason":"block_authentication"}`
+	v := verifier(func([]byte) ([]byte, error) { asked++; return []byte(answer), nil })
+	for range 2 {
+		_, _ = x.Gate(ctx, v, l)
+		look(t, x, l)
+	}
+	if asked != 1 || len(*heard) != 0 {
+		t.Fatalf("asked %d times at once, %v", asked, *heard)
+	}
+	later(x, time.Hour)
+	_, _ = x.Gate(ctx, v, l)
+	if asked != 2 {
+		t.Fatal("not asked again after an hour")
+	}
+	later(x, 3*time.Hour)
+	if s := look(t, x, l); s.Hold != "evidence_unverifiable:block_authentication" || len(*heard) != 2 { // and the final block that stands still
+		t.Fatalf("%+v %v", s, *heard)
+	}
+	if got := phases(t, x.Store, l.Key); got != "seen observed evidence_built held:evidence_unverifiable:block_authentication" {
+		t.Fatal(got)
+	}
+	answer = `{"verdict":"refused","reason":"format"}`
+	if _, err := x.Gate(ctx, v, l); asked != 3 || err == nil {
+		t.Fatal(asked, err)
+	}
+	later(x, 48*time.Hour)
+	if _, _ = x.Gate(ctx, v, l); asked != 3 {
+		t.Fatal("a refusal is asked about again")
 	}
 }
 

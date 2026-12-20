@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"testing"
 	"time"
@@ -257,9 +258,47 @@ func TestThreeProviders(t *testing.T) {
 	if n, err := logs(); err != nil || n != want || time.Since(began) > 20*time.Second {
 		t.Fatalf("%d logs, %v after %s: one node that hangs holds up the two that answer", n, err, time.Since(began))
 	}
-	if _, err := c.StateAt(ctx, nil, map[common.Address][]common.Hash{s.Kernel: {{31: 1}}}); err != nil {
-		t.Fatal(err)
+	asked := nodes[0].Asked.Load()
+	newest, err := c.Newest(ctx, &types.Header{Number: new(big.Int)})
+	if err != nil || newest.Number.Uint64() != s.Head() {
+		t.Fatal(newest, err)
 	}
+	if n := nodes[0].Asked.Load(); n != asked {
+		t.Fatalf("the node that hangs is asked again, %d times", n-asked)
+	}
+	// Seen from a final block that is after the newest one, or too far before it, the newest block cannot be.
+	for _, n := range []uint64{s.Head() + 1, 1<<64 - 1 - 5_400 + s.Head()} {
+		if _, err := c.Newest(ctx, &types.Header{Number: new(big.Int).SetUint64(n)}); !errors.Is(err, chain.ErrTooFew) {
+			t.Fatalf("the newest block before block %d: %v", n, err)
+		}
+	}
+	far := func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getBlockByNumber" && string(p[0]) == `"latest"` {
+			return change(m, func(b map[string]any) { b["number"] = "0x1520"; rehash(b) })(m, p, r) // 5,408
+		}
+		return r, nil
+	}
+	nodes[1].Set(far)
+	nodes[2].Set(far)
+	if _, err := c.Newest(ctx, &types.Header{Number: big.NewInt(1)}); !errors.Is(err, chain.ErrTooFew) {
+		t.Fatalf("a newest block 5,407 after the final one: %v", err)
+	}
+	twice := func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		var l []json.RawMessage
+		if m != "eth_getLogs" || json.Unmarshal(r, &l) != nil || len(l) == 0 {
+			return r, nil
+		}
+		return json.Marshal(append(l, l[0]))
+	}
+	nodes[1].Set(twice)
+	nodes[2].Set(twice)
+	if _, err := logs(); !errors.Is(err, chain.ErrTooFew) {
+		t.Fatalf("a log that is there twice: %v", err)
+	}
+	nodes[1].Set(nil)
+	nodes[2].Set(nil)
+	c.Turn()
+	c.Turn() // the first node is the first again
 	hidden := simchain.Dropping(func(common.Address, []common.Hash) bool { return true })
 	nodes[0].Set(hidden)
 	if _, err := logs(); !errors.Is(err, chain.ErrDisagree) {

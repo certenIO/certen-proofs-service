@@ -10,11 +10,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
+	"github.com/certen/proofs-service/pkg/outcome/status"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
 
 // node answers as Kermit did about the intent cfdc0555.
@@ -130,6 +139,11 @@ func TestLeg(t *testing.T) {
 			t.Errorf("%s: %v\n%s", name, err, said)
 		}
 	}
+	if err := command(context.Background(), []string{"run", "--config", config(nil)}, &bytes.Buffer{}, 1); err == nil || !strings.Contains(err.Error(), "commit") {
+		t.Errorf("run by a program that does not know its version: %v", err)
+	}
+	commit = "abc"
+	defer func() { commit = "" }()
 	one := config(func(c map[string]any) { c["accumulate"] = []any{operator("a")} })
 	if err := command(context.Background(), []string{"add", "--config", one, "--chain", "84532", "--kernel", s.Kernel.Hex(), "--tx", tx}, &bytes.Buffer{}, 1); err == nil ||
 		!strings.Contains(err.Error(), "only one operator") {
@@ -138,4 +152,106 @@ func TestLeg(t *testing.T) {
 	if err := command(context.Background(), []string{"run", "--config", config(nil)}, &bytes.Buffer{}, 1); err == nil {
 		t.Error("run without a database")
 	}
+}
+
+// A chain that is away when the program starts, and one with another pin, keep no other chain waiting. The wrong one is called by its name. What the
+// gate refuses waits for another commit or another release list.
+func TestRunStartsAnyway(t *testing.T) {
+	s := simchain.Start(t, 84532)
+	s.Until(simchain.Run27a6, true)
+	s.Finish()
+	list := filepath.Join(t.TempDir(), "list.json")
+	if err := os.WriteFile(list, simchain.Releases, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	url := node(t)
+	c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: url + "/v3", Comet: []string{url}}, {Operator: "b", API: url + "/v3", Comet: []string{url}}}}
+	raw, _ := json.Marshal([]any{
+		map[string]any{"chainId": 84532, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(1).URL}, {Operator: "y", URL: s.Provider(2).URL}}},
+		map[string]any{"chainId": 421614, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: "http://127.0.0.1:1"}, {Operator: "y", URL: "http://127.0.0.2:1"}}},
+		map[string]any{"chainId": 11155111, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(3).URL}, {Operator: "y", URL: s.Provider(4).URL}}}})
+	if err := json.Unmarshal(raw, &c.Chains); err != nil {
+		t.Fatal(err)
+	}
+	const tx = "0xcfdc0555a22ea4f6c6615fd1d315ea8344cd26a9f81b562b322ae0b6c7d3bcfe"
+	l, err := find(context.Background(), c, store.Key{ChainID: 84532, Kernel: strings.ToLower(s.Kernel.Hex()), Kind: 1, TxHash: tx})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := store.NewMemory()
+	if err := m.AddLeg(context.Background(), l); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	var out lockedBuffer
+	done := make(chan error)
+	go func() { done <- run(ctx, c, m, &out, 10*time.Millisecond) }()
+	for ctx.Err() == nil {
+		is, _ := m.State(ctx, l.Key)
+		if is.Phase == store.Built && strings.Contains(out.String(), "ALARM chain 11155111: chain_reset") {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("it ended: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if ctx.Err() != nil {
+		t.Errorf("a chain that is away, or wrong, keeps the others waiting:\n%s", out.String())
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	commit = "abc"
+	defer func() { commit = "" }()
+	say := func(string, ...any) {}
+	w, err := open(context.Background(), c, m, 0, say)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if salt, err := w.Payload(context.Background(), common.HexToHash(tx)); err != nil || !bytes.Equal(salt, l.Record.Transaction) {
+		t.Errorf("the transaction on Accumulate: %d bytes, %v", len(salt), err)
+	}
+	if err := os.WriteFile(list, append(simchain.Releases, ' '), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := open(context.Background(), c, m, 0, say); err != nil || again.Build == w.Build || !strings.HasPrefix(again.Build, "abc") {
+		t.Errorf("another list, the same version: %v", err)
+	}
+
+	// A window that ends where no JSON number is.
+	in, err := accumulate.Open(l.Record.Transaction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := derivation.EncodeIndex(in.Legs)
+	in.Legs[0].NotAfter, in.Legs[0].NotBefore = status.MaxNumber+1, status.MaxNumber-99
+	l.Record.Transaction = bytes.Replace(l.Record.Transaction, was, derivation.EncodeIndex(in.Legs), 1)
+	if in, err = accumulate.Open(l.Record.Transaction); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legOf(l.Record, 2, worker.Key(in.Legs[0], in.TxHash)); err == nil || !strings.Contains(err.Error(), "window") {
+		t.Errorf("a window beyond numbers: %v", err)
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
