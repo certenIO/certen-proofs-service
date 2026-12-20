@@ -133,6 +133,10 @@ func TestLeg(t *testing.T) {
 		"another pin": {func(c map[string]any) {
 			c["chains"].([]any)[0].(map[string]any)["pin"] = map[string]any{"number": 2, "hash": s.BlockHash(1)}
 		}, nil, "pinned"},
+		"no verifier": {func(c map[string]any) { c["verifier"] = "nowhere" }, nil, "the verifier"},
+		"a salt that is none": {func(c map[string]any) {
+			c["chains"].([]any)[0].(map[string]any)["salts"] = map[string]any{s.Kernel.Hex(): "0x01"}
+		}, nil, "the config"},
 		"no list of releases": {func(c map[string]any) { c["releaseList"] = "none" }, nil, "none"},
 	} {
 		if said, err := leg(config(x.edit), x.more...); err == nil || !strings.Contains(err.Error(), x.want) {
@@ -167,7 +171,7 @@ func TestRunStartsAnyway(t *testing.T) {
 	url := node(t)
 	c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: url + "/v3", Comet: []string{url}}, {Operator: "b", API: url + "/v3", Comet: []string{url}}}}
 	raw, _ := json.Marshal([]any{
-		map[string]any{"chainId": 84532, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(1).URL}, {Operator: "y", URL: s.Provider(2).URL}}},
+		map[string]any{"chainId": 84532, "from": 1, "salts": map[string]any{s.Kernel.Hex(): common.Hash{7}}, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(1).URL}, {Operator: "y", URL: s.Provider(2).URL}}},
 		map[string]any{"chainId": 421614, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: "http://127.0.0.1:1"}, {Operator: "y", URL: "http://127.0.0.2:1"}}},
 		map[string]any{"chainId": 11155111, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(3).URL}, {Operator: "y", URL: s.Provider(4).URL}}}})
 	if err := json.Unmarshal(raw, &c.Chains); err != nil {
@@ -216,6 +220,25 @@ func TestRunStartsAnyway(t *testing.T) {
 	if salt, err := w.Payload(context.Background(), common.HexToHash(tx)); err != nil || !bytes.Equal(salt, l.Record.Transaction) {
 		t.Errorf("the transaction on Accumulate: %d bytes, %v", len(salt), err)
 	}
+	if got := w.Chains[84532].Salts[s.Kernel]; got != (common.Hash{7}) {
+		t.Errorf("the salt in the config: %s", got)
+	}
+	if !strings.Contains(out.String(), "this is outcome-worker ") || !strings.HasSuffix(w.Build, ", verifier none") {
+		t.Errorf("%s\n%s", w.Build, out.String())
+	}
+	c.Verifier = filepath.Join(t.TempDir(), "verifier")
+	seen := map[string]bool{w.Build: true}
+	for _, program := range []string{"one", "two"} {
+		if err := os.WriteFile(c.Verifier, []byte(program), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		other, err := open(context.Background(), c, m, 0, say)
+		if err != nil || seen[other.Build] || !strings.Contains(other.Build, "verifier "+evidence.Hash([]byte(program))) {
+			t.Fatalf("another verifier, the same version: %v", err)
+		}
+		seen[other.Build] = true
+	}
+	c.Verifier = ""
 	if err := os.WriteFile(list, append(simchain.Releases, ' '), 0o600); err != nil {
 		t.Fatal(err)
 	}

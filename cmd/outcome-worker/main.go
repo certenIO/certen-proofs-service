@@ -25,6 +25,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
@@ -46,7 +48,11 @@ type Config struct {
 		// Pin is a final block that the operator of this service knows to be on the chain. Where the code pins the genesis, that counts.
 		Pin       *chain.Pin       `json:"pin"`
 		Providers []chain.Provider `json:"providers"`
+		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
+		Salts map[common.Address]common.Hash `json:"salts"`
 	} `json:"chains"`
+	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
+	Verifier string `json:"verifier"`
 	// Gateway hears how far each leg is, when it is set (https://host). Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
 	Gateway string `json:"gateway"`
 }
@@ -150,6 +156,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	if err != nil {
 		return err
 	}
+	say("this is outcome-worker %s", w.Build)
 	if c.Gateway == "" {
 		say("no gateway in the config: the status messages wait in the store")
 		return w.Run(ctx, every)
@@ -171,7 +178,16 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 	if err != nil {
 		return nil, err
 	}
-	w := &worker.Worker{Chains: map[uint64]*worker.Chain{}, Store: s, Log: say, Build: build() + " " + evidence.Hash(raw), // the release list judges as well
+	verifier := "none"
+	if c.Verifier != "" {
+		program, err := os.ReadFile(c.Verifier)
+		if err != nil {
+			return nil, fmt.Errorf("the verifier: %w", err)
+		}
+		verifier = evidence.Hash(program)
+	}
+	w := &worker.Worker{Chains: map[uint64]*worker.Chain{}, Store: s, Log: say,
+		Build: fmt.Sprintf("%s, releases %s, verifier %s", build(), evidence.Hash(raw), verifier), // the release list judges as well
 		Payload: func(ctx context.Context, txHash [32]byte) ([]byte, error) {
 			return accumulate.Transaction(ctx, c.Accumulate, txHash)
 		}}
@@ -196,7 +212,7 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 				return nil, err
 			}
 		}
-		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From}
+		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From, Salts: x.Salts}
 		if x.ID == chain.Adiri {
 			pins, err := finality.EmbeddedPins()
 			if err != nil {
