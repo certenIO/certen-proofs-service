@@ -124,8 +124,8 @@ func proofs(logs []types.Log, txHash string) []logged {
 // code can have written the log.
 func launch(kernel common.Address, created logged, list release.List) (*evidence.Kernel, error) {
 	v, err := createdArgs.Unpack(created.log.Data)
-	if err != nil {
-		return nil, errLogs
+	if err != nil { // its own receipt says it
+		return nil, held("kernel_code_unknown", "the log of its creation is not the one of a kernel")
 	}
 	k := evidence.Kernel{PrincipalURL: v[0].(string), ControlURL: v[1].(string), LaunchVerifiers: []string{}, LaunchCodeHashes: []string{}}
 	var addresses []common.Address
@@ -150,40 +150,51 @@ func launch(kernel common.Address, created logged, list release.List) (*evidence
 	return nil, held("kernel_code_unknown", "no kernel build of the releases gives the address %s", hx(kernel[:]))
 }
 
-// salt finds the salt of a CONTROL. It is in no log. It is the word of the transaction's input, at any place, that makes the logged epoch
-// of the one before; else it is in a call of the trace.
+// salt finds the salt of a CONTROL. It is in no log. It stands in the CONTROL's own transaction on Accumulate (DESIGN 1.4); for one that another
+// verifier certified it is a word of the transaction's input, or of a call in its trace, which whoever sent it may have hidden. The word that makes
+// the logged epoch of the one before is the salt, wherever it was found.
 func (p *pass) salt(ctx context.Context, l types.Log, before string, c *rules.Control) (string, error) {
-	find := func(in []byte) string {
+	if s := p.chain.salts[c.NewEpoch]; s != "" && rules.NextEpoch(before, s, c.TxHash) == c.NewEpoch {
+		return s, nil
+	}
+	find := func(in []byte) bool {
 		for i := 0; i+32 <= len(in); i++ {
 			if w := hx(in[i : i+32]); rules.NextEpoch(before, w, c.TxHash) == c.NewEpoch {
-				return w
+				if p.chain.salts == nil {
+					p.chain.salts = map[string]string{}
+				}
+				p.chain.salts[c.NewEpoch] = w
+				return true
 			}
 		}
-		return ""
+		return false
+	}
+	var errs []error
+	if p.w.Payload != nil {
+		raw, err := p.w.Payload(ctx, common.HexToHash(c.TxHash))
+		if find(raw) {
+			return p.chain.salts[c.NewEpoch], nil
+		}
+		errs = append(errs, err)
 	}
 	raw, err := p.chain.Transaction(ctx, l.TxHash)
-	if err != nil {
-		return "", err
-	}
+	errs = append(errs, err)
 	var tx types.Transaction
-	if err := tx.UnmarshalBinary(raw); err == nil {
-		if s := find(tx.Data()); s != "" {
-			return s, nil
-		}
+	if err == nil && tx.UnmarshalBinary(raw) == nil && find(tx.Data()) {
+		return p.chain.salts[c.NewEpoch], nil
 	}
 	top, err := p.chain.Trace(ctx, l.TxHash)
-	if err != nil {
-		return "", errors.Join(held("control_salt_unknown", "the CONTROL %s came through another contract, and no node gives its trace", c.TxHash), err)
-	}
-	frames := []chain.Frame{top}
-	for len(frames) > 0 {
-		f := frames[0]
-		if s := find(f.Input); s != "" {
-			return s, nil
+	errs = append(errs, err)
+	for frames := []chain.Frame{top}; len(frames) > 0; frames = frames[1:] {
+		if find(frames[0].Input) {
+			return p.chain.salts[c.NewEpoch], nil
 		}
-		frames = append(frames[1:], f.Calls...)
+		frames = append(frames, frames[0].Calls...)
 	}
-	return "", held("control_salt_unknown", "no word of the CONTROL %s gives its epoch %s", c.TxHash, c.NewEpoch)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return "", held("control_salt_unknown", "neither Accumulate nor the chain shows the salt of the CONTROL %s: %v", c.TxHash, errors.Join(errs...))
 }
 
 // receiptLogs brings a receipt into the form FirstProof reads.
@@ -213,12 +224,12 @@ func (p *pass) included(ctx context.Context, l types.Log) (*evidence.Inclusion, 
 		return nil, evidence.Receipt{}, err
 	}
 	if b.Header.Hash() != l.BlockHash {
-		return nil, evidence.Receipt{}, p.doubt(ctx, "providers_disagree", "a log names another block %d than the chain has", l.BlockNumber)
+		return nil, evidence.Receipt{}, p.doubt(ctx, l.Address, "providers_disagree", "a log names another block %d than the chain has", l.BlockNumber)
 	}
 	r, err := evidence.Find(b, l)
 	if err != nil {
 		if errors.Is(err, evidence.ErrNoLog) {
-			err = p.doubt(ctx, "log_gap", "the receipts of block %d do not hold log %d", l.BlockNumber, l.Index)
+			err = p.doubt(ctx, l.Address, "log_gap", "the receipts of block %d do not hold log %d", l.BlockNumber, l.Index)
 		}
 		return nil, r, err
 	}
@@ -258,30 +269,16 @@ func (p *pass) fromReceipt(ctx context.Context, c logged) (*evidence.Inclusion, 
 	}
 	es, err := kernelEvents(mine)
 	if err != nil || len(es) == 0 {
-		return nil, rules.Event{}, errors.Join(errLogs, err)
+		return nil, rules.Event{}, held("kernel_code_unknown", "its receipts hold logs that a kernel does not write")
 	}
 	e := es[len(es)-1].event
 	if e.Control != nil && c.event.Control != nil {
 		e.Control.Salt = c.event.Control.Salt // it is in no log
 	}
 	if !reflect.DeepEqual(e, c.event) {
-		return nil, e, p.doubt(ctx, "log_gap", "the receipts of block %d have other changes of the verifiers", c.log.BlockNumber)
+		return nil, e, p.doubt(ctx, p.kernel, "log_gap", "the receipts of block %d have other changes of the verifiers", c.log.BlockNumber)
 	}
 	return in, e, nil
-}
-
-// keepControl keeps the receipt of a CONTROL as a file.
-func (p *pass) keepControl(ctx context.Context, c logged) error {
-	in, e, err := p.fromReceipt(ctx, c)
-	if err != nil {
-		return err
-	}
-	raw, err := evidence.Bytes(&evidence.Control{Event: in})
-	if err != nil {
-		return err
-	}
-	p.controls[c.event.Control.TxHash] = rules.Log{Number: c.log.BlockNumber, Hash: c.log.BlockHash.Hex(), Event: e}
-	return p.w.Store.PutControl(ctx, p.leg.ChainID, p.leg.Kernel, c.event.Control.TxHash, raw)
 }
 
 // read brings the logs of the addresses up to the final block: from the store, and from the chain what is new. Light clients on a chain with
@@ -364,7 +361,8 @@ func (c *Chain) start(at lights.Cursor) lights.Cursor {
 	return at
 }
 
-// Free nodes give the logs of few blocks at once. The step is halved when a request fails.
+// Free nodes give the logs of few blocks at once. The step is halved when a request fails, and tried twice as long after some that went well: the
+// failure may have been an outage.
 const (
 	mostBlocks  = 50_000
 	fewestBlock = 500
@@ -379,7 +377,7 @@ func (w *Worker) fetch(ctx context.Context, c *Chain, at lights.Cursor, end *typ
 		logs, err := c.Logs(ctx, from, last, group)
 		if err != nil {
 			if c.step > fewestBlock && errors.Is(err, chain.ErrTooFew) && ctx.Err() == nil {
-				c.step /= 2
+				c.step, c.good = c.step/2, 0
 				continue
 			}
 			return err
@@ -393,6 +391,9 @@ func (w *Worker) fetch(ctx context.Context, c *Chain, at lights.Cursor, end *typ
 			return err
 		}
 		at, from = to, last+1
+		if c.good++; c.good == 8 {
+			c.step, c.good = min(2*c.step, mostBlocks), 0
+		}
 	}
 	return nil
 }

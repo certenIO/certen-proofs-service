@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -55,8 +57,8 @@ func TestGate(t *testing.T) {
 		return map[string]any{"verdict": "verified", "reason": nil, "evidenceHash": evidence.Hash(f.Core),
 			"actionKey": map[string]any{"chainId": "84532", "kernel": l.Kernel, "kind": 1, "legIndex": l.Index, "txHash": l.TxHash},
 			"outcome": map[string]any{"status": st.Status, "reason": nil, "leaf": st.Leaf, "authorization": st.Authorization, "transaction": st.Tx,
-				"block": map[string]any{"hash": st.BlockHash, "number": fmt.Sprint(st.Block), "timestamp": "1"}},
-			"effects": map[string]any{"verdict": st.Effect}}
+				"block": map[string]any{"hash": st.BlockHash, "number": fmt.Sprint(st.Block), "timestamp": fmt.Sprint(st.Time)}},
+			"effects": map[string]any{"declaration": nil, "verdict": st.Effect, "which": []int{}, "why": nil}}
 	}
 	in := func(m map[string]any, name string) map[string]any { return m[name].(map[string]any) }
 	for name, x := range map[string]struct {
@@ -83,6 +85,11 @@ func TestGate(t *testing.T) {
 		"another EVM run":      {func(m map[string]any) { in(m, "outcome")["transaction"] = "0x00" }, "evidence_refused:gate_mismatch"},
 		"another block":        {func(m map[string]any) { in(in(m, "outcome"), "block")["hash"] = "0x00" }, "evidence_refused:gate_mismatch"},
 		"another block number": {func(m map[string]any) { in(in(m, "outcome"), "block")["number"] = "1" }, "evidence_refused:gate_mismatch"},
+		"another block time":   {func(m map[string]any) { in(in(m, "outcome"), "block")["timestamp"] = "1" }, "evidence_refused:gate_mismatch"},
+		"declared effects":     {func(m map[string]any) { in(m, "effects")["declaration"] = "0x00" }, "evidence_refused:gate_mismatch"},
+		"effects that fail":    {func(m map[string]any) { in(m, "effects")["which"] = []int{0} }, "evidence_refused:gate_mismatch"},
+		"effects with a why":   {func(m map[string]any) { in(m, "effects")["why"] = "x" }, "evidence_refused:gate_mismatch"},
+		"two verdicts":         {func(m map[string]any) { m["Verdict"] = "refused" }, "verifier_crashed"},
 		"other effects":        {func(m map[string]any) { in(m, "effects")["verdict"] = "shown" }, "evidence_refused:gate_mismatch"},
 		"no effects":           {func(m map[string]any) { m["effects"] = nil }, "evidence_refused:gate_mismatch"},
 	} {
@@ -97,9 +104,10 @@ func TestGate(t *testing.T) {
 			st := judge(t, x1, l)
 			var judged []byte
 			v, err := x1.Gate(ctx, verifier(func(file []byte) ([]byte, error) {
-				judged = file
+				judged = bytes.Clone(file)
 				m := honest(file)
 				x.edit(m)
+				file[0] = 'X' // what the verifier does to its bytes is its own affair
 				return json.Marshal(m)
 			}), l)
 			now, _ := x1.Store.State(ctx, l.Key)
@@ -111,7 +119,7 @@ func TestGate(t *testing.T) {
 				if err != nil || leg.Key != l.Key || s != now || !bytes.Equal(file, judged) {
 					t.Fatal("the writer does not get what was judged", err)
 				}
-				if got := phases(t, x1.Store, l.Key); got != "observed evidence_built verified" {
+				if got := phases(t, x1.Store, l.Key); got != "seen observed evidence_built verified" {
 					t.Fatal(got)
 				}
 				return
@@ -122,7 +130,7 @@ func TestGate(t *testing.T) {
 			if _, _, _, err := v.Open(); err == nil {
 				t.Fatal("something to write from")
 			}
-			if got := phases(t, x1.Store, l.Key); got != "observed evidence_built held:"+x.hold {
+			if got := phases(t, x1.Store, l.Key); got != "seen observed evidence_built held:"+x.hold {
 				t.Fatal(got)
 			}
 		})
@@ -153,6 +161,57 @@ func TestGate(t *testing.T) {
 	}
 }
 
+// What the verifier has refused is the same file in the next pass. It is not built and judged again, with an alarm each time, until worker or
+// verifier is another one.
+func TestRefusalWaitsForAnotherVersion(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	x.Build = "worker 1, verifier 1"
+	heard := alarms(x)
+	add(t, x, l)
+	refuse := verifier(func([]byte) ([]byte, error) { return []byte(`{"verdict":"refused","reason":"format"}`), nil })
+	for range 5 {
+		if s := look(t, x, l); s.Phase == store.Built {
+			_, _ = x.Gate(ctx, refuse, l)
+		}
+	}
+	if s, _ := x.Store.State(ctx, l.Key); s.Hold != "evidence_refused:format" || s.Refused != x.Build || len(*heard) != 1 {
+		t.Fatalf("%+v %v", s, *heard)
+	}
+	if v, err := x.Gate(ctx, refuse, l); v != nil || err == nil {
+		t.Fatal("a refused leg goes through the gate")
+	}
+	later(x, 25*time.Hour)
+	look(t, x, l)
+	if n := len(slices.DeleteFunc(slices.Clone(*heard), func(a string) bool { return !strings.Contains(a, "evidence_refused") })); n != 2 {
+		t.Fatal("a day later:", *heard)
+	}
+	x.Build = "worker 1, verifier 2"
+	if s := look(t, x, l); s.Phase != store.Built || s.Refused != "" {
+		t.Fatalf("%+v", s)
+	}
+	if got := phases(t, x.Store, l.Key); got != "seen observed evidence_built held:evidence_refused:format held" {
+		t.Fatal(got)
+	}
+	// A verifier that crashes is tried again, and that is one cause and one alarm.
+	crash := verifier(func([]byte) ([]byte, error) { return nil, errors.New("exit status 3") })
+	*heard = nil
+	for range 3 {
+		look(t, x, l)
+		if _, err := x.Gate(ctx, crash, l); err == nil {
+			t.Fatal("it crashed")
+		}
+	}
+	if len(*heard) != 1 {
+		t.Fatal(*heard)
+	}
+	if got := phases(t, x.Store, l.Key); !strings.HasSuffix(got, "held:evidence_refused:format held held:verifier_crashed") {
+		t.Fatal("told again in each pass:", got)
+	}
+}
+
 // The gateway charges for `observed`. While nodes hide the run, the window seems to have passed, and it hears of a hold only.
 func TestNothingIsChargedBeforeTheEvidence(t *testing.T) {
 	w := start(t)
@@ -178,7 +237,7 @@ func TestNothingIsChargedBeforeTheEvidence(t *testing.T) {
 	if s := judge(t, x, l); s.Status != rules.Executed {
 		t.Fatalf("%+v", s)
 	}
-	if got := phases(t, x.Store, l.Key); got != "held:log_gap observed evidence_built" {
+	if got := phases(t, x.Store, l.Key); got != "held:log_gap seen observed evidence_built" {
 		t.Fatal(got)
 	}
 }

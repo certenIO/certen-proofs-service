@@ -130,6 +130,11 @@ func TestLeg(t *testing.T) {
 			t.Errorf("%s: %v\n%s", name, err, said)
 		}
 	}
+	one := config(func(c map[string]any) { c["accumulate"] = []any{operator("a")} })
+	if err := command(context.Background(), []string{"add", "--config", one, "--chain", "84532", "--kernel", s.Kernel.Hex(), "--tx", tx}, &bytes.Buffer{}, 1); err == nil ||
+		!strings.Contains(err.Error(), "only one operator") {
+		t.Errorf("a leg whose time one operator gave: %v", err)
+	}
 	if err := command(context.Background(), []string{"run", "--config", config(nil)}, &bytes.Buffer{}, 1); err == nil {
 		t.Error("run without a database")
 	}

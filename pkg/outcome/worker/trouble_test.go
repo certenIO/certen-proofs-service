@@ -3,17 +3,23 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/lights"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
@@ -72,20 +78,19 @@ func TestReorganisation(t *testing.T) {
 	w.s.Mine(w.s.Time()+5, 0)
 	wantHold(t, judge(t, x, l), "state_pending") // the proof is of the newest block
 	wantHold(t, judge(t, x, l), "state_pending") // and that block is not final the second time either
-	gone := x.taken[l.Key].Header
+	gone := x.Chains[base].taken[l.Key].Header
 	w.s.Do(nil, "evm_revert", id)
 	w.s.Mine(w.s.Time()+7, 0)
 	w.s.Finish()
 	wantHold(t, judge(t, x, l), "state_pending")
-	if now := x.taken[l.Key].Header; now.Hash() == gone.Hash() {
+	if now := x.Chains[base].taken[l.Key].Header; now.Hash() == gone.Hash() {
 		t.Fatal("the proof of a block that is gone was kept")
 	}
 	w.s.Finish()
 	s := judge(t, x, l)
 	built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, D)
-	adds, err := x.Store.Additions(ctx, s.Evidence)
-	if err != nil || len(adds) != 1 || adds[0].BlockHash != w.s.BlockHash(adds[0].Number).Hex() {
-		t.Fatalf("%d additions, %v", len(adds), err)
+	if h := headerOf(t, stateOf(t, x, s).Block); h.Hash() != w.s.BlockHash(h.Number.Uint64()) {
+		t.Fatalf("the state is of a block %d that is gone", h.Number)
 	}
 }
 
@@ -115,12 +120,11 @@ func TestTwoWorkers(t *testing.T) {
 			b := judge(t, late, l)
 			built(t, early, a, rules.NotExecuted, b.Reason, b.Authorization, b.Block)
 			built(t, late, b, rules.NotExecuted, a.Reason, a.Authorization, a.Block)
-			if a != b {
+			whole := b
+			if b.File = a.File; a != b { // the files differ in the state
 				t.Fatalf("%+v\n%+v", a, b)
 			}
-			p, _ := early.Store.Additions(ctx, a.Evidence)
-			q, _ := late.Store.Additions(ctx, b.Evidence)
-			if len(p) != 1 || len(q) != 1 || p[0].Number >= q[0].Number {
+			if headerOf(t, stateOf(t, early, a).Block).Number.Cmp(headerOf(t, stateOf(t, late, whole).Block).Number) >= 0 {
 				t.Fatal("the two did not take their states at different blocks")
 			}
 		})
@@ -156,12 +160,6 @@ func (s *stopping) SetState(c context.Context, k store.Key, v store.State, p ...
 func (s *stopping) PutFile(c context.Context, h string, raw []byte) error {
 	return s.write(func() error { return s.Store.PutFile(c, h, raw) })
 }
-func (s *stopping) PutAddition(c context.Context, core string, a store.Addition) error {
-	return s.write(func() error { return s.Store.PutAddition(c, core, a) })
-}
-func (s *stopping) PutControl(c context.Context, id uint64, k, h string, raw []byte) error {
-	return s.write(func() error { return s.Store.PutControl(c, id, k, h, raw) })
-}
 func (s *stopping) PutHop(c context.Context, id uint64, l string, a, b uint64, raw []byte) error {
 	return s.write(func() error { return s.Store.PutHop(c, id, l, a, b, raw) })
 }
@@ -190,10 +188,7 @@ func TestStopAnywhere(t *testing.T) {
 	if c.Authorization.Steps == nil {
 		t.Fatal("no steps")
 	}
-	file, err := Bundle(ctx, whole.Store, want.Evidence)
-	if err != nil {
-		t.Fatal(err)
-	}
+	file := fileOf(t, whole, want)
 	for _, kind := range []string{"control", "hop", "records", "state"} {
 		if !bytes.Contains(file, []byte(`"kind":"`+kind+`"`)) {
 			t.Fatalf("the leg has no %s file: the test shows too little", kind)
@@ -205,14 +200,14 @@ func TestStopAnywhere(t *testing.T) {
 			kept := store.NewMemory()
 			c, stop := context.WithCancel(ctx)
 			s := &stopping{Store: kept, left: n, after: after, stop: stop}
-			first.Store, first.taken = s, nil
+			first.Store, first.Chains[base].taken = s, nil
 			if err := kept.AddLeg(ctx, l); err != nil {
 				t.Fatal(err)
 			}
 			err := first.Pass(c)
 			stop()
 			if s.left > 0 {
-				if n < 10 {
+				if n < 6 {
 					t.Fatalf("only %d writes", n)
 				}
 				break
@@ -220,7 +215,7 @@ func TestStopAnywhere(t *testing.T) {
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("stopped at write %d: %v", n, err)
 			}
-			first.Store, first.taken = kept, nil
+			first.Store, first.Chains[base].taken = kept, nil
 			if err := first.Pass(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -228,7 +223,7 @@ func TestStopAnywhere(t *testing.T) {
 			if err != nil || got != want {
 				t.Fatalf("stopped at write %d: %+v, %v", n, got, err)
 			}
-			if again, err := Bundle(ctx, kept, got.Evidence); err != nil || !bytes.Equal(again, file) {
+			if again, err := kept.File(ctx, got.File); err != nil || !bytes.Equal(again, file) {
 				t.Fatalf("stopped at write %d: another file, %v", n, err)
 			}
 		}
@@ -355,7 +350,7 @@ func TestLies(t *testing.T) {
 		"a CONTROL in another block":             {swap(controlApplied, block(control), block(1)), left, "providers_disagree", ""},
 		"only the second proof":                  {without(proof.Hash), l, "log_gap", "is not the first on its anchor"},
 		"all logs of a CONTROL":                  {without(w.s.Find(simchain.ControlCff7).Hash), left, "log_gap", ""},
-		"a CONTROL with another epoch":           {swap(controlApplied, "96d6bcec", "96d6bced"), gone, "control_salt_unknown", ""},
+		"a CONTROL with another epoch":           {swap(controlApplied, "96d6bcec", "96d6bced"), gone, "log_gap", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := w.worker(nil)
@@ -483,8 +478,23 @@ func TestMadeLegs(t *testing.T) {
 	// the run of afterTx comes after D: the reason stays what it was at D
 	built(t, x, judge(t, x, leg(cfdc, at, window(tx(run27)))), rules.NotExecuted, rules.AfterTxUnused, rules.NotProvenOnChain, D)
 	// an epoch that was over when the leg was written
-	built(t, x, judge(t, x, leg(cfdc, at, func(g *derivation.Leg) { window([32]byte{1})(g); g.Epoch = w.epochOf(cfdc) })), rules.NotExecuted, rules.EpochMoved,
-		rules.VerifierNotInRelease, control+1)
+	old := leg(cfdc, at, func(g *derivation.Leg) { window(tx(run27))(g); g.Epoch = w.epochOf(old80b4) })
+	moved := judge(t, x, old)
+	built(t, x, moved, rules.NotExecuted, rules.EpochMoved, rules.VerifierNotInRelease, control+1)
+	// What decides nothing is not in the file, or it would be refused: here the run of afterTx after D, and anchors of verifiers that the epoch did
+	// not have.
+	st := stateOf(t, x, moved)
+	k := map[common.Address][]common.Hash{w.s.Kernel: {usedSlot(1, old.TxHash)}}
+	for i := uint64(1); i <= 9; i++ {
+		k[w.s.Kernel] = append(k[w.s.Kernel], slot(i))
+	}
+	only, err := x.Chains[base].StateAt(ctx, headerOf(t, st.Block), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, nodes, err := only.Read(k); err != nil || len(nodes) != len(st.Nodes) || st.Later.AfterRun != nil || len(st.Later.Proofs) != 0 {
+		t.Fatalf("%d nodes, the kernel needs %d, %+v, %v", len(st.Nodes), len(nodes), st.Later, err)
+	}
 	// a CONTROL that did not run
 	built(t, x, judge(t, x, leg(cff7, at, window([32]byte{}))), rules.NotExecuted, rules.WindowPassed, rules.NotProvenOnChain, D)
 
@@ -496,7 +506,6 @@ func TestMadeLegs(t *testing.T) {
 	// a kernel whose address no build of the releases gives
 	list := bytes.ReplaceAll(simchain.Releases, []byte(x.Releases[0].Kernels[0].Deployer), []byte("0x0000000000000000000000000000000000000001"))
 	unknown := w.worker(nil)
-	var err error
 	if unknown.Releases, err = release.Parse(list); err != nil {
 		t.Fatal(err)
 	}
@@ -521,4 +530,152 @@ func TestHopMissing(t *testing.T) {
 	wantHold(t, judge(t, x, l), "step_hop_missing")
 	w.set(nil)
 	built(t, x, judge(t, x, l), rules.NotExecuted, rules.WindowPassed, rules.ProvenOnChain, w.s.Head()-2)
+}
+
+func headerOf(t *testing.T, raw string) *types.Header {
+	t.Helper()
+	h := new(types.Header)
+	if err := rlp.DecodeBytes(common.FromHex(raw), h); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// flaky ends the worker at random writes, before or after them, and fails others. After each end it begins with an empty memory.
+type flaky struct {
+	store.Store
+	r    *rand.Rand
+	stop func()
+	dead bool
+	lock *sync.Mutex
+}
+
+func (s *flaky) write(do func() error) error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.dead {
+		return context.Canceled
+	}
+	switch s.r.IntN(7) {
+	case 0, 1:
+		if s.r.IntN(2) == 0 {
+			_ = do()
+		}
+		s.dead = true
+		s.stop()
+		return context.Canceled
+	case 2:
+		return errors.New("the database is away")
+	}
+	return do()
+}
+
+func (s *flaky) SetState(c context.Context, k store.Key, v store.State, p ...[]byte) error {
+	return s.write(func() error { return s.Store.SetState(c, k, v, p...) })
+}
+func (s *flaky) PutFile(c context.Context, h string, raw []byte) error {
+	return s.write(func() error { return s.Store.PutFile(c, h, raw) })
+}
+func (s *flaky) PutHop(c context.Context, id uint64, l string, a, b uint64, raw []byte) error {
+	return s.write(func() error { return s.Store.PutHop(c, id, l, a, b, raw) })
+}
+func (s *flaky) AddLogs(c context.Context, id uint64, a []common.Address, from, to lights.Cursor, l []types.Log) error {
+	return s.write(func() error { return s.Store.AddLogs(c, id, a, from, to, l) })
+}
+
+// Two legs, with ends and database errors at random places: the same files, and the gateway hears everything once.
+func TestRandomEnds(t *testing.T) {
+	w := wrapped(t)
+	legs := []store.Leg{w.leg(cfdc, cfdcTime), w.leg(old80b4, old80b4Time)}
+	plain := w.worker(nil)
+	want := []store.State{judge(t, plain, legs[0]), judge(t, plain, legs[1])}
+	x := w.worker(nil)
+	x.Log = func(string, ...any) {}
+	for seed := range uint64(8) {
+		r, kept := rand.New(rand.NewPCG(seed, 5)), store.NewMemory()
+		_, _ = kept.AddLeg(ctx, legs[0]), kept.AddLeg(ctx, legs[1])
+		for n := 0; ; n++ {
+			c, stop := context.WithCancel(ctx)
+			x.Store, x.Chains[base].taken = &flaky{Store: kept, r: r, stop: stop, lock: new(sync.Mutex)}, nil
+			_, _ = x.Pass(c), x.Pass(c)
+			stop()
+			if left, _ := kept.Legs(ctx); len(left) == 0 {
+				break
+			}
+			if n > 400 {
+				t.Fatal("it never ends")
+			}
+		}
+		for i, l := range legs {
+			s, _ := kept.State(ctx, l.Key)
+			heard := phases(t, kept, l.Key)
+			if s != want[i] || !strings.HasSuffix(heard, "observed evidence_built") || strings.Count(heard, "observed") != 1 {
+				t.Errorf("seed %d: %+v %s", seed, s, heard)
+			}
+			if f, err := kept.File(ctx, s.File); err != nil || !bytes.Equal(f, fileOf(t, plain, want[i])) {
+				t.Errorf("seed %d: another file, %v", seed, err)
+			}
+		}
+	}
+}
+
+// Two legs in one transaction, the first for a kernel that is not there.
+func TestTwoLegs(t *testing.T) {
+	w := start(t)
+	w.without()
+	w.s.Mine(cfdcEnd+1, 0)
+	w.s.Finish()
+	raw := w.s.Intents[cfdc]
+	in, err := accumulate.Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := in.Legs[0]
+	g.Kernel = [20]byte{7}
+	both := withIndex(raw, derivation.EncodeIndex(in.Legs), derivation.EncodeIndex([]derivation.Leg{g, in.Legs[0]}))
+	if in, err = accumulate.Open(both); err != nil || len(in.Legs) != 2 {
+		t.Fatal(err)
+	}
+	x := w.worker(nil)
+	record := w.leg(cfdc, cfdcTime).Record
+	record.Transaction = both
+	leg := func(of, index int) store.Leg {
+		return store.Leg{Key: Key(in.Legs[of], in.TxHash), Index: index, Operators: 2, Record: record}
+	}
+	wantHold(t, judge(t, x, leg(0, 0)), "kernel_not_deployed")
+	l := leg(1, 1)
+	if c := built(t, x, judge(t, x, l), rules.NotExecuted, rules.WindowPassed, rules.VerifierNotInRelease, w.s.Head()-2); c.Leg.LegIndex != 1 {
+		t.Fatalf("%+v", c.Leg)
+	}
+	all, _ := x.Store.Pushes(ctx, l.Key)
+	if !strings.Contains(string(all[0].Body), `"legIndex":1,"legCount":2,`) || !strings.Contains(string(all[0].Body), l.Kernel) {
+		t.Fatalf("%s", all[0].Body)
+	}
+	if _, err := x.Judge(ctx, leg(1, 0)); err == nil {
+		t.Error("the index of the other leg")
+	}
+}
+
+// withIndex puts another leg index into a transaction: 1 header 2 body; body = type 2 entry …; entry = type (2 item)*.
+func withIndex(raw, old, now []byte) []byte {
+	take := func(b []byte) (value, rest []byte) { // a field number, a length, and so many bytes
+		n, k := binary.Uvarint(b[1:])
+		end := 1 + k + int(n)
+		return b[1+k : end], b[end:]
+	}
+	put := func(to []byte, value []byte) []byte {
+		return append(binary.AppendUvarint(append(to, 2), uint64(len(value))), value...)
+	}
+	_, rest := take(raw)
+	body, _ := take(rest)
+	entry, tail := take(body[2:])
+	e := bytes.Clone(entry[:2])
+	for q := entry[2:]; len(q) > 0; {
+		var item []byte
+		if item, q = take(q); bytes.Equal(item, old) {
+			item = now
+		}
+		e = put(e, item)
+	}
+	return put(bytes.Clone(raw[:len(raw)-len(rest)]), append(put(bytes.Clone(body[:2]), e), tail...))
 }

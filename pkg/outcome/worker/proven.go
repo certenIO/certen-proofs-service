@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 
@@ -44,7 +45,7 @@ func (p *pass) firstProof(ctx context.Context, l types.Log, anchor string) (*evi
 	}
 	p.rests = append(p.rests, p.headers[l.BlockNumber])
 	if !rules.FirstProof(receiptLogs(r.Logs), r.At, anchor, p.leg.TxHash) {
-		return nil, r, p.doubt(ctx, "log_gap", "the proof in block %d is not the first on its anchor", l.BlockNumber)
+		return nil, r, p.doubt(ctx, common.HexToAddress(anchor), "log_gap", "the proof in block %d is not the first on its anchor", l.BlockNumber)
 	}
 	return in, r, nil
 }
@@ -71,9 +72,8 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 	if err != nil {
 		return nil, err
 	}
-	p.doubted = append(p.doubted, common.HexToAddress(row.LightClient))
 	if x.steps, x.segments, err = rules.StepsOf(lc, events, x.named); err != nil {
-		return nil, p.doubt(ctx, "log_gap", "the events of light client %s do not lead to the headers of the proof", row.LightClient)
+		return nil, p.doubt(ctx, common.HexToAddress(row.LightClient), "log_gap", "the events of light client %s do not lead to the headers of the proof", row.LightClient)
 	}
 	x.headers[lc.Checkpoint.Height] = lc.Checkpoint
 	for _, e := range events {
@@ -149,17 +149,34 @@ func (p *pass) checkPath(ctx context.Context, row release.Row, x *path, shown ch
 		// was kept. The separate verifier checks every proof again.
 		Prove:  func(rules.Step) bool { return true },
 		Record: record,
+		// A hop was found by a worker that asked the chain whether it is good. One false yes must not last, so it is asked again here.
 		Hop: func(from, to string) []rules.Step {
 			a, _ := strconv.ParseUint(from, 10, 64)
 			b, _ := strconv.ParseUint(to, 10, 64)
 			raw, err := p.w.Store.Hop(ctx, p.leg.ChainID, row.LightClient, a, b)
+			if errors.Is(err, store.ErrAbsent) || err == nil && len(raw) == 0 {
+				return nil
+			}
 			var h evidence.Hop
 			if err == nil {
 				err = json.Unmarshal(raw, &h)
 			}
-			if err != nil && !errors.Is(err, store.ErrAbsent) {
+			good := err == nil
+			for _, step := range h.Steps {
+				if good {
+					good, err = lights.Accepted(ctx, p.chain.Chain, row, step)
+				}
+			}
+			if err == nil && !good { // an empty one is looked for again
+				err = p.w.Store.PutHop(ctx, p.leg.ChainID, row.LightClient, a, b, nil)
+			}
+			if err != nil {
 				asked = err
 			}
+			if !good {
+				return nil
+			}
+			p.files.hops = append(p.files.hops, hop{a, b, raw})
 			return h.Steps
 		},
 	})
@@ -169,7 +186,7 @@ func (p *pass) checkPath(ctx context.Context, row release.Row, x *path, shown ch
 	case bad == "step_hop_missing", bad == "step_record_missing":
 		return held(bad, "for a header step of light client %s", row.LightClient)
 	case bad != "":
-		return p.doubt(ctx, "log_gap", "the events of light client %s are not one path: %s", row.LightClient, bad)
+		return p.doubt(ctx, common.HexToAddress(row.LightClient), "log_gap", "the events of light client %s are not one path: %s", row.LightClient, bad)
 	}
 	return nil
 }
@@ -216,10 +233,15 @@ func (w *Worker) lights(ctx context.Context, c *Chain, row release.Row, final *t
 				err = w.Store.PutTransaction(ctx, l.TxHash, raw)
 			}
 		}
-		if err != nil {
-			return nil, err
+		var e rules.HeaderEvent
+		var ok, odd bool
+		if err == nil {
+			e, ok, err = lights.Event(l, raw)
+			odd = err != nil
 		}
-		e, ok, err := lights.Event(l, raw)
+		if odd || errors.Is(err, chain.ErrNoTx) { // the log cannot be one of the light client
+			return nil, errors.Join(lights.ErrGap, err, w.doubt(ctx, c, client))
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -245,7 +267,7 @@ func (w *Worker) lights(ctx context.Context, c *Chain, row release.Row, final *t
 
 // keepHop finds and keeps the hop of a wrapped step once. Not finding it is no error here: only a leg that needs it waits.
 func (w *Worker) keepHop(ctx context.Context, c *Chain, row release.Row, from rules.Header, e rules.HeaderEvent, tx common.Hash, raw []byte) error {
-	if _, err := w.Store.Hop(ctx, c.ID, row.LightClient, from.Height, e.To.Height); !errors.Is(err, store.ErrAbsent) {
+	if raw, err := w.Store.Hop(ctx, c.ID, row.LightClient, from.Height, e.To.Height); len(raw) > 0 || err != nil && !errors.Is(err, store.ErrAbsent) {
 		return err
 	}
 	h, err := lights.HopOf(ctx, c.Chain, row, from, e, tx, raw)
@@ -257,8 +279,7 @@ func (w *Worker) keepHop(ctx context.Context, c *Chain, row release.Row, from ru
 		return err
 	}
 	if h == nil {
-		w.Log("ALARM no proof found for header %d of light client %s on chain %d: the hop must be proved again", e.To.Height, row.LightClient, c.ID)
-		return nil
+		return w.trouble(ctx, fmt.Sprintf("header %d of light client %s on chain %d", e.To.Height, row.LightClient, c.ID), "hop_to_be_proved", "its proof cannot be found")
 	}
 	file, err := evidence.Bytes(&evidence.Hop{From: strconv.FormatUint(h.From, 10), To: strconv.FormatUint(h.To, 10), Steps: h.Steps})
 	if err != nil {

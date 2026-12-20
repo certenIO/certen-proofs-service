@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -23,7 +24,10 @@ import (
 var Schema string
 
 // Postgres is the store of a running worker.
-type Postgres struct{ db *sql.DB }
+type Postgres struct {
+	db    *sql.DB
+	alone *sql.Conn
+}
 
 // OpenPostgres connects, and refuses a login that could change what is append-only: a superuser, or the owner of a table (3.3).
 func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
@@ -33,14 +37,13 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 	}
 	var tables int
 	var strong bool
-	err = db.QueryRowContext(ctx, `SELECT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)
-		OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
-			WHERE c.oid = to_regclass('kernel_evidence') AND pg_has_role(current_user, r.oid, 'MEMBER')),
-		(SELECT count(*) FROM unnest(ARRAY['kernel_leg_outcomes', 'kernel_evidence', 'kernel_state_additions', 'kernel_step_hops',
-			'kernel_control_receipts', 'kernel_log_cursors', 'kernel_logs', 'kernel_transactions', 'kernel_status_pushes']) t WHERE to_regclass(t) IS NOT NULL)`).Scan(&strong, &tables)
+	err = db.QueryRowContext(ctx, `SELECT coalesce((SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user), true)
+			OR coalesce(bool_or(pg_has_role(current_user, c.relowner, 'MEMBER')), false), count(*)
+		FROM unnest(ARRAY['kernel_leg_outcomes', 'kernel_evidence', 'kernel_step_hops', 'kernel_troubles', 'kernel_log_cursors', 'kernel_logs',
+			'kernel_transactions', 'kernel_status_pushes']) t JOIN pg_class c ON c.oid = to_regclass(t)`).Scan(&strong, &tables)
 	switch {
 	case err != nil:
-	case tables != 9:
+	case tables != 8:
 		err = errors.New("the database does not have the worker's tables")
 	case strong:
 		err = errors.New("the worker's login is a superuser or owns the tables")
@@ -49,11 +52,29 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Postgres{db}, nil
+	return &Postgres{db: db}, nil
 }
 
 // Close ends the connection.
 func (p *Postgres) Close() error { return p.db.Close() }
+
+// Alone makes sure that no other worker runs on this database. The lock lasts as long as the connection that took it.
+func (p *Postgres) Alone(ctx context.Context) error {
+	c, err := p.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	var ok bool
+	if err = c.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtext('outcome-worker'))`).Scan(&ok); err == nil && !ok {
+		err = errors.New("another worker runs on this database")
+	}
+	if err != nil {
+		c.Close()
+		return err
+	}
+	p.alone = c // kept out of the pool until Close
+	return nil
+}
 
 func (p *Postgres) exec(ctx context.Context, query string, args ...any) error {
 	_, err := p.db.ExecContext(ctx, query, args...)
@@ -68,7 +89,10 @@ func (p *Postgres) AddLeg(ctx context.Context, l Leg) error {
 		return err
 	}
 	return p.exec(ctx, `INSERT INTO kernel_leg_outcomes (chain_id, kernel, kind, tx_hash, leg_index, accumulate_record, accumulate_operators)
-		VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING`, n(l.ChainID), l.Kernel, l.Kind, l.TxHash, l.Index, string(record), l.Operators)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (chain_id, kernel, kind, tx_hash) DO UPDATE SET leg_index = excluded.leg_index, accumulate_record = excluded.accumulate_record,
+			accumulate_operators = excluded.accumulate_operators
+		WHERE kernel_leg_outcomes.phase IS NULL OR kernel_leg_outcomes.phase IN ('seen', 'observed', 'held')`, n(l.ChainID), l.Kernel, l.Kind, l.TxHash, l.Index, string(record), l.Operators)
 }
 
 func (p *Postgres) Legs(ctx context.Context) ([]Leg, error) {
@@ -96,9 +120,10 @@ func (p *Postgres) Legs(ctx context.Context) ([]Leg, error) {
 func (p *Postgres) State(ctx context.Context, k Key) (s State, err error) {
 	err = p.db.QueryRowContext(ctx, `SELECT coalesce(phase, ''), coalesce(hold_reason, ''), coalesce(hold_detail, ''), coalesce(status, ''), coalesce(reason, ''),
 			coalesce(authorization_status, ''), coalesce(effects, ''), coalesce(deciding_block, 0), coalesce(deciding_block_hash, ''), coalesce(evm_tx, ''),
-			coalesce(leaf, ''), coalesce(evidence_sha256, ''), coalesce(evidence_size, 0)
+			coalesce(leaf, ''), coalesce(evidence_sha256, ''), coalesce(evidence_size, 0), coalesce(deciding_block_time, 0), coalesce(file_sha256, ''),
+			coalesce(refused_by, '')
 		FROM kernel_leg_outcomes WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash).
-		Scan(&s.Phase, &s.Hold, &s.Detail, &s.Status, &s.Reason, &s.Authorization, &s.Effect, &s.Block, &s.BlockHash, &s.Tx, &s.Leaf, &s.Evidence, &s.Size)
+		Scan(&s.Phase, &s.Hold, &s.Detail, &s.Status, &s.Reason, &s.Authorization, &s.Effect, &s.Block, &s.BlockHash, &s.Tx, &s.Leaf, &s.Evidence, &s.Size, &s.Time, &s.File, &s.Refused)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrAbsent
 	}
@@ -106,9 +131,9 @@ func (p *Postgres) State(ctx context.Context, k Key) (s State, err error) {
 }
 
 func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byte) (err error) {
-	var block, size any
+	var block, at, size any
 	if s.BlockHash != "" {
-		block = n(s.Block)
+		block, at = n(s.Block), n(s.Time)
 	}
 	if s.Evidence != "" {
 		size = s.Size
@@ -125,9 +150,9 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 	res, err := tx.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
 			status = nullif($8, ''), reason = nullif($9, ''), authorization_status = nullif($10, ''), effects = nullif($11, ''), deciding_block = $12,
 			deciding_block_hash = nullif($13, ''), evm_tx = nullif($14, ''), leaf = nullif($15, ''), evidence_sha256 = nullif($16, ''), evidence_size = $17,
-			updated_at = $18
+			updated_at = $18, deciding_block_time = $19, file_sha256 = nullif($20, ''), refused_by = nullif($21, '')
 		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, s.Phase, s.Hold, s.Detail, s.Status,
-		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now())
+		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused)
 	if err != nil {
 		return err
 	}
@@ -201,46 +226,33 @@ func (p *Postgres) File(ctx context.Context, hash string) ([]byte, error) {
 	return p.bytes(ctx, `SELECT bytes FROM kernel_evidence WHERE sha256 = $1`, hash)
 }
 
-func (p *Postgres) PutAddition(ctx context.Context, core string, a Addition) error {
-	return p.exec(ctx, `INSERT INTO kernel_state_additions (core_sha256, kind, block_hash, block_number, bytes) VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT DO NOTHING`, core, a.Kind, a.BlockHash, n(a.Number), a.Bytes)
-}
-
-func (p *Postgres) Additions(ctx context.Context, core string) ([]Addition, error) {
-	rows, err := p.db.QueryContext(ctx, `SELECT kind, block_hash, block_number, bytes FROM kernel_state_additions WHERE core_sha256 = $1
-		ORDER BY block_number, block_hash, kind`, core)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Addition{}
-	for rows.Next() {
-		var a Addition
-		if err := rows.Scan(&a.Kind, &a.BlockHash, &a.Number, &a.Bytes); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
-}
-
-func (p *Postgres) PutControl(ctx context.Context, chainID uint64, kernel, txHash string, raw []byte) error {
-	return p.exec(ctx, `INSERT INTO kernel_control_receipts (chain_id, kernel, tx_hash, bytes) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
-		n(chainID), kernel, txHash, raw)
-}
-
-func (p *Postgres) Control(ctx context.Context, chainID uint64, kernel, txHash string) ([]byte, error) {
-	return p.bytes(ctx, `SELECT bytes FROM kernel_control_receipts WHERE chain_id = $1 AND kernel = $2 AND tx_hash = $3`, n(chainID), kernel, txHash)
-}
-
 func (p *Postgres) PutHop(ctx context.Context, chainID uint64, client string, from, to uint64, raw []byte) error {
-	return p.exec(ctx, `INSERT INTO kernel_step_hops (chain_id, light_client, from_height, to_height, bytes) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+	return p.exec(ctx, `INSERT INTO kernel_step_hops (chain_id, light_client, from_height, to_height, bytes) VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (chain_id, light_client, from_height, to_height) DO UPDATE SET bytes = excluded.bytes`,
 		n(chainID), client, n(from), n(to), raw)
 }
 
 func (p *Postgres) Hop(ctx context.Context, chainID uint64, client string, from, to uint64) ([]byte, error) {
 	return p.bytes(ctx, `SELECT bytes FROM kernel_step_hops WHERE chain_id = $1 AND light_client = $2 AND from_height = $3 AND to_height = $4`,
 		n(chainID), client, n(from), n(to))
+}
+
+// Trouble takes the turn to raise the alarm in one statement, so that it is raised once.
+func (p *Postgres) Trouble(ctx context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error) {
+	if err := p.exec(ctx, `INSERT INTO kernel_troubles (subject, kind, since) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, subject, kind, now.UTC()); err != nil {
+		return false, err
+	}
+	res, err := p.db.ExecContext(ctx, `UPDATE kernel_troubles SET alarmed_at = $3 WHERE subject = $1 AND kind = $2 AND since <= $4
+		AND (alarmed_at IS NULL OR alarmed_at <= $5)`, subject, kind, now.UTC(), now.Add(-limit).UTC(), now.Add(-Again).UTC())
+	if err != nil {
+		return false, err
+	}
+	c, err := res.RowsAffected()
+	return c == 1, err
+}
+
+func (p *Postgres) TroubleOver(ctx context.Context, subject string) error {
+	return p.exec(ctx, `DELETE FROM kernel_troubles WHERE subject = $1`, subject)
 }
 
 func (p *Postgres) PutTransaction(ctx context.Context, hash common.Hash, raw []byte) error {

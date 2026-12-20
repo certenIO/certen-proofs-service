@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/core/types"
@@ -215,7 +216,8 @@ func (p *pass) candidates(ctx context.Context, created uint64) ([]uint64, error)
 	return out, nil
 }
 
-// history puts the events, the marked blocks and the parent of each into one list.
+// history puts the events, the marked blocks and the parent of each into one list. Two blocks that follow each other must be linked by the hash: the
+// time of a parent decides which block is the first one past the window, and nothing else checks it.
 func (p *pass) history(ctx context.Context, events []logged, marks ...uint64) (facts, error) {
 	for _, e := range events {
 		marks = append(marks, e.log.BlockNumber)
@@ -234,6 +236,9 @@ func (p *pass) history(ctx context.Context, events []logged, marks ...uint64) (f
 		h, err := p.header(ctx, n)
 		if err != nil {
 			return f, err
+		}
+		if i > 0 && f.number[i-1] == n-1 && h.ParentHash != p.headers[n-1].Hash() {
+			return f, fmt.Errorf("%w: block %d does not follow the block that was shown before it", chain.ErrDisagree, n)
 		}
 		if e := p.epoch(h); i > 0 && e != last || i == 0 && e > 0 {
 			dense++

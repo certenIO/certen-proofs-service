@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +35,7 @@ type message struct {
 	PayloadHash    string `json:"payloadHash"`
 	NotAfter       uint64 `json:"notAfter"`
 	Phase          string `json:"phase"`
+	Final          bool   `json:"final,omitempty"`
 	Outcome        string `json:"outcome,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 	HoldReason     string `json:"holdReason,omitempty"`
@@ -43,55 +45,70 @@ type message struct {
 	EvidenceSHA256 string `json:"evidenceSha256,omitempty"`
 }
 
+// MaxNumber is the greatest number that the gateway can read. Nothing can be told of a leg whose window ends later.
+const MaxNumber = 1<<53 - 1
+
 // News are the messages that a state adds to those made before for the leg. `observed` settles what the customer pays, so it waits until the
-// evidence is built: before that, the state at W may still show that a node has hidden the run.
+// evidence is built. That a leg ran is told before that, as soon as its block is final: `seen` with `final`, which charges nothing. Of a leg that
+// seems not to have run nothing is told before the evidence: the state at W may still show that a node has hidden the run.
 func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Push) ([][]byte, error) {
-	var out [][]byte
 	g := legs[leg.Index]
-	add := func(m message) error {
+	if g.NotAfter > MaxNumber {
+		return nil, nil
+	}
+	said := [][]byte{}
+	for _, p := range before {
+		said = append(said, p.Body)
+	}
+	body := func(m message) []byte {
 		m.TxHash, m.LegIndex, m.LegCount, m.ChainID, m.Kernel = leg.TxHash[2:], leg.Index, len(legs), leg.ChainID, leg.Kernel
 		m.Kind, m.PayloadHash, m.NotAfter = "EXECUTE", "0x"+hex.EncodeToString(g.PayloadHash[:]), g.NotAfter
 		if leg.Kind == 2 {
 			m.Kind = "CONTROL"
 		}
-		raw, err := json.Marshal(m)
-		if err != nil {
-			return err
-		}
-		for i, p := range before {
-			// A phase is news once. A hold is news again when something else was said after it.
-			if bytes.Equal(p.Body, raw) && (m.HoldReason == "" || i == len(before)-1) {
-				return nil
-			}
-		}
-		out = append(out, raw)
-		return nil
+		raw, _ := json.Marshal(m) // strings and numbers only
+		return raw
 	}
-	switch s.Phase {
-	case store.Held:
-		return out, add(message{Phase: store.Held, HoldReason: s.Hold})
-	case store.Built, store.Verified:
-		m := message{Phase: store.Observed, Outcome: s.Status, BlockNumber: s.Block, BlockHash: s.BlockHash}
-		if s.Status == rules.Executed {
-			m.ExecuteTx = s.Tx
-		} else {
-			m.Reason = s.Reason
+	has := func(raw []byte) bool {
+		return slices.ContainsFunc(said, func(x []byte) bool { return bytes.Equal(x, raw) })
+	}
+	last := func(raw []byte) bool { return len(said) > 0 && bytes.Equal(said[len(said)-1], raw) }
+
+	m := message{Phase: store.Observed, Outcome: s.Status, BlockNumber: s.Block, BlockHash: s.BlockHash}
+	if s.Status == rules.Executed {
+		m.ExecuteTx = s.Tx
+	} else {
+		m.Reason = s.Reason
+	}
+	done := s.Phase == store.Built || s.Phase == store.Verified
+	if s.Status == rules.Executed && s.Tx != "" && !has(body(m)) {
+		seen := m
+		seen.Phase, seen.Final = "seen", true
+		if raw := body(seen); !has(raw) {
+			said = append(said, raw)
 		}
-		if err := add(m); err != nil {
-			return nil, err
+	}
+	if done {
+		phases := []message{m, m, m}
+		phases[1].Phase, phases[1].EvidenceSHA256 = store.Built, strings.TrimPrefix(s.Evidence, "0x")
+		phases[2].Phase, phases[2].EvidenceSHA256 = store.Verified, phases[1].EvidenceSHA256
+		if s.Phase == store.Built {
+			phases = phases[:2]
 		}
-		m.EvidenceSHA256 = strings.TrimPrefix(s.Evidence, "0x")
-		for _, phase := range []string{store.Built, store.Verified} {
-			m.Phase = phase
-			if err := add(m); err != nil {
-				return nil, err
-			}
-			if phase == s.Phase {
-				break
+		for _, m := range phases { // a phase is news once
+			if raw := body(m); !has(raw) {
+				said = append(said, raw)
 			}
 		}
 	}
-	return out, nil
+	if s.Phase == store.Held { // a hold is news again when something else was said after it
+		if raw := body(message{Phase: store.Held, HoldReason: s.Hold}); !last(raw) {
+			said = append(said, raw)
+		}
+	} else if n := len(said); n == len(before) && n > 0 && bytes.Contains(said[n-1], []byte(`"holdReason"`)) {
+		said = append(said, body(message{Phase: store.Held})) // the hold is over, and no new phase says so
+	}
+	return said[len(before):], nil
 }
 
 const path = "/internal/v1/kernel/status"
@@ -103,7 +120,26 @@ type Sender struct {
 	client *http.Client
 	store  store.Store
 	log    func(format string, args ...any)
+	now    func() time.Time
+	later  map[int64]wait // messages that were not taken
+	failed int            // how many in a row got no answer that is about them
 }
+
+// wait is when a message is sent again, and how long it waited the last time.
+type wait struct {
+	until time.Time
+	last  time.Duration
+}
+
+// A message that was not taken waits longer each time.
+const (
+	firstWait = 30 * time.Second
+	longest   = time.Hour
+	patience  = time.Hour // before an operator is called
+)
+
+// inRow: after so many the gateway is in trouble, and not the messages. Then one message in each pass is enough to find out.
+const inRow = 3
 
 // NewSender takes the gateway's address without a path, and the secret of the credential OUTCOME.
 func NewSender(gateway, secret string, s store.Store, log func(string, ...any)) (*Sender, error) {
@@ -115,7 +151,7 @@ func NewSender(gateway, secret string, s store.Store, log func(string, ...any)) 
 		return nil, errors.New("there is a gateway in the config, and OUTCOME_SERVICE_TOKEN_SECRET is empty")
 	}
 	c := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &Sender{u.Scheme + "://" + u.Host + path, []byte(secret), c, s, log}, nil
+	return &Sender{u.Scheme + "://" + u.Host + path, []byte(secret), c, s, log, time.Now, map[int64]wait{}, 0}, nil
 }
 
 // Run sends what there is, and looks again after a while, until ctx ends.
@@ -132,7 +168,8 @@ func (s *Sender) Run(ctx context.Context, every time.Duration) {
 	}
 }
 
-// Pass sends every waiting message once, those of one leg in their order. One that is not taken keeps back the later ones of its leg only.
+// Pass sends every waiting message whose time has come, those of one leg in their order. One that is not taken keeps back the later ones of its leg
+// only, until its own time comes again.
 func (s *Sender) Pass(ctx context.Context) error {
 	waiting, err := s.store.WaitingPushes(ctx)
 	if err != nil {
@@ -140,30 +177,71 @@ func (s *Sender) Pass(ctx context.Context) error {
 	}
 	stuck := map[store.Key]bool{}
 	for _, p := range waiting {
-		if stuck[p.Key] {
+		if stuck[p.Key] || s.now().Before(s.later[p.ID].until) {
+			stuck[p.Key] = true
 			continue
 		}
+		subject := fmt.Sprintf("the status of leg %s on chain %d", p.TxHash, p.ChainID)
 		code, said, err := s.send(ctx, p.Body)
-		switch {
-		case err != nil:
-			return err
-		case code == http.StatusOK: // taken, or known already
-			err = s.store.EndPush(ctx, p.ID, store.Taken)
-		case code == http.StatusConflict:
-			// The gateway has another outcome for this leg. Saying it again changes nothing, and neither does what comes after it.
-			s.log("ALARM the gateway has other facts of leg %s on chain %d than this worker, whose messages for it stop here: %s", p.TxHash, p.ChainID, said)
-			stuck[p.Key], err = true, s.store.EndPush(ctx, p.ID, store.Refused)
-		case code == http.StatusBadRequest || code == http.StatusUnprocessableEntity:
-			s.log("ALARM the gateway does not understand a message for leg %s on chain %d: %s", p.TxHash, p.ChainID, said)
-			stuck[p.Key] = true
-		default: // about the gateway or the credential, not about this message
-			return fmt.Errorf("status %d: %s", code, said)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		if err == nil && code == http.StatusOK || code == http.StatusConflict {
+			delete(s.later, p.ID)
+			s.failed = 0
+			if err := errors.Join(s.store.TroubleOver(ctx, subject), s.store.TroubleOver(ctx, "the gateway")); err != nil {
+				return err
+			}
+			end := store.Taken // also when it was known already
+			if code == http.StatusConflict {
+				// The gateway has another outcome for this leg. Saying it again changes nothing, and neither does what comes after it.
+				s.log("ALARM the gateway has other facts of leg %s on chain %d than this worker, whose messages for it stop here: %s", p.TxHash, p.ChainID, said)
+				stuck[p.Key], end = true, store.Refused
+			}
+			if err := s.store.EndPush(ctx, p.ID, end); err != nil {
+				return err
+			}
+			continue
+		}
+		stuck[p.Key] = true
+		w := min(max(2*s.later[p.ID].last, firstWait), longest)
+		s.later[p.ID] = wait{s.now().Add(w), w}
+		why := fmt.Sprintf("status %d: %s", code, said)
 		if err != nil {
+			why = err.Error()
+		}
+		if err == nil && refused(code) {
+			s.failed = 0
+			if err := s.trouble(ctx, subject, "not_understood", why, 0); err != nil {
+				return err
+			}
+			continue
+		}
+		if s.failed++; s.failed >= inRow {
+			return errors.Join(errors.New(why), s.trouble(ctx, "the gateway", "no_answer", why, patience))
+		}
+		if err := s.trouble(ctx, subject, "no_answer", why, patience); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// refused: the answer is about this message, and not about the gateway or the credential.
+func refused(code int) bool {
+	switch code {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	}
+	return code >= 400 && code < 500
+}
+
+func (s *Sender) trouble(ctx context.Context, subject, kind, detail string, limit time.Duration) error {
+	now, err := s.store.Trouble(ctx, subject, kind, s.now(), limit)
+	if now {
+		s.log("ALARM %s: %s: %s", subject, kind, detail)
+	}
+	return err
 }
 
 func (s *Sender) send(ctx context.Context, body []byte) (int, string, error) {

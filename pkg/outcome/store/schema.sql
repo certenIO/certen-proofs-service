@@ -2,6 +2,16 @@
 -- nothing. Nothing here decides an outcome: every value is read again from the chains and from Accumulate.
 BEGIN;
 
+-- Cores, segments and whole zkev-file/1 bundles, by the SHA-256 of their bytes. A leg names its core and its bundle. A CONTROL receipt, a state or a
+-- records addition stands in the bundle only, so a row of this table can be wrong for nobody: no leg names a file that was not judged with it.
+CREATE TABLE kernel_evidence (
+    sha256     text PRIMARY KEY CHECK (sha256 ~ '^0x[0-9a-f]{64}$'),
+    bytes      bytea NOT NULL,
+    size       bigint NOT NULL CHECK (size = length(bytes)),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (sha256 = '0x' || encode(sha256(bytes), 'hex'))
+);
+
 CREATE TABLE kernel_leg_outcomes (
     chain_id            numeric(20,0) NOT NULL CHECK (chain_id > 0),
     kernel              text NOT NULL CHECK (kernel ~ '^0x[0-9a-f]{40}$'),
@@ -20,67 +30,23 @@ CREATE TABLE kernel_leg_outcomes (
     effects             text,
     deciding_block      numeric(20,0),
     deciding_block_hash text,
+    deciding_block_time numeric(20,0),
     evm_tx              text,
     leaf                text,
     evidence_sha256     text,
     evidence_size       bigint,
-    entry               bytea,
-    entry_hash          text,
+    file_sha256         text REFERENCES kernel_evidence (sha256),
+    refused_by          text,
     created_at          timestamptz NOT NULL DEFAULT now(),
     updated_at          timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (chain_id, kernel, kind, tx_hash),
     CHECK ((phase IS NOT DISTINCT FROM 'held') = (hold_reason IS NOT NULL)),
     CHECK (phase IS NULL OR phase IN ('seen', 'held') OR status IS NOT NULL),
-    CHECK (phase IS NULL OR phase NOT IN ('evidence_built', 'verified', 'writing', 'written') OR evidence_sha256 IS NOT NULL)
+    CHECK (phase IS NULL OR phase NOT IN ('evidence_built', 'verified', 'writing', 'written') OR evidence_sha256 IS NOT NULL AND file_sha256 IS NOT NULL)
 );
 
-CREATE TABLE kernel_write_backs (
-    chain_id        numeric(20,0) NOT NULL,
-    kernel          text NOT NULL,
-    kind            smallint NOT NULL,
-    tx_hash         text NOT NULL,
-    state           text NOT NULL CHECK (state IN ('claimed', 'written', 'not_sent')),
-    worker          text NOT NULL,
-    envelope        bytea NOT NULL,
-    envelope_tx     text NOT NULL,
-    expires_at      timestamptz NOT NULL,
-    main_chain_position bigint,
-    created_at      timestamptz NOT NULL DEFAULT now(),
-    updated_at      timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (chain_id, kernel, kind, tx_hash),
-    FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes
-);
-
-CREATE TABLE kernel_service_status (
-    chain_id   numeric(20,0) NOT NULL,
-    kernel     text NOT NULL,
-    kind       smallint NOT NULL,
-    tx_hash    text NOT NULL,
-    reason     text NOT NULL CHECK (reason IN ('unpaid', 'not_registered', 'over_limit', 'no_capacity')),
-    source     text NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (chain_id, kernel, kind, tx_hash)
-);
-
--- Cores and segment files, by the SHA-256 of their bytes.
-CREATE TABLE kernel_evidence (
-    sha256     text PRIMARY KEY CHECK (sha256 ~ '^0x[0-9a-f]{64}$'),
-    bytes      bytea NOT NULL,
-    size       bigint NOT NULL CHECK (size = length(bytes)),
-    created_at timestamptz NOT NULL DEFAULT now(),
-    CHECK (sha256 = '0x' || encode(sha256(bytes), 'hex'))
-);
-
-CREATE TABLE kernel_state_additions (
-    core_sha256  text NOT NULL REFERENCES kernel_evidence (sha256),
-    kind         text NOT NULL CHECK (kind IN ('state', 'records')),
-    block_hash   text NOT NULL,
-    block_number numeric(20,0) NOT NULL,
-    bytes        bytea NOT NULL,
-    created_at   timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (core_sha256, kind, block_hash)
-);
-
+-- The direct proofs behind header steps that came through another contract, as they were found. A hop is checked again before a bundle takes it,
+-- and a better one takes its place.
 CREATE TABLE kernel_step_hops (
     chain_id     numeric(20,0) NOT NULL,
     light_client text NOT NULL,
@@ -91,26 +57,13 @@ CREATE TABLE kernel_step_hops (
     PRIMARY KEY (chain_id, light_client, from_height, to_height)
 );
 
-CREATE TABLE kernel_control_receipts (
-    chain_id   numeric(20,0) NOT NULL,
-    kernel     text NOT NULL,
-    tx_hash    text NOT NULL,
-    bytes      bytea NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (chain_id, kernel, tx_hash)
-);
-
-CREATE TABLE kernel_outcome_rulings (
-    id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    chain_id       numeric(20,0) NOT NULL,
-    kernel         text NOT NULL,
-    kind           smallint NOT NULL,
-    tx_hash        text NOT NULL,
-    entry_position bigint NOT NULL,
-    ruling         text NOT NULL CHECK (ruling IN ('same_outcome', 'entry_wrong')),
-    operator       text NOT NULL,
-    reason         text NOT NULL,
-    created_at     timestamptz NOT NULL DEFAULT now()
+-- Since when a leg, a chain or a message has had a trouble, and when the last alarm of it was raised.
+CREATE TABLE kernel_troubles (
+    subject    text NOT NULL,
+    kind       text NOT NULL,
+    since      timestamptz NOT NULL,
+    alarmed_at timestamptz,
+    PRIMARY KEY (subject, kind)
 );
 
 -- What the gateway is to hear of a leg, in the order of id. A row waits until end_state is set.
@@ -127,6 +80,7 @@ CREATE TABLE kernel_status_pushes (
     FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes
 );
 CREATE INDEX ON kernel_status_pushes (chain_id, kernel, kind, tx_hash, id);
+CREATE INDEX ON kernel_status_pushes (id) WHERE end_state IS NULL;
 
 -- How far the logs of an address are read, the logs, and the transactions that moved a light client. These are a copy of the chain: when the
 -- chain's state shows that a log is missing, the copy is dropped and read again.
@@ -157,14 +111,7 @@ CREATE FUNCTION kernel_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION '% is append-only', TG_TABLE_NAME;
 END $$;
-
-DO $$
-DECLARE t text;
-BEGIN
-    FOREACH t IN ARRAY ARRAY['kernel_evidence', 'kernel_state_additions', 'kernel_step_hops', 'kernel_control_receipts', 'kernel_outcome_rulings'] LOOP
-        EXECUTE format('CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION kernel_append_only()', t);
-        EXECUTE format('CREATE TRIGGER no_truncate BEFORE TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only()', t);
-    END LOOP;
-END $$;
+CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_evidence FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_evidence FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
 
 COMMIT;

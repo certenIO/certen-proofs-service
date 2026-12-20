@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -91,7 +92,23 @@ func TestPostgres(t *testing.T) {
 	}
 	defer p.Close()
 	conformance(t, p)
-	for _, q := range []string{"DELETE FROM kernel_evidence", "UPDATE kernel_state_additions SET bytes = ''", "TRUNCATE kernel_step_hops", "DELETE FROM kernel_control_receipts"} {
+	if err := p.Alone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	second, err := open(login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err := second.Alone(ctx); err == nil {
+		t.Fatal("two workers run on one database")
+	}
+	// one table of its own is one too many
+	do("ALTER TABLE kernel_logs OWNER TO " + name)
+	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "owns the tables") {
+		t.Fatalf("the owner of a table: %v", err)
+	}
+	for _, q := range []string{"DELETE FROM kernel_evidence", "UPDATE kernel_evidence SET size = 1", "TRUNCATE kernel_evidence CASCADE"} {
 		if _, err := one.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "append-only") {
 			t.Errorf("%s: %v", q, err)
 		}
@@ -143,9 +160,11 @@ func conformance(t *testing.T, s store.Store) {
 	absent(s.SetState(ctx, leg("cc", 1).Key, store.State{}))
 	held := store.State{Phase: store.Held, Hold: "state_pending", Detail: "x", Status: "not_executed", Reason: "window_passed", Authorization: "not_proven_on_chain",
 		Block: 18446744073709551615, BlockHash: "0x03", Leaf: "0x04"}
-	built := store.State{Phase: store.Built, Status: "executed", Authorization: "proven_on_chain", Effect: "no_effect_declared", Block: 5, BlockHash: "0x03", Tx: "0x05",
-		Leaf: "0x04", Evidence: name, Size: len(core)}
-	for _, x := range []store.State{held, {}, held, built} {
+	built := store.State{Phase: store.Built, Status: "executed", Authorization: "proven_on_chain", Effect: "no_effect_declared", Block: 5, Time: 99, BlockHash: "0x03", Tx: "0x05",
+		Leaf: "0x04", Evidence: name, Size: len(core), File: name}
+	refused := built
+	refused.Phase, refused.Hold, refused.Refused = store.Held, "evidence_refused:x", "v1"
+	for _, x := range []store.State{held, {}, held, refused, built} {
 		ok(s.SetState(ctx, a.Key, x))
 		st, err := s.State(ctx, a.Key)
 		ok(err)
@@ -185,30 +204,43 @@ func conformance(t *testing.T, s store.Store) {
 	absent(s.EndPush(ctx, 1<<40, store.Taken))
 
 	ok(s.AddLeg(ctx, a)) // a second intake does not begin again
+	again := b
+	again.Record.Time++ // the first record was wrong, and nothing is finished
+	ok(s.AddLeg(ctx, again))
 	legs, err = s.Legs(ctx)
 	ok(err)
-	same(legs, []store.Leg{b})
+	same(legs, []store.Leg{again})
 
-	add := store.Addition{Kind: "state", BlockHash: "0x09", Number: 9, Bytes: []byte("w9")}
-	ok(s.PutAddition(ctx, name, add))
-	ok(s.PutAddition(ctx, name, store.Addition{Kind: "state", BlockHash: "0x09", Number: 9, Bytes: []byte("other")}))
-	early := store.Addition{Kind: "state", BlockHash: "0x08", Number: 8, Bytes: []byte("w8")}
-	ok(s.PutAddition(ctx, name, early))
-	adds, err := s.Additions(ctx, name)
-	ok(err)
-	same(adds, []store.Addition{early, add})
+	now := time.Unix(1797000000, 0)
+	raised := func(subject, kind string, after time.Duration, want bool) {
+		t.Helper()
+		got, err := s.Trouble(ctx, subject, kind, now.Add(after), time.Hour)
+		ok(err)
+		same(got, want)
+	}
+	raised("a", "x", 0, false)
+	raised("a", "x", 59*time.Minute, false)
+	raised("a", "y", 59*time.Minute, false)
+	raised("a", "x", time.Hour, true)
+	raised("a", "x", 24*time.Hour, false)
+	raised("a", "y", 2*time.Hour, true)
+	raised("a", "x", 25*time.Hour, true)
+	raised("b", "x", 25*time.Hour, false)
+	ok(s.TroubleOver(ctx, "a"))
+	raised("a", "x", 60*time.Hour, false)
+	raised("b", "x", 60*time.Hour, true)
+	if at, err := s.Trouble(ctx, "c", "x", now, 0); err != nil || !at {
+		t.Fatal("no alarm at once", err)
+	}
 
-	ok(s.PutControl(ctx, 1, "0xk", "0xt", []byte("c")))
-	ok(s.PutControl(ctx, 1, "0xk", "0xt", []byte("d")))
-	got, err = s.Control(ctx, 1, "0xk", "0xt")
-	ok(err)
-	same(got, []byte("c"))
-	_, err = s.Control(ctx, 2, "0xk", "0xt")
-	absent(err)
 	ok(s.PutHop(ctx, 1, "0xl", 3, 5, []byte("h")))
 	got, err = s.Hop(ctx, 1, "0xl", 3, 5)
 	ok(err)
 	same(got, []byte("h"))
+	ok(s.PutHop(ctx, 1, "0xl", 3, 5, []byte("i")))
+	got, err = s.Hop(ctx, 1, "0xl", 3, 5)
+	ok(err)
+	same(got, []byte("i"))
 	_, err = s.Hop(ctx, 1, "0xl", 4, 5)
 	absent(err)
 	ok(s.PutTransaction(ctx, common.Hash{1}, []byte("t")))

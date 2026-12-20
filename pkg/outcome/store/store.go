@@ -6,8 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -48,11 +48,13 @@ type State struct {
 	Phase, Hold, Detail   string
 	Status, Reason        string
 	Authorization, Effect string
-	Block                 uint64
+	Block, Time           uint64 // the deciding block and its time
 	BlockHash, Tx         string
 	Leaf                  string
-	Evidence              string
+	Evidence              string // the hash of the core
 	Size                  int
+	File                  string // the hash of the whole zkev-file/1, as it was judged
+	Refused               string // the versions of worker and verifier when the gate refused the file
 }
 
 // Push is a message for the gateway about a leg. ID gives the order in which they were made.
@@ -69,20 +71,16 @@ const (
 	Refused = "refused" // the gateway has other facts: an alarm, and the leg's later messages are not sent
 )
 
-// Addition is a state or records file for a core, taken at block Number.
-type Addition struct {
-	Kind      string
-	BlockHash string
-	Number    uint64
-	Bytes     []byte
-}
-
 // ErrAbsent: there is no such row.
 var ErrAbsent = errors.New("not in the store")
 
-// Store is the worker's own database. Files and additions are written once: putting one again changes nothing.
+// Again is how long an alarm is silent after it was raised.
+const Again = 24 * time.Hour
+
+// Store is the worker's own database. A file's name is the hash of its bytes, so what a wrong answer once put there is never found under the name
+// of a right one.
 type Store interface {
-	AddLeg(context.Context, Leg) error
+	AddLeg(context.Context, Leg) error   // a leg without finished evidence takes the newer record
 	Legs(context.Context) ([]Leg, error) // those without finished evidence, oldest first
 	State(context.Context, Key) (State, error)
 	SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error // all or nothing
@@ -92,12 +90,13 @@ type Store interface {
 
 	PutFile(ctx context.Context, hash string, raw []byte) error
 	File(ctx context.Context, hash string) ([]byte, error)
-	PutAddition(ctx context.Context, core string, a Addition) error
-	Additions(ctx context.Context, core string) ([]Addition, error)
-	PutControl(ctx context.Context, chainID uint64, kernel, txHash string, raw []byte) error
-	Control(ctx context.Context, chainID uint64, kernel, txHash string) ([]byte, error)
-	PutHop(ctx context.Context, chainID uint64, client string, from, to uint64, raw []byte) error
+	PutHop(ctx context.Context, chainID uint64, client string, from, to uint64, raw []byte) error // in place of an older one
 	Hop(ctx context.Context, chainID uint64, client string, from, to uint64) ([]byte, error)
+
+	// Trouble remembers since when a subject has had a trouble of this kind. It says true when that is `limit` ago or longer and no alarm of it was
+	// raised for a day: then the caller raises one. TroubleOver forgets all troubles of the subject.
+	Trouble(ctx context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error)
+	TroubleOver(ctx context.Context, subject string) error
 
 	// Logs are all logs of an address up to the cursor. AddLogs adds those of the blocks after `from` up to `to` for several addresses that
 	// stand at `from`, and moves them there, or does nothing.
@@ -123,25 +122,30 @@ type progress struct {
 
 // Memory is a store without a disk, for one leg at a time and for tests.
 type Memory struct {
-	mu        sync.Mutex
-	legs      []Leg
-	states    map[Key]State
-	pushes    []Push
-	files     map[string][]byte // files, controls, hops and transactions, by a name with their kind
-	additions map[string][]Addition
-	progress  map[place]progress
+	mu       sync.Mutex
+	legs     []Leg
+	states   map[Key]State
+	pushes   []Push
+	files    map[string][]byte // files, hops and transactions, by a name with their kind
+	progress map[place]progress
+	troubles map[[2]string]*trouble
 }
+
+type trouble struct{ since, alarmed time.Time }
 
 // NewMemory is an empty one.
 func NewMemory() *Memory {
-	return &Memory{states: map[Key]State{}, files: map[string][]byte{}, additions: map[string][]Addition{}, progress: map[place]progress{}}
+	return &Memory{states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{}}
 }
 
 func (m *Memory) AddLeg(_ context.Context, l Leg) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.states[l.Key]; !ok {
+	was, ok := m.states[l.Key]
+	if !ok {
 		m.legs, m.states[l.Key] = append(m.legs, l), State{}
+	} else if was.Phase != Built && was.Phase != Verified {
+		m.legs[slices.IndexFunc(m.legs, func(x Leg) bool { return x.Key == l.Key })] = l
 	}
 	return nil
 }
@@ -222,10 +226,6 @@ func (m *Memory) get(name string) ([]byte, error) {
 	return nil, ErrAbsent
 }
 
-func controlName(chainID uint64, kernel, txHash string) string {
-	return fmt.Sprint("control/", chainID, "/", kernel, "/", txHash)
-}
-
 func hopName(chainID uint64, client string, from, to uint64) string {
 	return fmt.Sprint("hop/", chainID, "/", client, "/", from, "/", to)
 }
@@ -234,14 +234,11 @@ func (m *Memory) PutFile(_ context.Context, hash string, raw []byte) error {
 	return m.put("file/"+hash, raw)
 }
 func (m *Memory) File(_ context.Context, hash string) ([]byte, error) { return m.get("file/" + hash) }
-func (m *Memory) PutControl(_ context.Context, chainID uint64, kernel, txHash string, raw []byte) error {
-	return m.put(controlName(chainID, kernel, txHash), raw)
-}
-func (m *Memory) Control(_ context.Context, chainID uint64, kernel, txHash string) ([]byte, error) {
-	return m.get(controlName(chainID, kernel, txHash))
-}
 func (m *Memory) PutHop(_ context.Context, chainID uint64, client string, from, to uint64, raw []byte) error {
-	return m.put(hopName(chainID, client, from, to), raw)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.files[hopName(chainID, client, from, to)] = raw
+	return nil
 }
 func (m *Memory) Hop(_ context.Context, chainID uint64, client string, from, to uint64) ([]byte, error) {
 	return m.get(hopName(chainID, client, from, to))
@@ -253,23 +250,26 @@ func (m *Memory) Transaction(_ context.Context, hash common.Hash) ([]byte, error
 	return m.get("tx/" + hash.Hex())
 }
 
-func (m *Memory) PutAddition(_ context.Context, core string, a Addition) error {
+func (m *Memory) Trouble(_ context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, x := range m.additions[core] {
-		if x.Kind == a.Kind && x.BlockHash == a.BlockHash {
-			return nil
-		}
+	t := m.troubles[[2]string{subject, kind}]
+	if t == nil {
+		t = &trouble{since: now}
+		m.troubles[[2]string{subject, kind}] = t
 	}
-	m.additions[core] = append(m.additions[core], a)
-	sort.SliceStable(m.additions[core], func(i, j int) bool { return m.additions[core][i].Number < m.additions[core][j].Number })
-	return nil
+	if now.Sub(t.since) < limit || now.Sub(t.alarmed) < Again {
+		return false, nil
+	}
+	t.alarmed = now
+	return true, nil
 }
 
-func (m *Memory) Additions(_ context.Context, core string) ([]Addition, error) {
+func (m *Memory) TroubleOver(_ context.Context, subject string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]Addition{}, m.additions[core]...), nil
+	maps.DeleteFunc(m.troubles, func(k [2]string, _ *trouble) bool { return k[0] == subject })
+	return nil
 }
 
 func (m *Memory) Logs(_ context.Context, chainID uint64, a common.Address) (lights.Cursor, []types.Log, error) {

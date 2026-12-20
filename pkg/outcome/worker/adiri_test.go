@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -24,12 +25,13 @@ import (
 
 // signed is a committee that has signed for the blocks up to one.
 type signed struct {
-	c  *Chain
-	to uint64
+	c       *Chain
+	to      uint64
+	refuses func(*types.Header) bool // blocks that it never signed for
 }
 
 func (s *signed) Certified(_ context.Context, h *types.Header) (bool, error) {
-	return h.Number.Uint64() <= s.to, nil
+	return h.Number.Uint64() <= s.to && (s.refuses == nil || !s.refuses(h)), nil
 }
 func (s *signed) Last(ctx context.Context) (uint64, common.Hash, bool, error) {
 	h, err := s.c.Header(ctx, s.to)
@@ -102,12 +104,12 @@ func (w *adiriWorld) worker2017(s store.Store) *Worker {
 	}
 	w.t.Cleanup(c.Close)
 	x := &Chain{Chain: c, From: 1}
-	w.com = &signed{x, w.s.Head()}
+	w.com = &signed{c: x, to: w.s.Head()}
 	x.Committee = w.com
 	if s == nil {
 		s = store.NewMemory()
 	}
-	return &Worker{Chains: map[uint64]*Chain{chain.Adiri: x}, Releases: w.list, Store: s, Log: w.t.Logf}
+	return &Worker{Chains: map[uint64]*Chain{chain.Adiri: x}, Releases: w.list, Store: s, Log: w.t.Logf, Now: func() time.Time { return after }}
 }
 
 // Times after the history: the leg is on Accumulate at T, and its window ends at T + 10,000.
@@ -122,13 +124,13 @@ func (w *adiriWorld) leg2017(epoch int, at uint64) store.Leg {
 // stateOf is the state addition of a finished leg.
 func stateOf(t *testing.T, x *Worker, s store.State) evidence.State {
 	t.Helper()
-	adds, err := x.Store.Additions(ctx, s.Evidence)
-	if err != nil || len(adds) == 0 {
-		t.Fatalf("%d additions, %v", len(adds), err)
+	var f struct{ Additions []json.RawMessage }
+	if err := json.Unmarshal(fileOf(t, x, s), &f); err != nil || len(f.Additions) == 0 {
+		t.Fatalf("%d additions, %v", len(f.Additions), err)
 	}
 	var out evidence.State
-	if err := json.Unmarshal(adds[0].Bytes, &out); err != nil {
-		t.Fatal(err)
+	if err := json.Unmarshal(f.Additions[len(f.Additions)-1], &out); err != nil || out.Kind != "state" {
+		t.Fatal(out.Kind, err)
 	}
 	return out
 }
@@ -153,9 +155,6 @@ func TestAdiriWindow(t *testing.T) {
 	w.com.to = w.s.Head()
 	if again := judge(t, y, w.leg2017(cfdc, T)); again != s {
 		t.Fatalf("%+v\n%+v", s, again)
-	}
-	if adds, _ := y.Store.Additions(ctx, s.Evidence); len(adds) != 1 {
-		t.Fatalf("%d states were taken while it waited", len(adds))
 	}
 	if h, _, _, err := y.Chains[chain.Adiri].Committee.Last(ctx); err != nil || h != w.s.Head() {
 		t.Fatal(h, err)

@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -64,7 +66,27 @@ func (w *world) worker(s store.Store) *Worker {
 	if s == nil {
 		s = store.NewMemory()
 	}
-	return &Worker{Chains: map[uint64]*Chain{base: {Chain: c, From: 1}}, Releases: w.list, Store: s, Log: w.t.Logf}
+	return &Worker{Chains: map[uint64]*Chain{base: {Chain: c, From: 1}}, Releases: w.list, Store: s, Log: w.t.Logf, Now: func() time.Time { return after }}
+}
+
+// after is when the tests begin: later than all that happens in the history. Time goes on only when a test says so.
+var after = time.Unix(1797300000, 0)
+
+func later(x *Worker, d time.Duration) {
+	at := x.now().Add(d)
+	x.Now = func() time.Time { return at }
+}
+
+// onAccumulate lets the worker read the intents of the history there.
+func (w *world) onAccumulate(x *Worker) {
+	x.Payload = func(_ context.Context, hash [32]byte) ([]byte, error) {
+		for _, raw := range w.s.Intents {
+			if in, err := accumulate.Open(raw); err == nil && in.TxHash == hash {
+				return raw, nil
+			}
+		}
+		return nil, errors.New("not found")
+	}
 }
 
 // leg is the first leg of an intent, after edit has changed it.
@@ -90,12 +112,13 @@ func legOf(t *testing.T, raw []byte, at uint64, edit func(*derivation.Leg)) stor
 
 func (w *world) leg(i int, at uint64) store.Leg { return legOf(w.t, w.s.Intents[i], at, nil) }
 
-// judge takes the leg in and looks at it once.
+// judge takes the leg in and looks at it once, so long after the last time that logs may be read anew.
 func judge(t *testing.T, w *Worker, l store.Leg) store.State {
 	t.Helper()
 	if err := w.Store.AddLeg(ctx, l); err != nil {
 		t.Fatal(err)
 	}
+	later(w, 7*time.Hour)
 	s, err := w.Judge(ctx, l)
 	if err != nil {
 		t.Fatal(err)
@@ -107,16 +130,23 @@ func judge(t *testing.T, w *Worker, l store.Leg) store.State {
 	return s
 }
 
+// fileOf is the zkev-file/1 of a finished leg.
+func fileOf(t *testing.T, w *Worker, s store.State) []byte {
+	t.Helper()
+	raw, err := w.Store.File(ctx, s.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 // built requires finished evidence, and gives the core. With OUTCOME_DUMP set, the whole file goes there for another verifier to read.
 func built(t *testing.T, w *Worker, s store.State, status, reason, authorization string, block uint64) evidence.Core {
 	t.Helper()
 	if s.Phase != store.Built || s.Status != status || s.Reason != reason || s.Authorization != authorization || s.Block != block {
 		t.Fatalf("%+v\nwant %s %s %s in block %d", s, status, reason, authorization, block)
 	}
-	raw, err := Bundle(ctx, w.Store, s.Evidence)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := fileOf(t, w, s)
 	if dir := os.Getenv("OUTCOME_DUMP"); dir != "" {
 		name := strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s-%s.json", name, s.Evidence[2:10])), raw, 0o600); err != nil {

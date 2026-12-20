@@ -1,69 +1,200 @@
 package worker
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/certen/proofs-service/pkg/outcome/evidence"
-	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
-// Pass looks once at every chain's light clients and at every leg without finished evidence. One that fails keeps no other one waiting.
-func (w *Worker) Pass(ctx context.Context) error {
-	for _, c := range w.Chains {
-		if err := w.follow(ctx, c); err != nil && ctx.Err() == nil {
-			w.Log("chain %d: the light clients: %v", c.ID, err)
-		}
+// budget is how long one round over the legs of a chain may take. The next round goes on where this one stopped.
+const budget = 5 * time.Minute
+
+// patience is how old a trouble may become before an operator is called. A name that does not stand here calls him at once.
+var patience = map[string]time.Duration{
+	"providers_disagree": time.Hour, "log_gap": time.Hour, "step_hop_missing": time.Hour, "step_record_missing": time.Hour, "control_salt_unknown": time.Hour,
+	"state_pending": 3 * time.Hour, "awaiting_committee": 14 * time.Hour, "awaiting_next_epoch": 14 * time.Hour, // two epochs of Adiri, and some
+	// Anybody can write such a leg. It is for a person to look at, and not at night.
+	"kernel_not_deployed": 24 * time.Hour, "kernel_code_unknown": 24 * time.Hour, "not_the_kernels_account": 24 * time.Hour, "window_too_far": 8 * 24 * time.Hour,
+	// These are no holds, but standstills.
+	noAnswer: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour,
+}
+
+const (
+	noAnswer   = "no_answer"
+	stillOpen  = "open_after_its_window"
+	stillFinal = "does_not_move"
+)
+
+// trouble calls an operator when the subject has had this trouble for too long: once, and once a day after that.
+func (w *Worker) trouble(ctx context.Context, subject, kind, detail string) error {
+	name, _, _ := strings.Cut(kind, ":")
+	now, err := w.Store.Trouble(ctx, subject, kind, w.now(), patience[name])
+	if now {
+		w.Log("ALARM %s: %s: %s", subject, kind, detail)
 	}
-	legs, err := w.Store.Legs(ctx)
+	return err
+}
+
+func subject(k store.Key) string {
+	return fmt.Sprintf("leg %s of kernel %s on chain %d, kind %d", k.TxHash, k.Kernel, k.ChainID, k.Kind)
+}
+
+// rounds are the chains, each to be looked at for itself, and nil for the legs of chains that the config does not have.
+func (w *Worker) rounds() []*Chain {
+	out := []*Chain{nil}
+	for _, c := range w.Chains {
+		out = append(out, c)
+	}
+	return out
+}
+
+// Pass looks once at every chain's light clients and at every leg without finished evidence, the chains side by side.
+func (w *Worker) Pass(ctx context.Context) error {
+	all := w.rounds()
+	errs := make([]error, len(all))
+	var wait sync.WaitGroup
+	for i, c := range all {
+		wait.Go(func() { errs[i] = w.round(ctx, c, budget) })
+	}
+	wait.Wait()
+	return errors.Join(append(errs, ctx.Err())...)
+}
+
+// Run goes on until ctx ends. Each chain has its own rhythm, so one whose nodes hang keeps no other waiting. It may be stopped at any point: what a
+// round has not written, the next one finds again.
+func (w *Worker) Run(ctx context.Context, every time.Duration) error {
+	var wait sync.WaitGroup
+	for _, c := range w.rounds() {
+		wait.Go(func() {
+			for ctx.Err() == nil {
+				if err := w.round(ctx, c, budget); err != nil && ctx.Err() == nil {
+					w.Log("a round ended early: %v", err)
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(every):
+				}
+			}
+		})
+	}
+	wait.Wait()
+	return nil
+}
+
+// round looks at one chain and its legs. The error is of the store only.
+func (w *Worker) round(all context.Context, c *Chain, budget time.Duration) error {
+	legs, err := w.Store.Legs(all)
 	if err != nil {
 		return err
 	}
-	for _, l := range legs {
-		was, err := w.Store.State(ctx, l.Key)
+	legs = slices.DeleteFunc(legs, func(l store.Leg) bool { return w.Chains[l.ChainID] != c })
+	ctx, stop := context.WithTimeout(all, budget)
+	defer stop()
+	if c != nil {
+		if answers, err := w.follow(ctx, c); err != nil || !answers {
+			return err
+		}
+		i := slices.IndexFunc(legs, func(l store.Leg) bool { return l.Key == c.last }) + 1
+		legs = slices.Concat(legs[i:], legs[:i])
+	}
+	for i, l := range legs {
+		late, err := w.one(ctx, l)
+		if all.Err() != nil {
+			return all.Err()
+		}
+		if late && i > 0 { // the others took its time, so it begins the next round
+			w.Log("chain %d: no time for %d of %d legs in this round", l.ChainID, len(legs)-i, len(legs))
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		is, err := w.Judge(ctx, l)
-		switch {
-		case ctx.Err() != nil:
-			return ctx.Err()
-		case err != nil:
-			w.Log("leg %s on chain %d: %v", l.TxHash, l.ChainID, err)
-		case is != was:
-			w.Log("leg %s on chain %d: %s %s %s %s %s", l.TxHash, l.ChainID, is.Phase, is.Status, is.Reason, is.Hold, is.Detail)
-			if is.Hold != was.Hold {
-				w.alarm(l, is)
-			}
+		if c != nil {
+			c.last = l.Key
 		}
 	}
-	return ctx.Err()
+	return nil
 }
 
-// alarm calls an operator for a hold that does not end by itself, or that breaks what the rules rest on.
-func (w *Worker) alarm(l store.Leg, s store.State) {
-	switch name, _, _ := strings.Cut(s.Hold, ":"); name {
-	case "epoch_too_short", "foreign_leaf", "block_time_invalid", "chain_reset", "evidence_refused", "verifier_crashed":
-		w.Log("ALARM leg %s on chain %d is held: %s: %s", l.TxHash, l.ChainID, s.Hold, s.Detail)
-	}
-}
-
-// follow reads every light client up to the newest final block, so that the hops behind wrapped steps are kept while nodes still have them.
-func (w *Worker) follow(ctx context.Context, c *Chain) error {
-	if err := c.CheckPin(ctx); err != nil {
-		return err
-	}
-	final, err := c.Final(ctx)
+// one looks at a leg, and sees to it that somebody hears when it stands still. late: the time of the round was over before there was an answer.
+func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
+	// What is written down here must be written also when the round has no time left.
+	after := context.WithoutCancel(ctx)
+	was, err := w.Store.State(after, l.Key)
 	if err != nil {
-		return err
+		return false, err
 	}
+	// The evidence is there, and it is for the gate to go on. A refusal waits for another version: the same file would get the same answer.
+	if was.Refused != "" && was.Refused == w.Build || was.Hold == crashed {
+		return false, w.trouble(after, subject(l.Key), was.Hold, was.Detail)
+	}
+	is, err := w.Judge(ctx, l)
+	if err != nil {
+		w.Log("%s: %v", subject(l.Key), err)
+		return ctx.Err() != nil, w.trouble(after, subject(l.Key), noAnswer, err.Error())
+	}
+	if is.Phase != was.Phase || is.Hold != was.Hold || is.Status != was.Status {
+		w.Log("%s: %s %s %s %s %s", subject(l.Key), is.Phase, is.Status, is.Reason, is.Hold, is.Detail)
+	}
+	switch is.Phase {
+	case store.Held:
+		return false, w.trouble(after, subject(l.Key), is.Hold, is.Detail)
+	case store.Open:
+		in, err := accumulate.Open(l.Record.Transaction)
+		if err != nil {
+			return false, err
+		}
+		if uint64(w.now().Unix()) > in.Legs[l.Index].NotAfter {
+			return false, w.trouble(after, subject(l.Key), stillOpen, "its window is over, and no final block says so")
+		}
+		return false, w.Store.TroubleOver(after, subject(l.Key))
+	}
+	return false, nil
+}
+
+// follow asks for the newest final block, and reads every light client up to it, so that the hops behind wrapped steps are kept while nodes still
+// have them. answers is false when the chain says nothing at all: then its legs need not be asked about one by one.
+func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error) {
+	after := context.WithoutCancel(ctx)
+	name := fmt.Sprintf("chain %d", c.ID)
+	final, err := c.Final(ctx)
+	if pin := c.CheckPin(ctx); pin != nil {
+		err = pin
+	}
+	if err != nil {
+		w.Log("%s: %v", name, err)
+		kind := noAnswer
+		if errors.Is(err, chain.ErrReset) {
+			kind = "chain_reset"
+		}
+		return errors.Is(err, chain.ErrReset) || errors.Is(err, chain.ErrDisagree), w.trouble(after, name, kind, err.Error())
+	}
+	if err := w.Store.TroubleOver(after, name); err != nil {
+		return false, err
+	}
+	// A final block that does not move looks like a quiet chain, and nothing else here would notice.
+	at, still := final.Number.Uint64(), "the final block of "+name
+	switch {
+	case at == c.final:
+		c.Turn() // one of the nodes may stand still
+	case c.final != 0:
+		if err := w.Store.TroubleOver(after, still); err != nil {
+			return false, err
+		}
+	}
+	c.final = at
+	if err := w.trouble(after, still, fmt.Sprint(stillFinal, ":", at), "it is the same since long"); err != nil {
+		return false, err
+	}
+
 	seen := []string{}
 	for _, r := range w.Releases {
 		for _, row := range r.On(c.ID) {
@@ -71,145 +202,17 @@ func (w *Worker) follow(ctx context.Context, c *Chain) error {
 				continue
 			}
 			seen = append(seen, row.LightClient)
+			client := fmt.Sprintf("light client %s on %s", row.LightClient, name)
 			if _, err := w.lights(ctx, c, row, final, nil); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// Run goes on until ctx ends. It may be stopped at any point: what a pass has not written, the next one finds again.
-func (w *Worker) Run(ctx context.Context, every time.Duration) error {
-	for {
-		if err := w.Pass(ctx); err != nil && ctx.Err() == nil {
-			w.Log("the pass ended early: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(every):
-		}
-	}
-}
-
-// Bundle puts a core and all the files it needs into one zkev-file/1.
-func Bundle(ctx context.Context, s store.Store, core string) ([]byte, error) {
-	raw, err := s.File(ctx, core)
-	if err != nil {
-		return nil, err
-	}
-	var c evidence.Core
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, err
-	}
-	out := evidence.File{Core: raw, Additions: []json.RawMessage{}, Segments: []string{}}
-	chainID, err := strconv.ParseUint(c.Leg.ChainID, 10, 64)
-	if err != nil {
-		return nil, err
-	}
-
-	states, records := [][]byte{}, [][]byte{}
-	epochs := slices.Clone(c.Outcome.Epochs)
-	additions, err := s.Additions(ctx, core)
-	if err != nil {
-		return nil, err
-	}
-	for _, a := range additions {
-		if a.Kind == "records" {
-			records = append(records, a.Bytes)
-			continue
-		}
-		var x evidence.State
-		if err := json.Unmarshal(a.Bytes, &x); err != nil {
-			return nil, err
-		}
-		states, epochs = append(states, a.Bytes), append(epochs, x.Later.Epochs...)
-	}
-	byBlock := func(a, b []byte) int {
-		var x, y evidence.Records
-		_, _ = json.Unmarshal(a, &x), json.Unmarshal(b, &y) // our own bytes
-		return bytes.Compare([]byte(x.Block), []byte(y.Block))
-	}
-	slices.SortFunc(states, byBlock)
-	slices.SortFunc(records, byBlock)
-
-	type file struct {
-		header string
-		a, b   uint64
-		raw    []byte
-	}
-	var controls, hops []file
-	seen := map[string]bool{}
-	for _, e := range epochs {
-		if seen[e.TxHash] {
-			continue
-		}
-		seen[e.TxHash] = true
-		raw, err := s.Control(ctx, chainID, c.Leg.Kernel, e.TxHash)
-		if err != nil {
-			return nil, err
-		}
-		var x evidence.Control
-		if err := json.Unmarshal(raw, &x); err != nil {
-			return nil, err
-		}
-		controls = append(controls, file{x.Event.Header, uint64(x.Event.Index), uint64(x.Event.LogIndex), raw})
-	}
-	if c.Authorization.Steps != nil {
-		way := path{steps: *c.Authorization.Steps, segments: map[string][]byte{}}
-		for _, l := range append([]rules.StepList{way.steps.Updates}, way.steps.Backfills...) {
-			for _, name := range l.Segments {
-				segment, err := s.File(ctx, name)
+				w.Log("%s: %v", client, err)
+				err = w.trouble(after, client, noAnswer, err.Error())
 				if err != nil {
-					return nil, err
+					return false, err
 				}
-				way.segments[name] = segment
+			} else if err := w.Store.TroubleOver(after, client); err != nil {
+				return false, err
 			}
 		}
-		for _, name := range sortedKeys(way.segments) {
-			out.Segments = append(out.Segments, evidence.Hex(way.segments[name]))
-		}
-		if err := way.each(func(x rules.Step) error {
-			if x.Kind != "wrapped" {
-				return nil
-			}
-			from, err1 := strconv.ParseUint(x.From, 10, 64)
-			to, err2 := strconv.ParseUint(x.To, 10, 64)
-			raw, err := s.Hop(ctx, chainID, *c.Authorization.LightClient, from, to)
-			hops = append(hops, file{a: from, b: to, raw: raw})
-			return errors.Join(err1, err2, err)
-		}); err != nil {
-			return nil, err
-		}
 	}
-	for _, list := range [][]file{controls, hops} {
-		slices.SortFunc(list, func(x, y file) int {
-			if c := bytes.Compare([]byte(x.header), []byte(y.header)); c != 0 {
-				return c
-			}
-			if x.a != y.a {
-				return int(int64(x.a) - int64(y.a))
-			}
-			return int(int64(x.b) - int64(y.b))
-		})
-		for _, f := range list {
-			out.Additions = append(out.Additions, f.raw)
-		}
-	}
-	for _, list := range [][][]byte{records, states} {
-		for _, raw := range list {
-			out.Additions = append(out.Additions, raw)
-		}
-	}
-	return evidence.Bytes(&out)
-}
-
-func sortedKeys(m map[string][]byte) []string {
-	out := []string{}
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
+	return true, nil
 }

@@ -1,12 +1,14 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/status"
@@ -54,39 +56,78 @@ type verdict struct {
 		Authorization string  `json:"authorization"`
 		Transaction   *string `json:"transaction"`
 		Block         struct {
-			Hash   string `json:"hash"`
-			Number string `json:"number"`
+			Hash      string `json:"hash"`
+			Number    string `json:"number"`
+			Timestamp string `json:"timestamp"`
 		} `json:"block"`
 	} `json:"outcome"`
 	Effects *struct {
-		Verdict string `json:"verdict"`
+		Declaration *string `json:"declaration"`
+		Verdict     string  `json:"verdict"`
+		Which       []int   `json:"which"`
+		Why         *string `json:"why"`
 	} `json:"effects"`
 }
+
+// read takes one JSON object in which no name stands twice, not even in another case: encoding/json would take the last of them and say nothing.
+func (a *verdict) read(line []byte) error {
+	d := json.NewDecoder(bytes.NewReader(line))
+	var value func() error
+	value = func() error {
+		t, err := d.Token()
+		if err != nil || t != json.Delim('{') && t != json.Delim('[') {
+			return err
+		}
+		names := map[string]bool{}
+		for d.More() {
+			if t == json.Delim('{') {
+				name, err := d.Token()
+				if err != nil {
+					return err
+				}
+				n := strings.ToLower(name.(string))
+				if names[n] {
+					return fmt.Errorf("the name %q stands twice", n)
+				}
+				names[n] = true
+			}
+			if err := value(); err != nil {
+				return err
+			}
+		}
+		_, err = d.Token()
+		return err
+	}
+	return errors.Join(value(), json.Unmarshal(line, a))
+}
+
+// crashed is the hold of a leg whose evidence got no answer. The gate may ask again at any time.
+const crashed = "verifier_crashed"
 
 var plain = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
 // Gate runs the separate verifier over the evidence of a built leg. With any answer but `verified` for the same evidence, leg and outcome the leg
-// is held, with an alarm, and there is nothing to write from.
+// is held, with an alarm, and there is nothing to write from. What was refused is not asked about again until worker or verifier is another one.
 func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified, error) {
 	s, err := w.Store.State(ctx, leg.Key)
 	if err != nil {
 		return nil, err
 	}
-	if s.Phase != store.Built && s.Phase != store.Verified {
+	if s.Phase != store.Built && s.Phase != store.Verified && s.Hold != crashed {
 		return nil, fmt.Errorf("leg %s on chain %d has no finished evidence", leg.TxHash, leg.ChainID)
 	}
-	file, err := Bundle(ctx, w.Store, s.Evidence)
+	file, err := w.Store.File(ctx, s.File)
 	if err != nil {
 		return nil, err
 	}
-	line, err := v.Verify(ctx, file)
+	line, err := v.Verify(ctx, bytes.Clone(file)) // what is written later must be what was read here
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	name, detail := "verifier_crashed", ""
+	name, detail := crashed, ""
 	var a verdict
 	if err == nil {
-		err = json.Unmarshal(line, &a)
+		err = a.read(line)
 	}
 	switch {
 	case err != nil:
@@ -97,17 +138,20 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 		}
 	case a.Verdict == "verified":
 		if a.says(leg, s) {
-			s.Phase = store.Verified
+			s.Phase, s.Hold, s.Detail = store.Verified, "", ""
 			return &Verified{leg, s, file}, w.note(ctx, leg, s)
 		}
 		name, detail = "evidence_refused:gate_mismatch", "the separate verifier has verified something else than this leg's outcome"
 	}
-	s.Phase, s.Hold, s.Detail = store.Held, name, detail
-	if err := w.note(ctx, leg, s); err != nil {
+	h := held(name, "%s", detail)
+	s.Phase, s.Hold, s.Detail = store.Held, h.name, h.detail
+	if name != crashed {
+		s.Refused = w.Build
+	}
+	if err := errors.Join(w.note(ctx, leg, s), w.trouble(ctx, subject(leg.Key), s.Hold, s.Detail)); err != nil {
 		return nil, err
 	}
-	w.alarm(leg, s)
-	return nil, held(name, "%s", detail)
+	return nil, h
 }
 
 // says is whether the answer is about this leg, this evidence and this outcome.
@@ -118,11 +162,13 @@ func (a *verdict) says(leg store.Leg, s store.State) bool {
 		}
 		return *p
 	}
-	k, o := a.ActionKey, a.Outcome
-	return a.Reason == nil && o != nil && a.Effects != nil && a.EvidenceHash == s.Evidence &&
+	k, o, e := a.ActionKey, a.Outcome, a.Effects
+	return a.Reason == nil && o != nil && e != nil && a.EvidenceHash == s.Evidence &&
 		k.ChainID == strconv.FormatUint(leg.ChainID, 10) && k.Kernel == leg.Kernel && k.Kind == leg.Kind && k.LegIndex == leg.Index && k.TxHash == leg.TxHash &&
 		o.Status == s.Status && text(o.Reason) == s.Reason && o.Leaf == s.Leaf && o.Authorization == s.Authorization && text(o.Transaction) == s.Tx &&
-		o.Block.Hash == s.BlockHash && o.Block.Number == strconv.FormatUint(s.Block, 10) && a.Effects.Verdict == s.Effect
+		o.Block.Hash == s.BlockHash && o.Block.Number == strconv.FormatUint(s.Block, 10) && o.Block.Timestamp == strconv.FormatUint(s.Time, 10) &&
+		// no release of this format names an asserter, so nothing is declared, and nothing is to be explained
+		e.Verdict == s.Effect && e.Declaration == nil && e.Why == nil && len(e.Which) == 0
 }
 
 // note writes a state down together with what the gateway is to hear of it.

@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -98,34 +99,16 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if err := d.Decode(&c); err != nil {
 		return fmt.Errorf("the config: %w", err)
 	}
-	var s store.Store = store.NewMemory()
-	if args[0] != "leg" {
+	if args[0] == "run" {
 		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
 		if err != nil {
 			return err
 		}
 		defer p.Close()
-		s = p
-	}
-	if args[0] == "run" {
-		say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
-		w, err := open(ctx, c, s, 0, say)
-		if err != nil {
+		if err := p.Alone(ctx); err != nil {
 			return err
 		}
-		if c.Gateway == "" {
-			say("no gateway in the config: the status messages wait in the store")
-			return w.Run(ctx, every)
-		}
-		sender, err := status.NewSender(c.Gateway, os.Getenv("OUTCOME_SERVICE_TOKEN_SECRET"), s, say)
-		if err != nil {
-			return err
-		}
-		ended := make(chan struct{})
-		go func() { sender.Run(ctx, every); close(ended) }()
-		err = w.Run(ctx, every)
-		<-ended // before the store is closed
-		return err
+		return run(ctx, c, p, out, every)
 	}
 
 	l, err := find(ctx, c, k)
@@ -136,7 +119,12 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		if l.Operators < 2 {
 			return errors.New("only one operator's Accumulate node gave the transaction, and the time of a leg needs two")
 		}
-		return s.AddLeg(ctx, l)
+		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		return p.AddLeg(ctx, l)
 	}
 	if l.Operators < 2 {
 		fmt.Fprintln(out, "NOTE: one operator's Accumulate node gave the transaction and its time. An entry would need two.")
@@ -145,11 +133,33 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if dir == "" {
 		dir = "outcome-" + k.TxHash[2:10]
 	}
-	w, err := open(ctx, c, s, k.ChainID, func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) })
+	w, err := open(ctx, c, store.NewMemory(), k.ChainID, func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) })
 	if err != nil {
 		return err
 	}
 	return one(ctx, w, l, dir, out, every)
+}
+
+// run looks at the legs of the store and tells the gateway, until ctx ends.
+func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time.Duration) error {
+	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
+	w, err := open(ctx, c, s, 0, say)
+	if err != nil {
+		return err
+	}
+	if c.Gateway == "" {
+		say("no gateway in the config: the status messages wait in the store")
+		return w.Run(ctx, every)
+	}
+	sender, err := status.NewSender(c.Gateway, os.Getenv("OUTCOME_SERVICE_TOKEN_SECRET"), s, say)
+	if err != nil {
+		return err
+	}
+	ended := make(chan struct{})
+	go func() { sender.Run(ctx, every); close(ended) }()
+	err = w.Run(ctx, every)
+	<-ended // before the store is closed
+	return err
 }
 
 // open makes a worker for the chains of the config, or for one of them when only is not 0.
@@ -158,7 +168,10 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 	if err != nil {
 		return nil, err
 	}
-	w := &worker.Worker{Chains: map[uint64]*worker.Chain{}, Store: s, Log: say}
+	w := &worker.Worker{Chains: map[uint64]*worker.Chain{}, Store: s, Log: say, Build: build(),
+		Payload: func(ctx context.Context, txHash [32]byte) ([]byte, error) {
+			return accumulate.Transaction(ctx, c.Accumulate, txHash)
+		}}
 	if w.Releases, err = release.Parse(raw); err != nil {
 		return nil, fmt.Errorf("the release list: %w", err)
 	}
@@ -192,6 +205,18 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 	return w, nil
 }
 
+// build names the commit that this program was made from.
+func build() string {
+	if b, ok := debug.ReadBuildInfo(); ok {
+		for _, x := range b.Settings {
+			if x.Key == "vcs.revision" {
+				return x.Value
+			}
+		}
+	}
+	return "unknown"
+}
+
 // find reads the transaction from Accumulate and gives its leg with this key.
 func find(ctx context.Context, c Config, k store.Key) (store.Leg, error) {
 	hash, err := hex.DecodeString(k.TxHash[2:])
@@ -208,6 +233,9 @@ func find(ctx context.Context, c Config, k store.Key) (store.Leg, error) {
 	}
 	for i, g := range in.Legs {
 		if g.ChainID.IsUint64() && worker.Key(g, in.TxHash) == k {
+			if g.NotAfter > status.MaxNumber {
+				return store.Leg{}, fmt.Errorf("the window of this leg ends at %d: no status of it can be told", g.NotAfter)
+			}
 			return store.Leg{Key: k, Index: i, Operators: operators, Record: record}, nil
 		}
 	}
@@ -245,7 +273,7 @@ func one(ctx context.Context, w *worker.Worker, l store.Leg, dir string, out io.
 		case <-time.After(every):
 		}
 	}
-	whole, err := worker.Bundle(ctx, w.Store, was.Evidence)
+	whole, err := w.Store.File(ctx, was.File)
 	if err != nil {
 		return err
 	}

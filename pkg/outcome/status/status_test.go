@@ -52,25 +52,32 @@ func put(t *testing.T, s store.Store, l store.Leg, states ...store.State) {
 
 func TestNews(t *testing.T) {
 	held := func(name string) store.State {
-		return store.State{Phase: store.Held, Hold: name, Status: "executed", Tx: hash("c1")}
+		s := ran
+		s.Phase, s.Hold, s.Evidence = store.Held, name, ""
+		return s
 	}
 	observed := ran
 	observed.Phase = store.Observed
+	likely, likelyHeld := not, not
+	likely.Phase, likelyHeld.Phase, likelyHeld.Hold = store.Observed, store.Held, "state_pending"
 	verified := ran
 	verified.Phase = store.Verified
 	for name, x := range map[string]struct {
 		states []store.State
 		want   string
 	}{
-		"it ran":                      {[]store.State{ran}, "observed evidence_built"},
-		"it did not run":              {[]store.State{not}, "observed evidence_built"},
-		"nothing is known":            {[]store.State{{}}, ""},
-		"known, and not proven yet":   {[]store.State{observed}, ""},
-		"held with a likely answer":   {[]store.State{held("state_pending")}, "held:state_pending"},
-		"the same hold twice":         {[]store.State{held("log_gap"), {}, held("log_gap")}, "held:log_gap"},
-		"another hold between":        {[]store.State{held("log_gap"), held("state_pending"), held("log_gap")}, "held:log_gap held:state_pending held:log_gap"},
-		"held, then built":            {[]store.State{held("log_gap"), ran, ran, verified}, "held:log_gap observed evidence_built verified"},
-		"built, held, and once again": {[]store.State{ran, held("verifier_crashed"), ran, held("verifier_crashed")}, "observed evidence_built held:verifier_crashed"},
+		"it ran":                        {[]store.State{ran}, "seen observed evidence_built"},
+		"it did not run":                {[]store.State{not}, "observed evidence_built"},
+		"nothing is known":              {[]store.State{{}}, ""},
+		"it ran, and is not proven yet": {[]store.State{observed, observed}, "seen"},
+		"it seems not to have run":      {[]store.State{likely}, ""},
+		"the same, and held":            {[]store.State{likelyHeld}, "held:state_pending"},
+		"held with a likely answer":     {[]store.State{held("state_pending")}, "seen held:state_pending"},
+		"the same hold in a row":        {[]store.State{held("log_gap"), held("log_gap")}, "seen held:log_gap"},
+		"a hold that ends":              {[]store.State{held("log_gap"), {}, {}, held("log_gap")}, "seen held:log_gap held: held:log_gap"},
+		"another hold between":          {[]store.State{held("log_gap"), held("state_pending"), held("log_gap")}, "seen held:log_gap held:state_pending held:log_gap"},
+		"held, then built":              {[]store.State{held("log_gap"), ran, ran, verified}, "seen held:log_gap observed evidence_built verified"},
+		"built, held, and once again":   {[]store.State{ran, held("verifier_crashed"), ran, held("verifier_crashed")}, "seen observed evidence_built held:verifier_crashed held: held:verifier_crashed"},
 	} {
 		s := store.NewMemory()
 		put(t, s, leg("aa"), x.states...)
@@ -86,7 +93,8 @@ func TestNews(t *testing.T) {
 				if m["outcome"] != nil || m["executeTx"] != nil {
 					t.Errorf("%s: a hold tells an outcome that is not proven: %s", name, p.Body)
 				}
-				phase += ":" + m["holdReason"].(string)
+				name, _ := m["holdReason"].(string)
+				phase += ":" + name
 			}
 			got = append(got, phase)
 			if dir := os.Getenv("OUTCOME_DUMP"); dir != "" {
@@ -103,6 +111,7 @@ func TestNews(t *testing.T) {
 	all, _ := s.WaitingPushes(ctx)
 	whole := `"legIndex":1,"legCount":2,"chainId":84532,"kernel":"0x` + strings.Repeat("5a", 20) + `","kind":"EXECUTE","payloadHash":"0xab` + strings.Repeat("0", 62) + `","notAfter":1797811199,`
 	for i, want := range []string{
+		`{"txHash":"` + strings.Repeat("aa", 32) + `",` + whole + `"phase":"seen","final":true,"outcome":"executed","blockNumber":42,"blockHash":"` + hash("b1") + `","executeTx":"` + hash("c1") + `"}`,
 		`{"txHash":"` + strings.Repeat("aa", 32) + `",` + whole + `"phase":"observed","outcome":"executed","blockNumber":42,"blockHash":"` + hash("b1") + `","executeTx":"` + hash("c1") + `"}`,
 		`{"txHash":"` + strings.Repeat("aa", 32) + `",` + whole + `"phase":"evidence_built","outcome":"executed","blockNumber":42,"blockHash":"` + hash("b1") + `","executeTx":"` + hash("c1") +
 			`","evidenceSha256":"` + strings.Repeat("e1", 32) + `"}`,
@@ -110,6 +119,17 @@ func TestNews(t *testing.T) {
 	} {
 		if string(all[i].Body) != want {
 			t.Errorf("got  %s\nwant %s", all[i].Body, want)
+		}
+	}
+}
+
+// The gateway reads the numbers of JSON as JavaScript does. It refuses a window that ends at 2^53 or later, so nothing is sent.
+func TestNoNumberThatTheGatewayCannotRead(t *testing.T) {
+	far := []derivation.Leg{{}, legs[1]}
+	for at, want := range map[uint64]int{MaxNumber: 3, MaxNumber + 1: 0} {
+		far[1].NotAfter = at
+		if news, err := News(leg("aa"), far, ran, nil); err != nil || len(news) != want {
+			t.Errorf("%d: %d messages, %v", at, len(news), err)
 		}
 	}
 }
@@ -163,21 +183,21 @@ func TestSender(t *testing.T) {
 	g := &gateway{codes: map[string]int{}, seen: map[string]bool{}}
 	srv := httptest.NewServer(g)
 	defer srv.Close()
+	const a, b = "aa seen,aa observed,aa evidence_built", "bb observed,bb evidence_built"
 	for name, x := range map[string]struct {
-		codes        map[string]int
-		first, again string
-		alarms       int
-		fails        bool
+		codes                map[string]int
+		first, again, longer string // now, at once again, and after the first wait, when the gateway has no objection any more
+		alarms               int
 	}{
-		"all taken":                   {nil, "aa observed,aa evidence_built,bb observed,bb evidence_built", "", 0, false},
-		"a conflict is the end":       {map[string]int{"aa observed": 409}, "aa observed,bb observed,bb evidence_built", "", 1, false},
-		"one that is not understood":  {map[string]int{"aa observed": 400}, "aa observed,bb observed,bb evidence_built", "aa observed,aa evidence_built", 1, false},
-		"the gateway is in trouble":   {map[string]int{"aa evidence_built": 503}, "aa observed,aa evidence_built", "aa evidence_built,bb observed,bb evidence_built", 0, true},
-		"the credential is not taken": {map[string]int{"aa observed": 401}, "aa observed", "aa observed,aa evidence_built,bb observed,bb evidence_built", 0, true},
-		"a redirect is no answer":     {map[string]int{"aa observed": 307}, "aa observed", "aa observed,aa evidence_built,bb observed,bb evidence_built", 0, true},
+		"all taken":                   {nil, a + "," + b, "", "", 0},
+		"a conflict is the end":       {map[string]int{"aa observed": 409}, "aa seen,aa observed," + b, "", "", 1},
+		"one that is not understood":  {map[string]int{"aa seen": 400}, "aa seen," + b, "", a, 1},
+		"one that breaks the gateway": {map[string]int{"aa observed": 500}, "aa seen,aa observed," + b, "", "aa observed,aa evidence_built", 0},
+		"the credential is not taken": {map[string]int{"aa seen": 401, "bb observed": 401}, "aa seen,bb observed", "", a + "," + b, 0},
+		"a redirect is no answer":     {map[string]int{"aa seen": 307}, "aa seen," + b, "", a, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s, alarms := store.NewMemory(), 0
+			s, alarms, now := store.NewMemory(), 0, time.Now()
 			put(t, s, leg("aa"), ran)
 			put(t, s, leg("bb"), not)
 			x1, err := NewSender(srv.URL, "k", s, func(f string, a ...any) {
@@ -188,31 +208,64 @@ func TestSender(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			g.codes, g.got = x.codes, nil
-			if err := x1.Pass(ctx); (err != nil) != x.fails {
-				t.Fatal(err)
-			}
-			if got := strings.Join(g.got, ","); got != x.first || alarms != x.alarms {
-				t.Fatalf("%s, %d alarms", got, alarms)
-			}
-			g.codes, g.got = nil, nil
-			if err := x1.Pass(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if got := strings.Join(g.got, ","); got != x.again || alarms != x.alarms {
-				t.Fatalf("the second time %s, %d alarms", got, alarms)
+			x1.now = func() time.Time { return now }
+			for i, want := range []string{x.first, x.again, x.longer} {
+				g.got = nil
+				if g.codes = x.codes; i == 2 {
+					g.codes, now = nil, now.Add(firstWait)
+				}
+				if err := x1.Pass(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if got := strings.Join(g.got, ","); got != want || alarms != x.alarms {
+					t.Fatalf("pass %d: %s, %d alarms", i+1, got, alarms)
+				}
 			}
 		})
 	}
+
+	// Three in a row without an answer: the others are not tried. The three that failed wait, so the next pass gets to them, and after a day of this an
+	// operator has been called once for the gateway and not for each leg.
+	s, now, alarms := store.NewMemory(), time.Now(), []string{}
+	for _, tx := range []string{"a1", "a2", "a3", "a4"} {
+		put(t, s, leg(tx), not)
+	}
+	x, _ := NewSender(srv.URL, "k", s, func(f string, a ...any) {
+		if strings.HasPrefix(f, "ALARM") {
+			alarms = append(alarms, fmt.Sprintf(f, a...))
+		}
+	})
+	x.now = func() time.Time { return now }
+	g.codes, g.got = map[string]int{"a1 observed": 500, "a2 observed": 500, "a3 observed": 503}, nil
+	if err := x.Pass(ctx); err == nil || strings.Join(g.got, ",") != "a1 observed,a2 observed,a3 observed" {
+		t.Fatal(err, g.got)
+	}
+	g.got = nil
+	if err := x.Pass(ctx); err != nil || strings.Join(g.got, ",") != "a4 observed,a4 evidence_built" {
+		t.Fatal("three messages keep back a fourth that is good: ", err, g.got)
+	}
+	put(t, s, leg("a5"), not)
+	g.codes["a5 observed"], g.got = 500, nil
+	for range 23 * 60 {
+		now = now.Add(time.Minute)
+		_ = x.Pass(ctx)
+	}
+	if len(alarms) != 1 || !strings.Contains(alarms[0], "the gateway") {
+		t.Fatalf("%d alarms: %v", len(alarms), alarms)
+	}
+	if n := len(g.got); n > 4*32 { // each waits 30 s, 1 min, 2 min, and at most an hour
+		t.Fatalf("%d tries in a day", n)
+	}
+
 	// Nobody is there, and the message stays.
 	srv.Close()
-	s := store.NewMemory()
+	s = store.NewMemory()
 	put(t, s, leg("aa"), ran)
-	x, _ := NewSender(srv.URL, "k", s, t.Logf)
-	if err := x.Pass(ctx); err == nil {
-		t.Fatal("a gateway that is down")
+	x, _ = NewSender(srv.URL, "k", s, t.Logf)
+	if err := x.Pass(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if all, _ := s.WaitingPushes(ctx); len(all) != 2 {
+	if all, _ := s.WaitingPushes(ctx); len(all) != 3 || len(x.later) != 1 {
 		t.Fatal(all)
 	}
 	for _, bad := range []string{"", "gw.example", "https://gw.example/api", "https://u:p@gw.example", "ftp://gw.example"} {
