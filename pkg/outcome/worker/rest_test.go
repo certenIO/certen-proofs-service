@@ -219,7 +219,7 @@ func TestEarlyState(t *testing.T) {
 
 // How long each trouble lasts before an operator is called, and that a second one of the same name does not begin where the first one ended.
 func TestWhenAnOperatorIsCalled(t *testing.T) {
-	for kind, hours := range map[string]int{"log_gap": 1, "providers_disagree": 1, "state_pending": 3, "awaiting_committee": 14, "kernel_not_deployed": 24,
+	for kind, hours := range map[string]int{"log_gap": 1, "providers_disagree": 1, "state_pending": 3, "awaiting_committee": 14, "kernel_not_deployed": 24, "kernel_salt_unknown": 24,
 		"evidence_unverifiable:state": 3, "evidence_refused:format": 0, "chain_reset": 0, "epoch_too_short": 0} {
 		x := &Worker{Store: store.NewMemory(), Now: func() time.Time { return after }}
 		heard := alarms(x)
@@ -395,7 +395,7 @@ func TestDoubtIsNeverOlderThanSixHours(t *testing.T) {
 	c, a := x.Chains[base], common.Address{1}
 	at := lights.Cursor{Number: 5, Hash: common.Hash{5}}
 	dropped := func() bool {
-		if err := x.doubt(ctx, c, a); err != nil {
+		if err := x.doubt(ctx, c, store.Key{}, a); err != nil {
 			t.Fatal(err)
 		}
 		was, _, err := x.Store.Logs(ctx, base, a)

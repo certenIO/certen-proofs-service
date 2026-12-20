@@ -18,6 +18,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/lights"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
 // The events the rules know, of a kernel and of an anchor.
@@ -159,14 +160,11 @@ func (c *Chain) keep(of, salt string) {
 	c.salts[of] = salt
 }
 
-// launch checks that the kernel is the one of a release, and finds its salt, which is in no log. The input of the contract that deploys kernels is the
-// salt and then the creation code, and the kernel's address is made of both, so a word that gives the address is the salt, whoever shows it. And only
-// the release's creation code with the arguments of the log gives the address, so only that code can have written the log.
-func (p *pass) launch(ctx context.Context, created logged) (*evidence.Kernel, error) {
-	kernel := p.kernel
+// born reads the log of the kernel's creation, and gives the arguments of its constructor as well.
+func (p *pass) born(created logged) (*evidence.Kernel, []byte, error) {
 	v, err := createdArgs.Unpack(created.log.Data)
 	if err != nil { // its own receipt says it
-		return nil, held("kernel_code_unknown", "the log of its creation is not the one of a kernel")
+		return nil, nil, held("kernel_code_unknown", "the log of its creation is not the one of a kernel")
 	}
 	k := evidence.Kernel{PrincipalURL: v[0].(string), ControlURL: v[1].(string), LaunchVerifiers: []string{}, LaunchCodeHashes: []string{}}
 	var addresses []common.Address
@@ -176,34 +174,59 @@ func (p *pass) launch(ctx context.Context, created logged) (*evidence.Kernel, er
 		addresses, codes = append(addresses, common.HexToAddress(x.Address)), append(codes, common.HexToHash(x.CodeHash))
 	}
 	args, err := launchArgs.Pack(k.PrincipalURL, k.ControlURL, addresses, codes)
-	if err != nil {
-		return nil, err
+	return &k, args, err
+}
+
+// launch checks that the kernel is the one of a release, and finds its salt, which is in no log. The address is made of the salt, the release's
+// creation code and the arguments of the log, so a word that gives the address is the salt, whoever shows it, and only that code can have written
+// the log. Most kernels have the salt zero. Any other one is a word of the input that made the kernel, unless a contract in between has changed it.
+func (p *pass) launch(ctx context.Context, created logged, k *evidence.Kernel, args []byte) error {
+	type build struct {
+		deployer   common.Address
+		init       []byte
+		creationOf string
 	}
-	if k.Salt = p.chain.salts[p.leg.Kernel]; k.Salt == "" {
-		if err := p.called(ctx, created.log.TxHash, func(to common.Address, in []byte) bool {
-			if len(in) < 32 || crypto.CreateAddress2(to, [32]byte(in), crypto.Keccak256(in[32:])) != kernel {
-				return false
-			}
-			k.Salt = hx(in[:32])
-			return true
-		}); err != nil {
-			if ctx.Err() != nil {
-				return nil, err
-			}
-			return nil, held("kernel_salt_unknown", "the transaction that made the kernel does not show its salt: %v", err)
-		}
-		p.chain.keep(p.leg.Kernel, k.Salt)
-	}
+	var builds []build
 	for _, r := range p.w.Releases {
 		for _, b := range r.Kernels {
-			init := append(common.FromHex(b.CreationCode), args...)
-			if crypto.CreateAddress2(common.HexToAddress(b.Deployer), common.HexToHash(k.Salt), crypto.Keccak256(init)) == kernel {
-				k.CreationHash = b.CreationHash
-				return &k, nil
-			}
+			builds = append(builds, build{common.HexToAddress(b.Deployer), crypto.Keccak256(common.FromHex(b.CreationCode), args), b.CreationHash})
 		}
 	}
-	return nil, held("kernel_code_unknown", "no kernel build of the releases gives the address %s", hx(kernel[:]))
+	fits := func(salt []byte) bool {
+		for _, b := range builds {
+			if crypto.CreateAddress2(b.deployer, [32]byte(salt), b.init) == p.kernel {
+				k.Salt, k.CreationHash = hx(salt), b.creationOf
+				return true
+			}
+		}
+		return false
+	}
+	given, isGiven := p.chain.Salts[p.kernel]
+	if fits(make([]byte, 32)) || fits(given[:]) || fits(common.HexToHash(p.chain.salts[p.leg.Kernel]).Bytes()) {
+		return nil
+	}
+	other := false
+	err := p.called(ctx, created.log.TxHash, func(to common.Address, in []byte) bool {
+		for i := 0; i+32 <= len(in); i++ {
+			if fits(in[i : i+32]) {
+				return true
+			}
+		}
+		other = len(in) >= 32 && crypto.CreateAddress2(to, [32]byte(in), crypto.Keccak256(in[32:])) == p.kernel
+		return other
+	})
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case other:
+		return held("kernel_code_unknown", "no kernel build of the releases gives the address %s", p.leg.Kernel)
+	case err != nil && isGiven:
+		return held("kernel_salt_unknown", "the salt in the config does not give its address, and no node shows another: %v", err)
+	case err != nil:
+		return held("kernel_salt_unknown", "the transaction that made the kernel does not show its salt, and the config has none: %v", err)
+	}
+	p.chain.keep(p.leg.Kernel, k.Salt)
+	return nil
 }
 
 // salt finds the salt of a CONTROL. It is in no log. It stands in the CONTROL's own transaction on Accumulate (DESIGN 1.4); for one that another
@@ -352,7 +375,7 @@ func (w *Worker) moved(ctx context.Context, c *Chain, now *types.Header, group [
 		if ok, err := c.Committee.Certified(ctx, now); err != nil {
 			return err
 		} else if ok {
-			return errors.Join(fmt.Errorf("%w: the logs up to block %s were read on another one", lights.ErrGap, now.Number), w.doubt(ctx, c, group...))
+			return errors.Join(fmt.Errorf("%w: the logs up to block %s were read on another one", lights.ErrGap, now.Number), w.doubt(ctx, c, store.Key{}, group...))
 		}
 	}
 	return fmt.Errorf("%w: final block %s was another one before", chain.ErrReset, now.Number)
@@ -412,7 +435,7 @@ func (w *Worker) read(ctx context.Context, c *Chain, final *types.Header, walk b
 		if walk {
 			err = lights.Walk(ctx, c.Chain, c.start(at), end, group, put)
 			if errors.Is(err, lights.ErrGap) && !errors.Is(err, chain.ErrTooFew) && !errors.Is(err, chain.ErrDisagree) {
-				err = errors.Join(err, w.doubt(ctx, c, group...)) // where the walk began may be what is wrong
+				err = errors.Join(err, w.doubt(ctx, c, store.Key{}, group...)) // where the walk began may be what is wrong
 			}
 		} else {
 			err = w.fetch(ctx, c, c.start(at).Number+1, end, group, put)

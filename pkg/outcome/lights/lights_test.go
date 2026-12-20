@@ -245,6 +245,24 @@ func TestHop(t *testing.T) {
 	if _, err := HopOf(ctx, c, row, es[n-1].To, es[n], logs[n].TxHash, raws[n]); !errors.Is(err, chain.ErrDisagree) {
 		t.Fatalf("a provider that lies about a proof: %v", err)
 	}
+
+	// What the first provider's trace shows could not be judged. That is not the same as no proof, and it does not hide what the next trace shows.
+	raw, calls, fail := []byte{0}, 0, 1 // of the transaction: it shows nothing
+	nodes[1].Set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_call" {
+			if calls++; calls <= fail {
+				return nil, errors.New("busy")
+			}
+		}
+		return r, nil
+	})
+	if h, err := HopOf(ctx, c, row, es[n-1].To, es[n], logs[n].TxHash, raw); err != nil || h == nil || calls != 3 {
+		t.Errorf("the second trace shows the proof: %v %v", h, err)
+	}
+	fail = 1 << 20
+	if h, err := HopOf(ctx, c, row, es[n-1].To, es[n], logs[n].TxHash, raw); err == nil || h != nil {
+		t.Errorf("a proof that nobody could judge: %v %v", h, err)
+	}
 }
 
 func not(b []byte) []byte {

@@ -20,15 +20,15 @@ const budget = 5 * time.Minute
 
 // patience is how old a trouble may become before an operator is called. A name that does not stand here calls him at once.
 var patience = map[string]time.Duration{
-	"providers_disagree": time.Hour, "log_gap": time.Hour, "step_hop_missing": time.Hour, "step_record_missing": time.Hour, "control_salt_unknown": time.Hour, "kernel_salt_unknown": time.Hour,
+	"providers_disagree": time.Hour, "log_gap": time.Hour, "step_hop_missing": time.Hour, "step_record_missing": time.Hour, "control_salt_unknown": time.Hour,
 	"state_pending": 3 * time.Hour, "awaiting_committee": 14 * time.Hour, "awaiting_next_epoch": 14 * time.Hour, // two epochs of Adiri, and some
 	// Anybody can write such a leg. It is for a person to look at, and not at night.
 	"kernel_not_deployed": 24 * time.Hour, "kernel_code_unknown": 24 * time.Hour, "not_the_kernels_account": 24 * time.Hour, "window_too_far": 8 * 24 * time.Hour,
-	"payloads_do_not_match": 24 * time.Hour,
+	"payloads_do_not_match": 24 * time.Hour, "kernel_salt_unknown": 24 * time.Hour,
 	// A certificate or another file beside the evidence may be what is missing.
 	"evidence_unverifiable": 3 * time.Hour,
 	// These are no holds, but standstills.
-	noAnswer: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
+	noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
 
 const (
@@ -37,6 +37,9 @@ const (
 	stillFinal = "does_not_move"
 	stillHeld  = "held_under_changing_names"
 	panicked   = "panicked"
+	// One false answer of the only node reaches every leg of the chain. So the alarm is of the chain, and of a leg only when it lasts.
+	reset    = "chain_reset"
+	legReset = "held_on_a_reset_chain"
 )
 
 var errPanic = errors.New("a fault of this program")
@@ -180,10 +183,18 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	if is.Phase != was.Phase || is.Hold != was.Hold || is.Status != was.Status {
 		w.Log("%s: %s %s %s %s %s", subject(l.Key), is.Phase, is.Status, is.Reason, is.Hold, is.Detail)
 	}
-	// An answer ends what was the matter before. A leg that goes from one hold to the next is a trouble of its own, or nobody would ever hear of it.
+	// An answer ends what was the matter before. A leg that goes from one hold to the next, or is open after its window
+	// now and then, is a trouble of its own, or nobody would ever hear of it.
 	switch is.Phase {
 	case store.Held:
-		if err := w.Store.TroubleOver(after, subject(l.Key), is.Hold, stillHeld); err != nil {
+		kind := is.Hold
+		if kind == reset {
+			kind = legReset
+			if err := w.trouble(after, fmt.Sprintf("the legs of chain %d", l.ChainID), reset, is.Detail); err != nil {
+				return false, err
+			}
+		}
+		if err := w.Store.TroubleOver(after, subject(l.Key), kind, stillHeld, stillOpen); err != nil {
 			return false, err
 		}
 		if was.Phase != store.Held || was.Hold != is.Hold {
@@ -191,14 +202,14 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 				return false, err
 			}
 		}
-		return false, w.trouble(after, subject(l.Key), is.Hold, is.Detail)
+		return false, w.trouble(after, subject(l.Key), kind, is.Detail)
 	case store.Open:
 		in, err := accumulate.Open(l.Record.Transaction)
 		if err != nil {
 			return false, err
 		}
 		if uint64(w.now().Unix()) > in.Legs[l.Index].NotAfter {
-			return false, errors.Join(w.Store.TroubleOver(after, subject(l.Key), stillOpen),
+			return false, errors.Join(w.Store.TroubleOver(after, subject(l.Key), stillOpen, stillHeld),
 				w.trouble(after, subject(l.Key), stillOpen, "its window is over, and no final block says so"))
 		}
 	}
@@ -218,7 +229,7 @@ func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error)
 		w.Log("%s: %v", name, err)
 		kind := noAnswer
 		if errors.Is(err, chain.ErrReset) {
-			kind = "chain_reset"
+			kind = reset
 		}
 		return errors.Is(err, chain.ErrReset) || errors.Is(err, chain.ErrDisagree), w.trouble(after, name, kind, err.Error())
 	}

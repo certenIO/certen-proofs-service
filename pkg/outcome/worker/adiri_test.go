@@ -29,12 +29,22 @@ type signed struct {
 	to      uint64
 	refuses func(*types.Header) bool // blocks that it never signed for
 	hash    common.Hash              // of the last block, when it is not the one that the node shows
+	fails   func(*types.Header) error
+	lost    error // instead of the last block
 }
 
 func (s *signed) Certified(_ context.Context, h *types.Header) (bool, error) {
+	if s.fails != nil {
+		if err := s.fails(h); err != nil {
+			return false, err
+		}
+	}
 	return h.Number.Uint64() <= s.to && (s.refuses == nil || !s.refuses(h)), nil
 }
 func (s *signed) Last(ctx context.Context) (uint64, common.Hash, bool, error) {
+	if s.lost != nil {
+		return 0, common.Hash{}, false, s.lost
+	}
 	if s.hash != (common.Hash{}) {
 		return s.to, s.hash, true, nil
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -106,9 +107,98 @@ func TestKernelsOfC04(t *testing.T) {
 			set = append(set, rules.Verifier{Address: hx(a[:]), CodeHash: hx(code[:])})
 		}
 		p := &pass{w: x, chain: x.Chains[base], leg: store.Leg{Key: store.Key{Kernel: hx(k.Address[:])}}, kernel: k.Address}
-		got, err := p.launch(ctx, logged{types.Log{TxHash: sent, Data: words}, rules.Event{Create: &rules.Create{Set: set}}})
+		made := logged{types.Log{TxHash: sent, Data: words}, rules.Event{Create: &rules.Create{Set: set}}}
+		got, with, err := p.born(made)
+		if err == nil {
+			err = p.launch(ctx, made, got, with)
+		}
 		if err != nil || got.Salt != k.Salt.Hex() || got.CreationHash != build.CreationHash {
 			t.Errorf("%s: %+v, %v", k.Address, got, err)
 		}
+	}
+}
+
+// madeBy gives a world in which the kernel of the history was deployed by another call.
+func madeBy(t *testing.T, code []byte, call func(via common.Address, tx simchain.Tx) simchain.Call) (*world, common.Hash) {
+	t.Helper()
+	w := start(t)
+	w.s.Until(simchain.DeployKernel, false)
+	tx, via := w.s.Find(simchain.DeployKernel), common.Address{0xfc}
+	if code == nil {
+		code = factory(*tx.To, tx.Input[32:])
+	}
+	w.s.Code(via, code)
+	w.s.Calls(tx.Time, call(via, tx))
+	w.s.Skip()
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	return w, common.Hash(tx.Input[:32])
+}
+
+// factory is a contract that has a creation code in itself and takes only the salt, after four bytes of a selector.
+func factory(deployer common.Address, code []byte) []byte {
+	size := func(n int) []byte { return []byte{0x62, byte(n >> 16), byte(n >> 8), byte(n)} }
+	out := common.FromHex("0x602060045f37") // the salt is at 4 in the input, and goes to the start of the memory
+	out = append(append(out, size(len(code))...), common.FromHex("0x6030602039")...)
+	out = append(append(append(out, 0x5f, 0x5f), size(32+len(code))...), 0x5f, 0x5f, 0x73)
+	out = append(append(out, deployer[:]...), common.FromHex("0x5af15000")...)
+	return append(out, code...) // which begins at 0x30
+}
+
+// No node shows how the kernel was made. That the leg ran is told all the same, and a person can give the salt.
+func TestRunIsToldWithoutTheSalt(t *testing.T) {
+	w, salt := madeBy(t, simchain.Hider, func(via common.Address, tx simchain.Tx) simchain.Call { return simchain.Hidden(via, *tx.To, tx.Input) })
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	w.set(down("debug_traceTransaction"))
+	wantHold(t, judge(t, x, l), "kernel_salt_unknown")
+	if got := phases(t, x.Store, l.Key); got != "seen held:kernel_salt_unknown" {
+		t.Error(got)
+	}
+	if s, _ := x.Store.State(ctx, l.Key); s.Status != rules.Executed || s.Tx == "" {
+		t.Errorf("%+v", s)
+	}
+	// The salt in the config counts as little as any other one: the address proves it.
+	x.Chains[base].Salts = map[common.Address]common.Hash{w.s.Kernel: {1}}
+	s := judge(t, x, l)
+	if wantHold(t, s, "kernel_salt_unknown"); !strings.Contains(s.Detail, "the config does not give") {
+		t.Error(s.Detail)
+	}
+	x.Chains[base].Salts[w.s.Kernel] = salt
+	want := judge(t, x, l)
+	built(t, x, want, rules.Executed, "", rules.ProvenOnChain, w.blockOf(simchain.RunCfdc))
+	w.set(nil)
+	if s := judge(t, w.worker(nil), l); s != want {
+		t.Errorf("%+v", s)
+	}
+}
+
+// Most kernels have the salt zero, and no node need show that.
+func TestSaltZero(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.DeployKernel, true)
+	made := w.s.Find(simchain.DeployKernel)
+	code, via := made.Input[32:], common.Address{0xfb}
+	w.s.Code(via, simchain.Hider)
+	at := w.s.Time() + 10
+	w.s.Calls(at, simchain.Hidden(via, *made.To, append(make([]byte, 32), code...)))
+	D := w.s.Mine(at+400, 0)
+	w.s.Finish()
+	w.set(down("debug_traceTransaction"))
+	x := w.worker(nil)
+	s := judge(t, x, legOf(t, w.s.Intents[cfdc], at+200, func(g *derivation.Leg) {
+		g.Kernel, g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = crypto.CreateAddress2(*made.To, [32]byte{}, crypto.Keccak256(code)), [32]byte{}, at+200, at+300, [32]byte{}
+	}))
+	built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.VerifierNotInRelease, D)
+}
+
+// A factory takes the salt and makes the creation code itself, so nobody has ever sent the two side by side. No node gives a trace.
+func TestSaltAlone(t *testing.T) {
+	w, salt := madeBy(t, nil, func(via common.Address, tx simchain.Tx) simchain.Call {
+		return simchain.Call{To: via, Data: append([]byte{1, 2, 3, 4}, tx.Input[:32]...)}
+	})
+	w.set(down("debug_traceTransaction"))
+	x := w.worker(nil)
+	if c := built(t, x, judge(t, x, w.leg(cfdc, cfdcTime)), rules.Executed, "", rules.ProvenOnChain, w.blockOf(simchain.RunCfdc)); c.Kernel.Salt != salt.Hex() {
+		t.Error(c.Kernel.Salt)
 	}
 }

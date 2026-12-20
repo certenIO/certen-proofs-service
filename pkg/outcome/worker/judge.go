@@ -41,20 +41,27 @@ type Committee interface {
 type Chain struct {
 	*chain.Chain
 	From      uint64
-	Committee Committee // on Adiri only
+	Committee Committee                      // on Adiri only
+	Salts     map[common.Address]common.Hash // of kernels whose salt nodes do not show; the kernel's address proves it
 
-	step, good uint64                          // how many blocks one request for logs spans, and how many such requests went well
-	taken      map[store.Key]taken             // state proofs for legs that are not finished
-	begun      map[store.Key]begun             // what was agreed on for a leg when the time of a round was over
-	dropped    map[common.Address][2]time.Time // when the logs of an address were thrown away: first, last
-	salts      map[string]string               // by the epoch that they made
-	last       store.Key                       // the leg that was looked at last
+	step, good uint64                    // how many blocks one request for logs spans, and how many such requests went well
+	taken      map[store.Key]taken       // state proofs for legs that are not finished
+	begun      map[store.Key]begun       // what was agreed on for a leg when the time of a round was over
+	dropped    map[common.Address]doubts // whose logs were thrown away
+	salts      map[string]string         // by the epoch or the kernel that they made
+	last       store.Key                 // the leg that was looked at last
 	final      uint64
 }
 
 type taken struct {
 	chain.State
 	at time.Time
+}
+
+// doubts are when the logs of an address were thrown away, and for which leg first; for none when they did not fit the chain itself.
+type doubts struct {
+	first, last time.Time
+	by          store.Key
 }
 
 type begun struct {
@@ -112,6 +119,8 @@ type pass struct {
 	controls  map[string]rules.Log // what each CONTROL's own receipt says
 	sources   []common.Address     // whose logs the answer is made of
 	short     error                // an epoch of the chain that was too short
+	judged    bool                 // the rules have taken the logs for a history
+	doubted   bool                 // and still something did not fit them
 	rests     []*types.Header      // the blocks that the answer rests on
 	files     files                // what stands beside the core
 	out       store.State
@@ -129,17 +138,23 @@ func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) 
 		}
 	}
 	err := p.judge(ctx)
+	if p.judged && !p.doubted && !errors.Is(err, lights.ErrGap) {
+		// The logs have led to an answer, if only that the leg can still run, so the next doubt is a new one. The doubts of another leg stay: it may
+		// have them for good, and would else read the chain again in every pass.
+		for _, a := range p.sources {
+			if by := c.dropped[a].by; by == leg.Key || by == (store.Key{}) {
+				delete(c.dropped, a)
+			}
+		}
+	}
 	var h *hold
 	switch {
 	case err == nil:
-		for _, a := range p.sources { // they have led to an answer
-			delete(c.dropped, a)
-		}
 	case errors.As(err, &h):
 	case errors.Is(err, chain.ErrDisagree):
 		h = held("providers_disagree", "%v", err)
 	case errors.Is(err, chain.ErrReset):
-		h = held("chain_reset", "%v", err)
+		h = held(reset, "%v", err)
 	case errors.Is(err, lights.ErrGap):
 		h = held("log_gap", "%v", err)
 	default:
@@ -163,30 +178,32 @@ func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) 
 
 // doubt is for logs that cannot be all that the chain has. They are thrown away and read again in the next pass, from another provider where there
 // is one. Where that does not help it is done less and less often, so that a leg which waits for good does not read the chain again in every pass.
-func (w *Worker) doubt(ctx context.Context, c *Chain, addresses ...common.Address) error {
+func (w *Worker) doubt(ctx context.Context, c *Chain, by store.Key, addresses ...common.Address) error {
 	c.Turn()
 	if c.dropped == nil {
-		c.dropped = map[common.Address][2]time.Time{}
+		c.dropped = map[common.Address]doubts{}
 	}
 	now := w.now()
 	for _, a := range addresses {
 		at, again := c.dropped[a]
-		if again && now.Sub(at[1]) < min(max(now.Sub(at[0])/4, 10*time.Minute), 6*time.Hour) {
+		if again && now.Sub(at.last) < min(max(now.Sub(at.first)/4, 10*time.Minute), 6*time.Hour) {
 			continue
 		}
 		if err := w.Store.DropLogs(ctx, c.ID, a); err != nil {
 			return err
 		}
 		if !again {
-			at[0] = now
+			at.first, at.by = now, by
 		}
-		c.dropped[a] = [2]time.Time{at[0], now}
+		at.last = now
+		c.dropped[a] = at
 	}
 	return nil
 }
 
 func (p *pass) doubt(ctx context.Context, a common.Address, name, format string, args ...any) error {
-	if err := p.w.doubt(ctx, p.chain, a); err != nil {
+	p.doubted = true
+	if err := p.w.doubt(ctx, p.chain, p.leg.Key, a); err != nil {
 		return err
 	}
 	return held(name, format, args...)
@@ -280,7 +297,7 @@ func (p *pass) judge(ctx context.Context) error {
 	if _, _, err := p.fromReceipt(ctx, created); err != nil {
 		return err
 	}
-	kernel, err := p.launch(ctx, created)
+	kernel, args, err := p.born(created)
 	if err != nil {
 		return err
 	}
@@ -306,6 +323,7 @@ func (p *pass) judge(ctx context.Context) error {
 	if err != nil {
 		return p.doubt(ctx, p.kernel, "log_gap", "the events that the nodes gave are not the history of a kernel")
 	}
+	p.judged = true
 	switch d.Hold {
 	case "":
 	case "foreign_leaf": // it lasts, so the receipt has to say it too
@@ -353,6 +371,10 @@ func (p *pass) judge(ctx context.Context) error {
 		if err := p.w.note(ctx, p.leg, p.out); err != nil {
 			return err
 		}
+	}
+	// Only now, because no node may show the salt: that keeps the file back, and not the news that the leg ran.
+	if err := p.launch(ctx, created, kernel, args); err != nil {
+		return err
 	}
 	return p.build(ctx, kernel, run, marks, d, at)
 }
@@ -795,8 +817,9 @@ func (p *pass) showState(ctx context.Context, name string, c rules.Core, marks [
 	case "epoch_history", "replay_slot_set", "after_tx_unproven":
 		return p.doubt(ctx, p.kernel, "log_gap", "the state of block %d does not fit the logs: %s", W, bad)
 	case "proof_event_missing":
+		p.doubted = true
 		for _, r := range rows {
-			if err := p.w.doubt(ctx, p.chain, common.HexToAddress(r.Anchor)); err != nil {
+			if err := p.w.doubt(ctx, p.chain, p.leg.Key, common.HexToAddress(r.Anchor)); err != nil {
 				return err
 			}
 		}

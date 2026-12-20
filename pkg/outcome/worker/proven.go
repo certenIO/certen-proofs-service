@@ -234,7 +234,7 @@ func (w *Worker) lights(ctx context.Context, c *Chain, row release.Row, final *t
 			odd = err != nil
 		}
 		if odd || errors.Is(err, chain.ErrNoTx) { // the log cannot be one of the light client
-			return nil, errors.Join(lights.ErrGap, err, w.doubt(ctx, c, client))
+			return nil, errors.Join(lights.ErrGap, err, w.doubt(ctx, c, store.Key{}, client))
 		}
 		if err != nil {
 			return nil, err

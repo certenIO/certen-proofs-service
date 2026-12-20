@@ -148,6 +148,16 @@ func TestAdiriCommittee(t *testing.T) {
 	if _, _, ok, err := b.Last(ctx); ok || err == nil {
 		t.Fatal("a certificate without its block")
 	}
+	// A worker that found the end when epoch 651 was still open keeps it as long as there is no newer certificate, and then goes on.
+	c2 := NewAdiriCommittee(srv.URL, pins)
+	c2.open, c2.last = 651, chain.Records[650].FinalState
+	if n, h, ok, err := c2.Last(ctx); err != nil || !ok || n != c2.last.Number || h != common.Hash(c2.last.Hash) {
+		t.Fatal(n, h, ok, err)
+	}
+	known = 652
+	if n, h, ok, err := c2.Last(ctx); err != nil || !ok || n != end.Number || h != common.Hash(end.Hash) {
+		t.Fatal("the last certificate does not move on: ", n, h, ok, err)
+	}
 	known, forged = 652, 651
 	if _, _, ok, err := NewAdiriCommittee(srv.URL, pins).Last(ctx); ok || err == nil {
 		t.Fatal("a changed record is certified")
