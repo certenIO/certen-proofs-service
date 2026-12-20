@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,8 +18,8 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
-// fewest is how many different files a run of all the tests must give the reference, those on Adiri not counted.
-const fewest = 20
+// So many different files must a run of all the tests give the reference, and so many beside them on Adiri.
+const fewest, fewestOnAdiri = 20, 5
 
 var dump string
 
@@ -52,7 +53,10 @@ func reference(whole bool) error {
 		return err
 	}
 	dir := filepath.Join("testdata", "zkev1")
-	var copied struct{ Files map[string]string }
+	var copied struct {
+		Files map[string]string // of C08, with their hashes
+		Ours  map[string]string // and what each of ours is for
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, "MANIFEST.json"))
 	if err == nil {
 		err = json.Unmarshal(raw, &copied)
@@ -69,6 +73,15 @@ func reference(whole bool) error {
 			return fmt.Errorf("%s is not the file of C08", name)
 		}
 	}
+	if err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		name, _ := filepath.Rel(dir, path)
+		if name = filepath.ToSlash(name); err == nil && !d.IsDir() && name != "MANIFEST.json" && copied.Files[name] == "" && copied.Ours[name] == "" {
+			err = fmt.Errorf("the manifest does not say whose file %s is", name)
+		}
+		return err
+	}); err != nil {
+		return err
+	}
 	python := "python3"
 	if runtime.GOOS == "windows" {
 		python = "python"
@@ -77,19 +90,23 @@ func reference(whole bool) error {
 	if err != nil {
 		return fmt.Errorf("%v (it needs python 3 on the PATH)\n%s", err, out)
 	}
-	count := regexp.MustCompile(`^verified (\d+)\r?\n$`).FindSubmatch(out)
+	count := regexp.MustCompile(`^verified (\d+) and (\d+) on Adiri\r?\n$`).FindSubmatch(out)
 	if count == nil {
 		return fmt.Errorf("not what the worker said:\n%s", out)
 	}
-	if n, _ := strconv.Atoi(string(count[1])); whole && n < fewest {
-		return fmt.Errorf("it has judged %d files, not %d", n, fewest)
+	n, _ := strconv.Atoi(string(count[1]))
+	a, _ := strconv.Atoi(string(count[2]))
+	if whole && (n < fewest || a < fewestOnAdiri) {
+		return fmt.Errorf("it has judged %d files and %d on Adiri, not %d and %d", n, a, fewest, fewestOnAdiri)
 	}
+	fmt.Printf("the reference verifier of zkev/1 has verified %d different files, and %d on Adiri\n", n, a)
 	return nil
 }
 
 // keepFor gives a file to the reference, with what the worker says of the leg.
 func keepFor(name string, file []byte, s store.State) error {
-	want, err := json.Marshal([]string{s.Status, s.Reason, s.Authorization, strconv.FormatUint(s.Block, 10)})
+	want, err := json.Marshal(map[string]string{"status": s.Status, "reason": s.Reason, "authorization": s.Authorization, "leaf": s.Leaf, "transaction": s.Tx,
+		"number": strconv.FormatUint(s.Block, 10), "hash": s.BlockHash, "timestamp": strconv.FormatUint(s.Time, 10), "evidence": s.Evidence, "effects": s.Effect})
 	if err != nil {
 		return err
 	}

@@ -2,7 +2,7 @@
 
   python judge.py <release list> <directory>
 
-The directory holds <name>.json, and <name>.want with the status, reason, authorization and block that the worker said. Each file is verified once to learn
+The directory holds <name>.json, and <name>.want with all that the worker said of it and that its gate compares (section 8 of ZKEV1.md). Each file is verified once to learn
 which blocks it needs, and once with those blocks trusted, as a caller does who has its own node. Two things of the simulated chains are no part
 of zkev/1, and are allowed for here: anvil keeps the slot that was cleared in a storage trie, with an empty value, and a history that was signed for
 Base Sepolia stands in for Adiri's.
@@ -15,7 +15,7 @@ sys.path.insert(0, HERE)
 import zkev_lib  # noqa: E402
 import zkev_ref  # noqa: E402
 
-ADIRI, adiri, need, good = 2017, False, zkev_ref.need, set()
+ADIRI, adiri, need, good = 2017, False, zkev_ref.need, (set(), set())
 for c in list(vars(zkev_lib).values()):
     if isinstance(c, type) and "slot" in vars(c):
         def slot(self, account, key, real=c.slot):
@@ -33,9 +33,12 @@ for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
     r = zkev_ref.verify(raw, releases)
     r = zkev_ref.verify(raw, releases, trusted_blocks=[(chain, bytes.fromhex(b["hash"][2:])) for b in r["blocks"]])
     o = r["outcome"] or {}
-    got = [r["verdict"], o.get("status"), o.get("reason") or "", o.get("authorization"), (o.get("block") or {}).get("number")]
-    if got != ["verified"] + want:
-        print("%s: %s, want %s: %s %s" % (os.path.basename(path), got, want, r["reason"], r["detail"]))
-    elif not adiri:
-        good.add(raw)
-print("verified %d" % len(good))
+    block = o.get("block") or {}
+    got = {"status": o.get("status"), "reason": o.get("reason") or "", "authorization": o.get("authorization"), "leaf": o.get("leaf"),
+           "transaction": o.get("transaction") or "", "number": block.get("number"), "hash": block.get("hash"), "timestamp": block.get("timestamp"),
+           "evidence": r["evidenceHash"], "effects": (r["effects"] or {}).get("verdict")}
+    if r["verdict"] != "verified" or got != want:
+        print("%s: %s %s %s\n got %s\nwant %s" % (os.path.basename(path), r["verdict"], r["reason"], r["detail"], got, want))
+    else:
+        good[adiri].add(raw)
+print("verified %d and %d on Adiri" % (len(good[0]), len(good[1])))

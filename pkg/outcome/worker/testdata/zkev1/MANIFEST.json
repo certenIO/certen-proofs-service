@@ -6,5 +6,9 @@
   "zkev_lib.py": "0x0a4e799e67f0bb97e1f7bc159b90be4dc18b983f210b745b75d07de902295a34",
   "bn254.py": "0xd1b27f9b1878789cc73fb586490b8d0410aed6330818fa98928c4c57cc2dfd23",
   "keys.json": "0x53facd94039c22ee739c672a9e67987199efcb6a2dae51b6f0f0bf18fe042009"
+ },
+ "ours": {
+  "judge.py": "runs the reference over the files of the tests",
+  "Crypto/Hash/keccak.py": "keccak-256 under the name of the package that the reference imports; wrong, it refuses every file"
  }
 }
