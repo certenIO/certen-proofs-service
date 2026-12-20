@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/certen/proofs-service/lift/pkg/ethproof"
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
@@ -84,9 +85,13 @@ func TestFalseNewestBlockOfTheOnlyNode(t *testing.T) {
 			w.node.Also(w.pruned())
 			l := w.leg2017(cfdc, T)
 			add(t, x, l)
+			w.com.to = w.s.Head() - 2
 			honest := w.s.Ahead(w.node, w.s.Head()+c.ahead)
 			_ = x.Pass(ctx)
 			honest()
+			if took := len(x.Chains[chain.Adiri].taken) == 1; took != (c.ahead < 1<<40) {
+				t.Fatalf("the state of the block that the node made up was taken: %v", took)
+			}
 			w.node.Also(w.pruned())
 			var s store.State
 			for range c.passes {
@@ -157,7 +162,7 @@ func TestTraceOfALiar(t *testing.T) {
 			g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = w.epochOf(cfdc), 1796886605-60, 1796886605+60, [32]byte{1}
 		})
 		add(t, x, l)
-		w.within(x, l, 2, time.Minute)
+		w.within(x, l, 1, time.Minute)
 	})
 }
 
@@ -237,6 +242,26 @@ func TestRoundGoesOn(t *testing.T) {
 	}
 	if s != want {
 		t.Fatalf("eight rounds of half the time (%s) are not enough: %+v", whole, s)
+	}
+}
+
+// What a round left behind is used once. If it was wrong, the look after that reads all of it again.
+func TestBegunIsUsedOnce(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	h, err := x.Chains[base].Header(ctx, w.blockOf(simchain.ProveCfdc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamped(h)
+	x.Chains[base].begun = map[store.Key]begun{l.Key: {map[uint64]*types.Header{h.Number.Uint64(): h}, map[uint64]*ethproof.Block{}}}
+	if s := judge(t, x, l); s.Phase == store.Built {
+		t.Fatal("the test shows too little")
+	}
+	if s := judge(t, x, l); s.Phase != store.Built {
+		t.Fatalf("%+v", s)
 	}
 }
 

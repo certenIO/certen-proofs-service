@@ -434,6 +434,8 @@ func TestDoubtIsNeverOlderThanSixHours(t *testing.T) {
 	}
 	// A request for logs never spans more than nodes give.
 	c.step, c.good = mostBlocks, 7
+	w.s.Mine(1796774500, 0)
+	w.s.Finish()
 	w.s.Finish()
 	if _, err := x.read(ctx, c, mustFinal(t, c), false, a, common.Address{2}); err != nil || c.step != mostBlocks {
 		t.Fatal(c.step, err)

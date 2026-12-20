@@ -311,35 +311,52 @@ func TestSender(t *testing.T) {
 		t.Errorf("four failures with a success between them are not three in a row: %v %v", err, g.got)
 	}
 
-	// The gateway was away for a night and is there again: everything is told within two passes. A message that it refuses goes on waiting.
+	// The gateway was away for a night, and the messages were not made at the same time. It is there again: with the first one that it takes, all are
+	// told within the next passes.
 	s = store.NewMemory()
+	x, _ = NewSender(srv.URL, "k", s, t.Logf)
+	x.now = func() time.Time { return now }
+	passes := func(n int) string {
+		g.got = nil
+		for range n {
+			now = now.Add(30 * time.Second)
+			_ = x.Pass(ctx)
+		}
+		return strings.Join(g.got, ",")
+	}
+	g.codes = map[string]int{"a1 observed": 500, "a2 observed": 500, "a3 observed": 500, "a4 observed": 500}
 	for _, tx := range []string{"a1", "a2", "a3", "a4"} {
 		put(t, s, leg(tx), not)
+		passes(20)
 	}
+	passes(12 * 120)
+	g.codes = nil
+	for i := 0; passes(1) == ""; i++ {
+		if i == 2*60 {
+			t.Fatal("after an hour no message was sent again")
+		}
+	}
+	passes(2)
+	if all, _ := s.WaitingPushes(ctx); len(all) != 0 {
+		t.Errorf("%d messages still wait when the gateway is there again", len(all))
+	}
+
+	// One that the gateway refuses goes on waiting, also when the gateway is away for some minutes and is there again.
+	s = store.NewMemory()
 	x, _ = NewSender(srv.URL, "k", s, t.Logf)
 	x.now = func() time.Time { return now }
 	g.codes = map[string]int{"a1 observed": 400, "a2 observed": 500, "a3 observed": 500, "a4 observed": 500}
-	for range 12 * 120 {
-		now = now.Add(30 * time.Second)
-		_ = x.Pass(ctx)
+	put(t, s, leg("a1"), not)
+	passes(8 * 120)
+	for passes(1) == "" { // it was sent now, so the next time is in an hour
 	}
-	delete(g.codes, "a2 observed")
-	delete(g.codes, "a3 observed")
-	delete(g.codes, "a4 observed")
-	for left := 8; left > 2; { // until the first of the waits is over
-		now = now.Add(30 * time.Second)
-		g.got = nil
-		if err := x.Pass(ctx); err != nil {
-			t.Fatal(err)
-		}
-		all, _ := s.WaitingPushes(ctx)
-		if len(all) < left && left < 8 && len(all) > 2 {
-			t.Fatalf("%d messages still wait after the second pass", len(all))
-		}
-		left = len(all)
+	for _, tx := range []string{"a2", "a3", "a4"} {
+		put(t, s, leg(tx), not)
 	}
-	if w := x.later[1]; !w.refused || w.last != longest {
-		t.Errorf("the message that the gateway refuses: %+v", w)
+	passes(4)
+	g.codes = map[string]int{"a1 observed": 400}
+	if got := passes(20); strings.Contains(got, "a1") || !strings.Contains(got, "a4 evidence_built") {
+		t.Errorf("a refused message does not wait any more, or others do: %s", got)
 	}
 
 	// Nobody is there, and the message stays.

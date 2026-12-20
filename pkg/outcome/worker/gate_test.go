@@ -122,6 +122,9 @@ func TestGate(t *testing.T) {
 				if got := phases(t, x1.Store, l.Key); got != "seen observed evidence_built verified" {
 					t.Fatal(got)
 				}
+				if v, err := x1.Gate(ctx, verifier(func(file []byte) ([]byte, error) { return json.Marshal(honest(file)) }), l); err != nil || v == nil {
+					t.Fatal("a writer that was stopped after the gate cannot ask again: ", err)
+				}
 				return
 			}
 			want := 1
