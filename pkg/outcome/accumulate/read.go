@@ -20,7 +20,9 @@ import (
 var (
 	// ErrNotOnMainChain: the transaction is pending, failed, or a scratch write. It has no block, so no time, so no leg.
 	ErrNotOnMainChain = errors.New("not on the account's main chain")
-	ErrDisagree       = errors.New("Accumulate nodes disagree")
+	// ErrPending: the node has the transaction, and it waits for signatures.
+	ErrPending  = errors.New("the transaction is known and not executed yet")
+	ErrDisagree = errors.New("Accumulate nodes disagree")
 )
 
 // Node is one operator's Accumulate node: the v3 API, and the CometBFT RPC of its partitions in any order.
@@ -99,7 +101,7 @@ func Read(ctx context.Context, nodes []Node, txHash [32]byte) (r Record, operato
 func Transaction(ctx context.Context, nodes []Node, txHash [32]byte) ([]byte, error) {
 	errs := []error{errors.New("no Accumulate node gave the transaction")}
 	for _, n := range nodes {
-		raw, err := n.transaction(ctx, txHash)
+		raw, _, err := n.transaction(ctx, txHash)
 		if err == nil {
 			return raw, nil
 		}
@@ -108,27 +110,28 @@ func Transaction(ctx context.Context, nodes []Node, txHash [32]byte) ([]byte, er
 	return nil, errors.Join(errs...)
 }
 
-func (n Node) transaction(ctx context.Context, txHash [32]byte) ([]byte, error) {
+// transaction gives the bytes as well, and whether the node says that it waits for signatures.
+func (n Node) transaction(ctx context.Context, txHash [32]byte) (raw []byte, pending bool, err error) {
 	var m struct {
 		Message struct{ Transaction json.RawMessage }
+		Status  string
 	}
 	if err := n.query(ctx, "acc://"+hex.EncodeToString(txHash[:])+"@unknown", map[string]any{"queryType": "default"}, &m); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	raw, err := encode(m.Message.Transaction)
-	if err != nil {
-		return nil, err
+	if raw, err = encode(m.Message.Transaction); err != nil {
+		return nil, false, err
 	}
 	in, _, err := open(raw)
 	if err == nil && in.TxHash != txHash {
 		err = errors.New("the transaction that the node gives has another hash")
 	}
-	return raw, err
+	return raw, m.Status == "pending", err
 }
 
 func (n Node) read(ctx context.Context, txHash [32]byte) (Record, error) {
 	name := hex.EncodeToString(txHash[:])
-	raw, err := n.transaction(ctx, txHash)
+	raw, pending, err := n.transaction(ctx, txHash)
 	if err != nil {
 		return Record{}, err
 	}
@@ -145,7 +148,9 @@ func (n Node) read(ctx context.Context, txHash [32]byte) (Record, error) {
 			LocalBlockTime time.Time
 		}
 	}
-	if err := n.query(ctx, in.Principal, map[string]any{"queryType": "chain", "name": "main", "entry": name, "includeReceipt": true}, &c); err != nil {
+	if err := n.query(ctx, in.Principal, map[string]any{"queryType": "chain", "name": "main", "entry": name, "includeReceipt": true}, &c); pending && errors.Is(err, ErrNotOnMainChain) {
+		return Record{}, fmt.Errorf("%w: %w", ErrPending, err)
+	} else if err != nil {
 		return Record{}, err
 	}
 	if !strings.EqualFold(c.Entry, name) || c.Receipt == nil || c.Receipt.LocalBlock == 0 || !strings.EqualFold(c.Receipt.Start, name) {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -207,7 +208,7 @@ func TestPaymentsAreTakenOnce(t *testing.T) {
 		t.Fatal(r.log)
 	}
 	srv.Close()
-	if _, err := get(context.Background(), r.Lists[1].From); err == nil || strings.Contains(err.Error(), "secret") {
+	if _, err := r.get(context.Background(), r.Lists[1]); err == nil || strings.Contains(err.Error(), "secret") {
 		t.Fatalf("the address of a list would be in the log: %v", err)
 	}
 }
@@ -221,18 +222,23 @@ func TestWhatIsNoList(t *testing.T) {
 		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := get(context.Background(), file); err == nil {
+		if got, err := r.get(context.Background(), r.Lists[0]); err == nil {
 			t.Errorf("%s: %v", name, got)
 		}
 	}
 	write(t, file)
-	if got, err := get(context.Background(), file); err != nil || len(got) != 0 {
+	if got, err := r.get(context.Background(), r.Lists[0]); err != nil || len(got) != 0 {
 		t.Errorf("an empty list is one: %v %v", got, err)
 	}
-	for name, l := range map[string][]List{"no name": {{From: "x"}}, "no place": {{Name: "x"}}, "twice": {{Name: "x", From: "a"}, {Name: "x", From: "b"}}} {
-		if Check(l) == nil {
+	for name, l := range map[string][]List{"no name": {{From: "x"}}, "no place": {{Name: "x"}}, "twice": {{Name: "x", From: "a"}, {Name: "x", From: "b"}},
+		"two places": {{Name: "x", From: "a", Gateway: true}}, "the gateway's is complete": {{Name: "x", Gateway: true, Complete: true}}} {
+		if Check(l, true) == nil {
 			t.Error(name)
 		}
+	}
+	good := []List{{Name: "x", From: "a", Complete: true}, {Name: "y", Gateway: true}}
+	if err := Check(good, true); err != nil || Check(good, false) == nil || Check(good[:1], false) != nil {
+		t.Error("a list of the gateway", err)
 	}
 }
 
@@ -410,5 +416,89 @@ func TestNamedAgainAfterAStart(t *testing.T) {
 	r.rounds(t, 24, time.Hour)
 	if r.said("not_named") != 1 {
 		t.Fatal(r.log)
+	}
+}
+
+// The gateway's list is asked for as the config says, and what is wrong with it is told like that of any other list.
+func TestListOfTheGateway(t *testing.T) {
+	r := newRig(List{Name: "gateway", Gateway: true})
+	a, code := r.p.add(t, 84532), 200
+	r.Gateway = func(context.Context) (*http.Response, error) {
+		if code == 0 {
+			return nil, errors.New("https://secret/")
+		}
+		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(`{"payments":[{"tx":"` + a + `"}]}`))}, nil
+	}
+	if r.rounds(t, 1, time.Minute); r.legs(t) != 1 {
+		t.Fatal(r.log)
+	}
+	for _, x := range []struct {
+		code int
+		want string
+	}{{401, "HTTP 401"}, {0, "no answer"}} {
+		code = x.code
+		if _, err := r.get(context.Background(), r.Lists[0]); err == nil || err.Error() != x.want {
+			t.Errorf("%d: %v", code, err)
+		}
+	}
+}
+
+// What waits for signatures is asked about every ten minutes, for days, and nobody is called: not about it, and not about the complete list that does
+// not name it. When it is executed it is taken. One that no node knows is told of as before.
+func TestWhatWaitsForSignatures(t *testing.T) {
+	dir := t.TempDir()
+	own, all := filepath.Join(dir, "own.json"), filepath.Join(dir, "all.json")
+	r := newRig(List{Name: "own", From: own}, List{Name: "all", From: all, Complete: true})
+	a := r.p.add(t, 84532)
+	write(t, own, a)
+	write(t, all)
+	r.fails[a] = errors.New("not found")
+	r.rounds(t, 1, 20*time.Hour)
+	r.fails[a] = fmt.Errorf("a: %w", accumulate.ErrPending)
+	r.asked[a] = 0
+	r.rounds(t, 60, time.Minute)
+	if n := r.asked[a]; n != 6 {
+		t.Errorf("asked %d times in an hour", n)
+	}
+	r.rounds(t, 7*24, time.Hour)
+	if r.said("ALARM") != 0 {
+		t.Fatal(r.log)
+	}
+	r.fails[a] = errors.New("not found")
+	r.rounds(t, 23, time.Hour)
+	if r.said("ALARM") != 0 {
+		t.Fatalf("the clock of a trouble goes on while it waits: %v", r.log)
+	}
+	r.rounds(t, 12, time.Hour)
+	if r.said("cannot_be_taken") != 1 || r.said("not_named") != 1 {
+		t.Fatal(r.log)
+	}
+	delete(r.fails, a)
+	if r.rounds(t, 7, time.Hour); r.legs(t) != 1 {
+		t.Fatal("it is never taken")
+	}
+}
+
+// However many wait for signatures, or cannot be read, a new payment is read in the next round, and each of the others in its turn.
+func TestManyThatWaitKeepNoOtherOut(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "l.json")
+	r := newRig(List{Name: "file", From: file})
+	var many []string
+	for i := range 900 {
+		tx := fmt.Sprintf("%064x", i+1)
+		r.fails[tx] = accumulate.ErrPending
+		many = append(many, tx)
+	}
+	write(t, file, many...)
+	r.rounds(t, 90, 30*time.Second)
+	for _, tx := range many {
+		if n := r.asked[tx]; n != 2 {
+			t.Fatalf("%s was asked about %d times", tx, n)
+		}
+	}
+	a := r.p.add(t, 84532)
+	write(t, file, append(many, a)...)
+	if r.rounds(t, 1, time.Minute); r.legs(t) != 1 {
+		t.Fatal("a new payment waits for those that cannot be read")
 	}
 }

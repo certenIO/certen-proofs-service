@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -155,6 +156,9 @@ func TestLeg(t *testing.T) {
 		"two lists of one name": {func(c map[string]any) {
 			c["payments"] = []any{map[string]any{"name": "a", "from": "x"}, map[string]any{"name": "a", "from": "y"}}
 		}, nil, "name of its own"},
+		"a list of no gateway": {func(c map[string]any) {
+			c["payments"] = []any{map[string]any{"name": "a", "gateway": true}}
+		}, nil, "the config has none"},
 		"no verifier": {func(c map[string]any) { c["verifier"] = "nowhere" }, nil, "the verifier"},
 		"a salt that is none": {func(c map[string]any) {
 			c["chains"].([]any)[0].(map[string]any)["salts"] = map[string]any{s.Kernel.Hex(): "0x01"}
@@ -227,11 +231,18 @@ func TestRunStartsAnyway(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := store.NewMemory()
-	payments := filepath.Join(t.TempDir(), "payments.json") // the only one who names the payment
-	if err := os.WriteFile(payments, []byte(`{"payments":[{"tx":"`+tx[2:]+`"}]}`), 0o600); err != nil {
-		t.Fatal(err)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { // the only one who names the payment
+		if r.Method == http.MethodGet && r.URL.Path == "/internal/v1/kernel/payments" && r.Header.Get("X-Certen-Service-Token") != "" {
+			fmt.Fprintf(w, `{"payments":[{"tx":"%s"}]}`, tx[2:])
+		}
+	}))
+	defer gateway.Close()
+	c.Gateway, c.Payments = gateway.URL, []feed.List{{Name: "a", Gateway: true}}
+	t.Setenv("OUTCOME_SERVICE_TOKEN_SECRET", "")
+	if err := run(context.Background(), c, m, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "SECRET is empty") {
+		t.Fatalf("without the credential: %v", err)
 	}
-	c.Payments = []feed.List{{Name: "a", From: payments}}
+	t.Setenv("OUTCOME_SERVICE_TOKEN_SECRET", "k")
 	alone := l // of a payment that no list names, taken when the config wanted one operator
 	alone.TxHash, alone.Operators = "0x"+strings.Repeat("ab", 32), 1
 	if err := m.AddLeg(context.Background(), alone); err != nil {
@@ -255,6 +266,9 @@ func TestRunStartsAnyway(t *testing.T) {
 	}
 	if ctx.Err() != nil {
 		t.Errorf("a chain that is away, or wrong, keeps the others waiting:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "payment "+tx[2:]+": 1 legs taken") {
+		t.Errorf("the list of the gateway is not read:\n%s", out.String())
 	}
 	stop()
 	if err := <-done; err != nil {

@@ -25,7 +25,9 @@ import (
 type List struct {
 	Name string `json:"name"`
 	From string `json:"from"`
-	// Complete says that this list names every payment. Then one that only another list names is a fault of this one, or of whoever made the payment pass it by.
+	// Gateway stands in place of From: the list is the one of the config's gateway.
+	Gateway bool `json:"gateway"`
+	// Complete says that this list names every payment that Accumulate has executed. Then one that only another list names is a fault of this one, or of whoever made the payment pass it by.
 	Complete bool `json:"complete"`
 }
 
@@ -34,6 +36,7 @@ const (
 	perRound = 20               // transactions read from Accumulate in one round
 	first    = time.Minute      // the wait after a transaction could not be read, doubled each time
 	longest  = 6 * time.Hour    //
+	signing  = 10 * time.Minute // the wait where it still needs signatures
 	silent   = 15 * time.Minute // a list that does not answer for so long raises an alarm
 	unread   = 24 * time.Hour   // so does a transaction that cannot be read
 	missing  = 24 * time.Hour   // and one that a complete list does not name
@@ -45,9 +48,11 @@ type Feed struct {
 	Need   int             // how many operators' Accumulate nodes must give the same transaction
 	Serves map[uint64]bool // the chains of the worker
 	Store  store.Store
-	Read   func(ctx context.Context, txHash [32]byte) (accumulate.Record, int, error)
-	Log    func(string, ...any)
-	Now    func() time.Time
+	// Gateway asks the gateway for its list. Only a list of it needs this.
+	Gateway func(context.Context) (*http.Response, error)
+	Read    func(ctx context.Context, txHash [32]byte) (accumulate.Record, int, error)
+	Log     func(string, ...any)
+	Now     func() time.Time
 
 	done  map[string]bool // transactions whose legs are all in the store
 	again map[string]*wait
@@ -58,14 +63,21 @@ type Feed struct {
 type wait struct {
 	until time.Time
 	tried int
+	// pending: Accumulate has it, and it waits for signatures. So it is no payment yet, and nothing is wrong.
+	pending bool
 }
 
-// Check says what is wrong with the lists.
-func Check(lists []List) error {
+// Check says what is wrong with the lists. gateway: the config has one.
+func Check(lists []List, gateway bool) error {
 	seen := map[string]bool{}
 	for _, l := range lists {
-		if l.Name == "" || l.From == "" || seen[l.Name] {
-			return errors.New("each list needs a name of its own, and where it is from")
+		switch {
+		case l.Name == "" || (l.From == "") != l.Gateway || seen[l.Name]:
+			return errors.New("each list needs a name of its own, and where it is from: `from` or `gateway`, not both")
+		case l.Gateway && !gateway:
+			return fmt.Errorf("the list %s is of the gateway, and the config has none", l.Name)
+		case l.Gateway && l.Complete:
+			return fmt.Errorf("the list %s is of the gateway, which names only its own payments, and not those that have ended: it is not complete", l.Name)
 		}
 		seen[l.Name] = true
 	}
@@ -95,7 +107,7 @@ func (f *Feed) round(ctx context.Context) error {
 	named, answered := map[string][]string{}, map[string]bool{}
 	var order []string
 	for _, l := range f.Lists {
-		txs, err := get(ctx, l.From)
+		txs, err := f.get(ctx, l)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -118,14 +130,28 @@ func (f *Feed) round(ctx context.Context) error {
 			}
 		}
 	}
-	left := perRound
+	// New ones come first and then who has waited longest, so that many that cannot be read keep no other out.
+	due := slices.DeleteFunc(slices.Clone(order), func(tx string) bool {
+		w := f.again[tx]
+		return f.done[tx] || w != nil && f.Now().Before(w.until)
+	})
+	slices.SortStableFunc(due, func(a, b string) int { return f.since(a).Compare(f.since(b)) })
+	for _, tx := range due[:min(len(due), perRound)] {
+		if err := f.take(ctx, tx); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+	}
 	for _, tx := range order {
+		w := f.again[tx]
 		for _, l := range f.Lists {
 			subject := "payment " + tx + " in the list " + l.Name
 			if !l.Complete || !answered[l.Name] {
 				continue
 			}
-			if slices.Contains(named[tx], l.Name) {
+			if slices.Contains(named[tx], l.Name) || w != nil && w.pending {
 				if out, known := f.absent[subject]; out || !known { // the trouble may be from before the start
 					f.absent[subject] = false
 					if err := f.Store.TroubleOver(ctx, subject); err != nil {
@@ -139,13 +165,6 @@ func (f *Feed) round(ctx context.Context) error {
 				return err
 			}
 		}
-		if w := f.again[tx]; f.done[tx] || w != nil && f.Now().Before(w.until) || left == 0 {
-			continue
-		}
-		left--
-		if err := f.take(ctx, tx); err != nil {
-			return err
-		}
 	}
 	for tx := range f.again { // a name that all lists have dropped
 		if named[tx] == nil && len(answered) == len(f.Lists) {
@@ -156,6 +175,14 @@ func (f *Feed) round(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// since is when a transaction could first be read again; the zero time for one that was never read.
+func (f *Feed) since(tx string) time.Time {
+	if w := f.again[tx]; w != nil {
+		return w.until
+	}
+	return time.Time{}
 }
 
 // take reads one transaction and puts its legs into the store.
@@ -175,6 +202,10 @@ func (f *Feed) take(ctx context.Context, tx string) error {
 		if w == nil {
 			w = &wait{}
 			f.again[tx] = w
+		}
+		if w.pending = errors.Is(err, accumulate.ErrPending); w.pending {
+			w.until, w.tried = f.Now().Add(signing), 0
+			return f.Store.TroubleOver(ctx, "payment "+tx)
 		}
 		w.until = f.Now().Add(min(first<<min(w.tried, 10), longest))
 		w.tried++
@@ -255,16 +286,20 @@ func (f *Feed) trouble(ctx context.Context, subject, kind string, limit time.Dur
 }
 
 // get reads a list. One entry that is no transaction hash makes it no list: a list that is half understood would look like one that names less.
-func get(ctx context.Context, from string) ([]string, error) {
+func (f *Feed) get(ctx context.Context, l List) ([]string, error) {
 	var body io.ReadCloser
-	if strings.HasPrefix(from, "http://") || strings.HasPrefix(from, "https://") {
+	if l.Gateway || strings.HasPrefix(l.From, "http://") || strings.HasPrefix(l.From, "https://") {
 		ctx, stop := context.WithTimeout(ctx, 30*time.Second)
 		defer stop()
-		q, err := http.NewRequestWithContext(ctx, http.MethodGet, from, nil)
-		if err != nil {
-			return nil, errors.New("its address cannot be used")
+		ask := f.Gateway
+		if !l.Gateway {
+			q, err := http.NewRequestWithContext(ctx, http.MethodGet, l.From, nil)
+			if err != nil {
+				return nil, errors.New("its address cannot be used")
+			}
+			ask = func(context.Context) (*http.Response, error) { return http.DefaultClient.Do(q) }
 		}
-		a, err := http.DefaultClient.Do(q)
+		a, err := ask(ctx)
 		if err != nil {
 			return nil, errors.New("no answer") // the error names the address, which may hold a key
 		}
@@ -274,7 +309,7 @@ func get(ctx context.Context, from string) ([]string, error) {
 		}
 		body = a.Body
 	} else {
-		x, err := os.Open(from)
+		x, err := os.Open(l.From)
 		if err != nil {
 			return nil, err
 		}

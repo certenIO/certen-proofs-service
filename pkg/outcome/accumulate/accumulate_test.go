@@ -118,7 +118,19 @@ func TestRead(t *testing.T) {
 				return a
 			}, nil},
 			"no such record": {func(string, string) string { return `{"error":{"code":-33404,"message":"not found"}}` }, nil},
-			"no answer":      {func(string, string) string { return `<html>` }, nil},
+			"waits for signatures": {func(ask, a string) string {
+				if ask == "message" {
+					return strings.Replace(a, `"delivered"`, `"pending"`, 1)
+				}
+				return `{"error":{"code":-33404,"message":"not found"}}`
+			}, nil},
+			"failed": {func(ask, a string) string {
+				if ask == "message" {
+					return strings.Replace(a, `"delivered"`, `"unauthorized"`, 1)
+				}
+				return `{"error":{"code":-33404,"message":"not found"}}`
+			}, nil},
+			"no answer": {func(string, string) string { return `<html>` }, nil},
 		} {
 			if i == 1 && x.want != nil {
 				continue // the text to change is the first sample's
@@ -129,8 +141,12 @@ func TestRead(t *testing.T) {
 			if x.want != nil && !errors.Is(err, x.want) || x.want == nil && (err != nil || n != 1) {
 				t.Errorf("%s: %d operators, %v", name, n, err)
 			}
-			if _, _, err := Read(context.Background(), []Node{bad}, hash); (name == "no such record") != errors.Is(err, ErrNotOnMainChain) {
+			_, _, err = Read(context.Background(), []Node{bad}, hash)
+			if not := name == "no such record" || name == "failed" || name == "waits for signatures"; not != errors.Is(err, ErrNotOnMainChain) {
 				t.Errorf("%s alone: %v", name, err)
+			}
+			if (name == "waits for signatures") != errors.Is(err, ErrPending) {
+				t.Errorf("%s alone: is it pending? %v", name, err)
 			}
 		}
 	}

@@ -118,7 +118,10 @@ func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Pu
 	return said[len(before):], nil
 }
 
-const path = "/internal/v1/kernel/status"
+const (
+	path     = "/internal/v1/kernel/status"
+	payments = "/internal/v1/kernel/payments"
+)
 
 // Sender brings the messages to the gateway.
 type Sender struct {
@@ -149,17 +152,42 @@ const (
 // inRow: after so many the gateway is in trouble, and not the messages. Then one message in each pass is enough to find out.
 const inRow = 3
 
-// NewSender takes the gateway's address without a path, and the secret of the credential OUTCOME.
-func NewSender(gateway, secret string, s store.Store, log func(string, ...any)) (*Sender, error) {
+// host checks the gateway's address, which has no path, and the secret of the credential OUTCOME. The client follows no redirect.
+func host(gateway, secret string) (string, *http.Client, error) {
 	u, err := url.Parse(gateway)
 	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.User != nil {
-		return nil, errors.New("the gateway's address must be http(s)://host and nothing more")
+		return "", nil, errors.New("the gateway's address must be http(s)://host and nothing more")
 	}
 	if secret == "" {
-		return nil, errors.New("there is a gateway in the config, and OUTCOME_SERVICE_TOKEN_SECRET is empty")
+		return "", nil, errors.New("there is a gateway in the config, and OUTCOME_SERVICE_TOKEN_SECRET is empty")
 	}
 	c := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &Sender{u.Scheme + "://" + u.Host + path, []byte(secret), c, s, log, time.Now, map[int64]wait{}, 0}, nil
+	return u.Scheme + "://" + u.Host, c, nil
+}
+
+// NewSender takes the gateway's address and the secret of the credential OUTCOME.
+func NewSender(gateway, secret string, s store.Store, log func(string, ...any)) (*Sender, error) {
+	at, c, err := host(gateway, secret)
+	if err != nil {
+		return nil, err
+	}
+	return &Sender{at + path, []byte(secret), c, s, log, time.Now, map[int64]wait{}, 0}, nil
+}
+
+// Payments gives the question for the gateway's list of signed kernel intents that have not ended.
+func Payments(gateway, secret string) (func(context.Context) (*http.Response, error), error) {
+	at, c, err := host(gateway, secret)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) (*http.Response, error) {
+		q, err := http.NewRequestWithContext(ctx, http.MethodGet, at+payments, nil)
+		if err != nil {
+			return nil, err
+		}
+		sign(q, []byte(secret), payments, nil)
+		return c.Do(q)
+	}, nil
 }
 
 // Run sends what there is, and looks again after a while, until ctx ends.
@@ -260,10 +288,8 @@ func (s *Sender) send(ctx context.Context, body []byte) (int, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	nonce := make([]byte, 16)
-	_, _ = rand.Read(nonce) // never fails
 	q.Header.Set("Content-Type", "application/json")
-	q.Header.Set("X-Certen-Service-Token", token(s.secret, time.Now().Unix(), hex.EncodeToString(nonce), body))
+	sign(q, s.secret, path, body)
 	a, err := s.client.Do(q)
 	if err != nil {
 		return 0, "", err
@@ -273,9 +299,20 @@ func (s *Sender) send(ctx context.Context, body []byte) (int, string, error) {
 	return a.StatusCode, fmt.Sprintf("%q", said), err
 }
 
-// token is the gateway's scheme for calls between services (clients/downstream-auth.ts), over the exact bytes of the body.
-func token(secret []byte, at int64, nonce string, body []byte) string {
+func sign(q *http.Request, secret []byte, path string, body []byte) {
+	nonce := make([]byte, 16)
+	_, _ = rand.Read(nonce) // never fails
+	q.Header.Set("X-Certen-Service-Token", token(secret, time.Now().Unix(), q.Method, path, hex.EncodeToString(nonce), body))
+}
+
+// token is the gateway's scheme for calls between services (clients/downstream-auth.ts), over the exact bytes of the body. A call without a body has
+// no hash of it.
+func token(secret []byte, at int64, method, path, nonce string, body []byte) string {
+	hash := ""
+	if body != nil {
+		hash = fmt.Sprintf("%x", sha256.Sum256(body))
+	}
 	m := hmac.New(sha256.New, secret)
-	fmt.Fprintf(m, "%d.POST.%s.%d.%x.%s", at, path, len(body), sha256.Sum256(body), nonce)
-	return fmt.Sprintf("t=%d,m=POST,kv=v1,n=%s,v1=%x", at, nonce, m.Sum(nil))
+	fmt.Fprintf(m, "%d.%s.%s.%d.%s.%s", at, method, path, len(body), hash, nonce)
+	return fmt.Sprintf("t=%d,m=%s,kv=v1,n=%s,v1=%x", at, method, nonce, m.Sum(nil))
 }

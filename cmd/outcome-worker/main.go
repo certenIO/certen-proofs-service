@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -59,7 +60,7 @@ type Config struct {
 	Payments []feed.List `json:"payments"`
 	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
 	Verifier string `json:"verifier"`
-	// Gateway hears how far each leg is, when it is set (https://host). Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
+	// Gateway hears how far each leg is, when it is set (https://host), and may be asked for a list of payments. Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
 	Gateway string `json:"gateway"`
 }
 
@@ -121,7 +122,7 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if err := accumulate.Check(c.Accumulate); err != nil {
 		return fmt.Errorf("the config: %w", err)
 	}
-	if err := feed.Check(c.Payments); err != nil {
+	if err := feed.Check(c.Payments, c.Gateway != ""); err != nil {
 		return fmt.Errorf("the config: %w", err)
 	}
 	if args[0] == "run" {
@@ -192,6 +193,11 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 			Read: func(ctx context.Context, hash [32]byte) (accumulate.Record, int, error) {
 				return accumulate.Read(ctx, c.Accumulate, hash)
 			}}
+		if slices.ContainsFunc(c.Payments, func(l feed.List) bool { return l.Gateway }) {
+			if f.Gateway, err = status.Payments(c.Gateway, os.Getenv("OUTCOME_SERVICE_TOKEN_SECRET")); err != nil {
+				return err
+			}
+		}
 		for id := range w.Chains {
 			f.Serves[id] = true
 		}

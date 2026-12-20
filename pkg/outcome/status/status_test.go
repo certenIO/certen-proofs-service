@@ -147,7 +147,7 @@ func TestNoNumberThatTheGatewayCannotRead(t *testing.T) {
 // The gateway's own verifyServiceToken (commit eef727c) takes this token for this body.
 func TestToken(t *testing.T) {
 	const want = "t=1797811199,m=POST,kv=v1,n=0011,v1=6127d30caf6c180dcb6e149ca6dcd9fd1938718df83532745be8b67ebc63b11f"
-	if got := token([]byte("test-secret"), 1797811199, "0011", []byte(`{"a":"<é>"}`)); got != want {
+	if got := token([]byte("test-secret"), 1797811199, "POST", path, "0011", []byte(`{"a":"<é>"}`)); got != want {
 		t.Fatal(got)
 	}
 }
@@ -173,7 +173,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var at int64
 	_, _ = fmt.Sscanf(parts[0], "t=%d", &at)
-	if nonce := parts[3][2:]; g.seen[nonce] || token([]byte("k"), at, nonce, raw) != strings.Join(parts, ",") || time.Since(time.Unix(at, 0)) > time.Minute {
+	if nonce := parts[3][2:]; g.seen[nonce] || token([]byte("k"), at, "POST", path, nonce, raw) != strings.Join(parts, ",") || time.Since(time.Unix(at, 0)) > time.Minute {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	} else {
@@ -380,5 +380,42 @@ func TestSender(t *testing.T) {
 	}
 	if _, err := NewSender("https://gw.example", "", s, t.Logf); err == nil {
 		t.Error("no secret")
+	}
+}
+
+// The gateway's list is asked for with the same credential. Its token is for a GET without a body, as clients/downstream-auth.ts of the gateway makes it.
+func TestPayments(t *testing.T) {
+	if got := token([]byte("test-secret"), 1797811199, "GET", payments, "0011", nil); got != "t=1797811199,m=GET,kv=v1,n=0011,v1=d6a5ef7968036b41ae2ce05e98180efb1e29b60851378db3fdfa5bc30328dcd9" {
+		t.Error(got)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(r.Header.Get("X-Certen-Service-Token"), ",")
+		var at int64
+		if _, err := fmt.Sscanf(parts[0], "t=%d", &at); err != nil || len(parts) != 5 || r.Method != "GET" || r.URL.Path != "/internal/v1/kernel/payments" ||
+			token([]byte("k"), at, "GET", r.URL.Path, parts[3][2:], nil) != strings.Join(parts, ",") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		http.Redirect(w, r, "/elsewhere", http.StatusFound) // which is not followed
+	}))
+	defer srv.Close()
+	for secret, want := range map[string]int{"k": http.StatusFound, "x": http.StatusUnauthorized} {
+		ask, err := Payments(srv.URL, secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := ask(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Body.Close()
+		if a.StatusCode != want {
+			t.Errorf("%s: %d", secret, a.StatusCode)
+		}
+	}
+	for _, x := range [][2]string{{srv.URL, ""}, {"ftp://x", "k"}, {srv.URL + "/path", "k"}} {
+		if _, err := Payments(x[0], x[1]); err == nil {
+			t.Error(x)
+		}
 	}
 }
