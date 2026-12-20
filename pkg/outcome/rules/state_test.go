@@ -142,6 +142,32 @@ func TestStateVectorsCoverAndRebuild(t *testing.T) {
 	}
 }
 
+// The rules of a leg that did not run that CheckState judges (zkev/1, GO-ROWS-FOR-C07 section F): for each, the vectors hold an honest case and one
+// that is refused under the rule's name, and CheckState gives that name. state_events, which the worker avoids by writing nothing beyond what the
+// rules ask for, is in the worker's TestSectionF; outcome_form and created_log too; 7, 17 and 18 are the worker's.
+func TestSectionFVectors(t *testing.T) {
+	v := loadStates(t)
+	got := map[string]int{}
+	for _, c := range v.Cases {
+		if CheckState(c.Leg, c.Releases, c.Core, c.State, sources(v.next, c.Final, c.Receipts)) == c.Want {
+			got[c.Want]++
+		}
+	}
+	for rule, names := range map[int][]string{
+		3: {badBeforeBlock}, 4: {badBlockTime}, 5: {badCreated}, 6: {badHistory}, 8: {controlMissing, badControl}, 9: {badUsed}, 10: {badAfterTx},
+		11: {badFloor}, 12: {badReason}, 13: {badCanonical}, 14: {badEdges, edgesMissing}, 15: {badProofEvent}, 16: {badAuthorization},
+	} {
+		for _, n := range names {
+			if got[n] == 0 {
+				t.Errorf("rule %d: no vector is refused as %s", rule, n)
+			}
+		}
+	}
+	if got[""] == 0 {
+		t.Error("no honest vector")
+	}
+}
+
 // kernelRuns is what the real CertenKernel logged and stored (testdata/kernel/run.sh).
 type kernelRuns struct {
 	Format, KernelSource string

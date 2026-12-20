@@ -41,12 +41,15 @@ func TestParse(t *testing.T) {
 		t.Fatal("the release of a time")
 	}
 	for name, x := range map[string][2]string{
-		"format":    {"certen-release-list/1", "certen-release-list/2"},
-		"validFrom": {`"validFrom":"1797638400"`, `"validFrom":"1797811200"`},
-		"salt":      {`"creationHash":`, `"salt":"0x","creationHash":`},
-		"build":     {"0x8a0b7b02b9b21ff353a243a45761de8822b0097a693221a18fac4ca865361a25", "0xa0b2b5d503289ec52a13cea5a74a5a5b086f49fe07385df9ebce493dd4d9da33"},
-		"asserter":  {`"effectAsserter":null`, `"effectAsserter":{}`},
-		"height":    {`"height":"18915203"`, `"height":"x"`},
+		"format":        {"certen-release-list/1", "certen-release-list/2"},
+		"validFrom":     {`"validFrom":"1797638400"`, `"validFrom":"1797811200"`},
+		"salt":          {`"creationHash":`, `"salt":"0x","creationHash":`},
+		"build":         {"0x8a0b7b02b9b21ff353a243a45761de8822b0097a693221a18fac4ca865361a25", "0xa0b2b5d503289ec52a13cea5a74a5a5b086f49fe07385df9ebce493dd4d9da33"},
+		"asserter":      {`"effectAsserter":null`, `"effectAsserter":{}`},
+		"height":        {`"height":"18915203"`, `"height":"x"`},
+		"runtime code":  {`"runtimeCode"`, `"runtimeCodeOf"`},
+		"offset":        {`"principalHashOffsets":[`, `"principalHashOffsets":[99999999,`},
+		"control place": {`"controlHashOffsets":[`, `"controlHashOffsets":[-1,`},
 	} {
 		bad := bytes.ReplaceAll(two, []byte(x[0]), []byte(x[1]))
 		if bytes.Equal(bad, two) {

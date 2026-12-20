@@ -123,6 +123,8 @@ type pass struct {
 	leg      store.Leg
 	intent   accumulate.Intent
 	kernel   common.Address
+	account  [32]byte         // the id of the account whose kind of leg this is, as the leaf and an anchor's record hold it
+	creation *evidence.Kernel // what its creation said, once the history is read
 	rule     rules.Leg
 	releases []rules.Release
 	final    *types.Header
@@ -260,7 +262,7 @@ func (p *pass) open() error {
 		return err
 	}
 	leaf := derivation.Leaf(g, account, in.TxHash)
-	p.intent, p.kernel, p.releases = in, g.Kernel, p.w.Releases.Rules(p.leg.ChainID)
+	p.intent, p.kernel, p.account, p.releases = in, g.Kernel, account, p.w.Releases.Rules(p.leg.ChainID)
 	p.rule = rules.Leg{TxHash: p.leg.TxHash, Kind: g.Kind, Leaf: hx(leaf[:]), Epoch: hx(g.Epoch[:]), NotAfter: g.NotAfter, Time: p.leg.Record.Time, ByEpoch: p.byEpoch()}
 	if g.Epoch == [32]byte{} {
 		p.rule.Epoch = "0"
@@ -417,6 +419,7 @@ func (p *pass) ran() int {
 // build makes the files of a leg that the chain has decided in block `at`, which is D.
 func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence.Inclusion, marks []uint64, d rules.Decision, at *types.Header) error {
 	rel := p.w.Releases.InForce(p.leg.ChainID, at.Time)
+	p.creation = kernel
 	block, err := evidence.Header(at)
 	if err != nil {
 		return err
@@ -501,6 +504,11 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 			}); err != nil {
 				return err
 			}
+		}
+	}
+	if way != nil && notRun {
+		if err := way.checkRecord(shown[common.HexToAddress(row.Anchor)], p.leg.TxHash, p.account); err != nil {
+			return err
 		}
 	}
 	if way != nil {
@@ -803,6 +811,11 @@ func (p *pass) showState(ctx context.Context, name string, c rules.Core, marks [
 	s, err := p.state(f, W)
 	if err != nil {
 		return err
+	}
+	if code, err := p.w.Releases.KernelCode(p.creation.CreationHash, p.creation.PrincipalURL, p.creation.ControlURL); err != nil {
+		return err
+	} else if k.CodeHash != code {
+		return held("evidence_refused:kernel_code", "the kernel has other code at block %d than its build", W)
 	}
 	s.Used = k.Slots[usedSlot(p.rule.Kind, p.leg.TxHash)] != common.Hash{}
 	s.AfterUsed = p.rule.AfterTx != "" && k.Slots[usedSlot(1, p.rule.AfterTx)] != common.Hash{} // not asked for when the epoch moved

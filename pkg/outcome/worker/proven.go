@@ -27,6 +27,28 @@ type path struct {
 	named    []uint64                // the three heights of the statement, the first being N+1
 	wrapped  []uint64                // the ends of the wrapped steps
 	headers  map[uint64]rules.Header // what the light client's events say
+	proof    types.Log               // the first IntentProven, whose words the anchor's record holds
+}
+
+// checkRecord says whether the anchor's record of the leg at W holds what its first proof said (zkev/1, rule 17 of a leg that did not run). Later
+// proofs of the same hash may add the flags 1 and 16 to it, nothing else.
+func (x *path) checkRecord(anchor chain.Account, txHash string, account [32]byte) error {
+	s := recordSlots(common.HexToHash(txHash), 0, 4)
+	word := func(i int) common.Hash { return common.BytesToHash(x.proof.Data[32*i : 32*i+32]) }
+	r := anchor.Slots[s[3]]
+	flags, said := binary.BigEndian.Uint32(r[12:16]), word(3)
+	switch {
+	case r[7] != 1:
+		return held("evidence_refused:anchor_record", "the anchor holds no record of the leg")
+	case anchor.Slots[s[0]] != x.proof.Topics[2] || anchor.Slots[s[1]] != word(0) || anchor.Slots[s[2]] != account:
+		return held("evidence_refused:anchor_record", "the account or the commitment of the anchor's record is not the one of the proof")
+	case common.BytesToHash(r[24:32]) != word(1) || common.BytesToHash(r[16:24]) != word(2) || common.BytesToHash(r[8:12]) != word(4):
+		return held("evidence_refused:anchor_record", "the height, the index or the executor of the anchor's record is not the one of the proof")
+	case common.BytesToHash(said[28:]) != said || flags&binary.BigEndian.Uint32(said[28:]) != binary.BigEndian.Uint32(said[28:]) ||
+		(flags^binary.BigEndian.Uint32(said[28:]))&^17 != 0:
+		return held("evidence_refused:anchor_record", "the flags of the anchor's record are not the ones of the proof")
+	}
+	return nil
 }
 
 func headerSlots(heights []uint64) []common.Hash {
@@ -58,11 +80,11 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 	}
 	a.Event, a.Adapter, a.Anchor, a.LightClient = in, &row.Adapter, &row.Anchor, &row.LightClient
 	next := r.Logs[r.At+1] // FirstProof has required it
-	if len(l.Data) < 64 || len(next.Data) < 96 {
+	if len(l.Data) < 160 || len(l.Topics) < 3 || len(next.Data) < 96 {
 		return nil, errLogs
 	}
 	height := func(data []byte, i int) uint64 { return binary.BigEndian.Uint64(data[32*i+24 : 32*i+32]) }
-	x := path{named: []uint64{height(l.Data, 1), height(next.Data, 0), height(next.Data, 2)}, headers: map[uint64]rules.Header{}}
+	x := path{named: []uint64{height(l.Data, 1), height(next.Data, 0), height(next.Data, 2)}, headers: map[uint64]rules.Header{}, proof: l}
 
 	lc, err := row.Light()
 	if err != nil {
@@ -139,7 +161,9 @@ func (p *pass) checkPath(ctx context.Context, row release.Row, x *path, shown ch
 	named := map[uint64]string{}
 	for _, h := range x.named {
 		named[h] = x.headers[h].Hash
-		if r, ok := record(h); notRun && (!ok || r.Hash != named[h]) {
+		if r, ok := record(h); notRun && !ok {
+			return held("evidence_refused:header_anchored", "the light client has no header %d", h)
+		} else if notRun && r.Hash != named[h] {
 			return held("evidence_refused:header_fork", "the light client does not hold the header %d of its event", h)
 		}
 	}

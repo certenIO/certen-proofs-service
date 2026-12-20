@@ -10,6 +10,10 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+
 	"github.com/certen/proofs-service/pkg/outcome/rules"
 )
 
@@ -46,6 +50,10 @@ type Build struct {
 	CreationHash string          `json:"creationHash"`
 	Deployer     string          `json:"deployer"`
 	Salt         json.RawMessage `json:"salt"`
+	// The code that the creation leaves, with zeros where it puts the hashes of the two account URLs.
+	RuntimeCode          string `json:"runtimeCode"`
+	PrincipalHashOffsets []int  `json:"principalHashOffsets"`
+	ControlHashOffsets   []int  `json:"controlHashOffsets"`
 }
 
 // Release is one release. SHA256 is the hash of its canonical bytes, by which evidence names it.
@@ -92,6 +100,9 @@ func Parse(raw []byte) (List, error) {
 		for _, b := range r.Kernels {
 			if b.Salt != nil || builds[b.CreationHash] {
 				return nil, fmt.Errorf("release %q: a kernel build has a salt, or stands there twice", r.ID)
+			}
+			if _, err := b.code("acc://", "acc://"); err != nil {
+				return nil, fmt.Errorf("release %q: %w", r.ID, err)
 			}
 			builds[b.CreationHash] = true
 		}
@@ -155,6 +166,42 @@ func (l List) Rules(chainID uint64) []rules.Release {
 		out = append(out, x)
 	}
 	return out
+}
+
+// code is the hash of the code that a kernel of the build has, made for these two accounts.
+func (b Build) code(principal, control string) (common.Hash, error) {
+	code, err := hexutil.Decode(b.RuntimeCode)
+	if err != nil || len(code) == 0 {
+		return common.Hash{}, fmt.Errorf("kernel build %s: no runtime code", b.CreationHash)
+	}
+	for _, x := range []struct {
+		url     string
+		offsets []int
+	}{{principal, b.PrincipalHashOffsets}, {control, b.ControlHashOffsets}} {
+		if len(x.url) < 6 || len(x.offsets) == 0 {
+			return common.Hash{}, fmt.Errorf("kernel build %s: no place for the account %q", b.CreationHash, x.url)
+		}
+		id := sha256.Sum256([]byte(x.url[6:])) // without acc://
+		for _, o := range x.offsets {
+			if o < 0 || o+32 > len(code) {
+				return common.Hash{}, fmt.Errorf("kernel build %s: an offset outside its code", b.CreationHash)
+			}
+			copy(code[o:], id[:])
+		}
+	}
+	return crypto.Keccak256Hash(code), nil
+}
+
+// KernelCode is the hash of the code of a kernel, by the build that its creation names.
+func (l List) KernelCode(creationHash, principal, control string) (common.Hash, error) {
+	for _, r := range l {
+		for _, b := range r.Kernels {
+			if b.CreationHash == creationHash {
+				return b.code(principal, control)
+			}
+		}
+	}
+	return common.Hash{}, fmt.Errorf("no kernel build %s in the releases", creationHash)
 }
 
 // InForce is the release that judges a block with time t (C9).
