@@ -247,6 +247,7 @@ func (g *Gate) openJob(c *Config, name string, j JobConfig, keys map[common.Addr
 			},
 			ceiling:    w.affordable(newCeiling(maxWei, int64(cc.NativeUSD*1e6), int64(cc.MaxCostUSD*1e6))),
 			stuckAfter: defaultSenderStuckAfter, sendWait: defaultSenderSendWait, resumeWait: defaultSenderResumeWait, poll: defaultSenderPoll}
+		w.sender.over = func(key string) bool { o := g.orders.get(key); return o != nil && w.ended(o) != "" }
 		g.workers[id][name] = w
 	}
 	return nil

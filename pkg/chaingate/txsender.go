@@ -1,6 +1,7 @@
 // Copied from the validator repository, pkg/execution/tx_sender.go at 24b89604f08244ed08a27f6e7cedd5029f66f3a5. Changed: the
 // package name, the ethrpc import path, the estimate error, which is returned without the validator-only wrapper, when a nonce counts
-// as used by another transaction (only in a final block), and the file writing, which is this package's.
+// as used by another transaction (only in a final block), the file writing, which is this package's, no higher fee for a transaction
+// that is over, its replacement by an empty one (useUp), and the report that every node refuses one in flight (RefusedInFlightError).
 
 package chaingate
 
@@ -132,6 +133,18 @@ func (e *SenderUnavailableError) Error() string {
 }
 func (e *SenderUnavailableError) Unwrap() error { return e.Err }
 
+// RefusedInFlightError: every provider refuses outright what is recorded as in flight at the key's next nonce. Its record stays;
+// the caller decides. A provider may still have it from before.
+type RefusedInFlightError struct {
+	Nonce uint64
+	Err   error
+}
+
+func (e *RefusedInFlightError) Error() string {
+	return fmt.Sprintf("nonce %d: %v", e.Nonce, e.Err)
+}
+func (e *RefusedInFlightError) Unwrap() error { return e.Err }
+
 // ErrNonceConsumedElsewhere: the nonce was mined by a transaction this sender did not broadcast, so
 // none of this request's hashes executed. The payload did not run.
 var ErrNonceConsumedElsewhere = errors.New("nonce consumed by a transaction this sender did not broadcast; the payload did not execute")
@@ -148,6 +161,7 @@ type txSender struct {
 	ceiling feeCeiling
 	outbox  *txOutbox
 	logf    func(string, ...interface{})
+	over    func(owner string) bool // true: no higher fee for this one any more
 
 	// stuckAfter is how long a broadcast may go unmined before it is replaced (measured from its
 	// persisted LastSent, so it survives restarts); sendWait bounds a Send; resumeWait bounds each
@@ -282,7 +296,11 @@ func (s *txSender) driveToResult(ctx context.Context, entry *outboxEntry, latest
 				Hashes: append([]string(nil), entry.Hashes...), Err: context.DeadlineExceeded}
 		}
 		if nerr == nil && mined <= entry.Nonce && time.Since(entry.LastSent) >= s.stuckAfter {
-			if next := s.unstick(ctx, entry, latest, mined == entry.Nonce, onBroadcast); next != nil {
+			next, refused := s.unstick(ctx, entry, latest, mined == entry.Nonce, onBroadcast)
+			if refused != nil {
+				return nil, "", &RefusedInFlightError{entry.Nonce, refused}
+			}
+			if next != nil {
 				latest = next
 			}
 		}
@@ -302,17 +320,18 @@ func (s *txSender) driveToResult(ctx context.Context, entry *outboxEntry, latest
 // transaction waiting behind a lower nonce, or already priced at the market, is not stuck on price,
 // and raising its fee pass after pass would compound without bound. In every other case - and when
 // the ceiling will not pay for an acceptable replacement - the latest transaction is re-broadcast
-// unchanged, which puts back one a node dropped or evicted. Returns the replacement, or nil.
+// unchanged, which puts back one a node dropped or evicted. Returns the replacement, or nil; and why, when every node refuses
+// the re-broadcast outright though the chain is at its nonce.
 func (s *txSender) unstick(ctx context.Context, entry *outboxEntry, latest *types.Transaction, next bool,
-	onBroadcast func(uint64, string)) *types.Transaction {
+	onBroadcast func(uint64, string)) (replacement *types.Transaction, refused error) {
 
 	req, err := entry.request()
-	if err == nil && next && s.underpriced(ctx, latest) {
+	if err == nil && next && !(s.over != nil && s.over(entry.Owner)) && s.underpriced(ctx, latest) {
 		tx, _, perr := s.priceAndSign(ctx, req, latest)
 		if perr == nil {
 			if _, berr := s.broadcast(ctx, entry, tx, false, onBroadcast); berr == nil {
 				s.logf("[TX-SENDER] %s nonce=%d replaced with %s (higher fee)", entry.Label, entry.Nonce, tx.Hash().Hex())
-				return tx
+				return tx, nil
 			} else {
 				s.logf("[TX-SENDER] %s nonce=%d replacement not recorded: %v", entry.Label, entry.Nonce, berr)
 			}
@@ -325,10 +344,40 @@ func (s *txSender) unstick(ctx context.Context, entry *outboxEntry, latest *type
 	}
 	if serr := s.client.SendTransaction(ctx, latest); serr != nil && !strings.Contains(strings.ToLower(serr.Error()), "already known") {
 		s.logf("[TX-SENDER] %s nonce=%d re-broadcast of %s: %v", entry.Label, entry.Nonce, latest.Hash().Hex(), serr)
+		if next && isDefinitiveRejection(strings.ToLower(serr.Error())) {
+			refused = ethrpc.RedactError(serr)
+		}
 	}
 	s.outbox.touch(entry.Nonce, time.Now())
 	entry.LastSent = time.Now()
-	return nil
+	return nil, refused
+}
+
+// useUp puts an empty transfer from the key to itself in the place of what is in flight at entry's nonce, and gives the record to
+// owner. One write of the record does both, and the new transaction has the same nonce, so of the two only one can run. Its fee is
+// above the old one's where the ceiling allows that; where not, it is the ceiling's: a node that has the old one then keeps it, and
+// one that has not takes this one.
+func (s *txSender) useUp(ctx context.Context, entry *outboxEntry, owner string, gasCeiling uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, err := s.latestTx(entry)
+	if err != nil {
+		return err
+	}
+	req := SendRequest{Nonce: entry.Nonce, To: s.from, GasCeiling: gasCeiling, Label: entry.Label}
+	if req.Gas, err = s.gasLimitFor(ctx, req); err != nil {
+		return err
+	}
+	tx, _, err := s.priceAndSign(ctx, req, prev)
+	if errors.Is(err, errReplacementAboveCeiling) {
+		tx, _, err = s.priceAndSign(ctx, req, nil)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.broadcast(ctx, &outboxEntry{Nonce: entry.Nonce, Label: entry.Label, Owner: owner, To: s.from.Hex(), Data: "0x",
+		Value: "0", Gas: req.Gas}, tx, false, nil)
+	return err
 }
 
 // underpriced reports whether tx pays less than the network charges now: a fee cap below the current
@@ -515,6 +564,18 @@ func isDefinitiveRejection(msg string) bool {
 		"nonce too high",
 		"nonce gap",
 	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHopeless is the part of isDefinitiveRejection that neither time nor money nor another price changes: what is wrong is the
+// transaction itself. Anything else, an unknown refusal too, can get better.
+func isHopeless(msg string) bool {
+	for _, s := range []string{"intrinsic gas too low", "exceeds block gas limit", "invalid sender", "invalid chain id", "chain id mismatch",
+		"oversized data", "gas uint64 overflow", "negative value"} {
 		if strings.Contains(msg, s) {
 			return true
 		}

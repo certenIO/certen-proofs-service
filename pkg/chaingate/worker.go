@@ -131,6 +131,7 @@ type worker struct {
 	paused   map[string]pause
 	maxPause time.Duration
 	signing  string // the order a first transaction is being signed for
+	freeing  string // the empty transfer being signed for a nonce at which another order is in flight
 
 	mu      sync.Mutex
 	balance *big.Int
@@ -172,12 +173,20 @@ func (w *worker) pass(ctx context.Context) error {
 		w.balance = bal
 		w.mu.Unlock()
 	}
+	ending := w.useUp(ctx) // when it cannot yet, what is mined is followed all the same
 	inFlight := w.sender.Resume(ctx)
+	var refused *RefusedInFlightError
+	if errors.As(inFlight, &refused) {
+		inFlight = w.letGo(ctx, refused)
+	}
 	if err := w.settle(); err != nil {
 		return err
 	}
 	if err := w.confirm(ctx); err != nil {
 		return err
+	}
+	if ending != nil {
+		return ending
 	}
 	if inFlight != nil {
 		return inFlight
@@ -197,6 +206,110 @@ func (w *worker) pass(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// useUp ends the sending of an order that is in flight past its end time: an empty transfer takes its nonce, so that it and the
+// orders behind it do not wait for ever. Not at once: for the time after which the sender calls a transaction stuck, what was
+// sent last, or put back by a reorganisation, may still get into a block.
+func (w *worker) useUp(ctx context.Context) error {
+	for _, e := range w.sender.outbox.entries() {
+		o := w.orders.get(e.Owner)
+		if o == nil || w.ended(o) == "" {
+			continue
+		}
+		since := time.Unix(o.NotAfter+1, 0)
+		if o.Updated.After(since) {
+			since = o.Updated
+		}
+		if o.State != Queued && time.Since(since) < w.sender.stuckAfter { // queued: it was begun already
+			continue
+		}
+		if err := w.replace(ctx, e, o); err != nil {
+			return fmt.Errorf("order %s has ended, and its nonce %d is not used up yet: %w", o.ID, e.Nonce, err)
+		}
+	}
+	return nil
+}
+
+// replace puts an empty transfer in the place of an order in flight, unless that is mined or its nonce is spent: then the sender
+// finds the result. The order waits in the queue from then on. Should it run after all, its receipt is found there (earlier).
+func (w *worker) replace(ctx context.Context, e *outboxEntry, o *Order) error {
+	for _, h := range e.Hashes {
+		if _, err := w.sender.client.TransactionReceipt(ctx, common.HexToHash(h)); err == nil {
+			return nil
+		} else if !errors.Is(err, ethereum.NotFound) {
+			return err
+		}
+	}
+	if n, err := w.sender.client.NonceAt(ctx, w.from, nil); err != nil || n > e.Nonce {
+		return err
+	}
+	head, err := w.chain.latest(ctx)
+	if err != nil {
+		return err
+	}
+	var x *Order
+	if l := w.orders.list(func(x *Order) bool { return w.mine(Queued)(x) && x.Frees != nil && *x.Frees == e.Nonce }); len(l) > 0 {
+		x = l[0]
+	} else if x, err = w.transfer(o, e.Nonce); err != nil {
+		return err
+	}
+	if o.State != Queued {
+		if err := w.wait(o, fmt.Sprintf("%snonce %d can still be used by what was signed for it", w.ended(o), e.Nonce), w.maxPause); err != nil {
+			return err
+		}
+	}
+	w.freeing = x.key()
+	err = w.sender.useUp(ctx, e, x.key(), min(w.maxTxGas, head.GasLimit/100*99))
+	w.freeing = ""
+	if err != nil {
+		return err
+	}
+	_, err = w.orders.change(x.key(), func(x *Order) { x.State, x.Nonce, x.Reason = Sent, &e.Nonce, "" })
+	return err
+}
+
+// letGo puts an order in flight that every provider refuses back in the queue, as if its first sending had been refused: what was
+// signed for it is remembered, and the next order may take the nonce. Below another one in flight that would leave a nonce nobody
+// fills, so there an empty transfer takes it.
+func (w *worker) letGo(ctx context.Context, r *RefusedInFlightError) error {
+	for _, e := range w.sender.outbox.entries() {
+		if e.Nonce != r.Nonce {
+			continue
+		}
+		o := w.orders.get(e.Owner)
+		if o == nil {
+			return r
+		}
+		if w.sender.outbox.next() > r.Nonce+1 { // also above one that is mined: a reorganisation may have dropped that too
+			if o.Frees != nil {
+				return r
+			}
+			return w.replace(ctx, e, o)
+		}
+		if err := w.refused(o, r.Err); err != nil {
+			return err
+		}
+		w.sender.outbox.delete(e.Nonce)
+	}
+	return nil
+}
+
+// noGood begins the reason of an order that no provider will ever take as it is.
+const noGood = "every provider refuses it, and waiting does not change that: "
+
+// refused puts an order back that no provider took. It is tried again ever more rarely: after a refused signature the longest pause
+// is ten times the usual one, because each signature is looked up before every later try.
+func (w *worker) refused(o *Order, why error) error {
+	msg, most := why.Error(), w.maxPause
+	if isDefinitiveRejection(strings.ToLower(msg)) {
+		most *= 10
+	}
+	if isHopeless(strings.ToLower(msg)) {
+		msg = noGood + msg
+		w.logf("ALARM chain %d %s: order %s: %s", w.chain.id, w.job, o.ID, msg)
+	}
+	return w.wait(o, msg, most)
 }
 
 func (w *worker) balanceNow(ctx context.Context) (*big.Int, error) {
@@ -407,12 +520,20 @@ func (w *worker) free(o *Order, nonce uint64) error {
 	})) > 0 {
 		return nil
 	}
+	_, err := w.transfer(o, nonce)
+	return err
+}
+
+// transfer makes the order for the empty transfer that uses up a nonce for another order.
+func (w *worker) transfer(o *Order, nonce uint64) (*Order, error) {
 	now := time.Now()
-	w.logf("chain %d %s: an empty transfer uses up nonce %d, because %s has ended and could still run with it", w.chain.id, w.job, nonce, o.ID)
+	w.logf("chain %d %s: an empty transfer uses up nonce %d, because order %s could still run with it and is not to", w.chain.id, w.job, nonce, o.ID)
+	x := &Order{ID: fmt.Sprintf("free/%d/%s", nonce, o.ID), Chain: o.Chain, Job: o.Job, To: w.from, // no caller may use a "/"
+		NotAfter: now.Add(maxAhead).Unix(), State: Queued, Frees: &nonce, For: o.key(), Created: now.UTC(),
+		From: w.from} // what is signed for it is saved before it is marked as sent
 	w.orders.mu.Lock()
 	defer w.orders.mu.Unlock()
-	return w.orders.write(&Order{ID: fmt.Sprintf("free/%d/%s", nonce, o.ID), Chain: o.Chain, Job: o.Job, To: w.from, // no caller may use a "/"
-		NotAfter: now.Add(maxAhead).Unix(), State: Queued, Frees: &nonce, For: o.key(), Created: now.UTC()})
+	return x.clone(), w.orders.write(x)
 }
 
 // note saves what was just signed in its order, before the transaction can leave this process. Its nonce finds the order of a
@@ -420,7 +541,9 @@ func (w *worker) free(o *Order, nonce uint64) error {
 func (w *worker) note(tx *types.Transaction) error {
 	key := w.signing
 	w.sender.outbox.mu.Lock()
-	if e := w.sender.outbox.byN[tx.Nonce()]; e != nil && !e.Resolved {
+	if e := w.sender.outbox.byN[tx.Nonce()]; w.freeing != "" {
+		key = w.freeing
+	} else if e != nil && !e.Resolved {
 		key = e.Owner
 	}
 	w.sender.outbox.mu.Unlock()
@@ -574,6 +697,7 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 	var would *WouldFailError
 	var gas *GasEstimateExceedsCeilingError
 	var waiting *ChainWaitError
+	var again *RefusedInFlightError
 	switch {
 	case err == nil, errors.Is(err, ErrNonceConsumedElsewhere):
 		delete(w.paused, o.key())
@@ -583,11 +707,9 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 	case errors.As(err, &refused) && errors.As(err, &gas):
 		return w.end(o, nonce, "gas: "+gas.Error())
 	case errors.As(err, &refused):
-		most := w.maxPause
-		if isDefinitiveRejection(strings.ToLower(refused.Error())) {
-			most *= 10
-		}
-		return w.wait(o, refused.Err.Error(), most)
+		return w.refused(o, refused.Err)
+	case errors.As(err, &again):
+		return w.letGo(ctx, again)
 	case errors.As(err, &waiting):
 		delete(w.paused, o.key())
 		return nil // it stays sent; the next pass goes on with it

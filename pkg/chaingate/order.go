@@ -43,8 +43,8 @@ type Order struct {
 	Data       hexutil.Bytes  `json:"data"`
 	GasFloor   uint64         `json:"gasFloor"`
 	GasCeiling uint64         `json:"gasCeiling"`
-	NotAfter   int64          `json:"notAfter"` // unix seconds: nothing is sent for the first time after it; what is in flight is finished,
-	// and an order with a signature that can still run stays open, saying so
+	NotAfter   int64          `json:"notAfter"` // unix seconds: nothing is sent for the first time after it, and what is in flight gets no higher
+	// fee; an order with a signature that can still run stays open, saying so, until its nonce is used up
 
 	State   State       `json:"state"`
 	Reason  string      `json:"reason,omitempty"`

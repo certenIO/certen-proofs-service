@@ -122,7 +122,8 @@ type jobHealth struct {
 	OldestSec int64          `json:"oldestOpenSeconds"`
 	Waiting   string         `json:"waiting,omitempty"` // what the oldest open order waits for
 	LastError string         `json:"lastError,omitempty"`
-	NoCost    int            `json:"costUnknown,omitempty"` // final orders whose cost is still being asked for: not zero for long is an alarm
+	NoGood    int            `json:"refusedForGood,omitempty"` // queued orders that no provider will ever take as they are: an alarm
+	NoCost    int            `json:"costUnknown,omitempty"`    // final orders whose cost is still being asked for: not zero for long is an alarm
 }
 
 func (g *Gate) serveHealth(w http.ResponseWriter, _ *http.Request) {
@@ -142,6 +143,9 @@ func (g *Gate) serveHealth(w http.ResponseWriter, _ *http.Request) {
 					v.OldestSec, v.Waiting = int64(time.Since(o.Created).Seconds()), ethrpc.RedactText(o.Reason)
 				}
 				v.Open[o.State]++
+				if strings.HasPrefix(o.Reason, noGood) {
+					v.NoGood++
+				}
 			}
 			v.NoCost = len(g.orders.list(wk.withoutCost))
 			jobs[id][name] = v

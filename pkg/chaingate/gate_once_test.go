@@ -1,6 +1,7 @@
 package chaingate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,6 +107,7 @@ func (f *failing) SendTransaction(ctx context.Context, tx *types.Transaction) er
 
 // D4a. The refused record could not be removed from the disk, so a restart finds it in flight beside the queued order.
 func TestRefusedRecordComesBackWithARestart(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining")
 	r := newRig(t, n, "relayer")
 	block := ""
@@ -149,6 +152,7 @@ func TestUnsavedSignatureIsNotSent(t *testing.T) {
 
 // D4b. A state folder whose name looks like a pattern. And an order's file that cannot be read stops the start.
 func TestOrdersAreReadFromAnyFolder(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	r.cfg.StateDir = filepath.Join(t.TempDir(), "gate[1]")
@@ -193,11 +197,13 @@ type refuser struct {
 	kept      []string
 	sent      int // how often one provider was given a transaction
 	callsOnly bool
+	only      []byte // when set: refuses only transactions with this in their data
+	why       string
 	a, b      *proxy
 }
 
 func refuseAll(t *testing.T, n *node, r *rig) *refuser {
-	x := &refuser{on: true}
+	x := &refuser{on: true, why: "insufficient funds for gas * price + value"}
 	f := func(m string, p []json.RawMessage, _ json.RawMessage) string {
 		x.mu.Lock()
 		defer x.mu.Unlock()
@@ -206,14 +212,15 @@ func refuseAll(t *testing.T, n *node, r *rig) *refuser {
 		}
 		var raw string
 		_ = json.Unmarshal(p[0], &raw)
-		if tx := new(types.Transaction); x.callsOnly && tx.UnmarshalBinary(common.FromHex(raw)) == nil && len(tx.Data()) == 0 {
+		tx := new(types.Transaction)
+		if err := tx.UnmarshalBinary(common.FromHex(raw)); err != nil || (x.callsOnly && len(tx.Data()) == 0) || !bytes.Contains(tx.Data(), x.only) {
 			return ""
 		}
 		if !slices.Contains(x.kept, raw) {
 			x.kept = append(x.kept, raw)
 		}
 		x.sent++
-		return `"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}`
+		return `"error":{"code":-32000,"message":"` + x.why + `"}`
 	}
 	x.a, x.b = startProxy(t, n, 2, f), startProxy(t, n, 3, f)
 	r.rpcs(x.a.url, x.b.url)
@@ -474,8 +481,269 @@ func TestEndedOrderThatCanStillRun(t *testing.T) {
 	}
 }
 
+// In flight past its end time, because no provider takes it and none says that it never will, or because no block takes it: it gets
+// no higher fee, an empty transfer takes its nonce, and the next order goes on. When it is too cheap for the node to take it again,
+// the next order takes the nonce itself.
+func TestEndedInFlight(t *testing.T) {
+	for _, how := range []string{"nobody takes it", "nobody takes it, at the fee limit", "in the pool", "too cheap", "it runs after all"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
+			block := func(fee string) { n.do("anvil_setNextBlockBaseFeePerGas", fee); n.do("anvil_mine", "0x1") }
+			block("0x77359400") // 2 gwei
+			r := newRig(t, n, "relayer")
+			x := refuseAll(t, n, r)
+			x.why, x.callsOnly, x.on = "internal error", true, how != "too cheap" && how != "in the pool"
+			if strings.Contains(how, "limit") {
+				cc := r.cfg.Chains[31337]
+				cc.MaxGwei = 3.5 // the first transaction is at the limit already
+				r.cfg.Chains[31337] = cc
+			}
+			g, _ := r.open(func(w *worker) { w.sender.stuckAfter = time.Second })
+			a := order("a", 1)
+			a.NotAfter = time.Now().Add(2 * time.Second).Unix()
+			place(t, g, a)
+			place(t, g, order("b", 2))
+			until(t, g, "a", "in flight", func(o *Order) bool { return o.State == Sent && len(o.Tries) > 0 })
+			if how == "too cheap" {
+				inPool(t, n, g, "a")
+				time.Sleep(time.Until(time.Unix(a.NotAfter+1, 0)))
+				for i := 0; i < 4; i++ { // the price is read three blocks below the head
+					block("0x2540be400") // 10 gwei
+				}
+			}
+			time.Sleep(time.Until(time.Unix(a.NotAfter+1, 0)))
+			tries := len(named(g, "a").Tries)
+			f := until(t, g, "a", "given up", func(o *Order) bool {
+				f := freedBy(t, g, "a")
+				return len(f) == 1 && f[0].State == Sent || how == "too cheap" && o.State == Queued && strings.HasPrefix(o.Reason, "ended")
+			})
+			if f.State != Queued || !strings.HasPrefix(f.Reason, "ended") {
+				t.Fatalf("%s %q", f.State, f.Reason)
+			}
+			if how == "it runs after all" {
+				inPool(t, n, g, freedBy(t, g, "a")[0].ID)
+				n.do("anvil_dropAllTransactions")
+				n.do("eth_sendRawTransaction", x.first())
+				n.do("anvil_mine", "0x1")
+			} else {
+				until(t, g, "b", "sent", func(o *Order) bool {
+					if how == "too cheap" {
+						block("0x2540be400")
+					} else {
+						block("0x77359400")
+					}
+					return o.State != Queued
+				})
+				x.mu.Lock()
+				x.on = false
+				x.mu.Unlock()
+			}
+			finalWhileMining(t, n, g, "b")
+			once(t, n, 2)
+			if how == "it runs after all" {
+				finalWhileMining(t, n, g, "a")
+				once(t, n, 1)
+				return
+			}
+			o := until(t, g, "a", "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return o.State == Failed })
+			fr := freedBy(t, g, "a")
+			if len(o.Tries) != tries || n.times(1) != 0 || how != "too cheap" && (len(fr) != 1 || fr[0].State != Final || fr[0].FeeWei == "") {
+				t.Fatalf("it ran %d times; %d tries at its end, now %v; %d transfers", n.times(1), tries, o.Tries, len(fr))
+			}
+		})
+	}
+}
+
+// fixed answers two of the sender's questions as told.
+type fixed struct {
+	senderBackend
+	receipt error // nil: there is one
+	nonce   uint64
+}
+
+func (c *fixed) TransactionReceipt(context.Context, common.Hash) (*types.Receipt, error) {
+	return &types.Receipt{Status: 1}, c.receipt
+}
+func (c *fixed) NonceAt(context.Context, common.Address, *big.Int) (uint64, error) {
+	return c.nonce, nil
+}
+func (c *fixed) EstimateGas(ctx context.Context, m ethereum.CallMsg) (uint64, error) {
+	return c.senderBackend.(gasEstimator).EstimateGas(ctx, m)
+}
+
+// When an empty transfer takes the nonce of an order in flight past its end time, and when not.
+func TestWhenTheNonceIsUsedUp(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "--no-mining")
+	r := newRig(t, n, "relayer")
+	g, stop := r.open(nil)
+	place(t, g, order("a", 1))
+	inPool(t, n, g, "a")
+	place(t, g, order("b", 2))
+	stop()
+	ctx, w := context.Background(), g.workers[31337]["relayer"]
+	e := w.sender.outbox.entries()[0]
+	c := &fixed{w.sender.client, ethereum.NotFound, 0}
+	w.sender.client = c
+	made := func() int { return len(freedBy(t, g, "a")) }
+	w.sender.stuckAfter = time.Hour
+	since := func(end, updated time.Duration) {
+		t.Helper()
+		g.orders.mu.Lock()
+		g.orders.byKey["relayer/a"].NotAfter, g.orders.byKey["relayer/a"].Updated = time.Now().Add(-end).Unix(), time.Now().Add(-updated)
+		g.orders.mu.Unlock()
+		if err := w.useUp(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if since(time.Minute, 3*time.Hour); made() != 0 {
+		t.Fatal("it has only just ended")
+	}
+	if since(3*time.Hour, time.Minute); made() != 0 {
+		t.Fatal("it was only just sent, or sent again")
+	}
+	c.receipt = nil
+	if since(3*time.Hour, 3*time.Hour); made() != 0 {
+		t.Fatal("it is mined")
+	}
+	c.receipt = errors.New("busy")
+	if err := w.useUp(ctx); err == nil || made() != 0 {
+		t.Fatal("nobody knows whether it is mined")
+	}
+	c.receipt, c.nonce = ethereum.NotFound, 1
+	if since(3*time.Hour, 3*time.Hour); made() != 0 {
+		t.Fatal("the nonce is spent")
+	}
+	c.nonce = 0
+	ceiling := w.sender.ceiling
+	w.sender.ceiling = func(_, _ *big.Int, _ uint64) (*big.Int, error) { return nil, errors.New("too dear") }
+	if err := w.pass(ctx); err == nil || !strings.Contains(err.Error(), "not used up yet") || len(freedBy(t, g, "a")[0].Tries) != 0 {
+		t.Fatal("it must say why it cannot", err)
+	}
+	w.sender.ceiling = ceiling
+	// It was begun: no second wait, and the transfer there is, whichever order it is for, is used.
+	if _, err := g.orders.change("relayer/free/0/a", func(o *Order) { o.State = Failed }); err != nil {
+		t.Fatal(err)
+	}
+	x, err := w.transfer(named(g, "b"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.useUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if y := named(g, x.ID); y.State != Sent || len(y.Tries) != 1 || made() != 1 || w.sender.outbox.entries()[0].Owner != x.key() || len(named(g, "a").Tries) != 1 {
+		t.Fatalf("%+v", y)
+	}
+	// A transfer is not replaced by a transfer.
+	up := *e
+	up.Nonce, up.Owner = 1, "relayer/b"
+	if err := w.sender.outbox.put(&up); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.letGo(ctx, &RefusedInFlightError{0, errors.New("intrinsic gas too low")}); err == nil || len(freedBy(t, g, x.ID)) != 0 {
+		t.Fatal("a transfer for a transfer", err)
+	}
+}
+
+// In flight when the gate was stopped, and refused by every provider from then on: the order says so, and the next one takes the
+// nonce before this one's end. When the refusals stop it runs, once.
+func TestRefusedWhileInFlight(t *testing.T) {
+	for why, good := range map[string]bool{"intrinsic gas too low": false, "insufficient funds": true} {
+		t.Run(why, func(t *testing.T) {
+			t.Parallel()
+			n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
+			r := newRig(t, n, "relayer")
+			x := refuseAll(t, n, r)
+			x.why, x.only = "internal error", slot(1).Bytes()
+			g, stop := r.open(nil)
+			place(t, g, order("a", 1))
+			until(t, g, "a", "in flight", func(o *Order) bool { return o.State == Sent && len(o.Tries) > 0 })
+			time.Sleep(1200 * time.Millisecond) // sent again since, and an unknown refusal can get better
+			if o := named(g, "a"); o.State != Sent {
+				t.Fatalf("%s %q", o.State, o.Reason)
+			}
+			stop()
+			x.mu.Lock()
+			x.why = why
+			x.mu.Unlock()
+			var alarms atomic.Int64
+			g, _ = r.open(func(w *worker) {
+				w.logf = func(f string, _ ...interface{}) {
+					if strings.HasPrefix(f, "ALARM") {
+						alarms.Add(1)
+					}
+				}
+			})
+			place(t, g, order("b", 2))
+			finalWhileMining(t, n, g, "b")
+			o := until(t, g, "a", "refused", func(o *Order) bool { return o.State == Queued && strings.Contains(o.Reason, why) })
+			if strings.HasPrefix(o.Reason, noGood) == good || strings.Contains(health(t, g), `"refusedForGood":1`) == good || (alarms.Load() == 0) != good {
+				t.Errorf("%q, %d alarms, %s", o.Reason, alarms.Load(), health(t, g))
+			}
+			if n.times(1) != 0 || len(freedBy(t, g, "a")) != 0 {
+				t.Fatal("it ran, or was given up")
+			}
+			x.first()
+			finalWhileMining(t, n, g, "a")
+			once(t, n, 1)
+			once(t, n, 2)
+			if strings.Contains(health(t, g), "refusedForGood") {
+				t.Error("health still counts it")
+			}
+		})
+	}
+}
+
+// A reorganisation drops two orders, and then every provider refuses the lower one: its nonce is filled, or the other one would wait
+// for ever.
+func TestRefusedBelowAnotherInFlight(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "32")
+	r := newRig(t, n, "relayer")
+	x := refuseAll(t, n, r)
+	x.why, x.only, x.on = "intrinsic gas too low", slot(1).Bytes(), false
+	g, _ := r.open(nil)
+	snap := n.do("evm_snapshot")
+	for i, id := range []string{"a", "b"} {
+		place(t, g, order(id, i+1))
+		inPool(t, n, g, id)
+		n.do("anvil_mine", "0x1")
+		until(t, g, id, "mined", func(o *Order) bool { return o.State == Mined && o.Block > 0 })
+	}
+	x.mu.Lock()
+	x.on = true
+	x.mu.Unlock()
+	n.do("evm_revert", snap)
+	n.do("anvil_dropAllTransactions")
+	n.do("anvil_mine", "0x2")
+	finalWhileMining(t, n, g, "b")
+	if f := freedBy(t, g, "a"); n.times(1) != 0 || n.times(2) != 1 || len(f) != 1 {
+		t.Fatalf("a ran %d times, b %d; %+v", n.times(1), n.times(2), f)
+	}
+	x.first()
+	finalWhileMining(t, n, g, "a")
+	once(t, n, 1)
+	once(t, n, 2)
+}
+
+func TestWhichRefusalsCanGetBetter(t *testing.T) {
+	for msg, want := range map[string][2]bool{ // refused for sure, refused for good
+		"intrinsic gas too low": {true, true}, "exceeds block gas limit": {true, true}, "invalid sender": {true, true}, "invalid chain id": {true, true},
+		"chain id mismatch": {true, true}, "oversized data": {true, true}, "gas uint64 overflow": {true, true}, "negative value": {true, true},
+		"insufficient funds for gas * price + value": {true, false}, "transaction underpriced": {true, false}, "nonce too high": {true, false},
+		"replacement transaction underpriced": {false, false}, "internal error": {false, false}, "something new": {false, false},
+	} {
+		if got := [2]bool{isDefinitiveRejection(msg), isHopeless(msg)}; got != want {
+			t.Errorf("%s: %v", msg, got)
+		}
+	}
+}
+
 // Two orders ended with the same nonce open: one transfer serves both.
 func TestOneTransferForOneNonce(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	x := refuseAll(t, n, r)
@@ -497,6 +765,7 @@ func TestOneTransferForOneNonce(t *testing.T) {
 
 // A refusal by the contract ends an order too, with the same condition.
 func TestRefusedCallWithASignatureStaysOpen(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining")
 	r := newRig(t, n, "relayer")
 	x := refuseAll(t, n, r)
@@ -518,6 +787,7 @@ func TestRefusedCallWithASignatureStaysOpen(t *testing.T) {
 
 // A key without money: nothing is signed, the order says so, and it goes out when there is money.
 func TestKeyWithoutMoneySignsNothing(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--block-time", "1")
 	r := newRig(t, n, "relayer")
 	p := startProxy(t, n, 2, nil)
@@ -605,6 +875,7 @@ func TestReplacedAfterARestart(t *testing.T) {
 // Two orders were mined, the gate is down, a reorganisation drops both and the nodes have forgotten them: the nonce below is
 // filled first, with its own transaction.
 func TestNonceGapAfterARestart(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "32")
 	r := newRig(t, n, "relayer")
 	snap := n.do("evm_snapshot")
@@ -633,6 +904,7 @@ func TestNonceGapAfterARestart(t *testing.T) {
 
 // No provider answers for a time, with one order in flight and one waiting: both go on by themselves and run once.
 func TestAllProvidersDownForATime(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	a, b := startProxy(t, n, 2, nil), startProxy(t, n, 3, nil)
@@ -660,6 +932,7 @@ func TestAllProvidersDownForATime(t *testing.T) {
 // What was signed for a spent nonce can run after a reorganisation, or may have run with its receipt still missing. Nothing is
 // signed until the nonce is spent in a final block and "no receipt" has then lasted.
 func TestMissingReceiptOfASpentNonceIsWaitedFor(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "32")
 	r := newRig(t, n, "relayer")
 	p := startProxy(t, n, 2, nil)
@@ -813,6 +1086,7 @@ func TestNothingIsSignedWhileAnEarlierOneIsUnclear(t *testing.T) {
 
 // A foreign transaction takes the nonce: the order goes out again, once, after the wait.
 func TestNonceUsedByAnotherTransaction(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	g, stop := r.open(like)
@@ -836,6 +1110,7 @@ func TestNonceUsedByAnotherTransaction(t *testing.T) {
 
 // Two orders at one time: the second waits for the first and follows it in the nonces.
 func TestOneAtATime(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining")
 	r := newRig(t, n, "relayer")
 	g, _ := r.open(nil)
@@ -1023,6 +1298,7 @@ func TestWhoUsesTheNonce(t *testing.T) {
 
 // What was signed for an ended order is for a later nonce than the key is at: each nonce up to that one is used up.
 func TestEveryNonceUpToTheSignedOne(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	g, stop := r.open(nil)
@@ -1100,6 +1376,7 @@ func TestAnotherKeysOrderDoesNotGroundANonce(t *testing.T) {
 
 // The final block cannot be read: nobody knows whether the nonce is spent for good, so the order stays with it.
 func TestUnreadFinalNonceIsNotSpent(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	p := startProxy(t, n, 2, nil)
@@ -1127,6 +1404,7 @@ func TestUnreadFinalNonceIsNotSpent(t *testing.T) {
 
 // Starts more often than a block takes to become final: what was seen before them counts, and the wait ends.
 func TestRestartsDuringTheFinalWait(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "4") // final after about 8 s
 	r := newRig(t, n, "relayer")
 	n.do("anvil_setNonce", r.from["relayer"], "0x3")
