@@ -384,8 +384,8 @@ func (c *Chain) narrow(n *node, blocks uint64, err error) {
 	}
 }
 
-// Logs are all logs of the addresses in the blocks from and to, in the order of the chain.
-func (c *Chain) Logs(ctx context.Context, from, to uint64, addresses []common.Address) ([]types.Log, error) {
+// Logs are all logs of the addresses in the blocks from and to, in the order of the chain; with kinds only those with such a first topic.
+func (c *Chain) Logs(ctx context.Context, from, to uint64, addresses []common.Address, kinds ...common.Hash) ([]types.Log, error) {
 	return agree(ctx, c, fmt.Sprintf("logs of blocks %d to %d", from, to), func(ctx context.Context, r *rpc.Client) ([]types.Log, error) {
 		n, blocks := c.node(r), to-from+1
 		c.spans.Lock()
@@ -396,6 +396,9 @@ func (c *Chain) Logs(ctx context.Context, from, to uint64, addresses []common.Ad
 		}
 		logs := []types.Log{}
 		q := map[string]any{"fromBlock": hexutil.Uint64(from), "toBlock": hexutil.Uint64(to), "address": addresses}
+		if len(kinds) > 0 {
+			q["topics"] = [][]common.Hash{kinds}
+		}
 		if err := r.CallContext(ctx, &logs, "eth_getLogs", q); err != nil {
 			c.narrow(n, blocks, err)
 			return nil, err
@@ -454,6 +457,20 @@ func (c *Chain) Transaction(ctx context.Context, hash common.Hash) ([]byte, erro
 		}
 		return enc, err
 	}, nil)
+}
+
+// Code says whether an address has code after a block. A node without the state of that block gives no answer.
+func (c *Chain) Code(ctx context.Context, a common.Address, block uint64) (bool, error) {
+	return agree(ctx, c, fmt.Sprintf("the code of %s at block %d", a, block), func(ctx context.Context, r *rpc.Client) (bool, error) {
+		var code *hexutil.Bytes
+		if err := r.CallContext(ctx, &code, "eth_getCode", a, hexutil.Uint64(block)); err != nil {
+			return false, err
+		}
+		if code == nil {
+			return false, errors.New("no answer about the code")
+		}
+		return len(*code) > 0, nil
+	})
 }
 
 // Accepts says whether a call to a contract succeeds in the state of the newest final block.

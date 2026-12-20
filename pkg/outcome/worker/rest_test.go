@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -419,10 +420,321 @@ func TestNodesThatGiveFewBlocks(t *testing.T) {
 	if _, err := x.read(ctx, x.Chains[base], mustFinal(t, x.Chains[base]), false, w.s.Kernel); err != nil || asked == 0 || refused != 0 {
 		t.Errorf("later: %d requests, %d of them refused, %v", asked, refused, err)
 	}
+	// A node that gives few blocks is not asked for more while two others do.
+	third := w.s.Provider(3)
+	c, err := chain.Dial(ctx, base, &chain.Pin{Hash: w.s.BlockHash(0)}, []chain.Provider{{Operator: "a", URL: w.nodes[0].URL}, {Operator: "b", URL: w.nodes[1].URL}, {Operator: "c", URL: third.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	z := w.worker(nil)
+	z.Chains[base].Chain = c
+	if _, err := z.read(ctx, z.Chains[base], mustFinal(t, z.Chains[base]), false, w.s.Kernel); err != nil {
+		t.Fatal(err)
+	}
+	asked, refused = 0, 0
+	for i := range uint64(6) {
+		if _, err := c.Logs(ctx, 1+i, 150+i, []common.Address{w.s.Kernel}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if refused != 0 {
+		t.Errorf("a node was asked %d times for more than it gives", refused)
+	}
 	y := w.worker(nil)
 	w.set(few(1, "block range extends beyond current head block"))
 	if _, err := y.read(ctx, y.Chains[base], mustFinal(t, y.Chains[base]), false, w.s.Kernel); err == nil || y.Chains[base].Span() < mostBlocks {
 		t.Errorf("a node that is behind makes a request %d blocks short, %v", y.Chains[base].Span(), err)
+	}
+}
+
+// busyAt lets every request for the logs of an address wait a moment, and refuses more than 50 blocks.
+func busyAt(address string, wait time.Duration, asked *atomic.Int64) simchain.Edit {
+	return func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		var q struct{ FromBlock, ToBlock hexutil.Uint64 }
+		if m != "eth_getLogs" || json.Unmarshal(p[0], &q) != nil {
+			return r, nil
+		}
+		if bytes.Contains(p[0], []byte(address)) {
+			asked.Add(1)
+			time.Sleep(wait)
+		}
+		if q.ToBlock-q.FromBlock >= 50 {
+			return nil, errors.New("limited to a 50 block range")
+		}
+		return r, nil
+	}
+}
+
+// The leg came before its kernel was there. When the kernel is there, nobody says any more that it is not: not while its logs are looked for, not while
+// no node gives them, and not before its block is final.
+func TestKernelThatCameLater(t *testing.T) {
+	for name, lie := range map[string]func(kernel string) simchain.Edit{
+		"no logs":       func(string) simchain.Edit { return down("eth_getLogs") },
+		"a slow search": func(kernel string) simchain.Edit { return busyAt(kernel, 100*time.Millisecond, new(atomic.Int64)) }} {
+		t.Run(name, func(t *testing.T) {
+			w := start(t)
+			w.s.Until(simchain.DeployKernel, false)
+			w.s.Finish()
+			x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+			add(t, x, l)
+			wantHold(t, glance(t, x, l), notDeployed)
+			w.s.Until(simchain.DeployKernel, true)
+			if s := glance(t, x, l); s != (store.State{}) {
+				t.Fatalf("before its block is final: %+v", s)
+			}
+			w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+				var n hexutil.Uint64
+				if m == "eth_getCode" && json.Unmarshal(p[1], &n) == nil && uint64(n) != w.s.Head() {
+					return nil, errors.New("missing trie node")
+				}
+				return r, nil
+			})
+			if s := glance(t, x, l); s != (store.State{}) {
+				t.Fatalf("before its block is final, from nodes that forget: %+v", s)
+			}
+			w.s.Until(simchain.HeaderCfdc, true)
+			w.s.Do(nil, "anvil_mine", hexutil.Uint64(2000))
+			w.s.Finish()
+			if err := x.Store.SetState(ctx, l.Key, store.State{Phase: store.Held, Hold: notDeployed}); err != nil { // as an older version left it
+				t.Fatal(err)
+			}
+			w.set(lie(l.Kernel))
+			x.Chains[base].births = nil // the program was started anew
+			if err := x.round(ctx, x.Chains[base], 4*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if s, _ := x.Store.State(ctx, l.Key); s != (store.State{}) {
+				t.Fatalf("%+v", s)
+			}
+			w.set(nil)
+			look(t, x, l)
+			all, err := x.Store.Pushes(ctx, l.Key)
+			if err != nil || len(all) == 0 || strings.Contains(string(all[len(all)-1].Body), notDeployed) {
+				t.Errorf("the gateway still hears it: %v %v", all, err)
+			}
+		})
+	}
+}
+
+// A kernel is made when the chain is long already. Its first leg is judged after a few requests, and not after a walk over the whole chain.
+func TestYoungKernelIsFoundAtOnce(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.DeployKernel, false)
+	w.s.Do(nil, "anvil_mine", hexutil.Uint64(3000))
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	if err := x.Pass(ctx); err != nil { // the contracts of the release are read
+		t.Fatal(err)
+	}
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	var asked atomic.Int64
+	w.set(busyAt(l.Kernel, 0, &asked))
+	add(t, x, l)
+	if s := look(t, x, l); s.Phase != store.Built {
+		t.Fatalf("%+v", s)
+	}
+	if n := asked.Load(); n > 40 {
+		t.Errorf("%d requests for the logs of a young kernel", n)
+	}
+	// All that the search did not say stays: the state is the one of a worker that has read everything.
+	if y := w.worker(nil); y != nil {
+		w.set(nil)
+		if a, b := judge(t, y, l), judge(t, x, l); a != b {
+			t.Errorf("%+v\n%+v", a, b)
+		}
+	}
+}
+
+// The search for one kernel takes several rounds. The other legs get an answer in the first of them, and the search goes on where it stopped.
+func TestLongSearchKeepsNoOtherWaiting(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	old := common.Address{0xee} // it has code, and no log of a creation
+	w.s.Code(old, simchain.Accepts)
+	w.s.Do(nil, "anvil_mine", hexutil.Uint64(2000))
+	w.s.Finish()
+	x, good := w.worker(nil), w.leg(cfdc, cfdcTime)
+	slow := legOf(t, w.s.Intents[cfdc], cfdcTime, func(g *derivation.Leg) { g.Kernel = old })
+	if err := x.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var asked atomic.Int64
+	w.set(busyAt(slow.Kernel, 100*time.Millisecond, &asked))
+	add(t, x, slow)
+	add(t, x, good)
+	heard := alarms(x)
+	rounds := 0
+	for ; rounds < 12; rounds++ {
+		if err := x.round(ctx, x.Chains[base], 3*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if rounds == 0 {
+			if s, _ := x.Store.State(ctx, good.Key); s.Phase != store.Built {
+				t.Fatalf("after the first round: %+v", s)
+			}
+			if s, _ := x.Store.State(ctx, slow.Key); s != (store.State{}) {
+				t.Fatalf("the test shows too little: %+v", s)
+			}
+		}
+		if s, _ := x.Store.State(ctx, slow.Key); s.Hold == "log_gap" {
+			break
+		}
+		later(x, time.Hour)
+	}
+	if strings.Contains(strings.Join(*heard, " "), noAnswer) {
+		t.Errorf("a search that goes on is called a standstill: %v", *heard)
+	}
+	if n := asked.Load(); rounds == 12 || n > 170 { // 66 pieces from each of two nodes, and some that the end of a round cut off
+		t.Errorf("after %d rounds and %d requests the search is at no end", rounds+1, n)
+	}
+	// Nothing was found. It is looked for again at once, and then less and less often.
+	w.set(busyAt(slow.Kernel, 0, &asked))
+	look(t, x, slow)
+	asked.Store(0)
+	for range 5 {
+		later(x, time.Minute)
+		wantHold(t, look(t, x, slow), "log_gap")
+	}
+	if n := asked.Load(); n > 20 {
+		t.Errorf("%d requests in five minutes", n)
+	}
+}
+
+// The light clients and anchors of the releases are read in one walk, and not one walk for each.
+func TestOneWalkForTheReleases(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Do(nil, "anvil_mine", hexutil.Uint64(1000))
+	w.s.Finish()
+	var asked atomic.Int64
+	w.set(busyAt("", 0, &asked))
+	x := w.worker(nil)
+	if err := x.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := asked.Load(); n == 0 || n > 100 { // 1,040 blocks in pieces of 32 from two nodes are 66
+		t.Errorf("%d requests", n)
+	}
+	row, final := w.list[0].On(base)[0], mustFinal(t, x.Chains[base])
+	for _, a := range []string{row.LightClient, row.Anchor} {
+		if at, _, err := x.Store.Logs(ctx, base, common.HexToAddress(a)); err != nil || at.Number != final.Number.Uint64() {
+			t.Errorf("%s is read up to %d: %v", a, at.Number, err)
+		}
+	}
+}
+
+// Two addresses were read to blocks of one number, and one of the blocks is not on the chain. That is seen, whichever is looked at first.
+func TestTwoCursorsOfOneNumber(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	a, b := common.Address{1}, common.Address{2}
+	for range 10 {
+		x := w.worker(nil)
+		for a, hash := range map[common.Address]common.Hash{a: w.s.BlockHash(5), b: {1}} {
+			if err := x.Store.AddLogs(ctx, base, []common.Address{a}, lights.Cursor{}, lights.Cursor{Number: 5, Hash: hash}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := x.read(ctx, x.Chains[base], mustFinal(t, x.Chains[base]), false, a, b); !errors.Is(err, chain.ErrReset) {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Anybody can write a leg for a contract that is no kernel. Its logs are not read, and where it is a contract of the release, whose logs all legs need,
+// they are not thrown away.
+func TestOtherContractsAsKernels(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	row := w.list[0].On(base)[0]
+	for a, want := range map[string]string{row.LightClient: "kernel_code_unknown", row.Anchor: "kernel_code_unknown", "": "log_gap"} {
+		d := &dropping{Store: store.NewMemory()}
+		x := w.worker(d)
+		if a == "" {
+			x.Releases = nil // so that the light client is any contract that writes logs
+			a = row.LightClient
+		}
+		l := legOf(t, w.s.Intents[cfdc], cfdcTime, func(g *derivation.Leg) { g.Kernel = common.HexToAddress(a) })
+		var all atomic.Int64
+		w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+			if m == "eth_getLogs" && bytes.Contains(p[0], []byte(l.Kernel)) && !bytes.Contains(p[0], []byte("topics")) {
+				all.Add(1)
+			}
+			return r, nil
+		})
+		if s := judge(t, x, l); s.Hold != want || want == "log_gap" && !strings.Contains(s.Detail, "no log of its creation") {
+			t.Errorf("%s: %+v", a, s)
+		}
+		at, _, err := x.Store.Logs(ctx, base, common.HexToAddress(a))
+		if err != nil || at != (lights.Cursor{}) || want != "log_gap" && d.n != 0 || all.Load() != 0 {
+			t.Errorf("%s: read up to %d with %d requests, thrown away %d times, %v", a, at.Number, all.Load(), d.n, err)
+		}
+	}
+}
+
+// The nodes gave the log of the creation when it was looked for, and leave it out afterwards. That is a gap, and the kernel is there.
+func TestCreationThatIsGoneAgain(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	want := judge(t, w.worker(nil), l)
+	hide := onlyLogs(func(a common.Address, _ []common.Hash) bool { return a == w.s.Kernel })
+	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getLogs" && bytes.Contains(p[0], []byte("topics")) {
+			return r, nil
+		}
+		return hide(m, p, r)
+	})
+	wantHold(t, judge(t, x, l), "log_gap")
+	w.set(nil)
+	if s := judge(t, x, l); s != want {
+		t.Errorf("%+v", s)
+	}
+}
+
+// Two legs that both need more time than a round has take turns.
+func TestLegsTakeTurns(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x := w.worker(nil)
+	var lock sync.Mutex
+	var order []string
+	names := map[string]string{}
+	for i := range 2 {
+		l := legOf(t, w.s.Intents[cfdc], cfdcTime, func(g *derivation.Leg) { g.Kernel = [20]byte{0xe0, byte(i)} })
+		w.s.Code(common.HexToAddress(l.Kernel), simchain.Accepts)
+		add(t, x, l)
+		names[l.Kernel] = fmt.Sprint(i)
+	}
+	w.s.Finish()
+	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		for k, n := range names {
+			if (m == "eth_getLogs" || m == "eth_getCode") && bytes.Contains(p[0], []byte(k)) {
+				lock.Lock()
+				if len(order) == 0 || order[len(order)-1] != n {
+					order = append(order, n)
+				}
+				lock.Unlock()
+				time.Sleep(3 * time.Second)
+			}
+		}
+		return r, nil
+	})
+	for range 4 {
+		if err := x.round(ctx, x.Chains[base], time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	if got := strings.Join(order, ""); !strings.Contains(got, "0101") && !strings.Contains(got, "1010") {
+		t.Errorf("the turns: %s", got)
 	}
 }
 
@@ -443,6 +755,7 @@ func TestHoldsInTurn(t *testing.T) {
 		if err := x.Store.DropLogs(ctx, base, w.s.Kernel); err != nil {
 			t.Fatal(err)
 		}
+		delete(x.Chains[base].births, w.s.Kernel)
 		w.s.Finish()
 		if s := look(t, x, l); s.Phase != store.Held {
 			t.Fatalf("%+v", s)
@@ -610,7 +923,9 @@ func TestCursorOnAdiri(t *testing.T) {
 		if err := y.Store.AddLogs(ctx, chain.Adiri, []common.Address{a}, lights.Cursor{}, lights.Cursor{Number: 5, Hash: common.Hash{1}}, nil); err != nil {
 			t.Fatal(err)
 		}
-		wantHold(t, judge(t, y, l), "log_gap")
+		if a != w.s.Kernel { // a kernel without logs is looked for anew anyway
+			wantHold(t, judge(t, y, l), "log_gap")
+		}
 		if s := judge(t, y, l); s != want {
 			t.Errorf("%s: %+v", name, s)
 		}

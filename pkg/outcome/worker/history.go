@@ -515,6 +515,9 @@ func (w *Worker) read(ctx context.Context, c *Chain, final *types.Header, walk b
 			}
 		}
 		if at.Number >= end.Number.Uint64() {
+			if at.Number == end.Number.Uint64() && at.Hash != end.Hash() {
+				return nil, w.moved(ctx, c, end, group)
+			}
 			continue
 		}
 		put := func(to lights.Cursor, logs []types.Log) error {
@@ -584,22 +587,36 @@ const (
 	fewestBlock = 500
 )
 
-func (w *Worker) fetch(ctx context.Context, c *Chain, from uint64, end *types.Header, group []common.Address, put func(lights.Cursor, []types.Log) error) error {
-	for from <= end.Number.Uint64() {
+// piece asks for the logs of as many blocks as the nodes give at once. part says which blocks these are, when that is at most `most`.
+func (c *Chain) piece(ctx context.Context, part func(most uint64) (from, to uint64), group []common.Address, kinds ...common.Hash) (from, to uint64, logs []types.Log, err error) {
+	for {
 		if c.step == 0 {
 			c.step = mostBlocks
 		}
 		span := min(c.step, c.Span())
-		last := min(from+span-1, end.Number.Uint64())
-		logs, err := c.Logs(ctx, from, last, group)
+		from, to = part(span)
+		if logs, err = c.Logs(ctx, from, to, group, kinds...); err == nil {
+			if c.good++; c.good == 8 {
+				c.step, c.good = min(2*c.step, mostBlocks), 0
+			}
+			return from, to, logs, nil
+		}
+		switch {
+		case ctx.Err() != nil:
+			return 0, 0, nil, err
+		case c.Span() < span: // a node has just refused so many
+		case span > fewestBlock && errors.Is(err, chain.ErrTooFew):
+			c.step, c.good = span/2, 0
+		default:
+			return 0, 0, nil, err
+		}
+	}
+}
+
+func (w *Worker) fetch(ctx context.Context, c *Chain, from uint64, end *types.Header, group []common.Address, put func(lights.Cursor, []types.Log) error) error {
+	for from <= end.Number.Uint64() {
+		_, last, logs, err := c.piece(ctx, func(most uint64) (uint64, uint64) { return from, min(from+most-1, end.Number.Uint64()) }, group)
 		if err != nil {
-			if c.Span() < span && ctx.Err() == nil { // a node has just refused so many
-				continue
-			}
-			if span > fewestBlock && errors.Is(err, chain.ErrTooFew) && ctx.Err() == nil {
-				c.step, c.good = span/2, 0
-				continue
-			}
 			return err
 		}
 		h, err := c.Header(ctx, last)
@@ -610,11 +627,147 @@ func (w *Worker) fetch(ctx context.Context, c *Chain, from uint64, end *types.He
 			return err
 		}
 		from = last + 1
-		if c.good++; c.good == 8 {
-			c.step, c.good = min(2*c.step, mostBlocks), 0
-		}
 	}
 	return nil
+}
+
+// birth is the search for the block that made a kernel. It is lost with the process, and that costs time only.
+type birth struct {
+	bare      uint64 // the last block at which there was no code
+	seen      uint64 // the first at which there was some, as far as anybody looked; 0: at the final block already
+	low, high uint64 // the blocks that hold no creation, when high is not 0
+}
+
+const notDeployed = "kernel_not_deployed"
+
+// made finds the block that made the kernel, if no log of it is known yet, and lets its logs be read from there on. The code of the address says first
+// whether there is a kernel: that is one question, and the logs of a young chain are a million blocks. The search goes back from the final block, as a
+// kernel is mostly young when its first leg comes. It asks for the address, so nobody else's logs are in its way, and for KernelCreated alone, so that
+// the address of some busy contract costs no more than any other one.
+func (p *pass) made(ctx context.Context) error {
+	c, top := p.chain, p.final.Number.Uint64()
+	at, logs, err := p.w.Store.Logs(ctx, c.ID, p.kernel)
+	if err != nil || len(logs) > 0 {
+		return err
+	}
+	b := c.births[p.kernel]
+	if b == nil {
+		b = &birth{}
+		if c.births == nil {
+			c.births = map[common.Address]*birth{}
+		}
+		c.births[p.kernel] = b
+	}
+	final, err := c.Code(ctx, p.kernel, top)
+	forgotten := err != nil // as free nodes do with the state of a final block
+	if final {
+		b.seen = 0
+	} else {
+		if !forgotten {
+			b.bare = top
+		}
+		newest, err := c.Newest(ctx, p.final)
+		if err != nil {
+			return err
+		}
+		n := newest.Number.Uint64()
+		now, err := c.Code(ctx, p.kernel, n)
+		if err != nil {
+			return err
+		}
+		if !now {
+			b.seen = 0
+			return held(notDeployed, "there is no code at its address in block %d", n)
+		}
+		if b.seen == 0 {
+			b.seen = n
+		}
+	}
+	was, err := p.w.Store.State(ctx, p.leg.Key)
+	if err != nil && !errors.Is(err, store.ErrAbsent) {
+		return err
+	}
+	if was.Hold == notDeployed { // it is not true any more, whatever comes next
+		if err := p.w.note(ctx, p.leg, store.State{}); err != nil {
+			return err
+		}
+	}
+	if !final && !forgotten {
+		return held("open", "the kernel is made, in a block that is not final")
+	}
+
+	sure, err := p.w.signed(ctx, c, p.final)
+	if err != nil || sure == nil { // without a certain block nothing is kept, and the logs are read in one go
+		return err
+	}
+	part, stop := ctx, func() {}
+	if end, ok := ctx.Deadline(); ok { // the other legs need time too
+		part, stop = context.WithTimeout(ctx, time.Until(end)/2)
+	}
+	defer stop()
+	if b.high == 0 {
+		b.low, b.high = top+1, top
+	}
+	before := *b
+	block, err := c.born(part, b, p.kernel, top)
+	if err != nil {
+		if *b != before && part.Err() != nil && ctx.Err() == nil {
+			p.doubted = true // no answer yet, so no end of a doubt; a search that got nowhere is a node that gives no answer
+			return held("open", "the creation of the kernel is looked for: not in the blocks from %d to %d", b.low, b.high)
+		}
+		return err
+	}
+	if block == 0 {
+		return p.noLog(ctx)
+	}
+	h := sure
+	if block-1 < sure.Number.Uint64() {
+		if h, err = c.Header(ctx, block-1); err != nil {
+			return err
+		}
+	}
+	if at != (lights.Cursor{}) {
+		if err := p.w.Store.DropLogs(ctx, c.ID, p.kernel); err != nil {
+			return err
+		}
+	}
+	delete(c.births, p.kernel)
+	return p.w.Store.AddLogs(ctx, c.ID, []common.Address{p.kernel}, lights.Cursor{}, lights.Cursor{Number: h.Number.Uint64(), Hash: h.Hash()}, nil)
+}
+
+// noLog is for a kernel with code of which the nodes give no log.
+func (p *pass) noLog(ctx context.Context) error {
+	if b := p.chain.births[p.kernel]; b != nil && b.seen > p.final.Number.Uint64() {
+		p.doubted = true
+		return held("open", "the kernel is there since block %d or before, and no final block has made it", b.seen)
+	}
+	return p.doubt(ctx, p.kernel, "log_gap", "the kernel has code, and the nodes gave no log of its creation")
+}
+
+// born gives the block of the kernel's creation, 0 if none up to top has it. What is looked through stays in b, also when the time is over.
+func (c *Chain) born(ctx context.Context, b *birth, kernel common.Address, top uint64) (uint64, error) {
+	floor := max(c.From, b.bare+1)
+	for b.high < top || b.low > floor {
+		up := b.high < top
+		from, to, logs, err := c.piece(ctx, func(most uint64) (uint64, uint64) {
+			if up {
+				return b.high + 1, min(b.high+most, top)
+			}
+			return max(floor, b.low-min(most, b.low)), b.low - 1
+		}, []common.Address{kernel}, kernelCreated)
+		if err != nil {
+			return 0, err
+		}
+		if len(logs) > 0 {
+			return logs[0].BlockNumber, nil
+		}
+		if up {
+			b.high = to
+		} else {
+			b.low = from
+		}
+	}
+	return 0, nil
 }
 
 // slot, usedSlot and recordSlots are the storage places of DESIGN 1.4.

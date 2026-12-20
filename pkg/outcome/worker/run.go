@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -296,6 +298,16 @@ func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error)
 		return false, err
 	}
 
+	if c.Agreed() { // one walk for all the contracts of the releases; what goes wrong in it comes again below, with a name
+		var all []common.Address
+		for _, r := range w.Releases {
+			for _, row := range r.On(c.ID) {
+				all = append(all, common.HexToAddress(row.LightClient), common.HexToAddress(row.Anchor))
+			}
+		}
+		slices.SortFunc(all, common.Address.Cmp)
+		_, _ = w.read(ctx, c, final, false, slices.Compact(all)...)
+	}
 	seen := []string{}
 	for _, r := range w.Releases {
 		for _, row := range r.On(c.ID) {

@@ -592,7 +592,7 @@ func TestHangingNodes(t *testing.T) {
 		add(t, y, l)
 	}
 	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
-		if m == "eth_getLogs" && bytes.Contains(p[0], []byte(slow.Kernel)) {
+		if m == "eth_getCode" && bytes.Contains(p[0], []byte(slow.Kernel)) {
 			<-end
 		}
 		return r, nil

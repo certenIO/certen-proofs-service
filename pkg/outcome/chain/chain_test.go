@@ -372,3 +372,50 @@ func TestTraceOfAnotherNode(t *testing.T) {
 		t.Errorf("no node gave a trace: %v", err)
 	}
 }
+
+// An address has code, or none, or the node does not know.
+func TestCode(t *testing.T) {
+	s := simchain.Start(t, base)
+	s.Until(simchain.DeployKernel, true)
+	made := s.Find(simchain.DeployKernel)
+	one, two := s.Provider(1), s.Provider(2)
+	c, err := chain.Dial(ctx, base, &chain.Pin{Hash: s.BlockHash(0)}, []chain.Provider{{Operator: "a", URL: one.URL}, {Operator: "b", URL: two.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for a, want := range map[common.Address]bool{s.Kernel: true, *made.To: true, {1, 2, 3}: false} {
+		if got, err := c.Code(ctx, a, s.Head()); err != nil || got != want {
+			t.Errorf("%s: %v %v", a, got, err)
+		}
+	}
+	if got, err := c.Code(ctx, s.Kernel, 1); err != nil || got {
+		t.Errorf("before it was made: %v %v", got, err)
+	}
+	for _, answer := range []string{"null", `"0x"`} { // one node alone decides nothing, and no answer is not `no code`
+		one.Set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+			if m == "eth_getCode" {
+				return json.RawMessage(answer), nil
+			}
+			return r, nil
+		})
+		if _, err := c.Code(ctx, s.Kernel, s.Head()); err == nil {
+			t.Errorf("a node says %s", answer)
+		}
+	}
+	two.Set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getCode" {
+			return json.RawMessage("null"), nil
+		}
+		return r, nil
+	})
+	one.Set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getCode" {
+			return json.RawMessage("null"), nil
+		}
+		return r, nil
+	})
+	if _, err := c.Code(ctx, s.Kernel, s.Head()); !errors.Is(err, chain.ErrTooFew) {
+		t.Error(err)
+	}
+}

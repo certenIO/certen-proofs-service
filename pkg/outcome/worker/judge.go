@@ -47,6 +47,7 @@ type Chain struct {
 	step, good uint64                    // how many blocks one request for logs spans, and how many such requests went well
 	taken      map[store.Key]taken       // state proofs for legs that are not finished
 	begun      map[store.Key]begun       // what was agreed on for a leg when the time of a round was over
+	births     map[common.Address]*birth // the search for the creation of kernels of which there is no log yet
 	dropped    map[common.Address]doubts // whose logs were thrown away
 	salts      map[string]string         // by the epoch or the kernel that they made
 	own        map[string]error          // the searches for such a salt in a transaction itself that found none
@@ -203,6 +204,7 @@ func (w *Worker) doubt(ctx context.Context, c *Chain, by store.Key, addresses ..
 		if err := w.Store.DropLogs(ctx, c.ID, a); err != nil {
 			return err
 		}
+		delete(c.births, a)
 		if !again {
 			at.first, at.by = now, by
 		}
@@ -289,6 +291,17 @@ func (p *pass) judge(ctx context.Context) error {
 			}
 		}
 	}
+	for _, r := range p.w.Releases {
+		for _, x := range r.On(p.chain.ID) {
+			// Anybody can write such a leg, and a doubt about it would throw away logs that all legs of the chain need.
+			if p.kernel == common.HexToAddress(x.Anchor) || p.kernel == common.HexToAddress(x.LightClient) {
+				return held("kernel_code_unknown", "the address is a contract of the release, and no kernel")
+			}
+		}
+	}
+	if err := p.made(ctx); err != nil {
+		return err
+	}
 	logs, err := p.w.read(ctx, p.chain, p.final, false, p.sources...)
 	if err != nil {
 		return err
@@ -297,14 +310,7 @@ func (p *pass) judge(ctx context.Context) error {
 		return p.doubt(ctx, p.kernel, "log_gap", "%v", err)
 	}
 	if len(p.kernelLog) == 0 {
-		// The nodes may have left its logs out, and may not have the state that would show it.
-		here := map[common.Address][]common.Hash{p.kernel: {slot(1)}}
-		if st, err := p.chain.StateAt(ctx, p.final, here); err == nil {
-			if a, _, err := st.Read(here); err == nil && a[p.kernel].CodeHash != types.EmptyCodeHash { // anybody can send money there
-				return p.doubt(ctx, p.kernel, "log_gap", "the kernel has code, and the nodes gave no log of it")
-			}
-		}
-		return p.doubt(ctx, p.kernel, "kernel_not_deployed", "the final blocks have no log of it")
+		return p.noLog(ctx)
 	}
 	created := p.kernelLog[0]
 	if created.event.Create == nil {

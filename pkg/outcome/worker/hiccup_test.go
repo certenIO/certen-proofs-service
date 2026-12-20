@@ -166,17 +166,17 @@ func TestTheseDoubtsStayToo(t *testing.T) {
 // ago would let the logs of the kernel wait for hours after a hiccup.
 func TestDoubtOfAStrangerEnds(t *testing.T) {
 	w := start(t)
-	w.s.Until(simchain.DeployKernel, false)
+	w.s.Until(simchain.HeaderCfdc, true)
 	w.s.Finish()
+	w.set(onlyLogs(func(a common.Address, _ []common.Hash) bool { return a == w.s.Kernel }))
 	raw := []byte(strings.Replace(string(w.s.Intents[cfdc]), "79009d", "79009e", 1))
 	x, l := w.worker(nil), legOf(t, raw, cfdcTime, nil)
 	add(t, x, l)
-	wantHold(t, look(t, x, l), "kernel_not_deployed")
+	wantHold(t, look(t, x, l), "log_gap")
 	if len(x.Chains[base].dropped) != 1 {
 		t.Fatal("the test shows too little")
 	}
-	w.s.Until(simchain.HeaderCfdc, true)
-	w.s.Finish()
+	w.set(nil)
 	later(x, 10*24*time.Hour)
 	look(t, x, l) // throws the logs away
 	wantHold(t, look(t, x, l), "not_the_kernels_account")
