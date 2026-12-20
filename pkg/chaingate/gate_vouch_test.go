@@ -3,11 +3,14 @@ package chaingate
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
 // Who may say which chain is the pinned one (review 5 of the relayer: S-5, S-6, and rules that had no test).
@@ -121,6 +124,82 @@ func TestWhoVouches(t *testing.T) {
 	if h, by := c.vouch(ctx, "nobody"); h == nil || by != "127.0.0.6" {
 		t.Fatalf("after the liar the honest one is asked, not %q", by)
 	}
+
+	// It need not show another block for the kept one: to say that it has none is enough to speak for nobody.
+	zero := string(n.do("eth_getBlockByNumber", "0x0", false))
+	liar.set(func(m string, p []json.RawMessage, _ json.RawMessage) string {
+		switch {
+		case m != "eth_getBlockByNumber":
+			return ""
+		case string(p[0]) == `"0x0"`:
+			return `"result":` + zero
+		case string(p[0]) == fmt.Sprintf(`"0x%x"`, c.met.Number):
+			return `"error":{"code":4444,"message":"pruned history unavailable"}`
+		}
+		return ""
+	})
+	c = open(liar.url, a.url, b.url)
+	if h, by := c.vouch(ctx, "nobody"); h != nil {
+		t.Fatalf("%s vouches and says nothing of the final block", by)
+	}
+
+	// Or it copies the kept block too, which is public as well. Then it vouches, but nobody needs its word.
+	met := c.met
+	block := string(n.do("eth_getBlockByNumber", fmt.Sprintf("0x%x", met.Number), false))
+	liar.set(func(m string, p []json.RawMessage, _ json.RawMessage) string {
+		switch {
+		case m != "eth_getBlockByNumber":
+			return ""
+		case string(p[0]) == `"0x0"`:
+			return `"result":` + zero
+		case string(p[0]) == fmt.Sprintf(`"0x%x"`, met.Number):
+			return `"result":` + block
+		}
+		return ""
+	})
+	strange.do("anvil_mine", "0x100")
+	c = open(liar.url, a.url, b.url) // fails when one honest provider is turned away
+	if _, by := c.vouch(ctx, "nobody"); by != "127.0.0.2" {
+		t.Fatalf("this test wants the liar to vouch, not %q", by)
+	}
+	again(c)
+	for _, l := range c.reader.Locators() {
+		if err := c.pinned(ctx, l.Host, c.provider(l.Host), l.Client); l.Host != "127.0.0.2" && err != nil {
+			t.Fatalf("the liar keeps %s out: %v", l.Host, err)
+		}
+	}
+
+	// The kept block of a chain with another block 0 is not this chain's, however whole its file is.
+	other := metBlock{Genesis: common.HexToHash("0x01"), Number: 5, Hash: common.HexToHash("0x02")}
+	other.Sum = other.sum()
+	text, _ := json.Marshal(other)
+	if err := os.WriteFile(c.metFile(), text, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c = open(full.url, a.url, b.url); c.met.Hash == other.Hash {
+		t.Fatal("the kept block of another chain counts")
+	}
+	if _, err := c.finalized(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// A final block that could not be read is looked for again after a minute, not after ten.
+	a.set(func(m string, p []json.RawMessage, h json.RawMessage) string {
+		if m == "eth_getBlockByNumber" && string(p[0]) == `"finalized"` {
+			return `"error":{"code":-32000,"message":"no final block now"}`
+		}
+		return pruned(m, p, h)
+	})
+	b.set(a.lie)
+	c.metAt = time.Time{}
+	if _, err := c.latest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if next := metEvery - time.Since(c.metAt); next < 50*time.Second || next > time.Minute {
+		t.Fatalf("it is looked for again after %s", next)
+	}
+	a.set(pruned)
+	b.set(pruned)
 
 	// A damaged file is as good as none: it neither turns honest providers away nor stays.
 	raw, err := os.ReadFile(c.metFile())

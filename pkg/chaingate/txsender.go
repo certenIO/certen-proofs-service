@@ -255,7 +255,11 @@ func (s *txSender) driveToResult(ctx context.Context, entry *outboxEntry, latest
 	var spentSince time.Time // since when every read has cleanly said "spent, and not ours"
 	for {
 		clean := true
+		mined, nerr := s.client.NonceAt(ctx, s.from, nil)
 		for _, h := range entry.Hashes {
+			if nerr == nil && mined <= entry.Nonce {
+				break // a transaction in a block has moved the nonce
+			}
 			rcpt, err := s.client.TransactionReceipt(ctx, common.HexToHash(h))
 			if err == nil && rcpt != nil {
 				s.outbox.resolve(entry.Nonce, "mined "+h)
@@ -272,7 +276,6 @@ func (s *txSender) driveToResult(ctx context.Context, entry *outboxEntry, latest
 		// nonce can move before the node answering the receipt query has indexed it, so "consumed
 		// elsewhere" - which says the payload did NOT run - needs the nonce spent in a final block and,
 		// from then on, every receipt read to have been a clean "not found" for spentGrace.
-		mined, nerr := s.client.NonceAt(ctx, s.from, nil)
 		gone := false
 		if nerr == nil && mined > entry.Nonce && clean {
 			final, ferr := s.client.NonceAt(ctx, s.from, finalBlock)

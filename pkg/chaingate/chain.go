@@ -326,31 +326,34 @@ func (c *chain) vouch(ctx context.Context, not string) (*types.Header, string) {
 	return nil, ""
 }
 
-// tied finds a block that the provider shares with one that shows the pinned block 0.
+// tied finds a block that the provider shares with the pinned chain. The last final block that two providers agreed on comes first: it needs
+// nobody's word. Block 0 and that block are public, so a provider of another chain can show both, vouch, and turn the honest ones away.
 func (c *chain) tied(ctx context.Context, host string, cl *ethclient.Client) (*types.Header, error) {
-	if theirs, by := c.vouch(ctx, host); theirs != nil {
-		ours, err := cl.HeaderByNumber(ctx, theirs.Number)
-		if err != nil {
-			return nil, fmt.Errorf("it does not show block 0, nor block %s to compare: %w", theirs.Number, err)
-		}
-		if ours.Hash() != theirs.Hash() {
-			return nil, fmt.Errorf("%w: chain %d provider %s serves %s as block %s, %s serves %s", ethrpc.ErrGenesisMismatch, c.id, host,
-				ours.Hash(), theirs.Number, by, theirs.Hash())
-		}
-		return ours, nil
-	}
 	c.mu.Lock()
 	met := c.met
 	c.mu.Unlock()
-	if met.Number == 0 {
-		return nil, errors.New("it does not show block 0, and no other provider that does answers now")
+	none := errors.New("it does not show block 0, and no other provider that does answers now")
+	if met.Number > 0 {
+		ours, err := cl.HeaderByNumber(ctx, new(big.Int).SetUint64(met.Number))
+		if err == nil && ours.Hash() != met.Hash {
+			return nil, fmt.Errorf("%w: chain %d provider %s serves %s as block %d, which was final as %s", ethrpc.ErrGenesisMismatch, c.id, host, ours.Hash(), met.Number, met.Hash)
+		}
+		if err == nil {
+			return ours, nil
+		}
+		none = fmt.Errorf("it does not show block 0, no other provider that does answers now, and block %d, known to be final, it does not show either: %w", met.Number, err)
 	}
-	ours, err := cl.HeaderByNumber(ctx, new(big.Int).SetUint64(met.Number))
+	theirs, by := c.vouch(ctx, host)
+	if theirs == nil {
+		return nil, none
+	}
+	ours, err := cl.HeaderByNumber(ctx, theirs.Number)
 	if err != nil {
-		return nil, fmt.Errorf("it does not show block 0, no other provider that does answers now, and block %d, known to be final, it does not show either: %w", met.Number, err)
+		return nil, fmt.Errorf("it does not show block 0, nor block %s to compare: %w", theirs.Number, err)
 	}
-	if ours.Hash() != met.Hash {
-		return nil, fmt.Errorf("%w: chain %d provider %s serves %s as block %d, which was final as %s", ethrpc.ErrGenesisMismatch, c.id, host, ours.Hash(), met.Number, met.Hash)
+	if ours.Hash() != theirs.Hash() {
+		return nil, fmt.Errorf("%w: chain %d provider %s serves %s as block %s, %s serves %s", ethrpc.ErrGenesisMismatch, c.id, host,
+			ours.Hash(), theirs.Number, by, theirs.Hash())
 	}
 	return ours, nil
 }
@@ -582,7 +585,11 @@ func (c *chain) latest(ctx context.Context) (*types.Header, error) {
 	}
 	c.mu.Unlock()
 	if due {
-		_, _ = c.finalized(ctx) // keeps it; when that fails, the next time will do
+		if _, err := c.finalized(ctx); err != nil { // else it is kept
+			c.mu.Lock()
+			c.metAt = time.Now().Add(time.Minute - metEvery)
+			c.mu.Unlock()
+		}
 	}
 	return h, nil
 }

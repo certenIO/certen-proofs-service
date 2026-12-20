@@ -30,5 +30,18 @@ func TestPaceFollowsTheWork(t *testing.T) {
 	is("one is in flight", time.Second)
 	delete(orders.byKey, "relay/e")
 	put("f", "relay", 84532, Queued)
-	is("one waits", time.Second)
+	is("one can go now", time.Second)
+	w.paused = map[string]pause{"relay/f": {until: time.Now().Add(time.Hour)}}
+	is("one is paused for long, another has to become final", 6*time.Second)
+	delete(orders.byKey, "relay/d")
+	is("one is paused for long", 12*time.Second)
+	w.paused["relay/f"] = pause{until: time.Now().Add(5 * time.Second)}
+	if got := w.pace(); got <= 4*time.Second || got > 5*time.Second {
+		t.Errorf("until its pause ends: %s", got)
+	}
+	put("g", "relay", 84532, Queued)
+	is("another one can go now", time.Second)
+	delete(orders.byKey, "relay/g")
+	w.sender.outbox.byN = map[uint64]*outboxEntry{7: {Nonce: 7}}
+	is("a transaction without an order is in flight", time.Second)
 }
