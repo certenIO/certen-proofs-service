@@ -41,6 +41,7 @@ func spoil(change map[string]interface{}) lie {
 
 // What an order says it cost is what left the key, and it says so as soon as it shows the gas used.
 func TestFeeIsWhatTheKeyPaid(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	before := n.balance(r.from["relayer"], "latest")
@@ -141,6 +142,7 @@ func TestCostIsAskedForAfterFinal(t *testing.T) {
 
 // A receipt from another block than the final one says nothing about what the order cost.
 func TestCostIsThatOfTheFinalBlock(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	g, stop := r.open(nil)
@@ -162,6 +164,7 @@ func TestCostIsThatOfTheFinalBlock(t *testing.T) {
 
 // A transaction that does not get into a block holds back the sends of its key, not the question what an older order cost.
 func TestCostIsAskedForBesideOneInFlight(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
 	r := newRig(t, n, "relayer")
 	g, stop := r.open(nil)
@@ -208,6 +211,7 @@ func TestUnknownCostRaisesAnAlarm(t *testing.T) {
 
 // The transaction moves to another block with another price, and nobody looked in between: the old cost does not stay.
 func TestCostFollowsTheBlock(t *testing.T) {
+	t.Parallel()
 	for _, silent := range []bool{false, true} {
 		n := startNode(t, "--no-mining", "--slots-in-an-epoch", "32")
 		r := newRig(t, n, "relayer")

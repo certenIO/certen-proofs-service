@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"math/big"
 	"math/rand"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +57,15 @@ type node struct {
 // born is block 0's time at every node: equal, so that two nodes have one genesis, and long ago, so that a test can move a
 // clock forward without reaching the future.
 var born = fmt.Sprint(time.Now().Unix() - 7200)
+
+// TestMain runs at least eight tests at a time, also where there are fewer processors: they spend their time waiting for blocks.
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if runtime.GOMAXPROCS(0) < 8 && flag.Lookup("test.parallel").Value.String() == fmt.Sprint(runtime.GOMAXPROCS(0)) {
+		_ = flag.Set("test.parallel", "8")
+	}
+	os.Exit(m.Run())
+}
 
 func startNode(t *testing.T, args ...string) *node {
 	t.Helper()
@@ -259,6 +270,7 @@ func refusedAs(t *testing.T, err error, code string) {
 // =============================================================================
 
 func TestOrderRunsOnceAndBecomesFinal(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--block-time", "1", "--slots-in-an-epoch", "2")
 	r := newRig(t, n, "relayer")
 	g, stop := r.open(nil)
@@ -356,6 +368,7 @@ func TestOrdersThatAreNotSent(t *testing.T) {
 }
 
 func TestPriceWaitsAndResumesOrExpires(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining")
 	r := newRig(t, n, "relayer")
 	fee := func(gwei int64) {
@@ -406,6 +419,7 @@ func TestCostCeiling(t *testing.T) {
 
 // A block is dropped with the transaction in it. The same signed transaction goes back, so it runs once on the chain that stays.
 func TestReorganisationSendsTheSameTransactionAgain(t *testing.T) {
+	t.Parallel()
 	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "32")
 	r := newRig(t, n, "relayer")
 	g, _ := r.open(nil)

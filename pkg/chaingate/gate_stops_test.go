@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ type stopper struct {
 	target   int
 	trace    []string
 	refuse   int    // how many sends of a call every provider refuses
+	why      string // and with what words
 	kept     string // the first transaction refused
 }
 
@@ -73,7 +75,7 @@ func (c *stoppedClient) SendTransaction(ctx context.Context, tx *types.Transacti
 		}
 	}
 	c.s.mu.Unlock()
-	err := errors.New("insufficient funds")
+	err := errors.New(c.s.why)
 	if !no {
 		err = c.senderBackend.SendTransaction(ctx, tx)
 	}
@@ -83,36 +85,40 @@ func (c *stoppedClient) SendTransaction(ctx context.Context, tx *types.Transacti
 	return err
 }
 
-// Whatever the point, the order runs once and becomes final. One that is refused until after its end time never runs, and one empty
-// transfer uses up the nonce it was signed for; unless the gate was stopped while it was sending: what it finds in flight it sends
-// on, and then it runs once, when it is taken at last: after a restart when the process was killed there, and in the
-// same process when the disk was full for a time from there on.
-func TestStoppedAtEveryPoint(t *testing.T) {
-	var stoppers sync.Map // state folder -> its stopper
-	writeFile = func(path string, b []byte) error {
-		var s *stopper
-		stoppers.Range(func(dir, v any) bool {
-			if strings.HasPrefix(path, dir.(string)) {
-				s = v.(*stopper)
-			}
-			return s == nil
-		})
-		if s == nil {
-			return writeSynced(path, b)
+// stoppers are the stopper of each gate, by its state folder. A gate without one writes as usual.
+var stoppers sync.Map
+
+func init() { writeFile = stoppedWrite }
+
+func stoppedWrite(path string, b []byte) error {
+	var s *stopper
+	stoppers.Range(func(dir, v any) bool {
+		if strings.HasPrefix(path, dir.(string)) {
+			s = v.(*stopper)
 		}
-		if s.point("before write", false) {
-			return errDead
-		}
-		if err := writeSynced(path, b); err != nil {
-			return err
-		}
-		if s.point("after write", false) {
-			return errDead
-		}
-		return nil
+		return s == nil
+	})
+	if s == nil {
+		return writeSynced(path, b)
 	}
-	t.Cleanup(func() { writeFile = writeSynced })
-	for _, story := range []string{"replaced", "refused", "refused and kept", "reorganised", "ended"} {
+	if s.point("before write", false) {
+		return errDead
+	}
+	if err := writeSynced(path, b); err != nil {
+		return err
+	}
+	if s.point("after write", false) {
+		return errDead
+	}
+	return nil
+}
+
+// Whatever the point, the order runs once and becomes final: after a restart when the process was killed there, and in the
+// same process when the disk was full for a time from there on. One that every provider refuses until its end time never runs, and one
+// empty transfer uses up the nonce it was signed for.
+func TestStoppedAtEveryPoint(t *testing.T) {
+	t.Parallel()
+	for _, story := range []string{"replaced", "refused", "refused and kept", "reorganised", "ended", "ended in flight"} {
 		for _, full := range []bool{false, true} {
 			what := map[bool]string{false: ", killed", true: ", disk full"}[full]
 			t.Run(story+what, func(t *testing.T) {
@@ -121,17 +127,24 @@ func TestStoppedAtEveryPoint(t *testing.T) {
 				if story == "reorganised" {
 					epoch = "8"
 				}
-				n := startNode(t, "--no-mining", "--slots-in-an-epoch", epoch)
-				target, reached := 1, true
-				for ; reached; target++ {
-					if target > 100 {
-						t.Fatal("no end to the points")
+				const lanes = 3 // each its own node, and every third point
+				var points atomic.Int64
+				t.Cleanup(func() {
+					t.Logf("%d points", points.Load())
+					if points.Load() < 12 {
+						t.Error("too few points: the case is not what it says")
 					}
-					reached = stopAt(t, n, &stoppers, story, full, target)
-				}
-				t.Logf("%d points", target-2)
-				if target < 12 {
-					t.Error("too few points: the case is not what it says")
+				})
+				for lane := 1; lane <= lanes; lane++ {
+					t.Run(fmt.Sprint("from ", lane), func(t *testing.T) {
+						t.Parallel()
+						n := startNode(t, "--no-mining", "--slots-in-an-epoch", epoch)
+						for target := lane; stopAt(t, n, story, full, target); target += lanes {
+							if points.Add(1) > 150 {
+								t.Fatal("no end to the points")
+							}
+						}
+					})
 				}
 			})
 		}
@@ -139,14 +152,17 @@ func TestStoppedAtEveryPoint(t *testing.T) {
 }
 
 // stopAt plays one story with the gate stopped at one point. false: the story has no such point.
-func stopAt(t *testing.T, n *node, stoppers *sync.Map, story string, full bool, target int) bool {
-	s := &stopper{target: target, diskOnly: full}
+func stopAt(t *testing.T, n *node, story string, full bool, target int) bool {
+	s := &stopper{target: target, diskOnly: full, why: "insufficient funds"}
 	if strings.HasPrefix(story, "refused") {
 		s.refuse = 2
 	}
-	ended := story == "ended"
+	ended := strings.HasPrefix(story, "ended")
 	if ended {
 		s.refuse = 1 << 30
+	}
+	if story == "ended in flight" {
+		s.why = "internal error" // so it counts as in flight until its end time
 	}
 	r := newRig(t, n, "relayer")
 	tune := func(w *worker) {
@@ -208,11 +224,6 @@ func stopAt(t *testing.T, n *node, stoppers *sync.Map, story string, full bool, 
 		if o.State == Final || ended && o.State == Failed {
 			break
 		}
-		if ended && time.Now().Unix() > o.NotAfter+3 {
-			s.mu.Lock()
-			s.refuse = 0
-			s.mu.Unlock()
-		}
 		s.mu.Lock()
 		kept := s.kept
 		s.mu.Unlock()
@@ -243,11 +254,7 @@ func stopAt(t *testing.T, n *node, stoppers *sync.Map, story string, full bool, 
 	s.mu.Lock()
 	trace := s.trace
 	s.mu.Unlock()
-	if ended && reached && o != nil && o.State == Final {
-		if runs != 1 || len(freedBy(t, g, "a")) != 0 {
-			t.Errorf("stopped at point %d: ran %d times; %v", target, runs, freedBy(t, g, "a"))
-		}
-	} else if ended {
+	if ended {
 		used, want := n.num("eth_getTransactionCount", r.from["relayer"], "latest"), uint64(0)
 		if o != nil && len(o.Tries) > 0 {
 			want = 1
