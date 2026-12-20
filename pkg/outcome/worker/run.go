@@ -38,6 +38,7 @@ const (
 	stillFinal = "does_not_move"
 	stillHeld  = "held_under_changing_names"
 	panicked   = "panicked"
+	tooFew     = "too_few_operators"
 	// One false answer of the only node reaches every leg of the chain. So the alarm is of the chain, and of a leg only when it lasts.
 	reset    = "chain_reset"
 	legReset = "held_on_a_reset_chain"
@@ -171,19 +172,30 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	if was.Refused != "" && was.Refused == w.Build || was.Hold == crashed {
 		return false, w.trouble(after, subject(l.Key), was.Hold, was.Detail)
 	}
+	if l.Operators < w.Operators { // it was taken under another config; with more operators' word it goes on
+		return false, w.trouble(after, subject(l.Key), tooFew, fmt.Sprintf("the Accumulate nodes of %d operators gave it, and the config wants %d", l.Operators, w.Operators))
+	}
 	var is store.State
 	err = w.safely(func() (err error) { is, err = w.Judge(ctx, l); return err })
 	if errors.Is(err, store.ErrDecided) { // the gate was faster, with the file that was there before
 		w.Log("%s: %v", subject(l.Key), err)
 		return false, nil
 	}
+	c := w.Chains[l.ChainID]
 	if err != nil {
-		w.Log("%s: %v", subject(l.Key), err)
+		if c == nil {
+			w.Log("%s: %v", subject(l.Key), err)
+		} else {
+			w.sayOnce(c, subject(l.Key), err)
+		}
 		kind := noAnswer
 		if errors.Is(err, errPanic) {
 			kind = panicked
 		}
 		return ctx.Err() != nil, w.trouble(after, subject(l.Key), kind, err.Error())
+	}
+	if c != nil {
+		delete(c.said, subject(l.Key))
 	}
 	if is.Phase != was.Phase || is.Hold != was.Hold || is.Status != was.Status {
 		w.Log("%s: %s %s %s %s %s", subject(l.Key), is.Phase, is.Status, is.Reason, is.Hold, is.Detail)
@@ -237,6 +249,17 @@ func gist(err error) string {
 	return strings.Join(slices.Compact(words), " ")
 }
 
+// sayOnce puts a trouble into the log when it is a new one, and once an hour while it lasts, not in every round.
+func (w *Worker) sayOnce(c *Chain, subject string, err error) {
+	if old, now := c.said[subject], gist(err); old.gist != now || w.now().Sub(old.at) >= time.Hour {
+		w.Log("%s: %v", subject, err)
+		if c.said == nil {
+			c.said = map[string]said{}
+		}
+		c.said[subject] = said{now, w.now()}
+	}
+}
+
 // follow asks for the newest final block, and reads every light client up to it, so that the hops behind wrapped steps are kept while nodes still
 // have them. answers is false when the chain says nothing at all: then its legs need not be asked about one by one.
 func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error) {
@@ -247,13 +270,14 @@ func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error)
 		err = pin
 	}
 	if err != nil {
-		w.Log("%s: %v", name, err)
+		w.sayOnce(c, name, err)
 		kind := noAnswer
 		if errors.Is(err, chain.ErrReset) {
 			kind = reset
 		}
 		return errors.Is(err, chain.ErrReset) || errors.Is(err, chain.ErrDisagree), w.trouble(after, name, kind, err.Error())
 	}
+	delete(c.said, name)
 	if err := w.Store.TroubleOver(after, name); err != nil {
 		return false, err
 	}
@@ -281,14 +305,7 @@ func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error)
 			seen = append(seen, row.LightClient)
 			client := fmt.Sprintf("light client %s on %s", row.LightClient, name)
 			if _, err := w.lights(ctx, c, row, final, nil); err != nil {
-				// The same trouble is said again once an hour, and not in every round.
-				if old, now := c.said[client], gist(err); old.gist != now || w.now().Sub(old.at) >= time.Hour {
-					w.Log("%s: %v", client, err)
-					if c.said == nil {
-						c.said = map[string]said{}
-					}
-					c.said[client] = said{now, w.now()}
-				}
+				w.sayOnce(c, client, err)
 				err = w.trouble(after, client, noAnswer, err.Error())
 				if err != nil {
 					return false, err

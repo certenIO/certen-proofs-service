@@ -293,11 +293,8 @@ func TestSaltIsOnAccumulate(t *testing.T) {
 	add(t, y, l)
 	look(t, y, l)
 	look(t, y, l)
-	from, traces := 0, 0
+	from := 0
 	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
-		if m == "debug_traceTransaction" {
-			traces++
-		}
 		var q struct{ FromBlock hexutil.Uint64 }
 		if m == "eth_getLogs" && json.Unmarshal(p[0], &q) == nil && q.FromBlock == 1 {
 			from++
@@ -309,9 +306,6 @@ func TestSaltIsOnAccumulate(t *testing.T) {
 	}
 	if from > 0 {
 		t.Errorf("five passes read the logs %d times from the start", from)
-	}
-	if traces > 0 {
-		t.Errorf("five passes ask for a trace %d times", traces)
 	}
 }
 

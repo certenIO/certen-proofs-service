@@ -5,6 +5,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -273,7 +275,7 @@ func TestImitationOfAKernel(t *testing.T) {
 	add(t, x, l)
 	add(t, x, good)
 	s := look(t, x, l)
-	if wantHold(t, s, "kernel_salt_unknown"); !strings.Contains(s.Detail, "there are more") {
+	if wantHold(t, s, "kernel_salt_unknown"); !strings.Contains(s.Detail, "the trace does not show it") {
 		t.Error(s.Detail)
 	}
 	if s, _ := x.Store.State(ctx, good.Key); s.Phase != store.Built {
@@ -295,6 +297,16 @@ func TestImitationOfAKernel(t *testing.T) {
 	later(x, 24*time.Hour)
 	if look(t, x, l); asked == 0 {
 		t.Error("its trace is not asked for a day later")
+	}
+	// The wait grows: a day and more after the first search it is six hours.
+	asked = 0
+	later(x, 5*time.Hour)
+	if look(t, x, l); asked != 0 {
+		t.Error("its trace is asked for again after five hours")
+	}
+	later(x, time.Hour)
+	if look(t, x, l); asked == 0 {
+		t.Error("its trace is not asked for after six hours")
 	}
 	said, err := x.Store.Pushes(ctx, l.Key)
 	if err != nil || len(said) != 2 || !strings.Contains(string(said[0].Body), `"phase":"seen"`) || !strings.Contains(string(said[1].Body), "kernel_salt_unknown") {
@@ -352,5 +364,127 @@ func TestTimeIsOverInTheSearch(t *testing.T) {
 	})
 	if ok || err == nil || n > 7000 {
 		t.Errorf("%v %v after %d places", ok, err, n)
+	}
+}
+
+// bomb is a Hider that first calls an address n times with size bytes of its memory.
+func bomb(n, size int) []byte {
+	three := func(n int) []byte { return []byte{0x62, byte(n >> 16), byte(n >> 8), byte(n)} }
+	c := three(n)
+	loop := byte(len(c))
+	c = append(append(c, 0x5b, 0x5f, 0x5f), three(size)...)
+	c = append(c, 0x5f, 0x5f, 0x61, 0xde, 0xad, 0x5a, 0xf1, 0x50, 0x60, 1, 0x90, 0x03, 0x80, 0x60, loop, 0x57, 0x50)
+	h, by := bytes.Clone(simchain.Hider), byte(len(c))
+	for i := 0; i < len(h); i++ {
+		if op := h[i]; op >= 0x60 && op <= 0x7f { // PUSH1 to PUSH32
+			if op == 0x60 && (h[i+2] == 0x56 || h[i+2] == 0x57) { // a jump, whose aim has moved
+				h[i+1] += by
+			}
+			i += int(op) - 0x5f
+		}
+	}
+	return append(c, h...)
+}
+
+// A stranger makes the customer's own kernel before he does, behind calls whose trace is very long. The salt is found all the same, at once.
+func TestKernelBehindALongTrace(t *testing.T) {
+	for _, b := range [][2]int{{1, 32}, {15, 100_000}, {300, 100_000}} {
+		w, salt := madeBy(t, bomb(b[0], b[1]), func(via common.Address, tx simchain.Tx) simchain.Call { return simchain.Hidden(via, *tx.To, tx.Input) })
+		x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+		add(t, x, l)
+		if c := built(t, x, look(t, x, l), rules.Executed, "", rules.ProvenOnChain, w.blockOf(simchain.RunCfdc)); c.Kernel.Salt != salt.Hex() {
+			t.Errorf("%v: %s", b, c.Kernel.Salt)
+		}
+	}
+}
+
+// No node gives a trace for a while. That is no search, so the leg goes on in the first pass after it, however long it was.
+func TestNoTraceForAWhile(t *testing.T) {
+	w, _ := madeBy(t, simchain.Hider, func(via common.Address, tx simchain.Tx) simchain.Call { return simchain.Hidden(via, *tx.To, tx.Input) })
+	for _, long := range []time.Duration{time.Minute, 2 * time.Hour, 48 * time.Hour} {
+		x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+		add(t, x, l)
+		w.set(down("debug_traceTransaction"))
+		for range 4 {
+			wantHold(t, look(t, x, l), "kernel_salt_unknown")
+			later(x, long/4)
+		}
+		w.set(nil)
+		if s := look(t, x, l); s.Phase != store.Built {
+			t.Errorf("after %s without traces: %+v", long, s)
+		}
+	}
+}
+
+// The kernel came from a deployer of the releases, with a creation code that none of them has. That a trace shows it is remembered too.
+func TestOtherCodeFromTheDeployer(t *testing.T) {
+	w, _ := madeBy(t, simchain.Hider, func(via common.Address, tx simchain.Tx) simchain.Call { return simchain.Hidden(via, *tx.To, tx.Input) })
+	x, l, asked := w.worker(nil), w.leg(cfdc, cfdcTime), 0
+	list, err := release.Parse(simchain.Releases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range list {
+		for i := range r.Kernels {
+			r.Kernels[i].CreationCode += "00"
+		}
+	}
+	x.Releases = list
+	w.set(tracing(&asked))
+	add(t, x, l)
+	wantHold(t, look(t, x, l), "kernel_code_unknown")
+	if asked == 0 {
+		t.Fatal("the test shows too little")
+	}
+	asked = 0
+	for range 5 {
+		later(x, time.Minute)
+		wantHold(t, look(t, x, l), "kernel_code_unknown")
+	}
+	if asked != 0 {
+		t.Errorf("its trace is asked for %d times in five minutes", asked)
+	}
+}
+
+// A CONTROL that another verifier certified came through a contract that hides it. The call to the kernel shows the salt, behind a trace of any length.
+// While Accumulate does not answer, nothing is settled by a trace that does not show it.
+func TestSaltOfAHiddenControl(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.ControlCff7, false)
+	tx, via := w.s.Find(simchain.ControlCff7), common.Address{0xab}
+	w.s.Code(via, bomb(15, 100_000))
+	w.s.Calls(tx.Time, simchain.Hidden(via, *tx.To, tx.Input))
+	w.s.Skip()
+	w.s.Mine(cfdcEnd+1, 0)
+	w.s.Finish()
+	const at = 1796886605
+	l := legOf(t, w.s.Intents[cfdc], at, func(g *derivation.Leg) {
+		g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = w.epochOf(cfdc), at-60, at+60, [32]byte{1}
+	})
+	if s := judge(t, w.worker(nil), l); s.Phase != store.Built || s.Reason != rules.EpochMoved {
+		t.Errorf("%+v", s)
+	}
+	hide := func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "debug_traceTransaction" {
+			return json.RawMessage(`{"to":"0x0000000000000000000000000000000000000001","input":"0x"}`), nil
+		}
+		return r, nil
+	}
+	for _, away := range []bool{true, false} {
+		x := w.worker(nil)
+		w.set(hide)
+		x.Payload = func(context.Context, [32]byte) ([]byte, error) {
+			if away {
+				return nil, errors.New("no answer")
+			}
+			return []byte("another text"), nil
+		}
+		add(t, x, l)
+		wantHold(t, look(t, x, l), "control_salt_unknown")
+		w.set(nil)
+		later(x, time.Minute)
+		if s := look(t, x, l); (s.Phase == store.Built) != away {
+			t.Errorf("Accumulate away %v: %+v", away, s)
+		}
 	}
 }

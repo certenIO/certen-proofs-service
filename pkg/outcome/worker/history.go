@@ -121,8 +121,8 @@ func proofs(logs []types.Log, txHash string) []logged {
 	return out
 }
 
-// mostWords is at how many places of one answer a salt is looked for. Each place costs some hashes, and a stranger pays next to nothing for it. The
-// input that makes a kernel has about 12,000.
+// mostWords is at how many places a salt is looked for, where it may stand anywhere. Each place costs some hashes. Of the salt of a kernel only the
+// input of the transaction itself is searched so: a longer one costs 10 million gas, and the trace shows the salt all the same.
 const mostWords = 1 << 20
 
 // search looks for a salt at every place of the input, since any contract may have packed it. It ends with the time, and after `left` places.
@@ -132,7 +132,7 @@ func search(ctx context.Context, left *int, in []byte, fits func(word []byte) bo
 			return false, ctx.Err()
 		}
 		if *left == 0 {
-			return false, fmt.Errorf("it stands at none of the first %d places, and there are more", mostWords)
+			return false, fmt.Errorf("%w: it stands at none of the first %d places, and there are more", chain.ErrNotThere, mostWords)
 		}
 		*left--
 		if fits(in[i : i+32]) {
@@ -142,34 +142,32 @@ func search(ctx context.Context, left *int, in []byte, fits func(word []byte) bo
 	return false, nil
 }
 
-// called looks for a salt in the input of a transaction, and if it is not there in the input of each call in its trace: what a contract in between
-// passed on shows only there. fits must prove what it takes. see looks at each call as a whole, and may end the search.
-func (p *pass) called(ctx context.Context, hash common.Hash, fits func(word []byte) bool, see func(chain.Frame) bool) error {
-	through := func(top chain.Frame) error {
-		left := mostWords
-		for frames := []chain.Frame{top}; len(frames) > 0; frames = frames[1:] {
-			if ok, err := search(ctx, &left, frames[0].Input, fits); ok || err != nil {
-				return err
+// take looks at a call, and says whether it has what is looked for. It must prove that itself.
+type take = func(chain.Frame) (bool, error)
+
+// called looks for something in a transaction itself, and if it is not there in its calls to some addresses: what a contract in between passed on shows
+// only in a trace. The transaction itself is searched once, as it stays the same; `of` names the search.
+func (p *pass) called(ctx context.Context, of string, hash common.Hash, own take, to []common.Address, inside func() take) error {
+	failed, searched := p.chain.own[of]
+	if !searched {
+		var raw []byte
+		var tx types.Transaction
+		if raw, failed = p.chain.Transaction(ctx, hash); failed == nil && tx.UnmarshalBinary(raw) == nil {
+			f := chain.Frame{Input: tx.Data()}
+			if tx.To() != nil {
+				f.To = *tx.To()
 			}
-			if see != nil && see(frames[0]) {
-				return nil
+			found, err := own(f)
+			if found || ctx.Err() != nil {
+				return ctx.Err()
 			}
-			frames = append(frames, frames[0].Calls...)
-		}
-		return errors.New("no salt in it")
-	}
-	raw, failed := p.chain.Transaction(ctx, hash)
-	var tx types.Transaction
-	if failed == nil && tx.UnmarshalBinary(raw) == nil {
-		f := chain.Frame{Input: tx.Data()}
-		if tx.To() != nil {
-			f.To = *tx.To()
-		}
-		if through(f) == nil {
-			return nil
+			if p.chain.own == nil {
+				p.chain.own = map[string]error{}
+			}
+			p.chain.own[of], failed = err, err
 		}
 	}
-	err := p.chain.Trace(ctx, hash, through)
+	err := p.chain.Trace(ctx, hash, to, inside)
 	if err == nil {
 		return nil
 	}
@@ -194,7 +192,11 @@ func (p *pass) again(of string) *hold {
 	return nil
 }
 
-func (p *pass) inVain(of string, h *hold) error {
+// inVain remembers such a search. One in which no node gave its trace does not count: the next pass may have more luck, and it costs a question.
+func (p *pass) inVain(of string, why error, h *hold) error {
+	if why != nil && !errors.Is(why, chain.ErrNotThere) {
+		return h
+	}
 	if p.chain.vain == nil {
 		p.chain.vain = map[string]vain{}
 	}
@@ -264,27 +266,45 @@ func (p *pass) launch(ctx context.Context, created logged, k *evidence.Kernel, a
 		return h
 	}
 	other := false
-	err := p.called(ctx, created.log.TxHash, fits, func(f chain.Frame) bool {
-		other = len(f.Input) >= 32 && crypto.CreateAddress2(f.To, [32]byte(f.Input), crypto.Keccak256(f.Input[32:])) == p.kernel
-		return other
-	})
+	// made is whether the call made the kernel, whatever its code is. A deployer takes the salt first and the creation code after it.
+	made := func(f chain.Frame) (bool, error) {
+		if len(f.Input) < 32 {
+			return false, nil
+		}
+		if fits(f.Input[:32]) {
+			return true, nil
+		}
+		other = crypto.CreateAddress2(f.To, [32]byte(f.Input), crypto.Keccak256(f.Input[32:])) == p.kernel
+		return other, nil
+	}
+	var deployers []common.Address
+	for _, b := range builds {
+		deployers = append(deployers, b.deployer)
+	}
+	err := p.called(ctx, p.leg.Kernel, created.log.TxHash, func(f chain.Frame) (bool, error) {
+		if found, err := made(f); found || err != nil {
+			return found, err
+		}
+		left := mostWords // a factory may take the salt alone, and then no trace is needed
+		return search(ctx, &left, f.Input, fits)
+	}, deployers, func() take { return made })
 	const todo = "ask whoever made the kernel, and put it into the config, under `salts` of the chain"
 	switch {
 	case ctx.Err() != nil:
 		return ctx.Err()
 	case other:
-		return p.inVain(p.leg.Kernel, held("kernel_code_unknown", "no kernel build of the releases gives the address %s", p.leg.Kernel))
+		return p.inVain(p.leg.Kernel, nil, held("kernel_code_unknown", "no kernel build of the releases gives the address %s", p.leg.Kernel))
 	case err != nil && isGiven:
-		return p.inVain(p.leg.Kernel, held("kernel_salt_unknown", "the salt in the config does not give its address, and no node shows another; %s: %v", todo, err))
+		return p.inVain(p.leg.Kernel, err, held("kernel_salt_unknown", "the salt in the config does not give its address, and no node shows another; %s: %v", todo, err))
 	case err != nil:
-		return p.inVain(p.leg.Kernel, held("kernel_salt_unknown", "the transaction that made the kernel does not show its salt; %s: %v", todo, err))
+		return p.inVain(p.leg.Kernel, err, held("kernel_salt_unknown", "the transaction that made the kernel does not show its salt; %s: %v", todo, err))
 	}
 	p.chain.keep(p.leg.Kernel, k.Salt)
 	return nil
 }
 
 // salt finds the salt of a CONTROL. It is in no log. It stands in the CONTROL's own transaction on Accumulate (DESIGN 1.4); for one that another
-// verifier certified it is a word of the transaction's input, or of a call in its trace, which whoever sent it may have hidden. The word that makes
+// verifier certified it is a word of the transaction's input, or an argument of the call to the kernel in its trace. The word that makes
 // the logged epoch of the one before is the salt, wherever it was found.
 func (p *pass) salt(ctx context.Context, l types.Log, before string, c *rules.Control) (string, error) {
 	if s := p.chain.salts[c.NewEpoch]; s != "" && rules.NextEpoch(before, s, c.TxHash) == c.NewEpoch {
@@ -302,7 +322,7 @@ func (p *pass) salt(ctx context.Context, l types.Log, before string, c *rules.Co
 		p.chain.keep(c.NewEpoch, w)
 		return true
 	}
-	var failed error
+	var failed, away error
 	if p.w.Payload != nil {
 		raw, err := p.w.Payload(ctx, common.HexToHash(c.TxHash))
 		left := mostWords
@@ -310,13 +330,25 @@ func (p *pass) salt(ctx context.Context, l types.Log, before string, c *rules.Co
 		if ok {
 			return p.chain.salts[c.NewEpoch], nil
 		}
-		failed = errors.Join(err, more)
+		failed, away = errors.Join(err, more), err
 	}
-	err := p.called(ctx, l.TxHash, fits, nil)
+	err := p.called(ctx, both, l.TxHash, func(f chain.Frame) (bool, error) {
+		left := mostWords
+		return search(ctx, &left, f.Input, fits)
+	}, []common.Address{p.kernel}, func() take {
+		return func(f chain.Frame) (bool, error) { // control(Fields, Op[], bytes32 salt, ...): six words of fields, the place of the ops, the salt
+			const at = 4 + 7*32
+			return len(f.Input) >= at+32 && fits(f.Input[at:at+32]), nil
+		}
+	})
 	if err == nil || ctx.Err() != nil {
 		return p.chain.salts[c.NewEpoch], err
 	}
-	return "", p.inVain(both, held("control_salt_unknown", "neither Accumulate nor the chain shows the salt of the CONTROL %s: %v", c.TxHash, errors.Join(failed, err)))
+	why := err
+	if away != nil { // Accumulate has not been looked at
+		why = away
+	}
+	return "", p.inVain(both, why, held("control_salt_unknown", "neither Accumulate nor the chain shows the salt of the CONTROL %s: %v", c.TxHash, errors.Join(failed, err)))
 }
 
 // receiptLogs brings a receipt into the form FirstProof reads.
@@ -557,11 +589,15 @@ func (w *Worker) fetch(ctx context.Context, c *Chain, from uint64, end *types.He
 		if c.step == 0 {
 			c.step = mostBlocks
 		}
-		last := min(from+c.step-1, end.Number.Uint64())
+		span := min(c.step, c.Span())
+		last := min(from+span-1, end.Number.Uint64())
 		logs, err := c.Logs(ctx, from, last, group)
 		if err != nil {
-			if c.step > fewestBlock && errors.Is(err, chain.ErrTooFew) && ctx.Err() == nil {
-				c.step, c.good = c.step/2, 0
+			if c.Span() < span && ctx.Err() == nil { // a node has just refused so many
+				continue
+			}
+			if span > fewestBlock && errors.Is(err, chain.ErrTooFew) && ctx.Err() == nil {
+				c.step, c.good = span/2, 0
 				continue
 			}
 			return err

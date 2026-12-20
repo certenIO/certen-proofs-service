@@ -8,13 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"math"
 	"math/big"
-	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,39 +55,13 @@ type Pin struct {
 type node struct {
 	operator string
 	rpc      *rpc.Client
-	traces   *rpc.Client // the same node, for answers that a stranger can make as long as he likes
+	url      string
+	span     uint64 // how many blocks of logs it gives at once, as far as it has refused more; 0: nobody knows
+	learned  time.Time
 }
 
-// mostTrace is the longest trace that is read, in bytes of the answer. One that makes a kernel has some hundred thousand. Anybody can make a call
-// whose trace is longer than the memory here, for a cent.
-const mostTrace = 16 << 20
-
-// errLong is for an answer that is not read to its end.
-var errLong = fmt.Errorf("the trace is longer than %d bytes", mostTrace)
-
-// short is a transport that breaks off an answer that is too long.
-type short struct{}
-
-func (short) RoundTrip(r *http.Request) (*http.Response, error) {
-	a, err := http.DefaultTransport.RoundTrip(r)
-	if err == nil {
-		a.Body = &cut{a.Body, mostTrace}
-	}
-	return a, err
-}
-
-type cut struct {
-	io.ReadCloser
-	left int
-}
-
-func (c *cut) Read(b []byte) (int, error) {
-	if c.left == 0 {
-		return 0, errLong
-	}
-	n, err := c.ReadCloser.Read(b[:min(len(b), c.left)])
-	c.left -= n
-	return n, err
+func (c *Chain) node(r *rpc.Client) *node {
+	return &c.nodes[slices.IndexFunc(c.nodes, func(n node) bool { return n.rpc == r })]
 }
 
 // ahead is how many blocks a chain makes in three hours: so far its newest block may lie before the final one. It stands here because a node that
@@ -100,6 +75,7 @@ type Chain struct {
 	pin   Pin
 	nodes []node
 	turn  atomic.Uint32 // which node is asked first
+	spans sync.Mutex    // over the spans of the nodes
 }
 
 // readTimeout bounds one question to one node, retries included. patience is how long the nodes that are asked first have for themselves.
@@ -141,12 +117,7 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 		if err != nil {
 			return nil, err
 		}
-		t, err := rpc.DialOptions(ctx, p.URL, rpc.WithHTTPClient(&http.Client{Transport: short{}}))
-		if err != nil {
-			r.Close()
-			return nil, ethrpc.RedactError(err)
-		}
-		c.nodes = append(c.nodes, node{p.Operator, r, t})
+		c.nodes = append(c.nodes, node{operator: p.Operator, rpc: r, url: p.URL})
 	}
 	if len(c.nodes) < c.need {
 		return nil, fmt.Errorf("chain %d: %d operators, %d needed", id, len(c.nodes), c.need)
@@ -158,7 +129,6 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 func (c *Chain) Close() {
 	for _, n := range c.nodes {
 		n.rpc.Close()
-		n.traces.Close()
 	}
 }
 
@@ -375,12 +345,59 @@ func (c *Chain) lowest(ctx context.Context, tag string, fits func(uint64) error)
 	return c.Header(ctx, low)
 }
 
+// tooMany finds the refusal of a range in what a node says: "ranges over 100 blocks", "query returned more than 10000 results".
+// A node that is behind speaks of a range "beyond current head block".
+var tooMany, behind = regexp.MustCompile(`(?i)\brange|\bblocks\b|\bresults\b`), regexp.MustCompile(`(?i)beyond`)
+
+// remember is how long a node's span counts, as its owner may change it. No span is shorter than fewest: free nodes give 50 blocks and more, and who
+// refuses so few means something else.
+const (
+	remember = time.Hour
+	fewest   = 25
+)
+
+func (n *node) most() uint64 {
+	if n.span == 0 || time.Since(n.learned) > remember {
+		return math.MaxUint64
+	}
+	return n.span
+}
+
+// Span is for how many blocks enough operators still give their logs at once. Free nodes give few; one that has refused a range is asked for half of it.
+func (c *Chain) Span() uint64 {
+	c.spans.Lock()
+	defer c.spans.Unlock()
+	var all []uint64
+	for i := range c.nodes {
+		all = append(all, c.nodes[i].most())
+	}
+	slices.Sort(all)
+	return all[len(all)-c.need]
+}
+
+// narrow remembers that a node has refused so many blocks.
+func (c *Chain) narrow(n *node, blocks uint64, err error) {
+	c.spans.Lock()
+	defer c.spans.Unlock()
+	if blocks >= 2*fewest && blocks <= n.most() && tooMany.MatchString(err.Error()) && !behind.MatchString(err.Error()) {
+		n.span, n.learned = blocks/2, time.Now()
+	}
+}
+
 // Logs are all logs of the addresses in the blocks from and to, in the order of the chain.
 func (c *Chain) Logs(ctx context.Context, from, to uint64, addresses []common.Address) ([]types.Log, error) {
 	return agree(ctx, c, fmt.Sprintf("logs of blocks %d to %d", from, to), func(ctx context.Context, r *rpc.Client) ([]types.Log, error) {
+		n, blocks := c.node(r), to-from+1
+		c.spans.Lock()
+		most := n.most()
+		c.spans.Unlock()
+		if blocks > most { // it is not asked, so as not to be refused again
+			return nil, fmt.Errorf("it has refused to give the logs of so many blocks, and %d are asked for", blocks)
+		}
 		logs := []types.Log{}
 		q := map[string]any{"fromBlock": hexutil.Uint64(from), "toBlock": hexutil.Uint64(to), "address": addresses}
 		if err := r.CallContext(ctx, &logs, "eth_getLogs", q); err != nil {
+			c.narrow(n, blocks, err)
 			return nil, err
 		}
 		for i := range logs {
@@ -437,34 +454,6 @@ func (c *Chain) Transaction(ctx context.Context, hash common.Hash) ([]byte, erro
 		}
 		return enc, err
 	}, nil)
-}
-
-// Frame is a call of a trace.
-type Frame struct {
-	To    common.Address `json:"to"`
-	Input hexutil.Bytes  `json:"input"`
-	Calls []Frame        `json:"calls"`
-}
-
-// Trace looks into the tree of calls of a transaction. Nothing proves it, so `use` must prove what it finds there; while it gives an error, the next
-// node's trace is taken.
-func (c *Chain) Trace(ctx context.Context, hash common.Hash, use func(Frame) error) error {
-	_, err := anyOf(ctx, c, "trace of "+hash.Hex(), func(ctx context.Context, r *rpc.Client) (Frame, error) {
-		i := slices.IndexFunc(c.nodes, func(n node) bool { return n.rpc == r })
-		for wait := time.Second; ; wait *= 2 {
-			var f Frame
-			err := c.nodes[i].traces.CallContext(ctx, &f, "debug_traceTransaction", hash, map[string]any{"tracer": "callTracer"})
-			if err == nil || !ethrpc.IsTransient(err) {
-				return f, err
-			}
-			select { // a free node that has had enough of us for a moment
-			case <-ctx.Done():
-				return f, err
-			case <-time.After(wait):
-			}
-		}
-	}, use)
-	return err
 }
 
 // Accepts says whether a call to a contract succeeds in the state of the newest final block.

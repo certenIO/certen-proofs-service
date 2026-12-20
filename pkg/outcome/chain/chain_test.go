@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -331,47 +330,45 @@ type busy struct{}
 func (busy) Error() string  { return "request rate exceeded" }
 func (busy) ErrorCode() int { return -32005 }
 
-// A stranger can make a trace as long as he likes. It is not read to its end, and another node is asked; a node that is busy is asked again.
-func TestLongTrace(t *testing.T) {
+// A node that is busy is asked again for a trace, and where one node's trace does not have it the other one is asked.
+func TestTraceOfAnotherNode(t *testing.T) {
 	s := simchain.Start(t, base)
 	s.Until(simchain.DeployKernel, true)
-	tx := s.Find(simchain.DeployKernel).Hash
+	tx := s.Find(simchain.DeployKernel)
 	one, two := s.Provider(1), s.Provider(2)
 	c, err := chain.Dial(ctx, base, &chain.Pin{Hash: s.BlockHash(0)}, []chain.Provider{{Operator: "a", URL: one.URL}, {Operator: "b", URL: two.URL}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	read := func() (f chain.Frame, err error) {
-		err = c.Trace(ctx, tx, func(x chain.Frame) error { f = x; return nil })
-		return f, err
+	read := func(to common.Address) (got chain.Frame, err error) {
+		err = c.Trace(ctx, tx.Hash, []common.Address{to}, func() func(chain.Frame) (bool, error) {
+			return func(x chain.Frame) (bool, error) { got = x; return true, nil }
+		})
+		return got, err
 	}
-	want, err := read()
-	if err != nil || len(want.Input) == 0 {
-		t.Fatal(len(want.Input), err)
+	if f, err := read(*tx.To); err != nil || !bytes.Equal(f.Input, tx.Input) || f.To != *tx.To {
+		t.Fatal(f.To, len(f.Input), err)
 	}
-	long := func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
-		if m == "debug_traceTransaction" {
-			return json.RawMessage(`{"input":"0x` + strings.Repeat("00", 9<<20) + `"}`), nil
-		}
-		return r, nil
-	}
-	one.Set(long)
-	if f, err := read(); err != nil || !bytes.Equal(f.Input, want.Input) {
-		t.Errorf("%d bytes, %v", len(f.Input), err)
-	}
-	two.Set(long)
-	if f, err := read(); err == nil || !strings.Contains(err.Error(), "longer than 16777216 bytes") {
-		t.Errorf("%d bytes, %v", len(f.Input), err)
+	if _, err := read(common.Address{1}); !errors.Is(err, chain.ErrNotThere) {
+		t.Error(err)
 	}
 	n := 0
+	none := func(string, []json.RawMessage, json.RawMessage) (json.RawMessage, error) {
+		return nil, errors.New("no such method")
+	}
+	one.Set(none)
 	two.Set(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
 		if n++; n == 1 {
 			return nil, busy{}
 		}
 		return r, nil
 	})
-	if f, err := read(); err != nil || n != 2 || !bytes.Equal(f.Input, want.Input) {
+	if f, err := read(*tx.To); err != nil || n != 2 || !bytes.Equal(f.Input, tx.Input) {
 		t.Errorf("after %d questions: %d bytes, %v", n, len(f.Input), err)
+	}
+	two.Set(none)
+	if _, err := read(*tx.To); err == nil || errors.Is(err, chain.ErrNotThere) {
+		t.Errorf("no node gave a trace: %v", err)
 	}
 }

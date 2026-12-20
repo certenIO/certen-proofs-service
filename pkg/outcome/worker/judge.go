@@ -49,8 +49,9 @@ type Chain struct {
 	begun      map[store.Key]begun       // what was agreed on for a leg when the time of a round was over
 	dropped    map[common.Address]doubts // whose logs were thrown away
 	salts      map[string]string         // by the epoch or the kernel that they made
-	vain       map[string]vain           // searches for such a salt that found none
-	said       map[string]said           // the troubles of its light clients that are in the log
+	own        map[string]error          // the searches for such a salt in a transaction itself that found none
+	vain       map[string]vain           // and such searches with a trace
+	said       map[string]said           // the troubles of the chain, its legs and light clients that are in the log
 	last       store.Key                 // the leg that was looked at last
 	final      uint64
 }
@@ -85,6 +86,8 @@ type Worker struct {
 	Log      func(format string, args ...any)
 	// Payload gives the bytes of a transaction on Accumulate, where the salt of a CONTROL stands.
 	Payload func(ctx context.Context, txHash [32]byte) ([]byte, error)
+	// Operators is how many operators' Accumulate nodes must have given a leg. One with fewer is left alone, and an operator hears of it.
+	Operators int
 	// Build names the versions of this worker and of the verifier behind the gate. What the gate has refused waits for another one.
 	Build string
 	// Now is the clock; nil is the real one.

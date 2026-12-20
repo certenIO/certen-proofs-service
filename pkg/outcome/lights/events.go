@@ -118,44 +118,24 @@ func HopOf(ctx context.Context, c *chain.Chain, row release.Row, from rules.Head
 			}
 		}
 	}
-	client := common.HexToAddress(row.LightClient)
-	var walk func(chain.Frame) (*Hop, error)
-	walk = func(f chain.Frame) (*Hop, error) {
-		if f.To == client && len(f.Input) > 4 && (bytes.Equal(f.Input[:4], selUpdate) || bytes.Equal(f.Input[:4], selBackfill)) {
-			if v, ok := arguments(f.Input[4:]); ok {
-				if h, err := try(v); h != nil || err != nil {
-					return h, err
-				}
-			}
-		}
-		for _, x := range f.Calls {
-			if h, err := walk(x); h != nil || err != nil {
-				return h, err
-			}
-		}
-		return nil, nil
-	}
 	var found *Hop
 	var asked error
-	judged := false
-	err := c.Trace(ctx, tx, func(top chain.Frame) error {
-		h, err := walk(top)
-		switch {
-		case err != nil:
-			asked = err
-		case h == nil:
-			judged, err = true, errors.New("no proof in it")
-		default:
-			found = h
+	err := c.Trace(ctx, tx, []common.Address{common.HexToAddress(row.LightClient)}, func() func(chain.Frame) (bool, error) {
+		return func(f chain.Frame) (bool, error) {
+			if len(f.Input) > 4 && (bytes.Equal(f.Input[:4], selUpdate) || bytes.Equal(f.Input[:4], selBackfill)) {
+				if v, ok := arguments(f.Input[4:]); ok {
+					found, asked = try(v)
+				}
+			}
+			return found != nil, asked
 		}
-		return err
 	})
 	switch {
 	case found != nil:
 		return found, nil
 	case asked != nil:
 		return nil, asked
-	case judged:
+	case errors.Is(err, chain.ErrNotThere):
 		return nil, nil
 	}
 	return nil, err

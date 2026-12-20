@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -321,6 +322,107 @@ func TestLastingTroubleIsSaidNowAndThen(t *testing.T) {
 		if said = 0; x.Pass(ctx) != nil || said != c.want {
 			t.Errorf("look %d: said %d times, not %d", i, said, c.want)
 		}
+	}
+}
+
+// The same for a chain and for a leg that get no answer.
+func TestNoAnswerIsSaidNowAndThen(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	for what, method := range map[string]string{"chain 84532: ": "", "leg 0x": "eth_getLogs"} {
+		x, said := w.worker(nil), 0
+		add(t, x, w.leg(cfdc, cfdcTime))
+		x.Log = func(f string, a ...any) {
+			if line := fmt.Sprintf(f, a...); f == "%s: %v" && strings.HasPrefix(line, what) {
+				said++
+			}
+		}
+		for i, c := range []struct {
+			lie   simchain.Edit
+			after time.Duration
+			want  int
+		}{{down(method), 0, 1}, {down(method), time.Minute, 0}, {down(method), 58 * time.Minute, 0}, {down(method), time.Minute, 1}, {nil, time.Minute, 0}} {
+			later(x, c.after)
+			w.set(c.lie)
+			if said = 0; x.Pass(ctx) != nil || said != c.want {
+				t.Errorf("%s look %d: said %d times, not %d", what, i, said, c.want)
+			}
+		}
+		if n := len(x.Chains[base].said); n != 0 {
+			t.Errorf("%s %d troubles are left", what, n)
+		}
+	}
+}
+
+// Under a config that wants two operators, a leg that one gave is not finished. An operator hears of it, and with the word of two it goes on.
+func TestLegOfTooFewOperators(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	x.Operators, l.Operators = 2, 1
+	heard := alarms(x)
+	add(t, x, l)
+	for range 2 {
+		if s := look(t, x, l); s != (store.State{}) {
+			t.Fatalf("%+v", s)
+		}
+	}
+	if len(*heard) != 1 || !strings.Contains((*heard)[0], subject(l.Key)) || !strings.Contains((*heard)[0], "of 1 operators gave it, and the config wants 2") {
+		t.Errorf("%v", *heard)
+	}
+	l.Operators = 2
+	add(t, x, l)
+	if s := look(t, x, l); s.Phase != store.Built {
+		t.Errorf("%+v", s)
+	}
+}
+
+// Free nodes give the logs of few blocks at once, and not all the same. Each refuses some requests of the first walk and none later, and what one of
+// them says of another trouble makes no request shorter.
+func TestNodesThatGiveFewBlocks(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Do(nil, "anvil_mine", hexutil.Uint64(2000))
+	w.s.Finish()
+	var lock sync.Mutex
+	asked, refused := 0, 0
+	few := func(most uint64, says string) simchain.Edit {
+		return func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+			var q struct{ FromBlock, ToBlock hexutil.Uint64 }
+			if m != "eth_getLogs" || json.Unmarshal(p[0], &q) != nil {
+				return r, nil
+			}
+			lock.Lock()
+			defer lock.Unlock()
+			if asked++; uint64(q.ToBlock-q.FromBlock)+1 > most {
+				refused++
+				return nil, errors.New(says)
+			}
+			return r, nil
+		}
+	}
+	w.set(few(50, "eth_getLogs is limited to a 50 block range"), few(200, "ranges over 200 blocks are not supported"))
+	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+	add(t, x, l)
+	if s := look(t, x, l); s.Phase != store.Built {
+		t.Fatalf("%+v", s)
+	}
+	t.Logf("%d requests for logs, %d of them refused", asked, refused)
+	if refused == 0 || refused > 20 || asked > 600 {
+		t.Errorf("%d requests, %d of them refused", asked, refused)
+	}
+	w.s.Do(nil, "anvil_mine", hexutil.Uint64(1000))
+	w.s.Finish()
+	asked, refused = 0, 0
+	if _, err := x.read(ctx, x.Chains[base], mustFinal(t, x.Chains[base]), false, w.s.Kernel); err != nil || asked == 0 || refused != 0 {
+		t.Errorf("later: %d requests, %d of them refused, %v", asked, refused, err)
+	}
+	y := w.worker(nil)
+	w.set(few(1, "block range extends beyond current head block"))
+	if _, err := y.read(ctx, y.Chains[base], mustFinal(t, y.Chains[base]), false, w.s.Kernel); err == nil || y.Chains[base].Span() < mostBlocks {
+		t.Errorf("a node that is behind makes a request %d blocks short, %v", y.Chains[base].Span(), err)
 	}
 }
 
