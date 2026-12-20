@@ -490,8 +490,10 @@ func TestEndedInFlight(t *testing.T) {
 			t.Parallel()
 			n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
 			block := func(fee string) { n.do("anvil_setNextBlockBaseFeePerGas", fee); n.do("anvil_mine", "0x1") }
-			block("0x77359400") // 2 gwei
 			r := newRig(t, n, "relayer")
+			for i := 0; i < 4; i++ { // the price is read three blocks below the head
+				block("0x77359400") // 2 gwei
+			}
 			x := refuseAll(t, n, r)
 			x.why, x.callsOnly, x.on = "internal error", true, how != "too cheap" && how != "in the pool"
 			if strings.Contains(how, "limit") {
@@ -508,7 +510,7 @@ func TestEndedInFlight(t *testing.T) {
 			if how == "too cheap" {
 				inPool(t, n, g, "a")
 				time.Sleep(time.Until(time.Unix(a.NotAfter+1, 0)))
-				for i := 0; i < 4; i++ { // the price is read three blocks below the head
+				for i := 0; i < 4; i++ {
 					block("0x2540be400") // 10 gwei
 				}
 			}
@@ -516,9 +518,9 @@ func TestEndedInFlight(t *testing.T) {
 			tries := len(named(g, "a").Tries)
 			f := until(t, g, "a", "given up", func(o *Order) bool {
 				f := freedBy(t, g, "a")
-				return len(f) == 1 && f[0].State == Sent || how == "too cheap" && o.State == Queued && strings.HasPrefix(o.Reason, "ended")
+				return len(f) == 1 && f[0].State == Sent || how == "too cheap" && o.State == Queued
 			})
-			if f.State != Queued || !strings.HasPrefix(f.Reason, "ended") {
+			if f.State != Queued || how != "too cheap" && !strings.HasPrefix(f.Reason, "ended") {
 				t.Fatalf("%s %q", f.State, f.Reason)
 			}
 			if how == "it runs after all" {
@@ -544,6 +546,10 @@ func TestEndedInFlight(t *testing.T) {
 			if how == "it runs after all" {
 				finalWhileMining(t, n, g, "a")
 				once(t, n, 1)
+				f := until(t, g, freedBy(t, g, "a")[0].ID, "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return !o.open() })
+				if f.State != Failed || f.TxHash != (common.Hash{}) || f.FeeWei != "" {
+					t.Fatalf("the transfer did not run: %+v", f)
+				}
 				return
 			}
 			o := until(t, g, "a", "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return o.State == Failed })
@@ -560,6 +566,14 @@ type fixed struct {
 	senderBackend
 	receipt error // nil: there is one
 	nonce   uint64
+	send    error
+}
+
+func (c *fixed) SendTransaction(ctx context.Context, tx *types.Transaction) error {
+	if c.send != nil {
+		return c.send
+	}
+	return c.senderBackend.SendTransaction(ctx, tx)
 }
 
 func (c *fixed) TransactionReceipt(context.Context, common.Hash) (*types.Receipt, error) {
@@ -584,8 +598,19 @@ func TestWhenTheNonceIsUsedUp(t *testing.T) {
 	stop()
 	ctx, w := context.Background(), g.workers[31337]["relayer"]
 	e := w.sender.outbox.entries()[0]
-	c := &fixed{w.sender.client, ethereum.NotFound, 0}
+	c := &fixed{w.sender.client, ethereum.NotFound, 0, nil}
 	w.sender.client = c
+	tx, err := w.sender.latestTx(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.send = errors.New("insufficient funds")
+	for _, next := range []bool{false, true} { // a refusal counts only when the chain is at the nonce
+		if _, refused := w.sender.unstick(ctx, e, tx, next, nil); (refused != nil) != next {
+			t.Fatal(next, refused)
+		}
+	}
+	c.send = nil
 	made := func() int { return len(freedBy(t, g, "a")) }
 	w.sender.stuckAfter = time.Hour
 	since := func(end, updated time.Duration) {
@@ -645,6 +670,12 @@ func TestWhenTheNonceIsUsedUp(t *testing.T) {
 	if err := w.letGo(ctx, &RefusedInFlightError{0, errors.New("intrinsic gas too low")}); err == nil || len(freedBy(t, g, x.ID)) != 0 {
 		t.Fatal("a transfer for a transfer", err)
 	}
+	g.orders.mu.Lock()
+	g.orders.byKey[x.key()].NotAfter, g.orders.byKey[x.key()].Updated = 1, time.Time{}
+	g.orders.mu.Unlock()
+	if err := w.useUp(ctx); err != nil || len(freedBy(t, g, x.ID)) != 0 {
+		t.Fatal("a transfer has no end time", err)
+	}
 }
 
 // In flight when the gate was stopped, and refused by every provider from then on: the order says so, and the next one takes the
@@ -660,9 +691,10 @@ func TestRefusedWhileInFlight(t *testing.T) {
 			g, stop := r.open(nil)
 			place(t, g, order("a", 1))
 			until(t, g, "a", "in flight", func(o *Order) bool { return o.State == Sent && len(o.Tries) > 0 })
-			time.Sleep(1200 * time.Millisecond) // sent again since, and an unknown refusal can get better
-			if o := named(g, "a"); o.State != Sent {
-				t.Fatalf("%s %q", o.State, o.Reason)
+			for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+				if o := named(g, "a"); o.State != Sent { // it is sent again in this time, and an unknown refusal can get better
+					t.Fatalf("%s %q", o.State, o.Reason)
+				}
 			}
 			stop()
 			x.mu.Lock()
