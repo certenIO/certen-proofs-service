@@ -212,7 +212,7 @@ npm run build
 
 ```bash
 # Run Go tests
-go test ./...
+go test -timeout 30m ./...
 
 # Run frontend tests
 cd web/proof-explorer
