@@ -154,6 +154,7 @@ func (g *Gate) open(ctx context.Context, c *Config) (err error) {
 		if g.chains[id], err = openChain(ctx, id, cc); err != nil {
 			return fmt.Errorf("chain %d: %w", id, err)
 		}
+		g.chains[id].nonces = filepath.Join(c.StateDir, "nonces")
 		g.workers[id] = map[string]*worker{}
 	}
 	keys, tokens := map[common.Address]string{}, map[string]string{}

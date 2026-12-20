@@ -8,6 +8,9 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -72,6 +75,7 @@ const (
 	defaultRestBase  = 30 * time.Second // a provider that failed a whole read is left alone this long, then twice as long, up to
 	defaultRestMax   = 5 * time.Minute
 	defaultRetryWait = 500 * time.Millisecond
+	defaultOddFor    = time.Minute      // how long a provider that differed from all others is shown as failing
 	defaultRecheck   = 30 * time.Second // how often a provider must show again that it serves the pinned chain
 	maxFuture        = time.Minute      // a head dated later than this from now is no head
 	maxAnswer        = 16 << 20         // bytes one provider may answer with
@@ -121,6 +125,8 @@ type provider struct {
 	good      time.Time     // its last good answer
 	bad       bool          // it has given none since something went wrong
 	foreign   bool          // what went wrong: it serves another genesis
+	oddAt     time.Time     // when it last answered differently from all the others, and about what
+	odd       string
 	lastErr   string
 	errAt     time.Time
 }
@@ -138,19 +144,19 @@ func isAnswer(err error) bool {
 // chain is one target chain.
 type chain struct {
 	id      int64
+	nonces  string // the folder of what finalNonce has seen
 	genesis common.Hash
 	depth   uint64 // how far below the head "latest" is read
 	hosts   []string
 	reader  *ethrpc.AgreeingReader // used for its providers, whose chain ids it has checked
 
-	maxLag, restBase, restMax, retryWait, recheck time.Duration
-	maxLogs                                       uint64
-	fees                                          *feeRule // nil: not known how this chain charges
+	maxLag, restBase, restMax, retryWait, recheck, oddFor time.Duration
+	maxLogs                                               uint64
+	fees                                                  *feeRule // nil: not known how this chain charges
 
 	mu    sync.Mutex
 	known map[string]*provider
-	seen  map[common.Address][]nonceAt // blocks that are not final yet, for finalNonce
-	final map[common.Address]uint64
+	spent map[common.Address]*spentNonces
 	reads chan struct{}
 }
 
@@ -160,8 +166,8 @@ func openChain(ctx context.Context, id int64, cc ChainConfig) (*chain, error) {
 		return nil, err
 	}
 	c := &chain{id: id, genesis: cc.Genesis, depth: ethrpc.RecentStateDepthFor(id), hosts: ethrpc.ProviderHosts(cc.RPCs), reader: r,
-		maxLag: defaultMaxLag, restBase: defaultRestBase, restMax: defaultRestMax, retryWait: defaultRetryWait, recheck: defaultRecheck, maxLogs: defaultMaxLogs,
-		fees: feeRules[id], known: map[string]*provider{}, seen: map[common.Address][]nonceAt{}, final: map[common.Address]uint64{}, reads: make(chan struct{}, maxReads)}
+		maxLag: defaultMaxLag, restBase: defaultRestBase, restMax: defaultRestMax, retryWait: defaultRetryWait, recheck: defaultRecheck, oddFor: defaultOddFor, maxLogs: defaultMaxLogs,
+		fees: feeRules[id], known: map[string]*provider{}, spent: map[common.Address]*spentNonces{}, reads: make(chan struct{}, maxReads)}
 	for _, p := range ask(ctx, c, forHeads, providerBound, func(context.Context, *ethclient.Client) (bool, error) { return true, nil }) {
 		if errors.Is(p.err, ethrpc.ErrGenesisMismatch) {
 			return nil, p.err
@@ -385,7 +391,7 @@ func agreed[T any](c *chain, what string, rs []reply[T], fact func(T) string) (T
 				p := c.provider(odd)
 				p.mu.Lock()
 				p.failed(err)
-				p.bad = true
+				p.oddAt, p.odd = p.errAt, p.lastErr // its next answer may be a good one and proves nothing
 				p.mu.Unlock()
 				return none, err
 			}
@@ -511,15 +517,23 @@ func (c *chain) finalized(ctx context.Context) (*types.Header, error) {
 
 // nonceAt is how many nonces of a key were spent at a block.
 type nonceAt struct {
-	number *big.Int
-	hash   common.Hash
-	spent  uint64
+	Number uint64      `json:"number"`
+	Hash   common.Hash `json:"hash"`
+	Spent  uint64      `json:"spent"`
+}
+
+// spentNonces is what finalNonce knows of a key: how many are spent for good, and the blocks that are not final yet.
+type spentNonces struct {
+	Final uint64    `json:"final"`
+	Seen  []nonceAt `json:"seen"`
 }
 
 // finalNonce is how many of a key's nonces are spent in a final block, as far as this process has seen: too low rather than
 // too high. It does not read the state at the final block, because nodes that keep only recent state do not have it (on a
 // rollup that block is hundreds or thousands of blocks old). It keeps recent blocks with the count there; once such a block is
-// final, so is the count. So the first answer above zero may take as long as a block takes to become final.
+// final, so is the count. So the first answer above zero may take as long as a block takes to become final. What it has seen is
+// kept on the disk, so that restarts do not begin that time again. A block in that file counts only if the chain still has it, so a
+// file that is lost, old or could not be written costs time and nothing else.
 // One caller at a time for each key.
 func (c *chain) finalNonce(ctx context.Context, a common.Address) (uint64, error) {
 	h, err := c.latest(ctx)
@@ -538,26 +552,39 @@ func (c *chain) finalNonce(ctx context.Context, a common.Address) (uint64, error
 	if err != nil {
 		return 0, err
 	}
+	file := filepath.Join(c.nonces, fmt.Sprintf("%d-%s.json", c.id, strings.ToLower(a.Hex())))
 	c.mu.Lock()
-	seen, final := c.seen[a], c.final[a]
+	k := c.spent[a]
 	c.mu.Unlock()
-	if n := len(seen); spent > final && (n == 0 || seen[n-1].spent != spent) {
-		seen = append(seen, nonceAt{h.Number, h.Hash(), spent})
+	if k == nil {
+		k = new(spentNonces)
+		if b, err := os.ReadFile(file); err == nil && json.Unmarshal(b, k) != nil {
+			k = new(spentNonces)
+		}
 	}
-	for len(seen) > 0 && seen[0].number.Cmp(fin.Number) <= 0 {
-		at, err := c.headerAt(ctx, seen[0].number.Uint64())
+	n := spentNonces{k.Final, append([]nonceAt(nil), k.Seen...)}
+	if l := len(n.Seen); spent > n.Final && (l == 0 || n.Seen[l-1].Spent != spent) {
+		n.Seen = append(n.Seen, nonceAt{h.Number.Uint64(), h.Hash(), spent})
+	}
+	for len(n.Seen) > 0 && n.Seen[0].Number <= fin.Number.Uint64() {
+		at, err := c.headerAt(ctx, n.Seen[0].Number)
 		if err != nil {
 			return 0, err
 		}
-		if at.Hash() == seen[0].hash { // else a reorganisation dropped it
-			final = max(final, seen[0].spent)
+		if at.Hash() == n.Seen[0].Hash { // else a reorganisation dropped it
+			n.Final = max(n.Final, n.Seen[0].Spent)
 		}
-		seen = seen[1:]
+		n.Seen = n.Seen[1:]
+	}
+	if n.Final != k.Final || !slices.Equal(n.Seen, k.Seen) {
+		if b, err := json.Marshal(n); err == nil && os.MkdirAll(c.nonces, 0o700) == nil {
+			_ = writeFile(file, b)
+		}
 	}
 	c.mu.Lock()
-	c.seen[a], c.final[a] = seen, final
+	c.spent[a] = &n
 	c.mu.Unlock()
-	return final, nil
+	return n.Final, nil
 }
 
 // receipt is a transaction's receipt when two providers give the same one. It is not found only when every provider that
@@ -770,6 +797,8 @@ func (c *chain) health() []providerHealth {
 			v.State, v.RestingUntil = "resting", stamp(p.restUntil)
 		case p.bad:
 			v.State, v.Reason = "failing", p.lastErr
+		case time.Since(p.oddAt) < c.oddFor:
+			v.State, v.Reason = "failing", p.odd
 		case p.behind > 0:
 			v.State = "behind"
 		}
