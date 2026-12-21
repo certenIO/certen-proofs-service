@@ -62,6 +62,9 @@ func loadStates(t *testing.T) stateVectors {
 		if i < 0 || v.Cases[i].Want != s.Was {
 			t.Fatalf("%q: not a case that answers %q", s.Name, s.Was)
 		}
+		if s.Now == "" || s.Now == s.Was { // section F renames a refusal; it never makes one an answer
+			t.Fatalf("%q: %q is no other refusal than %q", s.Name, s.Now, s.Was)
+		}
 		if v.Cases[i].Want = s.Now; v.Cases[i].Draft3 == s.Was {
 			v.Cases[i].Draft3 = s.Now
 		}
