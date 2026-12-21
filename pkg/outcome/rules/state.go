@@ -3,6 +3,7 @@ package rules
 import (
 	"encoding/hex"
 	"reflect"
+	"slices"
 	"strings"
 
 	"golang.org/x/crypto/sha3"
@@ -147,7 +148,15 @@ func controlStep(b Block, c *Control) ControlStep {
 func StateOf(f Facts, c Core, w uint64) State {
 	k := newKernel()
 	s := State{Records: []string{}, Controls: []ControlStep{}, Later: []Log{}, Edges: edgesOf(f, c)}
+	var set Slots // the verifiers of the leg's epoch at D, else those at D
+	proofs := map[string]Log{}
 	for _, b := range f.Blocks {
+		if b.Number > c.Number && set == (Slots{}) {
+			var had bool
+			if set, had = k.sets[f.Leg.Epoch]; !had {
+				set = k.set
+			}
+		}
 		if b.Number > w {
 			break
 		}
@@ -156,11 +165,15 @@ func StateOf(f Facts, c Core, w uint64) State {
 			if b.Number > c.Number && e.Control != nil {
 				s.Controls = append(s.Controls, controlStep(b, e.Control))
 			}
-			if b.Number > c.Number && (e.Run != nil && (e.Run.TxHash == f.Leg.TxHash || e.Run.TxHash == f.Leg.AfterTx && c.Reason != EpochMoved) ||
-				e.Proof != nil && e.Proof.TxHash == f.Leg.TxHash) {
-				l := Log{Number: b.Number, Hash: b.Hash, Event: e}
-				l.First = e.Proof != nil && !k.proofs[e.Proof.Anchor+"/"+e.Proof.TxHash]
+			// What zkev/1 lets the later events hold: a run of the leg itself, of afterTx where the reason asks for it, and first proofs.
+			l := Log{Number: b.Number, Hash: b.Hash, Event: e}
+			switch {
+			case b.Number <= c.Number:
+			case e.Run != nil && (f.Leg.Kind == 1 && e.Run.TxHash == f.Leg.TxHash || e.Run.TxHash == f.Leg.AfterTx && c.Reason != EpochMoved):
 				s.Later = append(s.Later, l)
+			case e.Proof != nil && e.Proof.TxHash == f.Leg.TxHash && !k.proofs[e.Proof.Anchor+"/"+e.Proof.TxHash]:
+				l.First = true
+				proofs[e.Proof.Anchor] = l
 			}
 			k.apply(e)
 		}
@@ -174,6 +187,16 @@ func StateOf(f Facts, c Core, w uint64) State {
 			if k.proofs[row.Anchor+"/"+f.Leg.TxHash] && !seen[row.Anchor] {
 				seen[row.Anchor], s.Records = true, append(s.Records, row.Anchor)
 			}
+		}
+	}
+	// The first proofs that the records of the verifiers at D ask for, in the order of the release's rows, up to the one that the core holds.
+	for _, row := range inForce(f.Releases, c.Time).Rows {
+		p, ok := proofs[row.Anchor]
+		if c.Proof != nil && c.Proof.Event.Proof != nil && c.Proof.Event.Proof.Anchor == row.Anchor {
+			break
+		}
+		if ok && set.Has(row) {
+			s.Later = append(s.Later, p)
 		}
 	}
 	return s
@@ -256,6 +279,7 @@ const (
 	badControl        = "control_receipt"
 	badEdges          = "epoch_edges"
 	badEvents         = "state_events"
+	badForm           = "outcome_form"
 
 	// These two say that something is missing, not that something is false.
 	controlMissing = "control_receipt_missing"
@@ -353,6 +377,9 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 	if !known(c.Number, c.Hash) || !known(s.Number, s.Hash) {
 		return badAuthentication
 	}
+	if c.AfterRun != nil && l.AfterTx == "" { // zkev/1 asks this of the core first
+		return badForm
+	}
 	if !by(c.Number, c.Hash, s.Number, s.Hash) {
 		return badBeforeBlock
 	}
@@ -396,7 +423,8 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 	}
 	atD.used, atD.proofs = map[string]bool{}, map[string]bool{}
 	var laterLeg, laterAfter, ran bool // ran: the leg itself, not another leaf under its hash
-	laterProof := map[string]bool{}
+	var laterProofs []string           // the anchors of the first proofs after D, in order; each must be asked for by a record
+
 	for _, x := range s.Controls {
 		if x.Number <= c.Number || !by(x.Number, x.Hash, s.Number, s.Hash) || !step(x) {
 			return badHistory
@@ -410,13 +438,17 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 		e := x.Event
 		switch {
 		case e.Run == nil && e.Proof == nil:
-			return badHistory // a CONTROL has its own list
+			return badEvents // a CONTROL has its own list
+		case e.Run != nil && !(l.Kind == 1 && e.Run.TxHash == l.TxHash) && e.Run.TxHash != l.AfterTx:
+			return badEvents // a run that no rule asks for: of another hash, or of the hash of a CONTROL leg
+		case e.Proof != nil && (e.Proof.TxHash != l.TxHash || !x.First):
+			return badEvents
 		case e.Run != nil:
 			laterLeg = laterLeg || l.Kind == 1 && e.Run.TxHash == l.TxHash
 			laterAfter = laterAfter || e.Run.TxHash == l.AfterTx
 			ran = ran || l.Kind == 1 && e.Run.TxHash == l.TxHash && e.Run.Leaf == l.Leaf
-		case e.Proof != nil && e.Proof.TxHash == l.TxHash && x.First:
-			laterProof[e.Proof.Anchor] = true
+		default:
+			laterProofs = append(laterProofs, e.Proof.Anchor)
 		}
 	}
 	if k.epoch != s.Epoch || k.set != s.Slots {
@@ -460,8 +492,8 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 	if dead(l, &atD, c.Time) != c.Reason || c.Reason == "" {
 		return badReason
 	}
-	if c.AfterRun != nil && (c.Reason != WindowPassed || l.AfterTx == "") {
-		return badCanonical
+	if c.AfterRun != nil && c.Reason != WindowPassed {
+		return badForm
 	}
 	// D is the lowest such block: at its parent the kernel was absent, the leg was not there yet, or no reason was true. Where the kernel
 	// left the epoch in D itself, on a chain with epochs, checkEdges says whether a parent dead by the time was so for good.
@@ -495,9 +527,16 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 			atD.proofs[row.Anchor+"/"+l.TxHash] = true
 			break
 		}
-		if !laterProof[row.Anchor] {
+		if len(laterProofs) == 0 || laterProofs[0] != row.Anchor {
+			if len(laterProofs) > 0 && !slices.ContainsFunc(rel.Rows, func(r Row) bool { return r.Anchor == laterProofs[0] }) {
+				return badEvents // a proof from an address that is no anchor of the release
+			}
 			return badProofEvent
 		}
+		laterProofs = laterProofs[1:]
+	}
+	if len(laterProofs) > 0 {
+		return badEvents // a proof that no record asks for
 	}
 	if a, adapter := authorization(l, &atD, rel); a != c.Authorization || adapter != c.Adapter || (c.Proof != nil) != (a == ProvenOnChain) {
 		return badAuthorization

@@ -6,29 +6,15 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"testing"
 )
 
 type stateVectors struct {
 	Format string `json:"format"`
 	// NextEpoch is NextEpoch as a table, "epoch salt txHash" to the next epoch. A triple that is not in it gives an epoch nobody has.
-	NextEpoch map[string]string
-	Cases     []struct {
-		Name     string
-		Facts    *Facts // when the case is an honest one: core and state must be what the builder makes of these
-		Leg      Leg
-		Core     Core
-		State    State
-		Final    map[string]uint64
-		Receipts []receiptFile
-		Want     string // empty: the addition proves the core
-		Draft3   string // what draft 3 says: it knows a state at D only
-		// Releases of the case, in list order, when they are not the file's.
-		Releases []Release
-		// KernelRun names the scenario of kernel_slots.json whose slots the state holds, after CONTROL number KernelControl.
-		KernelRun     string
-		KernelControl int
-	}
+	NextEpoch  map[string]string
+	Cases      []stateCase
 	Releases   []Release
 	FirstProof []struct {
 		Name           string
@@ -37,6 +23,25 @@ type stateVectors struct {
 		Anchor, TxHash string
 		Want           bool
 	}
+}
+
+type stateCase struct {
+	Name     string
+	Facts    *Facts // when the case is an honest one: core and state must be what the builder makes of these
+	Leg      Leg
+	Core     Core
+	State    State
+	Final    map[string]uint64
+	Receipts []receiptFile
+	Want     string // empty: the addition proves the core
+	Draft3   string // what draft 3 says: it knows a state at D only
+	// Releases of the case, in list order, when they are not the file's.
+	Releases []Release
+	// KernelRun names the scenario of kernel_slots.json whose slots the state holds, after CONTROL number KernelControl.
+	KernelRun     string
+	KernelControl int
+	C08           []string // in state_vectors_f.json: the vectors of C08 whose change the case makes
+	Base          string   // and the case of state_vectors.json that it changes
 }
 
 func loadStates(t *testing.T) stateVectors {
@@ -51,7 +56,64 @@ func loadStates(t *testing.T) stateVectors {
 			v.Cases[i].Releases = v.Releases
 		}
 	}
+	// Where section F of zkev/1 gives another name, the new file says so; the old one stays as it was written.
+	for _, s := range loadSectionF(t).Supersedes {
+		i := slices.IndexFunc(v.Cases, func(c stateCase) bool { return c.Name == s.Name })
+		if i < 0 || v.Cases[i].Want != s.Was {
+			t.Fatalf("%q: not a case that answers %q", s.Name, s.Was)
+		}
+		if v.Cases[i].Want = s.Now; v.Cases[i].Draft3 == s.Was {
+			v.Cases[i].Draft3 = s.Now
+		}
+	}
 	return v
+}
+
+// sectionF is state_vectors_f.json (make_section_f.py): cases changed as C08's vectors change whole files, each naming those vectors.
+type sectionF struct {
+	Format     string
+	Source     string // the format of state_vectors.json that the cases come from
+	NextEpoch  map[string]string
+	Cases      []stateCase
+	Supersedes []struct {
+		Name, Was, Now string
+		C08            []string
+	}
+}
+
+func loadSectionF(t *testing.T) sectionF {
+	t.Helper()
+	var f sectionF
+	read(t, "state_vectors_f.json", &f)
+	if f.Format != "certen-outcome-state-vectors-f/1" || len(f.Cases) < 17 {
+		t.Fatalf("%s with %d cases", f.Format, len(f.Cases))
+	}
+	return f
+}
+
+// The names that zkev_ref.py gives C08's vectors for these changes are the names that CheckState gives the same changes here: outcome_form for an
+// afterRun that the core may not have, state_events for what the later events may not hold.
+func TestSectionFC08Vectors(t *testing.T) {
+	f := loadSectionF(t)
+	next := func(epoch, salt, txHash string) string { return f.NextEpoch[epoch+" "+salt+" "+txHash] }
+	named := 0
+	for _, c := range f.Cases {
+		if len(c.C08) == 0 {
+			t.Errorf("%s names no vector of C08", c.Name)
+		}
+		named += len(c.C08)
+		if got := CheckState(c.Leg, c.Releases, c.Core, c.State, sources(next, c.Final, c.Receipts)); got != c.Want {
+			t.Errorf("%s (C08 %v): %q, want %q", c.Name, c.C08, got, c.Want)
+		}
+	}
+	for _, s := range f.Supersedes {
+		if len(s.C08) == 0 {
+			t.Errorf("%s: another answer without a vector of C08", s.Name)
+		}
+	}
+	if named != 19 { // 15 vectors of C08, four of them twice
+		t.Errorf("%d vectors of C08", named)
+	}
 }
 
 // receiptFile is a receipt file of a CONTROL: the transaction hash it was found by, and what it shows.
@@ -144,7 +206,7 @@ func TestStateVectorsCoverAndRebuild(t *testing.T) {
 
 // The rules of a leg that did not run that CheckState judges (zkev/1, GO-ROWS-FOR-C07 section F): for each, the vectors hold an honest case and one
 // that is refused under the rule's name, and CheckState gives that name. state_events, which the worker avoids by writing nothing beyond what the
-// rules ask for, is in the worker's TestSectionF; outcome_form and created_log too; 7, 17 and 18 are the worker's.
+// rules ask for, is also in the worker's TestSectionF, and so are created_log and outcome_form; 7, 17 and 18 are the worker's.
 func TestSectionFVectors(t *testing.T) {
 	v := loadStates(t)
 	got := map[string]int{}
@@ -154,8 +216,8 @@ func TestSectionFVectors(t *testing.T) {
 		}
 	}
 	for rule, names := range map[int][]string{
-		3: {badBeforeBlock}, 4: {badBlockTime}, 5: {badCreated}, 6: {badHistory}, 8: {controlMissing, badControl}, 9: {badUsed}, 10: {badAfterTx},
-		11: {badFloor}, 12: {badReason}, 13: {badCanonical}, 14: {badEdges, edgesMissing}, 15: {badProofEvent}, 16: {badAuthorization},
+		1: {badForm}, 3: {badBeforeBlock}, 4: {badBlockTime}, 5: {badCreated}, 6: {badHistory}, 8: {controlMissing, badControl}, 9: {badUsed, badEvents}, 10: {badAfterTx, badEvents},
+		11: {badFloor}, 13: {badCanonical}, 14: {badEdges, edgesMissing}, 12: {badReason, badForm}, 15: {badProofEvent, badEvents}, 16: {badAuthorization},
 	} {
 		for _, n := range names {
 			if got[n] == 0 {
