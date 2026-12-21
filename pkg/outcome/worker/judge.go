@@ -4,6 +4,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -845,6 +846,14 @@ func (p *pass) showState(ctx context.Context, name string, c rules.Core, marks [
 		}
 		return !l.First || !slices.ContainsFunc(rows, func(r release.Row) bool { return r.Anchor == l.Event.Proof.Anchor && r.Adapter != proven })
 	})
+	// zkev/1 takes the later proofs in the order of the release's rows, not of the chain.
+	row := func(l rules.Log) int {
+		if l.Event.Proof == nil {
+			return -1
+		}
+		return slices.IndexFunc(rows, func(r release.Row) bool { return r.Anchor == l.Event.Proof.Anchor })
+	}
+	slices.SortStableFunc(s.Later, func(a, b rules.Log) int { return cmp.Compare(row(a), row(b)) })
 
 	final := map[string]uint64{}
 	for n, h := range p.headers {
