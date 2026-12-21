@@ -52,6 +52,12 @@ func TestRule17AnchorRecordAndHeaders(t *testing.T) {
 	word := func(i int, f func([]byte)) func(w *world) {
 		return func(w *world) { a, s := record(w); w.setWord(a, s[i], f) }
 	}
+	// lightWord changes word i of the light client's record of the first header that the proof names: hash, next set, time.
+	lightWord := func(i int, f func([]byte)) func(w *world) {
+		return func(w *world) {
+			w.setWord(common.HexToAddress(w.list[0].On(base)[0].LightClient), headerSlots([]uint64{w.named()})[i], f)
+		}
+	}
 	for name, x := range map[string]struct {
 		change func(w *world)
 		hold   string // empty: the file is written
@@ -76,7 +82,10 @@ func TestRule17AnchorRecordAndHeaders(t *testing.T) {
 				w.s.Do(nil, "anvil_setStorageAt", c, s, common.Hash{})
 			}
 		}, "evidence_refused:header_anchored"},
-		"rule 7 kernel_code: other code at W": {func(w *world) { w.s.Code(w.s.Kernel, simchain.Accepts) }, "evidence_refused:kernel_code"},
+		"rule 17 header_fork: another next set":   {lightWord(1, func(b []byte) { b[31] ^= 1 }), "evidence_refused:header_fork"},
+		"rule 17 header_fork: another second":     {lightWord(2, func(b []byte) { b[31] ^= 1 }), "evidence_refused:header_fork"},
+		"rule 17 header_fork: another nanosecond": {lightWord(2, func(b []byte) { b[23] ^= 1 }), "evidence_refused:header_fork"},
+		"rule 7 kernel_code: other code at W":     {func(w *world) { w.s.Code(w.s.Kernel, simchain.Accepts) }, "evidence_refused:kernel_code"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, s := provenNotRun(t, x.change)

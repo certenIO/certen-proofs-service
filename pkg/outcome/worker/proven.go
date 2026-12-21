@@ -163,7 +163,7 @@ func (p *pass) checkPath(ctx context.Context, row release.Row, x *path, shown ch
 		named[h] = x.headers[h].Hash
 		if r, ok := record(h); notRun && !ok {
 			return held("evidence_refused:header_anchored", "the light client has no header %d", h)
-		} else if notRun && r.Hash != named[h] {
+		} else if notRun && r != x.headers[h] { // hash, next set and time, as zkev/1 compares them
 			return held("evidence_refused:header_fork", "the light client does not hold the header %d of its event", h)
 		}
 	}
