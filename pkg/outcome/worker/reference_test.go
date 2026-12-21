@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -101,6 +102,19 @@ func reference(whole bool) error {
 	}
 	fmt.Printf("the reference verifier of zkev/1 has verified %d different files, and %d on Adiri\n", n, a)
 	return nil
+}
+
+// keptAs is the name under which built keeps the file of a test.
+func keptAs(t *testing.T, s store.State) string {
+	return strings.NewReplacer("/", "-", " ", "-").Replace(t.Name()) + "-" + s.Evidence[2:10]
+}
+
+// keepList gives the reference the release list of a file that a test has made with a list of its own.
+func keepList(t *testing.T, s store.State, list []byte) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dump, keptAs(t, s)+".list"), list, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // keepFor gives a file to the reference, with what the worker says of the leg.

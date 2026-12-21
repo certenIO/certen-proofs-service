@@ -14,7 +14,9 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/certen/proofs-service/lift/pkg/ethproof"
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/release"
 
 	"github.com/certen/proofs-service/pkg/outcome/rules"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
@@ -303,5 +305,117 @@ func TestSectionF(t *testing.T) {
 	}
 	for name, check := range rule {
 		t.Run("rule "+name, check)
+	}
+}
+
+// proveLater makes an anchor write a first proof of a hash, IntentProven and IntentLedgerHeaders, and keep a record of it, as it does when a verifier
+// proves the intent. For the moment of one call the anchor has code that writes the two logs from its input; then its own code is back.
+func (w *world) proveLater(anchor common.Address, txHash common.Hash) {
+	w.t.Helper()
+	var own hexutil.Bytes
+	w.s.Do(&own, "eth_getCode", anchor, "latest")
+	// CALLDATACOPY all; LOG3(IntentProven, word 0, word 1) of 160 bytes at 64; LOG2(IntentLedgerHeaders, word 0) of 128 bytes at 224
+	code := append(common.FromHex("0x365f5f37"+"602051"+"5f51"+"7f"), intentProven[:]...)
+	code = append(append(code, common.FromHex("0x60a0"+"6040"+"a3"+"5f51"+"7f")...), intentHeaders[:]...)
+	code = append(code, common.FromHex("0x6080"+"60e0"+"a2"+"00")...)
+	w.s.Code(anchor, code)
+	w.s.Calls(w.s.Time()+5, simchain.Call{To: anchor, Data: slices.Concat(txHash[:], common.Hash{0xac}.Bytes(), make([]byte, 160+128))})
+	w.s.Code(anchor, own)
+	w.setWord(anchor, recordSlots(txHash, 0, 4)[3], func(b []byte) { b[7] = 1 })
+}
+
+// threeRows is a world whose release has, on Base Sepolia, the code of its first row at the adapters and anchors of the other two as well: the list
+// says so of them, and the reference judges its files with that list. The history has gone on up to the run of cfdc0555, when the rows have code.
+func threeRows(t *testing.T) (*world, []byte) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	var list map[string]any
+	if err := json.Unmarshal(simchain.Releases, &list); err != nil {
+		t.Fatal(err)
+	}
+	var first map[string]any
+	for _, d := range list["releases"].([]any)[0].(map[string]any)["deployments"].([]any) {
+		row := d.(map[string]any)
+		if row["chainId"] != strconv.FormatUint(base, 10) {
+			continue
+		}
+		if first == nil {
+			first = row
+			continue
+		}
+		for _, part := range []string{"adapter", "anchor"} {
+			var code hexutil.Bytes
+			if w.s.Do(&code, "eth_getCode", common.HexToAddress(first[part].(string)), "latest"); len(code) == 0 {
+				t.Fatalf("no code at the %s of the first row", part)
+			}
+			w.s.Code(common.HexToAddress(row[part].(string)), code)
+			row[part+"CodeHash"] = first[part+"CodeHash"]
+		}
+	}
+	raw, err := json.Marshal(list)
+	if err == nil {
+		w.list, err = release.Parse(raw)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w, raw
+}
+
+// Section F, rule 15: the later proofs stand in the order of the release's rows. A kernel launched with the verifiers of the three rows; its leg's
+// window passes with no proof, and after that the anchors of rows 2 and 1 prove the intent, in this order. The file names the proof of row 1 first,
+// and the reference verifier takes it (TestMain).
+func TestRule15LaterProofsInRowOrder(t *testing.T) {
+	w, list := threeRows(t)
+	made := w.s.Find(simchain.DeployKernel)
+	rows := w.list[0].On(base)
+	var creation []byte
+	for _, b := range w.list[0].Kernels {
+		if c := common.FromHex(b.CreationCode); bytes.HasPrefix(made.Input[32:], c) {
+			creation = c
+		}
+	}
+	old, err := launchArgs.Unpack(made.Input[32+len(creation):])
+	if creation == nil || err != nil {
+		t.Fatal("no build of the release made the kernel", err)
+	}
+	var verifiers []common.Address
+	var codes [][32]byte
+	for _, r := range rows {
+		verifiers, codes = append(verifiers, common.HexToAddress(r.Adapter)), append(codes, common.HexToHash(r.AdapterCodeHash))
+	}
+	args, err := launchArgs.Pack(old[0], old[1], verifiers, codes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, via := append(slices.Clone(creation), args...), common.Address{0xfb}
+	w.s.Code(via, simchain.Hider)
+	at := w.s.Time() + 10
+	w.s.Calls(at, simchain.Hidden(via, *made.To, append(make([]byte, 32), code...)))
+	kernel := crypto.CreateAddress2(*made.To, [32]byte{}, crypto.Keccak256(code))
+	l := legOf(t, w.s.Intents[cfdc], at+200, func(g *derivation.Leg) {
+		g.Kernel, g.Epoch, g.NotBefore, g.NotAfter, g.AfterTx = kernel, [32]byte{}, at+200, at+300, [32]byte{}
+	})
+	D := w.s.Mine(at+400, 0)
+	for _, i := range []int{1, 0} {
+		w.proveLater(common.HexToAddress(rows[i].Anchor), common.HexToHash(l.TxHash))
+	}
+	w.s.Finish()
+	w.s.Finish()
+	w.set(down("debug_traceTransaction"))
+	x := w.worker(nil)
+	s := judge(t, x, l)
+	built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.NotProvenOnChain, D)
+	keepList(t, s, list)
+	f := writtenOf(t, "two later proofs", x, s)
+	number := func(p evidence.LaterProof) uint64 {
+		var h types.Header
+		if err := rlp.DecodeBytes(common.FromHex(p.Event.Header), &h); err != nil {
+			t.Fatal(err)
+		}
+		return h.Number.Uint64()
+	}
+	if p := f.state[0].Later.Proofs; len(p) != 2 || p[0].Adapter != rows[0].Adapter || p[1].Adapter != rows[1].Adapter || number(p[0]) <= number(p[1]) {
+		t.Fatalf("the later proofs: %+v", p)
 	}
 }

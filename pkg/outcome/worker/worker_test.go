@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -148,7 +147,7 @@ func built(t *testing.T, w *Worker, s store.State, status, reason, authorization
 		t.Fatalf("%+v\nwant %s %s %s in block %d", s, status, reason, authorization, block)
 	}
 	raw := fileOf(t, w, s)
-	if err := keepFor(strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())+"-"+s.Evidence[2:10], raw, s); err != nil {
+	if err := keepFor(keptAs(t, s), raw, s); err != nil {
 		t.Fatal(err)
 	}
 	var f struct{ Core evidence.Core }

@@ -2,7 +2,7 @@
 
   python judge.py <release list> <directory>
 
-The directory holds <name>.json, and <name>.want with all that the worker said of it and that its gate compares (section 8 of ZKEV1.md). Each file is verified once to learn
+The directory holds <name>.json, beside it <name>.list when the test made the file with a release list of its own, and <name>.want with all that the worker said of it and that its gate compares (section 8 of ZKEV1.md). Each file is verified once to learn
 which blocks it needs, and once with those blocks trusted, as a caller does who has its own node. Two things of the simulated chains are no part
 of zkev/1, and are allowed for here: anvil keeps the slot that was cleared in a storage trie, with an empty value, and a history that was signed for
 Base Sepolia stands in for Adiri's.
@@ -28,10 +28,12 @@ releases, folder = sys.argv[1:]
 releases = json.load(open(releases))
 for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
     raw, want = open(path, "rb").read(), json.load(open(path[:-5] + ".want"))
+    own = path[:-5] + ".list"
+    lst = json.load(open(own)) if os.path.exists(own) else releases
     chain = int(json.loads(raw)["core"]["leg"]["chainId"])
     adiri = chain == ADIRI
-    r = zkev_ref.verify(raw, releases)
-    r = zkev_ref.verify(raw, releases, trusted_blocks=[(chain, bytes.fromhex(b["hash"][2:])) for b in r["blocks"]])
+    r = zkev_ref.verify(raw, lst)
+    r = zkev_ref.verify(raw, lst, trusted_blocks=[(chain, bytes.fromhex(b["hash"][2:])) for b in r["blocks"]])
     o = r["outcome"] or {}
     block = o.get("block") or {}
     got = {"status": o.get("status"), "reason": o.get("reason") or "", "authorization": o.get("authorization"), "leaf": o.get("leaf"),

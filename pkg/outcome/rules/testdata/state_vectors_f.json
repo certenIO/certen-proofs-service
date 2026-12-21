@@ -2240,6 +2240,272 @@
   "0xf5b828d7514facf5b3f765f6e89c839bec5da54931a0f9d9752ebbd6db8b2145 0x2dd35ddae19d674945697db603e65c644d8b1d02655d2bdf5d3d062912dbada1 0x9864a5ef026f5ad7548f4e75c82223c33cdfaba9736fb5359793bc68cf90040d": "0xb860c2594929edca3ccd641daf500e1805bfdb3d6a62274763075aaaed212ea9",
   "e1 s2 c2": "e2"
  },
+ "rowOrder": [
+  {
+   "base": "the first proof is between D and W",
+   "c08": [],
+   "core": {
+    "authorization": "not_proven_on_chain",
+    "controls": [],
+    "created": {
+     "event": {
+      "create": {
+       "set": [
+        {
+         "address": "A1",
+         "codeHash": "adapter"
+        },
+        {
+         "address": "A2",
+         "codeHash": "adapter"
+        }
+       ]
+      }
+     },
+     "hash": "b1",
+     "number": 1
+    },
+    "hash": "b11",
+    "number": 11,
+    "parentTime": 1000,
+    "reason": "window_passed",
+    "time": 1100
+   },
+   "draft3": "state_missed",
+   "final": {
+    "b1": 1,
+    "b10": 10,
+    "b11": 11,
+    "b12": 12,
+    "b13": 13,
+    "b14": 14,
+    "b15": 15,
+    "b16": 16,
+    "b2": 2,
+    "b3": 3,
+    "b4": 4,
+    "b5": 5,
+    "b6": 6,
+    "b7": 7,
+    "b8": 8,
+    "b9": 9
+   },
+   "leg": {
+    "epoch": "0",
+    "kind": 1,
+    "leaf": "L",
+    "notAfter": 1000,
+    "time": 100,
+    "txHash": "leg"
+   },
+   "name": "two later proofs in the order of the rows, the second row's in the earlier block",
+   "receipts": [],
+   "releases": [
+    {
+     "rows": [
+      {
+       "adapter": "A1",
+       "anchor": "N1",
+       "codeHash": "adapter"
+      },
+      {
+       "adapter": "A2",
+       "anchor": "N2",
+       "codeHash": "adapter"
+      }
+     ],
+     "validFrom": 0
+    }
+   ],
+   "state": {
+    "afterUsed": false,
+    "controls": [],
+    "epoch": "0",
+    "hash": "b16",
+    "later": [
+     {
+      "event": {
+       "proof": {
+        "anchor": "N1",
+        "txHash": "leg"
+       }
+      },
+      "first": true,
+      "hash": "b14",
+      "number": 14
+     },
+     {
+      "event": {
+       "proof": {
+        "anchor": "N2",
+        "txHash": "leg"
+       }
+      },
+      "first": true,
+      "hash": "b13",
+      "number": 13
+     }
+    ],
+    "number": 16,
+    "records": [
+     "N1",
+     "N2"
+    ],
+    "slots": [
+     {
+      "address": "A1",
+      "codeHash": "adapter"
+     },
+     {
+      "address": "A2",
+      "codeHash": "adapter"
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     }
+    ],
+    "used": false
+   },
+   "want": ""
+  },
+  {
+   "base": "the first proof is between D and W",
+   "c08": [],
+   "core": {
+    "authorization": "not_proven_on_chain",
+    "controls": [],
+    "created": {
+     "event": {
+      "create": {
+       "set": [
+        {
+         "address": "A1",
+         "codeHash": "adapter"
+        },
+        {
+         "address": "A2",
+         "codeHash": "adapter"
+        }
+       ]
+      }
+     },
+     "hash": "b1",
+     "number": 1
+    },
+    "hash": "b11",
+    "number": 11,
+    "parentTime": 1000,
+    "reason": "window_passed",
+    "time": 1100
+   },
+   "draft3": "state_missed",
+   "final": {
+    "b1": 1,
+    "b10": 10,
+    "b11": 11,
+    "b12": 12,
+    "b13": 13,
+    "b14": 14,
+    "b15": 15,
+    "b16": 16,
+    "b2": 2,
+    "b3": 3,
+    "b4": 4,
+    "b5": 5,
+    "b6": 6,
+    "b7": 7,
+    "b8": 8,
+    "b9": 9
+   },
+   "leg": {
+    "epoch": "0",
+    "kind": 1,
+    "leaf": "L",
+    "notAfter": 1000,
+    "time": 100,
+    "txHash": "leg"
+   },
+   "name": "two later proofs in the order of their blocks, not of the rows",
+   "receipts": [],
+   "releases": [
+    {
+     "rows": [
+      {
+       "adapter": "A1",
+       "anchor": "N1",
+       "codeHash": "adapter"
+      },
+      {
+       "adapter": "A2",
+       "anchor": "N2",
+       "codeHash": "adapter"
+      }
+     ],
+     "validFrom": 0
+    }
+   ],
+   "state": {
+    "afterUsed": false,
+    "controls": [],
+    "epoch": "0",
+    "hash": "b16",
+    "later": [
+     {
+      "event": {
+       "proof": {
+        "anchor": "N2",
+        "txHash": "leg"
+       }
+      },
+      "first": true,
+      "hash": "b13",
+      "number": 13
+     },
+     {
+      "event": {
+       "proof": {
+        "anchor": "N1",
+        "txHash": "leg"
+       }
+      },
+      "first": true,
+      "hash": "b14",
+      "number": 14
+     }
+    ],
+    "number": 16,
+    "records": [
+     "N1",
+     "N2"
+    ],
+    "slots": [
+     {
+      "address": "A1",
+      "codeHash": "adapter"
+     },
+     {
+      "address": "A2",
+      "codeHash": "adapter"
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     },
+     {
+      "address": "",
+      "codeHash": ""
+     }
+    ],
+    "used": false
+   },
+   "want": "proof_event_missing"
+  }
+ ],
  "source": "certen-outcome-state-vectors/4",
  "supersedes": [
   {

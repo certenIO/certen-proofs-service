@@ -79,6 +79,7 @@ type sectionF struct {
 		Name, Was, Now string
 		C08            []string
 	}
+	RowOrder []stateCase // rule 15, which no vector of C08 has
 }
 
 func loadSectionF(t *testing.T) sectionF {
@@ -89,6 +90,22 @@ func loadSectionF(t *testing.T) sectionF {
 		t.Fatalf("%s with %d cases", f.Format, len(f.Cases))
 	}
 	return f
+}
+
+// Section F, rule 15: the later proofs are taken in the order of the release's rows, not of their blocks.
+func TestSectionFRowOrder(t *testing.T) {
+	f := loadSectionF(t)
+	next := func(epoch, salt, txHash string) string { return f.NextEpoch[epoch+" "+salt+" "+txHash] }
+	wants := map[string]int{}
+	for _, c := range f.RowOrder {
+		wants[c.Want]++
+		if got := CheckState(c.Leg, c.Releases, c.Core, c.State, sources(next, c.Final, c.Receipts)); got != c.Want {
+			t.Errorf("%s: %q, want %q", c.Name, got, c.Want)
+		}
+	}
+	if len(f.RowOrder) != 2 || wants[""] != 1 || wants[badProofEvent] != 1 {
+		t.Errorf("%d cases: %v", len(f.RowOrder), wants)
+	}
 }
 
 // The names that zkev_ref.py gives C08's vectors for these changes are the names that CheckState gives the same changes here: outcome_form for an

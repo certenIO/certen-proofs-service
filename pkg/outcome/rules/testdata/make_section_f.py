@@ -2,6 +2,9 @@
 that CheckState gave otherwise (outcome_form, state_events). Each case names the C08 vectors (packages/verify/test/fixtures/zk/core-vectors.json)
 whose change it makes; zkev_ref.py gives those vectors the same name. state_vectors.json stays as it is: `supersedes` names the one case of it
 whose answer section F changes, with the old answer, the new, and the C08 vectors that make the same change.
+`rowOrder` holds cases of rule 15 that C08 has no vector of: the later proofs stand in the order of the release's rows, whatever the order of
+their blocks. The worker's TestRule15LaterProofsInRowOrder makes such a whole file, which zkev_ref.py verifies, and refuses with proof_event_missing
+when its two proofs are swapped.
 usage: python make_section_f.py   (writes next to itself)
 """
 import copy, json, os
@@ -94,8 +97,26 @@ CASES += [case(n, n, c08, "state_events", lambda c: None) for n, c08 in OTHERS]
 SUPER = [{"name": OLD, "was": BY[OLD]["want"], "now": "outcome_form", "c08": CASES[2]["c08"]}] + \
     [{"name": n, "was": BY[n]["want"], "now": "state_events", "c08": c08} for n, c08 in OTHERS]
 
+
+def two_rows(order):
+    def change(c):
+        c["core"]["created"]["event"]["create"]["set"].append({"address": "A2", "codeHash": "adapter"})
+        s = c["state"]
+        s["slots"][1] = {"address": "A2", "codeHash": "adapter"}
+        s["records"] = ["N1", "N2"]
+        at = {"N1": ("14", 14), "N2": ("13", 13)}  # row 2 proves first
+        s["later"] = [{"number": at[n][1], "hash": "b" + at[n][0], "first": True, "event": proof(n)} for n in order]
+    return change
+
+
+B = "the first proof is between D and W"
+ROW_ORDER = [
+    case("two later proofs in the order of the rows, the second row's in the earlier block", B, [], "", two_rows(["N1", "N2"])),
+    case("two later proofs in the order of their blocks, not of the rows", B, [], "proof_event_missing", two_rows(["N2", "N1"])),
+]
+
 out = {"format": "certen-outcome-state-vectors-f/1", "source": V["format"], "nextEpoch": V["nextEpoch"], "cases": CASES,
-       "supersedes": SUPER}
+       "supersedes": SUPER, "rowOrder": ROW_ORDER}
 with open(os.path.join(HERE, "state_vectors_f.json"), "w", encoding="utf-8", newline="\n") as f:
     json.dump(out, f, indent=1, sort_keys=True)
     f.write("\n")
