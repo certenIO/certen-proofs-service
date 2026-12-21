@@ -188,9 +188,12 @@ func (f *Feed) since(tx string) time.Time {
 // take reads one transaction and puts its legs into the store.
 func (f *Feed) take(ctx context.Context, tx string) error {
 	hash, _ := hex.DecodeString(tx)
-	legs, err := f.legs(ctx, [32]byte(hash))
+	legs, elsewhere, err := f.legs(ctx, [32]byte(hash))
 	if ctx.Err() != nil {
 		return nil
+	}
+	for _, l := range elsewhere {
+		f.Log("payment %s: leg %d on chain %d: %s: evidence by the Midnight writer, module mn", tx, l.Index, l.ChainID, ServedElsewhere)
 	}
 	for _, l := range legs {
 		if err := f.Store.AddLeg(ctx, l); err != nil {
@@ -218,7 +221,7 @@ func (f *Feed) take(ctx context.Context, tx string) error {
 }
 
 // legs are those of a transaction, read from Accumulate. With an error there may be some as well: a leg that nothing can be said of keeps no other out.
-func (f *Feed) legs(ctx context.Context, hash [32]byte) (legs []store.Leg, err error) {
+func (f *Feed) legs(ctx context.Context, hash [32]byte) (legs, elsewhere []store.Leg, err error) {
 	defer func() {
 		if x := recover(); x != nil { // anybody can write a transaction; none may end the program
 			err = fmt.Errorf("its bytes are read wrongly by this program: %v", x)
@@ -226,20 +229,34 @@ func (f *Feed) legs(ctx context.Context, hash [32]byte) (legs []store.Leg, err e
 	}()
 	record, operators, err := f.Read(ctx, hash)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if operators < f.Need {
-		return nil, fmt.Errorf("the Accumulate nodes of %d operators gave it, and the config wants %d", operators, f.Need)
+		return nil, nil, fmt.Errorf("the Accumulate nodes of %d operators gave it, and the config wants %d", operators, f.Need)
 	}
 	in, err := accumulate.Open(record.Transaction)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return f.served(in, operators, record)
 }
 
-func (f *Feed) served(in accumulate.Intent, operators int, record accumulate.Record) (out []store.Leg, err error) {
+// ServedElsewhere is the state of a leg on a Midnight network that the config does not have: its evidence is the Midnight writer's, an entry
+// certen-exec-result/1 with module mn (DESIGN_SPEC of the Midnight attestor, 9 W3 and 15.4), and this worker takes no leg of it, writes nothing of
+// it and has no trouble with it. It is told once for each time the payment is read.
+const ServedElsewhere = "served_elsewhere"
+
+// midnight are the ids that CERTEN reserves for the Midnight networks: mainnet, Preview, Preprod and the local network (SDK packages/verify
+// src/midnight-leg.ts MIDNIGHT_CHAIN_IDS, as the validators and the gateway name them).
+var midnight = map[uint64]bool{6436000: true, 6436001: true, 6436002: true, 6436099: true}
+
+// served are the legs of an intent that this worker takes, and those that are served elsewhere. An error names the legs that are neither.
+func (f *Feed) served(in accumulate.Intent, operators int, record accumulate.Record) (out, elsewhere []store.Leg, err error) {
 	for i, g := range in.Legs {
+		if g.ChainID.IsUint64() && !f.Serves[g.ChainID.Uint64()] && midnight[g.ChainID.Uint64()] {
+			elsewhere = append(elsewhere, store.Leg{Key: worker.Key(g, in.TxHash), Index: i, Operators: operators, Record: record})
+			continue
+		}
 		if !g.ChainID.IsUint64() || !f.Serves[g.ChainID.Uint64()] {
 			err = errors.Join(err, fmt.Errorf("its leg %d is on chain %s, which the config does not have", i, g.ChainID))
 			continue
@@ -250,7 +267,7 @@ func (f *Feed) served(in accumulate.Intent, operators int, record accumulate.Rec
 		}
 		out = append(out, store.Leg{Key: worker.Key(g, in.TxHash), Index: i, Operators: operators, Record: record})
 	}
-	return out, err
+	return out, elsewhere, err
 }
 
 // remember finds the transactions whose legs are all in the store, so that a start does not read every payment again.
@@ -270,7 +287,7 @@ func (f *Feed) remember(ctx context.Context) error {
 		if err != nil {
 			continue // it is read again
 		}
-		legs, err := f.served(in, l.Operators, l.Record)
+		legs, _, err := f.served(in, l.Operators, l.Record)
 		f.done[tx] = err == nil && !slices.ContainsFunc(legs, func(l store.Leg) bool { return !there[l.Key] })
 	}
 	return nil

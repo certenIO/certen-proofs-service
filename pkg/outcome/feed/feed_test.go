@@ -345,7 +345,7 @@ func TestALegThatIsNotServed(t *testing.T) {
 	late := good
 	late.NotAfter = 1 << 60
 	in.Legs = append(in.Legs, late, good)
-	if legs, err := r.served(in, 2, r.p[a]); err == nil || len(legs) != 1 || legs[0].Index != 2 {
+	if legs, _, err := r.served(in, 2, r.p[a]); err == nil || len(legs) != 1 || legs[0].Index != 2 {
 		t.Fatalf("the leg that is served comes without its place, or not at all: %v %v", legs, err)
 	}
 }
@@ -500,5 +500,73 @@ func TestManyThatWaitKeepNoOtherOut(t *testing.T) {
 	write(t, file, append(many, a)...)
 	if r.rounds(t, 1, time.Minute); r.legs(t) != 1 {
 		t.Fatal("a new payment waits for those that cannot be read")
+	}
+}
+
+// VR-F52: a leg on a Midnight network is not this worker's. Its evidence is the Midnight writer's (certen-exec-result/1, module mn), so the feed names
+// it served_elsewhere once, takes no leg of it, raises no trouble and does not read the payment again. The legs beside it are taken.
+func TestAMidnightLegIsServedElsewhere(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "l.json")
+	r := newRig(List{Name: "file", From: file})
+	only, both := r.p.add(t, 6436001), r.p.add(t, 84532, 6436001)
+	write(t, file, only, both)
+	r.rounds(t, 30, time.Hour)
+	alarms, err := r.m.Alarms(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := func(tx string, leg int) string {
+		return fmt.Sprintf("payment %s: leg %d on chain 6436001: %s: evidence by the Midnight writer, module mn", tx, leg, ServedElsewhere)
+	}
+	if r.legs(t) != 1 || len(alarms) != 0 || r.said("ALARM") != 0 || r.said("cannot_be_taken") != 0 || len(r.again) != 0 ||
+		r.asked[only] != 1 || r.asked[both] != 1 || !r.done[only] || !r.done[both] || r.said(named(only, 0)) != 1 || r.said(named(both, 1)) != 1 {
+		t.Fatalf("%d legs, alarms %v, asked %v, again %v\n%v", r.legs(t), alarms, r.asked, r.again, r.log)
+	}
+	if l, err := r.m.All(context.Background()); err != nil || l[0].ChainID != 84532 || strings.TrimPrefix(l[0].TxHash, "0x") != both {
+		t.Fatalf("%v %v", l, err)
+	}
+	// After a start the payment with a leg here is not read again; the other is read once more, and said once more, and no more.
+	r.Feed = r.feed(r.Lists...)
+	r.rounds(t, 30, time.Hour)
+	if r.asked[both] != 1 || r.asked[only] != 2 || r.said(named(only, 0)) != 2 || r.said("ALARM") != 0 || len(r.again) != 0 {
+		t.Fatalf("asked %v\n%v", r.asked, r.log)
+	}
+}
+
+// Midnight is the four networks that CERTEN reserves for it, and nothing else: another chain that the config does not have stays a refusal, and a
+// Midnight network that the config has is served like any other.
+func TestOnlyMidnightIsServedElsewhere(t *testing.T) {
+	r := newRig()
+	b := r.p.add(t, 84532)
+	in, err := accumulate.Open(r.p[b].Transaction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leg := func(chain int64) accumulate.Intent {
+		x := in
+		x.Legs = slices.Clone(in.Legs)
+		x.Legs[0].ChainID = big.NewInt(chain)
+		return x
+	}
+	for _, c := range []int64{6436000, 6436001, 6436002, 6436099} {
+		if legs, elsewhere, err := r.served(leg(c), 2, r.p[b]); err != nil || len(legs) != 0 || len(elsewhere) != 1 || elsewhere[0].ChainID != uint64(c) || elsewhere[0].Index != 0 {
+			t.Errorf("%d: %v %v %v", c, legs, elsewhere, err)
+		}
+	}
+	for _, c := range []int64{1, 6435999, 6436003, 6436098, 6436100} {
+		if legs, elsewhere, err := r.served(leg(c), 2, r.p[b]); err == nil || len(legs) != 0 || len(elsewhere) != 0 {
+			t.Errorf("%d: %v %v %v", c, legs, elsewhere, err)
+		}
+	}
+	r.Serves[6436001] = true
+	if legs, elsewhere, err := r.served(leg(6436001), 2, r.p[b]); err != nil || len(legs) != 1 || len(elsewhere) != 0 {
+		t.Errorf("a Midnight network in the config: %v %v %v", legs, elsewhere, err)
+	}
+	// Its window is no matter here: the Midnight writer tells its status.
+	late := leg(6436001)
+	late.Legs[0].NotAfter = 1 << 60
+	delete(r.Serves, 6436001)
+	if legs, elsewhere, err := r.served(late, 2, r.p[b]); err != nil || len(legs) != 0 || len(elsewhere) != 1 {
+		t.Errorf("a late Midnight leg: %v %v %v", legs, elsewhere, err)
 	}
 }
