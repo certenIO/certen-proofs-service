@@ -524,6 +524,8 @@ def decode_envelope(raw):
         if len(f) != {1: 11, 2: 12, 4: 13}[t]:
             raise ValueError("typed transaction")
         out.update(to=f[i], input=f[i + 2], chainId=uint(f[0], U256))
+    if not isinstance(out["to"] or b"", bytes) or not isinstance(out["input"], bytes):
+        raise ValueError("a list in the place of `to` or `input`")
     return out
 
 

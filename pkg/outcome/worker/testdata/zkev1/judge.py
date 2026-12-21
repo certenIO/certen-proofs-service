@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import zkev_lib  # noqa: E402
+import release_list  # noqa: E402
 import zkev_ref  # noqa: E402
 
 ADIRI, adiri, need, good = 2017, False, zkev_ref.need, (set(), set())
@@ -26,10 +27,12 @@ zkev_ref.need = lambda ok, reason, *detail: None if adiri and reason == "transac
 
 releases, folder = sys.argv[1:]
 releases = json.load(open(releases))
+release_list.check_list(releases)  # as zkev_ref.py's main does: no answer from a list that is none
 for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
     raw, want = open(path, "rb").read(), json.load(open(path[:-5] + ".want"))
     own = path[:-5] + ".list"
     lst = json.load(open(own)) if os.path.exists(own) else releases
+    release_list.check_list(lst)
     chain = int(json.loads(raw)["core"]["leg"]["chainId"])
     adiri = chain == ADIRI
     r = zkev_ref.verify(raw, lst)
