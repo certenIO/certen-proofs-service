@@ -18,6 +18,7 @@ COPY . .
 
 # Build the binary
 RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o proof-service ./cmd/proof-service
+RUN CGO_ENABLED=0 GOOS=linux go build -o schemamigrate ./cmd/schemamigrate
 
 # Stage 2: Create minimal production image
 FROM alpine:3.19
@@ -28,7 +29,7 @@ WORKDIR /app
 RUN apk add --no-cache ca-certificates tzdata
 
 # Copy binary from builder
-COPY --from=builder /app/proof-service .
+COPY --from=builder /app/proof-service /app/schemamigrate ./
 
 # Create non-root user
 RUN adduser -D -g '' appuser

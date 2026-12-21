@@ -192,7 +192,7 @@ type SchemaVersion struct {
 func (c *Client) VerifySharedSchema(ctx context.Context) error {
 	rows, err := c.db.QueryContext(ctx, `SELECT version, sha256 FROM public.certen_schema_history`)
 	if err != nil {
-		return fmt.Errorf("shared schema history unavailable (run the validator's schema migration first): %w", err)
+		return fmt.Errorf("shared schema history unavailable (run schemamigrate first): %w", err)
 	}
 	defer rows.Close()
 	applied := make(map[string]string)
