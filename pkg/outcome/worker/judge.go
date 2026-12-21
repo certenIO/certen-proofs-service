@@ -846,7 +846,8 @@ func (p *pass) showState(ctx context.Context, name string, c rules.Core, marks [
 		}
 		return !l.First || !slices.ContainsFunc(rows, func(r release.Row) bool { return r.Anchor == l.Event.Proof.Anchor && r.Adapter != proven })
 	})
-	// zkev/1 takes the later proofs in the order of the release's rows, not of the chain.
+	// zkev/1 takes the later proofs in the order of the release's rows, not of the chain. rules.StateOf already gives them in that order
+	// (state.go:192-200); this sort is a second copy of that order, kept so the file never depends on how the state was read.
 	row := func(l rules.Log) int {
 		if l.Event.Proof == nil {
 			return -1
