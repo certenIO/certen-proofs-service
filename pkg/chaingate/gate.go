@@ -6,7 +6,6 @@ package chaingate
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/lift/pkg/ethrpc"
+	"github.com/certen/proofs-service/pkg/strictjson"
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -72,10 +72,8 @@ func ReadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	defer f.Close()
-	d := json.NewDecoder(f)
-	d.DisallowUnknownFields()
 	c := new(Config)
-	if err := d.Decode(c); err != nil {
+	if err := strictjson.Decode(f, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, c.check()

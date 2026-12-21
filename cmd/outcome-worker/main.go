@@ -8,7 +8,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -37,6 +36,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
+	"github.com/certen/proofs-service/pkg/strictjson"
 )
 
 // Config is the file. The URLs may hold keys, so they are never printed.
@@ -109,9 +109,7 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if err != nil {
 		return err
 	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&c); err != nil {
+	if err := strictjson.Unmarshal(raw, &c); err != nil {
 		return fmt.Errorf("the config: %w", err)
 	}
 	need := operators(c)

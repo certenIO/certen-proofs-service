@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/lift/pkg/ethrpc"
+	"github.com/certen/proofs-service/pkg/strictjson"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -75,9 +76,8 @@ func (g *Gate) serveOrder(w http.ResponseWriter, r *http.Request) {
 		GasCeiling uint64          `json:"gasCeiling"`
 		NotAfter   int64           `json:"notAfter"`
 	}
-	d := json.NewDecoder(r.Body)
-	d.DisallowUnknownFields() // "value" among them: this gate moves no money of its own
-	if err := d.Decode(&ask); err != nil || (ask.To == nil && len(ask.Data) > 0) {
+	// an unknown member is refused, "value" among them: this gate moves no money of its own
+	if err := strictjson.Decode(r.Body, &ask); err != nil || (ask.To == nil && len(ask.Data) > 0) {
 		refuse(w, http.StatusBadRequest, "BAD_ORDER", fmt.Sprintf("the order cannot be read, or has data and no address (%v)", err))
 		return
 	}

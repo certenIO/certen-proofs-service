@@ -151,7 +151,11 @@ func TestACaseVariantOfABackOffFieldIsRefusedByName(t *testing.T) {
 
 // every strict decode in the service is registered here: a new one must be added to this list with its case test, or this test fails
 func TestEveryStrictDecodeOfTheServiceIsRegisteredWithItsCaseTest(t *testing.T) {
-	registered := map[string]bool{filepath.Join("pkg", "server", "finality_handlers.go"): true}
+	registered := map[string]bool{
+		filepath.Join("pkg", "server", "finality_handlers.go"): true,
+		filepath.Join("pkg", "strictjson", "strictjson.go"):    true, // TestWhatDoesNotSayWhatItSeemsToSayIsRefused; the gate and the worker read through it
+		filepath.Join("pkg", "outcome", "rules", "steps.go"):   true, // TestASegmentHasOneEncoding
+	}
 	root := filepath.Join("..", "..")
 	var found []string
 	for _, dir := range []string{"pkg", "cmd"} {

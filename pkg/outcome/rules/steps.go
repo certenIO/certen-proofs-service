@@ -97,6 +97,13 @@ type segment struct {
 
 const segmentFormat = "zkev-seg/1"
 
+// readSegment takes only the one encoding of a segment: a member in another case, given twice or after the end encodes to other bytes.
+func readSegment(raw []byte) (g segment, ok bool) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	return g, d.Decode(&g) == nil && bytes.Equal(encode(g), raw)
+}
+
 const (
 	stepDirect  = "direct"
 	stepWrapped = "wrapped"
@@ -326,10 +333,8 @@ func (lc LightClient) walk(l StepList, at Header, root *uint64, backfill bool, s
 		if name != "0x"+hex.EncodeToString(sum[:]) {
 			return at, stepSegmentHash
 		}
-		var g segment
-		d := json.NewDecoder(bytes.NewReader(raw))
-		d.DisallowUnknownFields()
-		if d.Decode(&g) != nil || !bytes.Equal(encode(g), raw) || g.Format != segmentFormat || g.ChainID != lc.ChainID || g.LightClient != lc.Address {
+		g, ok := readSegment(raw)
+		if !ok || g.Format != segmentFormat || g.ChainID != lc.ChainID || g.LightClient != lc.Address {
 			return at, stepSegmentFormat
 		}
 		if len(g.Steps) != size {

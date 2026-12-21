@@ -378,3 +378,16 @@ func TestSizeOfTheSteps(t *testing.T) {
 		t.Errorf("four paths just below a full segment take %d bytes", worst)
 	}
 }
+
+func TestASegmentHasOneEncoding(t *testing.T) {
+	raw := string(encode(segment{ChainID: "84532", Format: segmentFormat, LightClient: "0x1c", Steps: []Step{}}))
+	if g, ok := readSegment([]byte(raw)); !ok || g.ChainID != "84532" {
+		t.Fatalf("%s: %+v", raw, g)
+	}
+	for _, bad := range []string{strings.Replace(raw, `"chainId"`, `"ChainId"`, 1), strings.Replace(raw, `{`, `{"CHAINID":"1",`, 1), strings.Replace(raw, `{`, `{"chainId":"1",`, 1),
+		strings.TrimSuffix(raw, "}") + `,"CHAINID":"1"}`, raw + " ", raw + "{}", strings.Replace(raw, `{`, `{"more":1,`, 1)} {
+		if _, ok := readSegment([]byte(bad)); ok {
+			t.Errorf("accepted: %s", bad)
+		}
+	}
+}
