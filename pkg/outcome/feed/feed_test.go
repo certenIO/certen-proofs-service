@@ -558,6 +558,14 @@ func TestOnlyMidnightIsServedElsewhere(t *testing.T) {
 			t.Errorf("%d: %v %v %v", c, legs, elsewhere, err)
 		}
 	}
+	// A chain id is a full 32-byte word: one above 2^64 that ends like a Midnight id is not Midnight.
+	for _, c := range []int64{6436001, 6436099} {
+		x := leg(c)
+		x.Legs[0].ChainID = new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(c))
+		if legs, elsewhere, err := r.served(x, 2, r.p[b]); err == nil || len(legs) != 0 || len(elsewhere) != 0 {
+			t.Errorf("2^64+%d: %v %v %v", c, legs, elsewhere, err)
+		}
+	}
 	r.Serves[6436001] = true
 	if legs, elsewhere, err := r.served(leg(6436001), 2, r.p[b]); err != nil || len(legs) != 1 || len(elsewhere) != 0 {
 		t.Errorf("a Midnight network in the config: %v %v %v", legs, elsewhere, err)
