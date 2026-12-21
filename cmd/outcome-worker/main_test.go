@@ -1,0 +1,350 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/feed"
+	"github.com/certen/proofs-service/pkg/outcome/simchain"
+	"github.com/certen/proofs-service/pkg/outcome/status"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/worker"
+)
+
+// node answers as Kermit did about the intent cfdc0555.
+func node(t *testing.T, host string) string {
+	raw, err := os.ReadFile("../../pkg/outcome/accumulate/testdata/kermit.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all []struct {
+		Message json.RawMessage
+		Entry   json.RawMessage
+		Commits map[string]json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &all); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := all[0].Commits[r.URL.Query().Get("height")]
+		if r.Method == http.MethodPost {
+			var q struct {
+				Params struct{ Query map[string]any }
+			}
+			_ = json.NewDecoder(r.Body).Decode(&q)
+			result := all[0].Message
+			if q.Params.Query["queryType"] == "chain" {
+				result = all[0].Entry
+			}
+			answer, _ = json.Marshal(map[string]json.RawMessage{"result": result})
+		}
+		_, _ = w.Write(answer)
+	}))
+	l, err := net.Listen("tcp", host+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Listener.Close()
+	srv.Listener = l
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// The command does one leg from the Accumulate nodes to the files.
+func TestLeg(t *testing.T) {
+	s := simchain.Start(t, 84532)
+	s.Until(simchain.Run27a6, true)
+	s.Finish()
+	dir := t.TempDir()
+	list := filepath.Join(dir, "list.json")
+	if err := os.WriteFile(list, simchain.Releases, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hosts := map[string]string{"a": node(t, "127.0.0.1"), "b": node(t, "127.0.0.2")}
+	operator := func(name string) map[string]any {
+		url := hosts[name]
+		return map[string]any{"operator": name, "api": url + "/v3", "comet": []string{url}}
+	}
+	config := func(edit func(map[string]any)) string {
+		c := map[string]any{"releaseList": list, "accumulate": []any{operator("a"), operator("b")}, "chains": []any{map[string]any{"chainId": 84532, "from": 1,
+			"pin":       map[string]any{"number": 1, "hash": s.BlockHash(1)},
+			"providers": []any{map[string]any{"operator": "x", "url": s.Provider(1).URL}, map[string]any{"operator": "y", "url": s.Provider(2).URL}}}}}
+		if edit != nil {
+			edit(c)
+		}
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := filepath.Join(dir, fmt.Sprint(time.Now().UnixNano(), ".json"))
+		if err := os.WriteFile(f, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	const tx = "CFDC0555a22ea4f6c6615fd1d315ea8344cd26a9f81b562b322ae0b6c7d3bcfe"
+	leg := func(config string, more ...string) (string, error) {
+		var out bytes.Buffer
+		ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+		defer stop()
+		err := command(ctx, append([]string{"leg", "--config", config, "--chain", "84532", "--kernel", s.Kernel.Hex(), "--tx", tx}, more...), &out, time.Millisecond)
+		return out.String(), err
+	}
+
+	files := filepath.Join(dir, "files")
+	said, err := leg(config(nil), "--kind", "1", "--out", files)
+	if err != nil || !strings.Contains(said, "executed: 2 files in") || strings.Contains(said, "would need them") {
+		t.Fatalf("%s\n%v", said, err)
+	}
+	found, _ := filepath.Glob(filepath.Join(files, "0x*.json"))
+	if len(found) != 1 {
+		t.Fatal(found)
+	}
+	raw, err := os.ReadFile(found[0])
+	if err != nil || evidence.Hash(raw)+".json" != filepath.Base(found[0]) || !strings.Contains(said, evidence.Hash(raw)) {
+		t.Fatalf("%v: the core's name is not its hash", err)
+	}
+
+	said, err = leg(config(func(c map[string]any) { c["accumulate"] = []any{operator("a")} }), "--out", files)
+	if err != nil || !strings.Contains(said, "nodes of 1 operators gave the transaction and its time. The config wants 2,") {
+		t.Fatalf("%s\n%v", said, err)
+	}
+	said, err = leg(config(func(c map[string]any) { c["accumulateOperators"] = 3 }), "--out", files)
+	if err != nil || !strings.Contains(said, "nodes of 2 operators gave the transaction and its time. The config wants 3,") {
+		t.Fatalf("%s\n%v", said, err)
+	}
+	for name, x := range map[string]struct {
+		edit func(map[string]any)
+		more []string
+		want string
+	}{
+		"another kind":   {nil, []string{"--kind", "2"}, "no leg"},
+		"another kernel": {nil, []string{"--kernel", "0x" + strings.Repeat("11", 20)}, "no leg"},
+		"a chain less":   {func(c map[string]any) { c["chains"] = []any{} }, nil, "no such chain"},
+		"one provider": {func(c map[string]any) {
+			p := c["chains"].([]any)[0].(map[string]any)
+			p["providers"] = p["providers"].([]any)[:1]
+		}, nil, "operators"},
+		"a word too many": {func(c map[string]any) { c["secret"] = 1 }, nil, "unknown field"},
+		"another pin": {func(c map[string]any) {
+			c["chains"].([]any)[0].(map[string]any)["pin"] = map[string]any{"number": 2, "hash": s.BlockHash(1)}
+		}, nil, "pinned"},
+		"one host twice": {func(c map[string]any) {
+			b := operator("a")
+			b["operator"] = "b"
+			c["accumulate"] = []any{operator("a"), b}
+		}, nil, "on one host"},
+		"two lists of one name": {func(c map[string]any) {
+			c["payments"] = []any{map[string]any{"name": "a", "from": "x"}, map[string]any{"name": "a", "from": "y"}}
+		}, nil, "name of its own"},
+		"a list of no gateway": {func(c map[string]any) {
+			c["payments"] = []any{map[string]any{"name": "a", "gateway": true}}
+		}, nil, "the config has none"},
+		"no verifier": {func(c map[string]any) { c["verifier"] = "nowhere" }, nil, "the verifier"},
+		"a salt that is none": {func(c map[string]any) {
+			c["chains"].([]any)[0].(map[string]any)["salts"] = map[string]any{s.Kernel.Hex(): "0x01"}
+		}, nil, "the config"},
+		"no list of releases": {func(c map[string]any) { c["releaseList"] = "none" }, nil, "none"},
+	} {
+		if said, err := leg(config(x.edit), x.more...); err == nil || !strings.Contains(err.Error(), x.want) {
+			t.Errorf("%s: %v\n%s", name, err, said)
+		}
+	}
+	if err := command(context.Background(), []string{"run", "--config", config(nil)}, &bytes.Buffer{}, 1); err == nil || !strings.Contains(err.Error(), "commit") {
+		t.Errorf("run by a program that does not know its version: %v", err)
+	}
+	commit = "abc"
+	defer func() { commit = "" }()
+	// How many operators must agree before a leg goes into the database, which is not there: to get as far as that is to be let in.
+	for _, x := range []struct {
+		nodes []any
+		need  any
+		want  string
+	}{
+		{[]any{operator("a")}, nil, "of 1 operators gave the transaction, and the config wants 2"},
+		{[]any{operator("a"), operator("b")}, nil, "database"},
+		{[]any{operator("a"), operator("b")}, 3, "of 2 operators gave the transaction, and the config wants 3"},
+		{[]any{operator("a")}, 1, "database"},
+		{[]any{operator("a")}, 0, "at least 1"},
+	} {
+		file := config(func(c map[string]any) {
+			c["accumulate"] = x.nodes
+			if x.need != nil {
+				c["accumulateOperators"] = x.need
+			}
+		})
+		var said bytes.Buffer
+		err := command(context.Background(), []string{"add", "--config", file, "--chain", "84532", "--kernel", s.Kernel.Hex(), "--tx", tx}, &said, 1)
+		if err == nil || !strings.Contains(err.Error(), x.want) && !(x.want == "database" && !strings.Contains(err.Error(), "operators")) {
+			t.Errorf("%d nodes, %v wanted: %v", len(x.nodes), x.need, err)
+		}
+		if told := strings.Contains(said.String(), "word of one Accumulate operator"); told != (x.need == 1) {
+			t.Errorf("%d nodes, %v wanted: said %q", len(x.nodes), x.need, said.String())
+		}
+	}
+	if err := command(context.Background(), []string{"run", "--config", config(nil)}, &bytes.Buffer{}, 1); err == nil {
+		t.Error("run without a database")
+	}
+}
+
+// A chain that is away when the program starts, and one with another pin, keep no other chain waiting. The wrong one is called by its name. What the
+// gate refuses waits for another commit or another release list.
+func TestRunStartsAnyway(t *testing.T) {
+	s := simchain.Start(t, 84532)
+	s.Until(simchain.Run27a6, true)
+	s.Finish()
+	list := filepath.Join(t.TempDir(), "list.json")
+	if err := os.WriteFile(list, simchain.Releases, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	one, two := node(t, "127.0.0.1"), node(t, "127.0.0.2")
+	c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: one + "/v3", Comet: []string{one}}, {Operator: "b", API: two + "/v3", Comet: []string{two}}}}
+	raw, _ := json.Marshal([]any{
+		map[string]any{"chainId": 84532, "from": 1, "salts": map[string]any{s.Kernel.Hex(): common.Hash{7}}, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(1).URL}, {Operator: "y", URL: s.Provider(2).URL}}},
+		map[string]any{"chainId": 421614, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: "http://127.0.0.1:1"}, {Operator: "y", URL: "http://127.0.0.2:1"}}},
+		map[string]any{"chainId": 11155111, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(3).URL}, {Operator: "y", URL: s.Provider(4).URL}}}})
+	if err := json.Unmarshal(raw, &c.Chains); err != nil {
+		t.Fatal(err)
+	}
+	const tx = "0xcfdc0555a22ea4f6c6615fd1d315ea8344cd26a9f81b562b322ae0b6c7d3bcfe"
+	l, err := find(context.Background(), c, store.Key{ChainID: 84532, Kernel: strings.ToLower(s.Kernel.Hex()), Kind: 1, TxHash: tx})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := store.NewMemory()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { // the only one who names the payment
+		if r.Method == http.MethodGet && r.URL.Path == "/internal/v1/kernel/payments" && r.Header.Get("X-Certen-Service-Token") != "" {
+			fmt.Fprintf(w, `{"payments":[{"tx":"%s"}]}`, tx[2:])
+		}
+	}))
+	defer gateway.Close()
+	c.Gateway, c.Payments, c.Report = gateway.URL, []feed.List{{Name: "a", Gateway: true}}, filepath.Join(t.TempDir(), "report.json")
+	t.Setenv("OUTCOME_SERVICE_TOKEN_SECRET", "")
+	if err := run(context.Background(), c, m, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "SECRET is empty") {
+		t.Fatalf("without the credential: %v", err)
+	}
+	t.Setenv("OUTCOME_SERVICE_TOKEN_SECRET", "k")
+	alone := l // of a payment that no list names, taken when the config wanted one operator
+	alone.TxHash, alone.Operators = "0x"+strings.Repeat("ab", 32), 1
+	if err := m.AddLeg(context.Background(), alone); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	var out lockedBuffer
+	done := make(chan error)
+	go func() { done <- run(ctx, c, m, &out, 10*time.Millisecond) }()
+	for ctx.Err() == nil {
+		is, _ := m.State(ctx, l.Key)
+		if is.Phase == store.Built && strings.Contains(out.String(), "ALARM chain 11155111: chain_reset") && strings.Contains(out.String(), "too_few_operators") && strings.Contains(read(c.Report), "chain 11155111: chain_reset") {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("it ended: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if ctx.Err() != nil {
+		t.Errorf("a chain that is away, or wrong, keeps the others waiting:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "payment "+tx[2:]+": 1 legs taken") {
+		t.Errorf("the list of the gateway is not read:\n%s", out.String())
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	commit = "abc"
+	defer func() { commit = "" }()
+	say := func(string, ...any) {}
+	w, err := open(context.Background(), c, m, 0, say)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if salt, err := w.Payload(context.Background(), common.HexToHash(tx)); err != nil || !bytes.Equal(salt, l.Record.Transaction) {
+		t.Errorf("the transaction on Accumulate: %d bytes, %v", len(salt), err)
+	}
+	if got := w.Chains[84532].Salts[s.Kernel]; got != (common.Hash{7}) {
+		t.Errorf("the salt in the config: %s", got)
+	}
+	if !strings.Contains(out.String(), "this is outcome-worker ") || !strings.HasSuffix(w.Build, ", verifier none") {
+		t.Errorf("%s\n%s", w.Build, out.String())
+	}
+	c.Verifier = filepath.Join(t.TempDir(), "verifier")
+	seen := map[string]bool{w.Build: true}
+	for _, program := range []string{"one", "two"} {
+		if err := os.WriteFile(c.Verifier, []byte(program), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		other, err := open(context.Background(), c, m, 0, say)
+		if err != nil || seen[other.Build] || !strings.Contains(other.Build, "verifier "+evidence.Hash([]byte(program))) {
+			t.Fatalf("another verifier, the same version: %v", err)
+		}
+		seen[other.Build] = true
+	}
+	c.Verifier = ""
+	if err := os.WriteFile(list, append(simchain.Releases, ' '), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := open(context.Background(), c, m, 0, say); err != nil || again.Build == w.Build || !strings.HasPrefix(again.Build, "abc") {
+		t.Errorf("another list, the same version: %v", err)
+	}
+
+	// A window that ends where no JSON number is.
+	in, err := accumulate.Open(l.Record.Transaction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := derivation.EncodeIndex(in.Legs)
+	in.Legs[0].NotAfter, in.Legs[0].NotBefore = status.MaxNumber+1, status.MaxNumber-99
+	l.Record.Transaction = bytes.Replace(l.Record.Transaction, was, derivation.EncodeIndex(in.Legs), 1)
+	if in, err = accumulate.Open(l.Record.Transaction); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legOf(l.Record, 2, worker.Key(in.Legs[0], in.TxHash)); err == nil || !strings.Contains(err.Error(), "window") {
+		t.Errorf("a window beyond numbers: %v", err)
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func read(path string) string {
+	raw, _ := os.ReadFile(path)
+	return string(raw)
+}

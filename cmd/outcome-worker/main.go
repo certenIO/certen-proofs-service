@@ -1,0 +1,417 @@
+// Command outcome-worker says of kernel legs, with evidence, whether they ran or can never run. It writes nothing to Accumulate.
+//
+//	outcome-worker leg --config FILE --chain ID --kernel ADDR --kind N --tx HASH [--out DIR]   one leg, without a database
+//	outcome-worker add --config FILE --chain ID --kernel ADDR --kind N --tx HASH               put a leg into the database
+//	outcome-worker run --config FILE                                                           all legs of the database, until stopped
+//
+// add and run take the database from OUTCOME_DATABASE_URL.
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/certen/proofs-service/lift/pkg/finality"
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/feed"
+	"github.com/certen/proofs-service/pkg/outcome/release"
+	"github.com/certen/proofs-service/pkg/outcome/status"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/worker"
+	"github.com/certen/proofs-service/pkg/strictjson"
+)
+
+// Config is the file. The URLs may hold keys, so they are never printed.
+type Config struct {
+	ReleaseList string            `json:"releaseList"` // a file of the form certen-release-list/1
+	Accumulate  []accumulate.Node `json:"accumulate"`
+	// AccumulateOperators is how many operators' nodes must give the same transaction and time before a leg goes into the database. Missing: 2.
+	// 1 is for a network whose nodes all belong to one party, where a second address of the same party shows nothing more.
+	AccumulateOperators *int `json:"accumulateOperators"`
+	Chains              []struct {
+		ID uint64 `json:"chainId"`
+		// From is a block not after the first kernel, anchor and light client of the releases.
+		From uint64 `json:"from"`
+		// Pin is a final block that the operator of this service knows to be on the chain. Where the code pins the genesis, that counts.
+		Pin       *chain.Pin       `json:"pin"`
+		Providers []chain.Provider `json:"providers"`
+		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
+		Salts map[common.Address]common.Hash `json:"salts"`
+	} `json:"chains"`
+	// Payments are the lists that say which payments there are. Without one, legs come in by "add" only.
+	Payments []feed.List `json:"payments"`
+	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
+	Verifier string `json:"verifier"`
+	// Gateway hears how far each leg is, when it is set (https://host), and may be asked for a list of payments. Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
+	Gateway string `json:"gateway"`
+	// Report is the file that says, twice a minute, what a person must look at: for the watch that calls one.
+	Report string `json:"report"`
+}
+
+// every is the time between two looks.
+const every = 30 * time.Second
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := command(ctx, os.Args[1:], os.Stdout, every); err != nil {
+		fmt.Fprintln(os.Stderr, "outcome-worker:", err)
+		os.Exit(1)
+	}
+}
+
+func command(ctx context.Context, args []string, out io.Writer, every time.Duration) error {
+	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" {
+		return errors.New("say leg, add or run")
+	}
+	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	config := f.String("config", "", "the config file")
+	var k store.Key
+	var kind uint
+	var dir string
+	if args[0] != "run" {
+		f.Uint64Var(&k.ChainID, "chain", 0, "the chain's id")
+		f.StringVar(&k.Kernel, "kernel", "", "the kernel's address")
+		f.UintVar(&kind, "kind", 1, "1 EXECUTE, 2 CONTROL")
+		f.StringVar(&k.TxHash, "tx", "", "the hash of the Accumulate transaction")
+	}
+	if args[0] == "leg" {
+		f.StringVar(&dir, "out", "", "the folder for the files (default: outcome-<tx>)")
+	}
+	if err := f.Parse(args[1:]); err != nil {
+		return err
+	}
+	if f.NArg() > 0 || kind > 2 {
+		return errors.New("arguments that are not understood")
+	}
+	k.Kind, k.Kernel, k.TxHash = uint8(kind), strings.ToLower(k.Kernel), "0x"+strings.TrimPrefix(strings.ToLower(k.TxHash), "0x")
+
+	var c Config
+	raw, err := os.ReadFile(*config)
+	if err != nil {
+		return err
+	}
+	if err := strictjson.Unmarshal(raw, &c); err != nil {
+		return fmt.Errorf("the config: %w", err)
+	}
+	need := operators(c)
+	if need < 1 {
+		return errors.New("the config: accumulateOperators is the number of operators that must agree, so at least 1")
+	}
+	if need == 1 {
+		fmt.Fprintln(out, "NOTE: the config takes the word of one Accumulate operator for a leg's transaction and time.")
+	}
+	if err := accumulate.Check(c.Accumulate); err != nil {
+		return fmt.Errorf("the config: %w", err)
+	}
+	if err := feed.Check(c.Payments, c.Gateway != ""); err != nil {
+		return fmt.Errorf("the config: %w", err)
+	}
+	if args[0] == "run" {
+		if build() == "" {
+			return errors.New("this program does not know the commit it was made from, so no refusal would ever wait for another version: build it in the repository, or with -ldflags '-X main.commit=...'")
+		}
+		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		if err := p.Alone(ctx); err != nil {
+			return err
+		}
+		return run(ctx, c, p, out, every)
+	}
+
+	l, err := find(ctx, c, k)
+	if err != nil {
+		return err
+	}
+	if args[0] == "add" {
+		if l.Operators < need {
+			return fmt.Errorf("the Accumulate nodes of %d operators gave the transaction, and the config wants %d", l.Operators, need)
+		}
+		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		return p.AddLeg(ctx, l)
+	}
+	if l.Operators < need {
+		fmt.Fprintf(out, "NOTE: the Accumulate nodes of %d operators gave the transaction and its time. The config wants %d, and an entry would need them.\n", l.Operators, need)
+	}
+	fmt.Fprintln(out, "NOTE: the release list is read from a file, not from Accumulate. An entry would need the account.")
+	if dir == "" {
+		dir = "outcome-" + k.TxHash[2:10]
+	}
+	w, err := open(ctx, c, store.NewMemory(), k.ChainID, func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) })
+	if err != nil {
+		return err
+	}
+	return one(ctx, w, l, dir, out, every)
+}
+
+// operators is how many must give the same transaction.
+func operators(c Config) int {
+	if c.AccumulateOperators != nil {
+		return *c.AccumulateOperators
+	}
+	return 2
+}
+
+// run looks at the legs of the store and tells the gateway, until ctx ends.
+func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time.Duration) error {
+	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
+	w, err := open(ctx, c, s, 0, say)
+	if err != nil {
+		return err
+	}
+	say("this is outcome-worker %s", w.Build)
+	w.Operators = operators(c)
+	if len(c.Payments) == 0 {
+		say("no list of payments in the config: legs come in by `outcome-worker add` only")
+	} else {
+		f := &feed.Feed{Lists: c.Payments, Need: operators(c), Serves: map[uint64]bool{}, Store: s, Log: say, Now: time.Now,
+			Read: func(ctx context.Context, hash [32]byte) (accumulate.Record, int, error) {
+				return accumulate.Read(ctx, c.Accumulate, hash)
+			}}
+		if slices.ContainsFunc(c.Payments, func(l feed.List) bool { return l.Gateway }) {
+			if f.Gateway, err = status.Payments(c.Gateway, os.Getenv("OUTCOME_SERVICE_TOKEN_SECRET")); err != nil {
+				return err
+			}
+		}
+		for id := range w.Chains {
+			f.Serves[id] = true
+		}
+		feeding, stop := context.WithCancel(ctx)
+		fed := make(chan struct{})
+		go func() { f.Run(feeding, every); close(fed) }()
+		defer func() { stop(); <-fed }() // before the store is closed
+	}
+	if c.Report != "" {
+		reporting, stop := context.WithCancel(ctx)
+		reported := make(chan struct{})
+		go func() { defer close(reported); report(reporting, w, c.Report, every) }()
+		defer func() { stop(); <-reported }() // before the store is closed
+	}
+	if c.Gateway == "" {
+		say("no gateway in the config: the status messages wait in the store")
+		return w.Run(ctx, every)
+	}
+	sender, err := status.NewSender(c.Gateway, os.Getenv("OUTCOME_SERVICE_TOKEN_SECRET"), s, say)
+	if err != nil {
+		return err
+	}
+	ended := make(chan struct{})
+	go func() { sender.Run(ctx, every); close(ended) }()
+	err = w.Run(ctx, every)
+	<-ended // before the store is closed
+	return err
+}
+
+// report writes the worker's report, now and again. When it cannot, the file grows old, and that calls a person as well.
+func report(ctx context.Context, w *worker.Worker, path string, every time.Duration) {
+	for ctx.Err() == nil {
+		raw, err := w.Report(ctx)
+		if err == nil {
+			err = os.WriteFile(path+".new", raw, 0o644)
+		}
+		if err == nil {
+			err = os.Rename(path+".new", path)
+		}
+		if err != nil && ctx.Err() == nil {
+			w.Log("the report: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(every):
+		}
+	}
+}
+
+// open makes a worker for the chains of the config, or for one of them when only is not 0.
+func open(ctx context.Context, c Config, s store.Store, only uint64, say func(string, ...any)) (*worker.Worker, error) {
+	raw, err := os.ReadFile(c.ReleaseList)
+	if err != nil {
+		return nil, err
+	}
+	verifier := "none"
+	if c.Verifier != "" {
+		program, err := os.ReadFile(c.Verifier)
+		if err != nil {
+			return nil, fmt.Errorf("the verifier: %w", err)
+		}
+		verifier = evidence.Hash(program)
+	}
+	w := &worker.Worker{Chains: map[uint64]*worker.Chain{}, Store: s, Log: say,
+		Build: fmt.Sprintf("%s, releases %s, verifier %s", build(), evidence.Hash(raw), verifier), // the release list judges as well
+		Payload: func(ctx context.Context, txHash [32]byte) ([]byte, error) {
+			return accumulate.Transaction(ctx, c.Accumulate, txHash)
+		}}
+	if w.Releases, err = release.Parse(raw); err != nil {
+		return nil, fmt.Errorf("the release list: %w", err)
+	}
+	for _, x := range c.Chains {
+		if only != 0 && x.ID != only {
+			continue
+		}
+		if w.Chains[x.ID] != nil || x.From == 0 {
+			return nil, fmt.Errorf("chain %d stands twice in the config, or has no first block", x.ID)
+		}
+		to, err := chain.Dial(ctx, x.ID, x.Pin, x.Providers)
+		if err != nil {
+			return nil, err
+		}
+		context.AfterFunc(ctx, to.Close)
+		// For one leg a wrong chain is the end. Else it is found in each round, and a chain that is away keeps no other waiting.
+		if only != 0 {
+			if err := to.CheckPin(ctx); err != nil {
+				return nil, err
+			}
+		}
+		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From, Salts: x.Salts}
+		if x.ID == chain.Adiri {
+			pins, err := finality.EmbeddedPins()
+			if err != nil {
+				return nil, err
+			}
+			w.Chains[x.ID].Committee = worker.NewAdiriCommittee(x.Providers[0].URL, pins)
+		}
+	}
+	if len(w.Chains) == 0 {
+		return nil, errors.New("the config has no such chain")
+	}
+	return w, nil
+}
+
+// commit is set by a build outside of the repository.
+var commit string
+
+// build names the commit that this program was made from, and says when there were changes beside it. "": nobody knows.
+func build() string {
+	out, changed := commit, ""
+	if b, ok := debug.ReadBuildInfo(); ok {
+		for _, x := range b.Settings {
+			switch {
+			case x.Key == "vcs.revision" && out == "":
+				out = x.Value
+			case x.Key == "vcs.modified" && x.Value == "true":
+				changed = "+changed"
+			}
+		}
+	}
+	if out == "" {
+		return ""
+	}
+	return out + changed
+}
+
+// find reads the transaction from Accumulate and gives its leg with this key.
+func find(ctx context.Context, c Config, k store.Key) (store.Leg, error) {
+	hash, err := hex.DecodeString(k.TxHash[2:])
+	if err != nil || len(hash) != 32 {
+		return store.Leg{}, errors.New("--tx is not a transaction hash")
+	}
+	record, operators, err := accumulate.Read(ctx, c.Accumulate, [32]byte(hash))
+	if err != nil {
+		return store.Leg{}, err
+	}
+	return legOf(record, operators, k)
+}
+
+// legOf is the leg of the transaction with this key.
+func legOf(record accumulate.Record, operators int, k store.Key) (store.Leg, error) {
+	in, err := accumulate.Open(record.Transaction)
+	if err != nil {
+		return store.Leg{}, err
+	}
+	for i, g := range in.Legs {
+		if g.ChainID.IsUint64() && worker.Key(g, in.TxHash) == k {
+			if g.NotAfter > status.MaxNumber {
+				return store.Leg{}, fmt.Errorf("the window of this leg ends at %d: no status of it can be told", g.NotAfter)
+			}
+			return store.Leg{Key: k, Index: i, Operators: operators, Record: record}, nil
+		}
+	}
+	return store.Leg{}, errors.New("the transaction has no leg with this chain, kernel and kind")
+}
+
+// one looks at a leg until its evidence is finished, and writes the files into dir: the core and its segments by their hashes, and all of it
+// with the additions as evidence.json.
+func one(ctx context.Context, w *worker.Worker, l store.Leg, dir string, out io.Writer, every time.Duration) error {
+	if err := w.Store.AddLeg(ctx, l); err != nil {
+		return err
+	}
+	var was store.State
+	for {
+		is, err := w.Judge(ctx, l)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			fmt.Fprintln(out, "no answer yet:", err)
+		case err == nil && is != was:
+			raw, err := json.MarshalIndent(is, "", "  ")
+			if err != nil {
+				return err
+			}
+			if was = is; is == (store.State{}) {
+				raw = []byte("the leg can still run")
+			}
+			fmt.Fprintf(out, "%s\n", raw)
+		}
+		if is.Phase == store.Built {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("stopped without an answer")
+		case <-time.After(every):
+		}
+	}
+	whole, err := w.Store.File(ctx, was.File)
+	if err != nil {
+		return err
+	}
+	var parts struct {
+		Core     json.RawMessage
+		Segments []string
+	}
+	if err := json.Unmarshal(whole, &parts); err != nil {
+		return err
+	}
+	files := map[string][]byte{"evidence.json": whole, was.Evidence + ".json": parts.Core}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, s := range parts.Segments {
+		raw, err := hex.DecodeString(s[2:])
+		if err != nil {
+			return err
+		}
+		files[evidence.Hash(raw)+".json"] = raw
+	}
+	for name, raw := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o644); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(out, "%s: %d files in %s\n", was.Status, len(files), dir)
+	return nil
+}

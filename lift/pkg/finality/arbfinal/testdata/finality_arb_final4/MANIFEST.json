@@ -1,0 +1,19 @@
+{
+ "files": {
+  "evidence/l1_head_has_a_31_byte_transactions_root.bin": "f1777595abde175bd1593dddd4728d002d739d3c7e38ccc6b1a0dd4a2fd64420",
+  "evidence/l1_header_at_k_equal_to_the_head_has_a_31_byte_transactions_root.bin": "38923e340cb2282ec59c41deb00102e3076404dde75f8b8f4c4f11fe700da20c",
+  "evidence/l1_header_at_k_has_a_31_byte_transactions_root.bin": "2f5a92bf2149a0d9b693ad6c55271edccf1b7fcd677480697baf39e778efc396",
+  "evidence/l1_header_at_k_has_a_33_byte_receipts_root.bin": "fb308dce6fbd807760cfb54bd182400c8979ad51f2e74c6d13889a8ddfc44c7d",
+  "evidence/l1_header_at_k_has_a_list_in_the_withdrawals_slot.bin": "ac32363023aa158cc7bb57f901a66cf902c6752b00cbadcf09b5206eaebc0660",
+  "evidence/l1_header_at_k_one_below_the_head_has_a_31_byte_transactions_root.bin": "723d398de79189d334586792ef6912df0b8676dde4f1b7f74289fd63c5537ff0",
+  "evidence/l1_header_at_s_has_a_31_byte_transactions_root.bin": "cbe1595cb8af6887336783346de9a9788e4b688d2048dfafb799a56601328747",
+  "evidence/l1_headers_other_than_k_have_a_31_byte_transactions_root.bin": "6e5f799cfc49e60e90cdb0fc471a5314da634ef1a6fe6784fa572dcb5c91b646",
+  "evidence/l1_headers_other_than_k_have_a_33_byte_receipts_root.bin": "a6874db1166452e541b5c6b5dea4900307505c39822dce3a30358f3f776daafe",
+  "evidence/l1_headers_other_than_k_have_a_list_in_the_withdrawals_slot.bin": "55cbd31e00f358d74d6711b84fadd86bd4d36c7648bbdc2e53228769f81c2e51",
+  "evidence/wallet_fast_confirmer_set_at_k_only_is_refused.bin": "5d55252bcca4f828f9f51c4ff717329a8dd1c1715164b9ee2e4d2f153cded530",
+  "evidence/wallet_fast_confirmer_set_at_s_only_is_finalized.bin": "e77acc3d80b16bfecff2cd4035e8524c62b3b2194f06ce8e463c99b331cb890f",
+  "pins/synth.json": "ccb4c1265ea6b76b5ca3a0f54b6a2b75b1e451a2a7f20d4a0bbeaa0ed9b657a9",
+  "vectors.json": "ff08b35930223f5b46b811951c5a18dd9dff910f40863593cc8fd29e542e993e"
+ },
+ "format": "finality_arb_final4/manifest/1"
+}

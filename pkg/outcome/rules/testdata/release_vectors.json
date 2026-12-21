@@ -1,0 +1,2991 @@
+{
+ "format": "certen-release-vectors/2",
+ "book": "acc://list.acme/book",
+ "cases": [
+  {
+   "name": "the first release, published after its validFrom",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 34200,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    ""
+   ]
+  },
+  {
+   "name": "D exactly at a validFrom",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39600,
+   "hold": "",
+   "want": {
+    "validFrom": 39600,
+    "rows": [
+     {
+      "adapter": "A2",
+      "codeHash": "adapter",
+      "anchor": "N2"
+     }
+    ]
+   },
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "D one second before it",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39599,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "late: published at 12:00 with validFrom 11:00, D at 11:30",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 43200,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 43200,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 41400,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "published_late"
+   ]
+  },
+  {
+   "name": "late: the same list, D after both",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 43200,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 43200,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 54000,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "published_late"
+   ]
+  },
+  {
+   "name": "early by exactly one hour",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 39600,
+    "rows": [
+     {
+      "adapter": "A2",
+      "codeHash": "adapter",
+      "anchor": "N2"
+     }
+    ]
+   },
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "one second less",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36001,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36001,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "published_late"
+   ]
+  },
+  {
+   "name": "two entries with one validFrom: the lower position counts",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 2,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A3",
+          "codeHash": "adapter",
+          "anchor": "N3"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 2,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A3",
+          "codeHash": "adapter",
+          "anchor": "N3"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 39600,
+    "rows": [
+     {
+      "adapter": "A2",
+      "codeHash": "adapter",
+      "anchor": "N2"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "",
+    "valid_from_taken"
+   ]
+  },
+  {
+   "name": "a second entry with the validFrom of the first",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 50400,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 50400,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 50400,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 50400,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 54000,
+   "hold": "",
+   "want": {
+    "validFrom": 50400,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "valid_from_taken"
+   ]
+  },
+  {
+   "name": "a void entry does not take its validFrom",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://other.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A3",
+          "codeHash": "adapter",
+          "anchor": "N3"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 2,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://other.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A3",
+          "codeHash": "adapter",
+          "anchor": "N3"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 2,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 39600,
+    "rows": [
+     {
+      "adapter": "A2",
+      "codeHash": "adapter",
+      "anchor": "N2"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "wrong_signer",
+    ""
+   ]
+  },
+  {
+   "name": "does not parse",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": null
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": null
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "malformed"
+   ]
+  },
+  {
+   "name": "a release without a row",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": []
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": []
+       }
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "malformed"
+   ]
+  },
+  {
+   "name": "signed by another book",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://certen-protocol.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://certen-protocol.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "wrong_signer"
+   ]
+  },
+  {
+   "name": "a scratch write",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": false,
+       "position": 0,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": false,
+       "position": 0,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "not_on_main_chain"
+   ]
+  },
+  {
+   "name": "names an effect asserter",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ],
+        "asserter": "E1"
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ],
+        "asserter": "E1"
+       }
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    "names_asserter"
+   ]
+  },
+  {
+   "name": "the first entry is void: the next one is the first, and need not be early",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://other.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://other.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 37800,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A2",
+      "codeHash": "adapter",
+      "anchor": "N2"
+     }
+    ]
+   },
+   "void": [
+    "wrong_signer",
+    ""
+   ]
+  },
+  {
+   "name": "D before every validFrom: the first of the list",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 57600,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 57600,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39600,
+   "hold": "",
+   "want": {
+    "validFrom": 57600,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    ""
+   ]
+  },
+  {
+   "name": "the same D when a later entry names an earlier time: still the first of the list",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 57600,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 43200,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 57600,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 43200,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39600,
+   "hold": "",
+   "want": {
+    "validFrom": 57600,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "that later entry from its validFrom on",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 57600,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 43200,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 57600,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 43200,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "hold": "",
+   "want": {
+    "validFrom": 43200,
+    "rows": [
+     {
+      "adapter": "A2",
+      "codeHash": "adapter",
+      "anchor": "N2"
+     }
+    ]
+   },
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "and the first again from its own",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 57600,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 43200,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 57600,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 43200,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 57600,
+   "hold": "",
+   "want": {
+    "validFrom": 57600,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "read too early: release 2 of 10:00 is in force at 11:00, D is 11:05, one node stands at 09:50",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 35400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 41400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39900,
+   "hold": "release_list_old",
+   "want": null,
+   "void": [
+    ""
+   ]
+  },
+  {
+   "name": "one second too early",
+   "reads": [
+    {
+     "operator": "two",
+     "time": 41400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "one",
+     "time": 39899,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39900,
+   "hold": "release_list_old",
+   "want": null,
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "read exactly at D",
+   "reads": [
+    {
+     "operator": "two",
+     "time": 41400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "one",
+     "time": 39900,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39900,
+   "hold": "",
+   "want": {
+    "validFrom": 39600,
+    "rows": [
+     {
+      "adapter": "A2",
+      "codeHash": "adapter",
+      "anchor": "N2"
+     }
+    ]
+   },
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "an old reading beside two good ones does no harm",
+   "reads": [
+    {
+     "operator": "two",
+     "time": 41400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "one",
+     "time": 35400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "three",
+     "time": 41400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39900,
+   "hold": "",
+   "want": {
+    "validFrom": 39600,
+    "rows": [
+     {
+      "adapter": "A2",
+      "codeHash": "adapter",
+      "anchor": "N2"
+     }
+    ]
+   },
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "two nodes of one operator",
+   "reads": [
+    {
+     "operator": "two",
+     "time": 41400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 41400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39900,
+   "hold": "release_list_old",
+   "want": null,
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "two operators give different lists",
+   "reads": [
+    {
+     "operator": "two",
+     "time": 41400,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 36000,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 39600,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "one",
+     "time": 43200,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 39900,
+   "hold": "providers_disagree",
+   "want": null,
+   "void": [
+    "",
+    ""
+   ]
+  },
+  {
+   "name": "one node already has a release that was published after D",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 37800,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "operator": "two",
+     "time": 46800,
+     "entries": [
+      {
+       "mainChain": true,
+       "position": 0,
+       "time": 32400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 28800,
+        "rows": [
+         {
+          "adapter": "A1",
+          "codeHash": "adapter",
+          "anchor": "N1"
+         }
+        ]
+       }
+      },
+      {
+       "mainChain": true,
+       "position": 1,
+       "time": 38400,
+       "book": "acc://list.acme/book",
+       "release": {
+        "validFrom": 43200,
+        "rows": [
+         {
+          "adapter": "A2",
+          "codeHash": "adapter",
+          "anchor": "N2"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "d": 37800,
+   "hold": "",
+   "want": {
+    "validFrom": 28800,
+    "rows": [
+     {
+      "adapter": "A1",
+      "codeHash": "adapter",
+      "anchor": "N1"
+     }
+    ]
+   },
+   "void": [
+    ""
+   ]
+  },
+  {
+   "name": "nothing is published",
+   "reads": [
+    {
+     "operator": "one",
+     "time": 72000,
+     "entries": []
+    },
+    {
+     "operator": "two",
+     "time": 72000,
+     "entries": []
+    }
+   ],
+   "d": 39600,
+   "hold": "release_list_old",
+   "want": null,
+   "void": []
+  }
+ ],
+ "gate": [
+  {
+   "name": "one list",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": true
+  },
+  {
+   "name": "the worker has a release that is not in force yet",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    },
+    {
+     "validFrom": 46800,
+     "rows": [
+      {
+       "adapter": "A3",
+       "codeHash": "adapter",
+       "anchor": "N3"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 46799,
+   "same": true
+  },
+  {
+   "name": "from its validFrom on the gate must have it",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    },
+    {
+     "validFrom": 46800,
+     "rows": [
+      {
+       "adapter": "A3",
+       "codeHash": "adapter",
+       "anchor": "N3"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 46800,
+   "same": false
+  },
+  {
+   "name": "an old D, long after it",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    },
+    {
+     "validFrom": 46800,
+     "rows": [
+      {
+       "adapter": "A3",
+       "codeHash": "adapter",
+       "anchor": "N3"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 32400,
+   "same": true
+  },
+  {
+   "name": "the gate is ahead of the worker, D before the new release",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 36000,
+   "same": true
+  },
+  {
+   "name": "the gate is ahead of the worker, D after it",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    },
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": false
+  },
+  {
+   "name": "one validFrom, another anchor",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N7"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": false
+  },
+  {
+   "name": "the same rows from another validFrom",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 25200,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": false
+  },
+  {
+   "name": "D before every validFrom: the first of each list",
+   "worker": [
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    },
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [
+    {
+     "validFrom": 39600,
+     "rows": [
+      {
+       "adapter": "A2",
+       "codeHash": "adapter",
+       "anchor": "N2"
+      }
+     ]
+    }
+   ],
+   "d": 3600,
+   "same": true
+  },
+  {
+   "name": "the gate holds no release",
+   "worker": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "gate": [],
+   "d": 43200,
+   "same": false
+  },
+  {
+   "name": "the worker holds no release",
+   "worker": [],
+   "gate": [
+    {
+     "validFrom": 28800,
+     "rows": [
+      {
+       "adapter": "A1",
+       "codeHash": "adapter",
+       "anchor": "N1"
+      }
+     ]
+    }
+   ],
+   "d": 43200,
+   "same": false
+  }
+ ]
+}

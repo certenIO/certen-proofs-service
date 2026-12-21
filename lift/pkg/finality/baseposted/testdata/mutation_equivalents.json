@@ -1,0 +1,490 @@
+[
+  {
+    "file": "channel.go",
+    "function": "blobToData",
+    "operator": "int_literal",
+    "original": "out[0:27]",
+    "mutated": "*",
+    "reason": "copy(out[0:27], b[5:]) copies the 27 payload bytes of the first field element; copying 28 also puts b[32], the high-bit byte of the next element, into out[27], but out[27] is rewritten by the first reassemble() (out[opos-96] = x with opos = 123) before anything reads it, so out is identical."
+  },
+  {
+    "file": "channel.go",
+    "function": "blobToData",
+    "operator": "cmp_boundary",
+    "original": "i < 1024",
+    "mutated": "*",
+    "reason": "The loop is also bounded by opos < outLen: after round r opos is 123+127r, so after 1023 rounds opos = 130044 = blobMaxData, which is at least outLen (outLen <= blobMaxData is refused first); i = 1024 is never reached with opos < outLen."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "guard_off",
+    "original": "if readOffset >= len(data)",
+    "mutated": "*",
+    "reason": "This is the guard of read31: without it copy(buf31[:], data[readOffset:]) copies from the tail of data; readOffset never exceeds len(data) (it only advances by the number of bytes copied), so the slice is valid and at readOffset == len(data) it copies 0 bytes, exactly what the guard returns."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "cmp_boundary",
+    "original": "readOffset >= len(data)",
+    "mutated": "*",
+    "reason": "At readOffset == len(data) the unguarded copy(buf31[:], data[len(data):]) copies 0 bytes, which is what the return of the guard does; readOffset > len(data) cannot occur."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "cmp_boundary",
+    "original": "round < 1024",
+    "mutated": "*",
+    "reason": "The loop is also bounded by readOffset < len(data): 1024 rounds consume 123+127*1023 = blobMaxData bytes and len(data) <= blobMaxData is refused first, so round 1024 is never entered with data left."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "logic_swap",
+    "original": "round < 1024 && readOffset < len(data)",
+    "mutated": "*",
+    "reason": "A round entered with no data left reads zeros and writes zeros into the zero-initialised blob, and the loop still stops at round 1024 where the blob is full, so the output is identical."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "cmp_boundary",
+    "original": "readOffset < len(data)",
+    "mutated": "*",
+    "reason": "An extra round at readOffset == len(data) reads and writes only zeros into the zero-initialised blob, and the loop is bounded by round < 1024, so the output is identical."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "int_literal",
+    "original": "buf31[0]",
+    "mutated": "*",
+    "reason": "buf31 is zeroed on the line before; the tuple assignment with the first index changed to 1 assigns buf31[1] = 0 and then buf31[1] = byte(ilen>>16) (left to right) and leaves buf31[0] at its zero value: the same array."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "guard_off",
+    "original": "if readOffset < len(data)",
+    "mutated": "*",
+    "reason": "Unreachable: len(data) <= blobMaxData is refused first and 1024 rounds consume blobMaxData bytes, so after the loop readOffset == len(data) and the guard never fires."
+  },
+  {
+    "file": "span.go",
+    "function": "spanReader.fixed",
+    "operator": "int_literal",
+    "original": "n < 0",
+    "mutated": "*",
+    "reason": "No caller passes a negative n (the constants 20 and 64, and int(l) with l at most 2^17), so n == -1 never occurs and n < -1 and n < 0 agree."
+  },
+  {
+    "file": "channel.go",
+    "function": "parseFrames",
+    "operator": "int_literal",
+    "original": "buf[:16]",
+    "mutated": "*",
+    "reason": "copy(f.ID[:], buf[:17]) copies at most len(f.ID) = 16 bytes, the same as buf[:16]; (len(buf) >= 22 is checked before, so the longer slice is valid)."
+  },
+  {
+    "file": "span.go",
+    "function": "spanReader.bits",
+    "operator": "guard_off",
+    "original": "if r.err != nil",
+    "mutated": "*",
+    "reason": "With r.err set, fixed() returns nil, so v is the zero integer and BitLen() = 0 <= n; the function then returns v, a zero big.Int, exactly as the guarded early return does (both guards of the function)."
+  },
+  {
+    "file": "span.go",
+    "function": "decodeSpanBatch",
+    "operator": "guard_off",
+    "original": "if r.err != nil",
+    "mutated": "*",
+    "reason": "The guard inside the transaction loop (the other guards of this form are killed by the refusal tests): after the early `if r.err != nil { return }` before the allocations r.err is nil here, and nothing in the loop sets r.err (a failure returns directly), so the guard never fires."
+  },
+  {
+    "file": "span.go",
+    "function": "rebuildTx",
+    "operator": "guard_off",
+    "original": "if x == nil",
+    "mutated": "*",
+    "reason": "u() is applied to *uint256.Int fields of structs filled by rlp.DecodeBytes; package rlp never leaves a pointer-typed struct field nil without a nil tag (it allocates the zero value) and a list too short for the struct is an error, so x is never nil."
+  },
+  {
+    "file": "wire.go",
+    "function": "DecodeBody",
+    "operator": "guard_off",
+    "original": "if out.LC, err = ep.DecodeLC(body[:n]); err != nil",
+    "mutated": "*",
+    "reason": "DecodeLC reads the same grammar as lcExtent (length-prefixed profile, fixed anchor, anchor body, links against the same MaxLinks bound, final update) over exactly the slice lcExtent delimited, which lcExtent has already refused if it could not be read; DecodeLC cannot fail here."
+  },
+  {
+    "file": "wire.go",
+    "function": "DecodeBody",
+    "operator": "cmp_boundary",
+    "original": "spineMax > lim.MaxSpineHeaders",
+    "mutated": "*",
+    "reason": "At spineMax == lim.MaxSpineHeaders the guarded assignment sets spineMax to lim.MaxSpineHeaders, the value it already has, so >= and > give the same bound for every input."
+  },
+  {
+    "file": "verify.go",
+    "function": "nodeDB.account",
+    "operator": "guard_off",
+    "original": "if !ok || len(v) == 0",
+    "mutated": "*",
+    "reason": "The guard is a fast path for what the next statement refuses anyway: an unproven or absent account has an empty value, rlp.DecodeBytes of an empty value into a StateAccount is an error and returns the identical l1_state_proof_invalid{which:account}."
+  },
+  {
+    "file": "verify.go",
+    "function": "nodeDB.account",
+    "operator": "logic_swap",
+    "original": "!ok || len(v) == 0",
+    "mutated": "*",
+    "reason": "Whichever conjunct is missing, the case falls through to rlp.DecodeBytes of an empty value into a StateAccount, which fails with the identical l1_state_proof_invalid{which:account}."
+  },
+  {
+    "file": "verify.go",
+    "function": "nodeDB.account",
+    "operator": "int_literal",
+    "original": "len(v) == 0",
+    "mutated": "*",
+    "reason": "A one-byte value (len(v) == 1) is no RLP list, so it cannot decode into a StateAccount and returns the identical l1_state_proof_invalid{which:account}; and with len(v) == -1 the empty case falls to the same failing decode."
+  },
+  {
+    "file": "verify.go",
+    "function": "Kind.Verify",
+    "operator": "cmp_boundary",
+    "original": "maxBlobs > lim.MaxBlobsBase",
+    "mutated": "*",
+    "reason": "At maxBlobs == lim.MaxBlobsBase the guarded assignment sets maxBlobs to lim.MaxBlobsBase, the value it already has, so >= and > give the same bound."
+  },
+  {
+    "file": "verify.go",
+    "function": "Kind.Verify",
+    "operator": "guard_off",
+    "original": "if !bytes.Equal(EncodeBody(body), c.Body)",
+    "mutated": "*",
+    "reason": "DecodeBody is the strict inverse of EncodeBody: every field has exactly one encoding (fixed widths, length-prefixed lists, counts, nodes strictly ascending by hash and unique, End() refuses trailing bytes), so EncodeBody(DecodeBody(x)) == x for every x DecodeBody accepts and the guard never fires."
+  },
+  {
+    "file": "verify.go",
+    "function": "verifyChannel",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "*",
+    "reason": "This is the guard after blobToData: without it d is nil, parseFrames(nil) fails with `derivation version` and the verifier returns the identical channel_malformed (a blob that does not decode and a blob that carries no frame data are the same refusal)."
+  },
+  {
+    "file": "verify.go",
+    "function": "l1Info",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "*",
+    "reason": "An rlp.Split error sets content to nil, which ends the loop; the item counter is then not 8, or the failing item is the eighth and its kind is not String, so l1Info returns false exactly as the guard does."
+  },
+  {
+    "file": "verify.go",
+    "function": "l1Info",
+    "operator": "int_literal",
+    "original": "last[100:132]",
+    "mutated": "*",
+    "reason": "copy(hash[:], last[100:133]) copies at most len(hash) = 32 bytes, the same as last[100:132]."
+  },
+  {
+    "file": "verify.go",
+    "function": "l1Info",
+    "operator": "int_literal",
+    "original": "last[28:36]",
+    "mutated": "*",
+    "reason": "binary.BigEndian.Uint64 reads only the first 8 bytes of its argument, so last[28:37] gives the same number as last[28:36]."
+  },
+  {
+    "file": "verify.go",
+    "function": "distinctSorted",
+    "operator": "cmp_boundary",
+    "original": "out[i] < out[j]",
+    "mutated": "*",
+    "reason": "out holds distinct values only (duplicates are dropped before sorting) and sort.Slice calls less on two different indices, where `<=` and `<` give the same answer for distinct values, so the sorted result is identical."
+  },
+  {
+    "file": "build.go",
+    "function": "Builder.load",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "*",
+    "reason": "Both guards of this form that are listed here are unreachable or redundant: the inbox index read after Count(\"inbox\", 4096, 4) cannot fail because Count has checked that the remaining bytes hold n four-byte indexes; and when blobToData fails the loop's `continue` is replaced by appending nil data, which parseFrames(nil) refuses (its error is ignored), so the same transaction carries no frame either way."
+  },
+  {
+    "file": "build.go",
+    "function": "Builder.Build",
+    "operator": "cmp_boundary",
+    "original": "blk.Timestamp >= eth.GenesisTime",
+    "mutated": "*",
+    "reason": "At blk.Timestamp == eth.GenesisTime the slot is (0)/12 = 0, which is also the value observedSlot keeps when the branch is not taken."
+  },
+  {
+    "file": "build.go",
+    "function": "Builder.Build",
+    "operator": "bool_lit",
+    "original": "seenSys[f.key] = true",
+    "mutated": "*",
+    "reason": "Not marking the block only re-reads the same SystemConfig row and appends the same nodes again; EncodeBody sorts and de-duplicates the nodes, so the evidence is byte-identical."
+  },
+  {
+    "file": "build.go",
+    "function": "Builder.Build",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "*",
+    "reason": "This guard follows Container.Encode, which fails only for a level that is not stored; the level here is the constant LevelL1Posted, so it never fails."
+  },
+  {
+    "file": "build.go",
+    "function": "frameBlockRange",
+    "operator": "cmp_boundary",
+    "original": "f.key.L1Block > maxBlock",
+    "mutated": "*",
+    "reason": "At equality the assignment sets maxBlock to the value it already has."
+  },
+  {
+    "file": "build.go",
+    "function": "frameBlockRange",
+    "operator": "cmp_boundary",
+    "original": "f.key.L1Block < minBlock",
+    "mutated": "*",
+    "reason": "At equality the assignment sets minBlock to the value it already has."
+  },
+  {
+    "file": "build.go",
+    "function": "frameBlockRange",
+    "operator": "cmp_boundary",
+    "original": "bt.EpochNum < minBlock",
+    "mutated": "*",
+    "reason": "At equality the assignment sets minBlock to the value it already has."
+  },
+  {
+    "file": "build.go",
+    "function": "sortFrames",
+    "operator": "cmp_boundary",
+    "original": "frames[i].L1Block < frames[j].L1Block",
+    "mutated": "*",
+    "reason": "This comparison is evaluated only when the two blocks differ (the preceding `!=` guard), where `<` and `<=` agree."
+  },
+  {
+    "file": "build.go",
+    "function": "findChannel",
+    "operator": "cmp_boundary",
+    "original": "t.key.L1Block > last",
+    "mutated": "*",
+    "reason": "At equality the assignment sets last to the value it already has."
+  },
+  {
+    "file": "build.go",
+    "function": "findChannel",
+    "operator": "cmp_boundary",
+    "original": "len(frames) > 0",
+    "mutated": "*",
+    "reason": "frames is never empty here (the channel id was collected from a transaction that carries a frame of it); an empty list would decompress to `empty channel` and be skipped as an incomplete one is."
+  },
+  {
+    "file": "build.go",
+    "function": "findChannel",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "*",
+    "reason": "decompress and decodeBatches return a nil result with every error, so ignoring the error makes the channel decode to no batches and the loop over its batches finds none: the same as the continue."
+  },
+  {
+    "file": "build.go",
+    "function": "Builder.Channels",
+    "operator": "cmp_boundary",
+    "original": "n >= 0",
+    "mutated": "*",
+    "reason": "n counts the frames of the channel seen so far (at least 1 here) or, after the closing frame, is -(1<<30) plus the later frames; it is never 0 or -1, so `>`, `>=` and `>= -1` select the same channels."
+  },
+  {
+    "file": "build.go",
+    "function": "Builder.Channels",
+    "operator": "int_literal",
+    "original": "n >= 0",
+    "mutated": "*",
+    "reason": "n counts the frames of the channel seen so far (at least 1 here) or, after the closing frame, is -(1<<30) plus the later frames; it is never 0 or -1, so `>`, `>=` and `>= -1` select the same channels."
+  },
+  {
+    "file": "capture.go",
+    "function": "MemStore.Blocks",
+    "operator": "cmp_boundary",
+    "original": "out[i].L1Block < out[j].L1Block",
+    "mutated": "*",
+    "reason": "This comparison is evaluated only when the two blocks differ (the preceding `!=` guard), where `<` and `<=` agree."
+  },
+  {
+    "file": "capture.go",
+    "function": "MemStore.Blocks",
+    "operator": "cmp_boundary",
+    "original": "bytes.Compare(out[i].L1Hash[:], out[j].L1Hash[:]) < 0",
+    "mutated": "*",
+    "reason": "The keys are unique map keys and sort.Slice compares two different indices; two keys of one block never have equal hashes, so `< 0` and `<= 0` give the same order."
+  },
+  {
+    "file": "capture.go",
+    "function": "Capturer.CaptureBlock",
+    "operator": "guard_off",
+    "original": "if _, want := hashesSet(hashes)[vh]; !want",
+    "mutated": "*",
+    "reason": "A blob nobody asked for would only be added to byHash, which is read only for the asked versioned hashes; the stored rows are identical (the guard only saves a KZG proof)."
+  },
+  {
+    "file": "capture.go",
+    "function": "Capturer.CaptureBlock",
+    "operator": "guard_off",
+    "original": "if err != nil",
+    "mutated": "*",
+    "reason": "kz.Prove fails only for a blob the library cannot read, which kz.Commit has just accepted for the same bytes, so this guard never fires (its returns are covered by the same argument)."
+  },
+  {
+    "file": "capture.go",
+    "function": "Capturer.CaptureBlock",
+    "operator": "bool_lit",
+    "original": "return false, err",
+    "mutated": "*",
+    "reason": "The return that follows kz.Prove's error, which never occurs after a successful kz.Commit of the same blob."
+  },
+  {
+    "file": "capture.go",
+    "function": "hashesSet",
+    "operator": "bool_lit",
+    "original": "m[x] = true",
+    "mutated": "*",
+    "reason": "The map is read as `_, want := m[x]` (presence), never for its value."
+  },
+  {
+    "file": "pins.go",
+    "function": "ParsePins",
+    "operator": "logic_swap",
+    "original": "!ok || len(k) != 32",
+    "mutated": "*",
+    "reason": "unhex returns ok only when the decoded length is n, and returns a shorter or different length with ok == false, so `!ok` alone is the condition and `len(k) != 32` adds nothing: `!ok && len(k) != 32` is the same."
+  },
+  {
+    "file": "verify.go",
+    "function": "nodeDB.account",
+    "operator": "guard_off",
+    "original": "if !ok || len(v) == 0",
+    "mutated": "if false",
+    "reason": "an absent account (a proof of absence) gives ok true with an empty value, which would skip this refusal and reach rlp.DecodeBytes; decoding an empty input into types.StateAccount fails (EOF), returning the identical l1_state_proof_invalid{which:account}, so the guard only fixes which statement refuses."
+  },
+  {
+    "file": "verify.go",
+    "function": "nodeDB.account",
+    "operator": "logic_swap",
+    "original": "!ok || len(v) == 0",
+    "mutated": "!ok && len(v) == 0",
+    "reason": "with && an unverifiable proof (ok false, value non-empty or empty) or an absent account (ok true, empty value) falls through to rlp.DecodeBytes of the value, which fails on an empty or absent value and returns the identical l1_state_proof_invalid{which:account}; a non-empty value after ok false cannot occur (value returns the zero value with ok false)."
+  },
+  {
+    "file": "verify.go",
+    "function": "nodeDB.account",
+    "operator": "int_literal",
+    "original": "len(v) == 0",
+    "mutated": "len(v) == -1",
+    "reason": "len(v) == -1 is never true, so the guard reduces to !ok; an absent account (ok true, empty value) then reaches rlp.DecodeBytes, which fails on empty input and returns the identical l1_state_proof_invalid{which:account}."
+  },
+  {
+    "file": "verify.go",
+    "function": "nodeDB.account",
+    "operator": "int_literal",
+    "original": "len(v) == 0",
+    "mutated": "len(v) == 1",
+    "reason": "len(v) == 1 is true only for a one-byte value, which rlp.DecodeBytes into types.StateAccount also refuses; an empty value (the real case) is refused by the decode with the identical l1_state_proof_invalid{which:account}."
+  },
+  {
+    "file": "verify.go",
+    "function": "Kind.Verify",
+    "operator": "cmp_boundary",
+    "original": "maxBlobs > lim.MaxBlobsBase",
+    "mutated": "maxBlobs >= lim.MaxBlobsBase",
+    "reason": "maxBlobs is clamped to lim.MaxBlobsBase; with >= the equal case assigns the same value."
+  },
+  {
+    "file": "channel.go",
+    "function": "parseFrames",
+    "operator": "int_literal",
+    "original": "buf[:16]",
+    "mutated": "buf[:17]",
+    "reason": "f.ID is a [16]byte and copy moves at most 16 bytes, so buf[:17] (in range: the length check above guarantees 22 bytes) copies the same 16 bytes."
+  },
+  {
+    "file": "channel.go",
+    "function": "decompress",
+    "operator": "cmp_boundary",
+    "original": "max < uint64(math.MaxInt)",
+    "mutated": "max <= uint64(math.MaxInt)",
+    "reason": "when max equals math.MaxInt, int(max) is math.MaxInt, the value capInt already holds."
+  },
+  {
+    "file": "channel.go",
+    "function": "blobToData",
+    "operator": "int_literal",
+    "original": "out[0:27]",
+    "mutated": "out[0:28]",
+    "reason": "copy(out[0:28], b[5:]) also writes out[27]; the first reassemble call (opos 124 decremented to 123) assigns out[opos-96] = out[27] = x, so byte 27 is overwritten before anything reads it."
+  },
+  {
+    "file": "channel.go",
+    "function": "blobToData",
+    "operator": "cmp_boundary",
+    "original": "i < 1024",
+    "mutated": "i <= 1024",
+    "reason": "The loop also requires opos < outLen. outLen <= blobMaxData is checked at the top, and before iteration i = 1024 opos is 123 + 1023*127 = 130044 = blobMaxData, so the opos operand has already ended the loop; the bound 1024 never decides."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "cmp_boundary",
+    "original": "round < 1024",
+    "mutated": "round <= 1024",
+    "reason": "A 1025th round would also need readOffset < len(data); 1024 rounds consume 1024*127 = 130048 stream bytes (4 header + 130044 data), at least len(data), so readOffset == len(data) and the second operand ends the loop."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "logic_swap",
+    "original": "round < 1024 && readOffset < len(data)",
+    "mutated": "round < 1024 || readOffset < len(data)",
+    "reason": "With || the loop also runs the rounds after the data is consumed; each writes only zeros (read31 and read1 return zeros past the end, round 0 of empty data writes a zero header) into the zero-initialised blob, so the blob is identical."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "cmp_boundary",
+    "original": "readOffset < len(data)",
+    "mutated": "readOffset <= len(data)",
+    "reason": "With <= one more round runs when readOffset == len(data) and round < 1024; it writes only zeros into the zero-initialised blob, so the blob is identical."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "int_literal",
+    "original": "buf31[0]",
+    "mutated": "buf31[1]",
+    "reason": "The statement is a tuple assignment evaluated left to right: with the index changed, buf31[1] is set to 0 and then to byte(ilen>>16), and buf31[0] stays the 0 the buffer was zeroed with, so the final buffer is the same."
+  },
+  {
+    "file": "channel.go",
+    "function": "encodeBlob",
+    "operator": "guard_off",
+    "original": "if readOffset < len(data)",
+    "mutated": "if false",
+    "reason": "len(data) <= blobMaxData is checked at the top and 1024 rounds consume 130048 stream bytes (4 header + 130044 data), so readOffset == len(data) after the loop and the refusal is unreachable."
+  },
+  {
+    "file": "verify.go",
+    "function": "Kind.Verify",
+    "operator": "guard_off",
+    "original": "if !bytes.Equal(EncodeBody(body), c.Body)",
+    "mutated": "if false",
+    "reason": "Every part of the body is decoded by a reader with exactly one encoding per value (u32 counts and lengths, u64/u32 fixed widths, a fixed channel id, trailing bytes refused by End, NODES refused unless strictly ascending and unique by keccak256, the LC part re-encoded from its decoded value); a probe of every byte of the 26,139-byte LC part of the published vector with two bit flips each found no body that decodes but re-encodes differently, so the equality check is a canonicality backstop that no input reaches."
+  }
+]

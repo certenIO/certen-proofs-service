@@ -1,0 +1,15 @@
+{
+ "commit": "4d44f4ebf4bd0e571dd347b88d5d628f9a57a9fa",
+ "from": "certen-sdk packages/verify/tools/zkev",
+ "files": {
+  "zkev_ref.py": "0x1cf35dd9d8b2700fd02eb7c619c00cfa5cf2a48c55dffdbd734e998c69c0359f",
+  "zkev_lib.py": "0x8a8ee8face882f0673dac54ac5e8c438d8787fa5dadfc29029143f706423c19a",
+  "bn254.py": "0xd1b27f9b1878789cc73fb586490b8d0410aed6330818fa98928c4c57cc2dfd23",
+  "keys.json": "0x53facd94039c22ee739c672a9e67987199efcb6a2dae51b6f0f0bf18fe042009",
+  "release_list.py": "0x86a68889ea11fd4223d9aafec76de5523559cf7a6307a54fe4ebe88362d497b8"
+ },
+ "ours": {
+  "judge.py": "runs the reference over the files of the tests",
+  "Crypto/Hash/keccak.py": "keccak-256 under the name of the package that the reference imports; wrong, it refuses every file"
+ }
+}

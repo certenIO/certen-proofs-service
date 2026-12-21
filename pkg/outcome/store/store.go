@@ -1,0 +1,386 @@
+// Package store is what the outcome worker keeps (C07 DESIGN.md 3.0, 3.1): the legs it watches, the files it made, and what it has read of the
+// chains. Nothing in it decides anything. A row lost or out of date is read again from the chain, so a worker may stop between any two writes.
+package store
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/lights"
+)
+
+// Key names a leg.
+type Key struct {
+	ChainID uint64
+	Kernel  string
+	Kind    uint8
+	TxHash  string
+}
+
+// Leg is a leg to watch, with what Accumulate says of it.
+type Leg struct {
+	Key
+	Index     int
+	Operators int // how many operators' Accumulate nodes gave the record
+	Record    accumulate.Record
+}
+
+// Phases of DESIGN 2.1 that the worker sets before it writes to Accumulate. A leg without an answer has none.
+const (
+	Open     = ""
+	Observed = "observed"
+	Built    = "evidence_built"
+	Verified = "verified" // set by the gate only
+	Held     = "held"
+)
+
+// State is how far a leg is. The outcome stands in it as soon as the chain has given it, held or not.
+type State struct {
+	Phase, Hold, Detail   string
+	Status, Reason        string
+	Authorization, Effect string
+	Block, Time           uint64 // the deciding block and its time
+	BlockHash, Tx         string
+	Leaf                  string
+	Evidence              string // the hash of the core
+	Size                  int
+	File                  string // the hash of the whole zkev-file/1, as it was judged
+	Final                 bool   // the deciding block is certain: on a chain with one operator the committee has signed for it
+	Refused               string // the versions of worker and verifier when the gate refused the file
+	Retry                 uint64 // when the gate may be asked again about a file that it could not judge, in seconds
+}
+
+// Push is a message for the gateway about a leg. ID gives the order in which they were made.
+type Push struct {
+	Key
+	ID   int64
+	Body []byte
+	End  string
+}
+
+// How a push ends. Until then it waits.
+const (
+	Taken   = "taken"
+	Refused = "refused" // the gateway has other facts: an alarm, and the leg's later messages are not sent
+)
+
+// ErrAbsent: there is no such row.
+var ErrAbsent = errors.New("not in the store")
+
+// ErrDecided: the leg has gone further than this. What is verified is changed by the gate only, and what is written by nobody; and a message that a
+// leg was seen is not told after its outcome. Somebody was late.
+var ErrDecided = errors.New("the leg has gone further")
+
+// Decided says whether a message tells the outcome of a leg for good, which is what a customer pays for.
+func Decided(body []byte) bool {
+	p := phase(body)
+	return p != "" && p != "seen" && p != Held
+}
+
+func phase(body []byte) string {
+	var m struct{ Phase string }
+	_ = json.Unmarshal(body, &m) // what is no message has none
+	return m.Phase
+}
+
+// goes is the rule of ErrDecided, for both stores. said are the messages made before.
+func goes(was, is State, said, pushes [][]byte) error {
+	last := []string{Verified, "writing", "written"}
+	gate := was.Phase == Verified && is.Phase == Held && is.Evidence != "" && is.Evidence == was.Evidence
+	if slices.Index(last, is.Phase) < slices.Index(last, was.Phase) && !gate ||
+		slices.ContainsFunc(said, Decided) && slices.ContainsFunc(pushes, func(b []byte) bool { return phase(b) == "seen" }) {
+		return ErrDecided
+	}
+	return nil
+}
+
+// Again is how long an alarm is silent after it was raised.
+const Again = 24 * time.Hour
+
+// Alarm is a trouble that somebody was called for, and that is not over.
+type Alarm struct {
+	Subject, Kind string
+	Since         time.Time
+}
+
+// Store is the worker's own database. A file's name is the hash of its bytes, so what a wrong answer once put there is never found under the name
+// of a right one.
+type Store interface {
+	AddLeg(context.Context, Leg) error   // a leg without finished evidence takes the newer record, unless fewer operators gave it
+	Legs(context.Context) ([]Leg, error) // those without finished evidence, oldest first
+	All(context.Context) ([]Leg, error)  // every leg, oldest first
+	State(context.Context, Key) (State, error)
+	SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error // all or nothing; never back, see ErrDecided
+	Pushes(context.Context, Key) ([]Push, error)                          // all ever made for a leg, in order
+	WaitingPushes(context.Context) ([]Push, error)                        // in order, without the legs that have a refused one
+	EndPush(ctx context.Context, id int64, end string) error
+
+	PutFile(ctx context.Context, hash string, raw []byte) error
+	File(ctx context.Context, hash string) ([]byte, error)
+	PutHop(ctx context.Context, chainID uint64, client string, from, to uint64, raw []byte) error // in place of an older one
+	Hop(ctx context.Context, chainID uint64, client string, from, to uint64) ([]byte, error)
+
+	// Trouble remembers since when a subject has had a trouble of this kind. It says true when that is `limit` ago or longer and no alarm of it was
+	// raised for a day: then the caller raises one. TroubleOver forgets the troubles of the subject, but not
+	// those of the kinds in `but`.
+	Trouble(ctx context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error)
+	TroubleOver(ctx context.Context, subject string, but ...string) error
+	// Alarms are the troubles that last and of which an alarm was raised, the oldest first.
+	Alarms(ctx context.Context) ([]Alarm, error)
+
+	// Logs are all logs of an address up to the cursor. AddLogs adds those of the blocks after `from` up to `to` for several addresses that
+	// stand at `from`, and moves them there, or does nothing.
+	Logs(ctx context.Context, chainID uint64, address common.Address) (lights.Cursor, []types.Log, error)
+	AddLogs(ctx context.Context, chainID uint64, addresses []common.Address, from, to lights.Cursor, logs []types.Log) error
+	DropLogs(ctx context.Context, chainID uint64, address common.Address) error
+	PutTransaction(ctx context.Context, hash common.Hash, raw []byte) error
+	Transaction(ctx context.Context, hash common.Hash) ([]byte, error)
+}
+
+// ErrMoved: another writer has moved the cursor.
+var ErrMoved = errors.New("the cursor has moved")
+
+type place struct {
+	chainID uint64
+	address common.Address
+}
+
+type progress struct {
+	cursor lights.Cursor
+	logs   []types.Log
+}
+
+// Memory is a store without a disk, for one leg at a time and for tests.
+type Memory struct {
+	mu       sync.Mutex
+	legs     []Leg
+	states   map[Key]State
+	pushes   []Push
+	files    map[string][]byte // files, hops and transactions, by a name with their kind
+	progress map[place]progress
+	troubles map[[2]string]*trouble
+}
+
+type trouble struct{ since, alarmed time.Time }
+
+// NewMemory is an empty one.
+func NewMemory() *Memory {
+	return &Memory{states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{}}
+}
+
+func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }
+
+func (m *Memory) AddLeg(_ context.Context, l Leg) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	was, ok := m.states[l.Key]
+	if !ok {
+		m.legs, m.states[l.Key] = append(m.legs, l), State{}
+	} else if i := slices.IndexFunc(m.legs, func(x Leg) bool { return x.Key == l.Key }); unfinished(was.Phase) && l.Operators >= m.legs[i].Operators {
+		m.legs[i] = l
+	}
+	return nil
+}
+
+func (m *Memory) Legs(context.Context) ([]Leg, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Leg
+	for _, l := range m.legs {
+		if unfinished(m.states[l.Key].Phase) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+func (m *Memory) All(context.Context) ([]Leg, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.legs), nil
+}
+
+func (m *Memory) State(_ context.Context, k Key) (State, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.states[k]; ok {
+		return s, nil
+	}
+	return State{}, ErrAbsent
+}
+
+func (m *Memory) SetState(_ context.Context, k Key, s State, pushes ...[]byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	was, ok := m.states[k]
+	if !ok {
+		return ErrAbsent
+	}
+	var said [][]byte
+	for _, p := range m.pushes {
+		if p.Key == k {
+			said = append(said, p.Body)
+		}
+	}
+	if err := goes(was, s, said, pushes); err != nil {
+		return err
+	}
+	m.states[k] = s
+	for _, body := range pushes {
+		m.pushes = append(m.pushes, Push{Key: k, ID: int64(len(m.pushes) + 1), Body: body})
+	}
+	return nil
+}
+
+func (m *Memory) Pushes(_ context.Context, k Key) ([]Push, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(m.pushes), func(p Push) bool { return p.Key != k }), nil
+}
+
+func (m *Memory) WaitingPushes(context.Context) ([]Push, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(m.pushes), func(p Push) bool {
+		return p.End != "" || slices.ContainsFunc(m.pushes, func(q Push) bool { return q.Key == p.Key && q.End == Refused })
+	}), nil
+}
+
+func (m *Memory) EndPush(_ context.Context, id int64, end string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id < 1 || id > int64(len(m.pushes)) {
+		return ErrAbsent
+	}
+	m.pushes[id-1].End = end
+	return nil
+}
+
+func (m *Memory) put(name string, raw []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.files[name]; !ok {
+		m.files[name] = append([]byte{}, raw...)
+	}
+	return nil
+}
+
+func (m *Memory) get(name string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if raw, ok := m.files[name]; ok {
+		return raw, nil
+	}
+	return nil, ErrAbsent
+}
+
+func hopName(chainID uint64, client string, from, to uint64) string {
+	return fmt.Sprint("hop/", chainID, "/", client, "/", from, "/", to)
+}
+
+func (m *Memory) PutFile(_ context.Context, hash string, raw []byte) error {
+	return m.put("file/"+hash, raw)
+}
+func (m *Memory) File(_ context.Context, hash string) ([]byte, error) { return m.get("file/" + hash) }
+func (m *Memory) PutHop(_ context.Context, chainID uint64, client string, from, to uint64, raw []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.files[hopName(chainID, client, from, to)] = append([]byte{}, raw...)
+	return nil
+}
+func (m *Memory) Hop(_ context.Context, chainID uint64, client string, from, to uint64) ([]byte, error) {
+	return m.get(hopName(chainID, client, from, to))
+}
+func (m *Memory) PutTransaction(_ context.Context, hash common.Hash, raw []byte) error {
+	return m.put("tx/"+hash.Hex(), raw)
+}
+func (m *Memory) Transaction(_ context.Context, hash common.Hash) ([]byte, error) {
+	return m.get("tx/" + hash.Hex())
+}
+
+func (m *Memory) Trouble(_ context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.troubles[[2]string{subject, kind}]
+	if t == nil {
+		t = &trouble{since: now}
+		m.troubles[[2]string{subject, kind}] = t
+	}
+	if now.Sub(t.since) < limit || now.Sub(t.alarmed) < Again {
+		return false, nil
+	}
+	t.alarmed = now
+	return true, nil
+}
+
+func (m *Memory) TroubleOver(_ context.Context, subject string, but ...string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	maps.DeleteFunc(m.troubles, func(k [2]string, _ *trouble) bool { return k[0] == subject && !slices.Contains(but, k[1]) })
+	return nil
+}
+
+func (m *Memory) Alarms(context.Context) ([]Alarm, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Alarm
+	for k, t := range m.troubles {
+		if !t.alarmed.IsZero() {
+			out = append(out, Alarm{k[0], k[1], t.since})
+		}
+	}
+	slices.SortFunc(out, func(a, b Alarm) int {
+		return cmp.Or(a.Since.Compare(b.Since), strings.Compare(a.Subject, b.Subject), strings.Compare(a.Kind, b.Kind))
+	})
+	return out, nil
+}
+
+func (m *Memory) Logs(_ context.Context, chainID uint64, a common.Address) (lights.Cursor, []types.Log, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.progress[place{chainID, a}]
+	return p.cursor, append([]types.Log{}, p.logs...), nil
+}
+
+func (m *Memory) AddLogs(_ context.Context, chainID uint64, addresses []common.Address, from, to lights.Cursor, logs []types.Log) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, a := range addresses {
+		if m.progress[place{chainID, a}].cursor != from {
+			return ErrMoved
+		}
+	}
+	for _, a := range addresses {
+		p := m.progress[place{chainID, a}]
+		p.cursor = to
+		for _, l := range logs {
+			if l.Address == a {
+				p.logs = append(p.logs, l)
+			}
+		}
+		m.progress[place{chainID, a}] = p
+	}
+	return nil
+}
+
+func (m *Memory) DropLogs(_ context.Context, chainID uint64, a common.Address) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.progress, place{chainID, a})
+	return nil
+}
+
+// now is when a row was written: for people only.
+func now() time.Time { return time.Now().UTC() }

@@ -1,0 +1,207 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/status"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+// Verifier runs the published verifier of zkev/1, which is not our code, over the bytes of a file. It gives the one line that the program wrote.
+// An error is a crash, a timeout or an exit code that is not the one of `verified`.
+type Verifier interface {
+	Verify(ctx context.Context, file []byte) ([]byte, error)
+}
+
+// Verified is a leg whose file the separate verifier has called verified. Only Gate makes one, and the writer takes nothing else, so no entry can
+// come from evidence that a stranger would refuse.
+type Verified struct {
+	leg   store.Leg
+	state store.State
+	file  []byte
+}
+
+// Open gives the leg, its state and the exact bytes that were judged.
+func (v *Verified) Open() (store.Leg, store.State, []byte, error) {
+	if v == nil || len(v.file) == 0 {
+		return store.Leg{}, store.State{}, nil, errors.New("this leg has not been through the gate")
+	}
+	return v.leg, v.state, v.file, nil
+}
+
+// verdict is what the gate reads of the verifier's answer (ZKEV1.md section 8). Names and forms are those of the entry.
+type verdict struct {
+	Verdict      string  `json:"verdict"`
+	Reason       *string `json:"reason"`
+	EvidenceHash string  `json:"evidenceHash"`
+	ActionKey    struct {
+		ChainID  string `json:"chainId"`
+		Kernel   string `json:"kernel"`
+		Kind     uint8  `json:"kind"`
+		LegIndex int    `json:"legIndex"`
+		TxHash   string `json:"txHash"`
+	} `json:"actionKey"`
+	Outcome *struct {
+		Status        string  `json:"status"`
+		Reason        *string `json:"reason"`
+		Leaf          string  `json:"leaf"`
+		Authorization string  `json:"authorization"`
+		Transaction   *string `json:"transaction"`
+		Block         struct {
+			Hash      string `json:"hash"`
+			Number    string `json:"number"`
+			Timestamp string `json:"timestamp"`
+		} `json:"block"`
+	} `json:"outcome"`
+	Effects *struct {
+		Declaration *string `json:"declaration"`
+		Verdict     string  `json:"verdict"`
+		Which       []int   `json:"which"`
+		Why         *string `json:"why"`
+	} `json:"effects"`
+}
+
+// folded is one letter for all that encoding/json takes for the same: the least of them.
+func folded(r rune) rune {
+	least := r
+	for q := unicode.SimpleFold(r); q != r; q = unicode.SimpleFold(q) {
+		least = min(least, q)
+	}
+	return least
+}
+
+// read takes one JSON object in which no name stands twice, not even in another case: encoding/json would take the last of them and say nothing.
+func (a *verdict) read(line []byte) error {
+	d := json.NewDecoder(bytes.NewReader(line))
+	var value func() error
+	value = func() error {
+		t, err := d.Token()
+		if err != nil || t != json.Delim('{') && t != json.Delim('[') {
+			return err
+		}
+		names := map[string]bool{}
+		for d.More() {
+			if t == json.Delim('{') {
+				name, err := d.Token()
+				if err != nil {
+					return err
+				}
+				n := strings.Map(folded, name.(string))
+				if names[n] {
+					return fmt.Errorf("the name %q stands twice", name)
+				}
+				names[n] = true
+			}
+			if err := value(); err != nil {
+				return err
+			}
+		}
+		_, err = d.Token()
+		return err
+	}
+	return errors.Join(value(), json.Unmarshal(line, a))
+}
+
+// crashed is the hold of a leg whose evidence got no answer. The gate may ask again at any time.
+const crashed = "verifier_crashed"
+
+// again is when the gate may ask a second time about a file that the verifier could not judge.
+const again = time.Hour
+
+var plain = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+// Gate runs the separate verifier over the evidence of a built leg. With any answer but `verified` for the same evidence, leg and outcome the leg
+// is held, with an alarm, and there is nothing to write from. What was refused is not asked about again until worker or verifier is another one. What
+// could not be judged may be asked about again after a while: what is missing, such as a certificate, may come.
+func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified, error) {
+	s, err := w.Store.State(ctx, leg.Key)
+	if err != nil {
+		return nil, err
+	}
+	if s.Phase != store.Built && s.Phase != store.Verified && s.Hold != crashed && (s.Retry == 0 || uint64(w.now().Unix()) < s.Retry) {
+		return nil, fmt.Errorf("leg %s on chain %d has no finished evidence", leg.TxHash, leg.ChainID)
+	}
+	file, err := w.Store.File(ctx, s.File)
+	if err != nil {
+		return nil, err
+	}
+	line, err := v.Verify(ctx, bytes.Clone(file)) // what is written later must be what was read here
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	name, detail := crashed, ""
+	var a verdict
+	if err == nil {
+		err = a.read(line)
+	}
+	switch {
+	case err != nil:
+		detail = err.Error()
+	case a.Verdict == "refused" || a.Verdict == "unverifiable":
+		if a.Reason != nil && plain.MatchString(*a.Reason) {
+			name, detail = "evidence_"+a.Verdict+":"+*a.Reason, "the separate verifier says "+a.Verdict
+		}
+	case a.Verdict == "verified":
+		if a.says(leg, s) {
+			s.Phase, s.Hold, s.Detail, s.Refused, s.Retry = store.Verified, "", "", "", 0
+			return &Verified{leg, s, file}, errors.Join(w.note(ctx, leg, s), w.Store.TroubleOver(ctx, subject(leg.Key)))
+		}
+		name, detail = "evidence_refused:gate_mismatch", "the separate verifier has verified something else than this leg's outcome"
+	}
+	h := held(name, "%s", detail)
+	s.Phase, s.Hold, s.Detail = store.Held, h.name, h.detail
+	if name != crashed {
+		s.Refused = w.Build
+	}
+	if s.Retry = 0; a.Verdict == "unverifiable" && name != crashed {
+		s.Retry = uint64(w.now().Add(again).Unix())
+	}
+	if err := errors.Join(w.note(ctx, leg, s), w.trouble(ctx, subject(leg.Key), s.Hold, s.Detail)); err != nil {
+		return nil, err
+	}
+	return nil, h
+}
+
+// says is whether the answer is about this leg, this evidence and this outcome.
+func (a *verdict) says(leg store.Leg, s store.State) bool {
+	text := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	k, o, e := a.ActionKey, a.Outcome, a.Effects
+	return a.Reason == nil && o != nil && e != nil && a.EvidenceHash == s.Evidence &&
+		k.ChainID == strconv.FormatUint(leg.ChainID, 10) && k.Kernel == leg.Kernel && k.Kind == leg.Kind && k.LegIndex == leg.Index && k.TxHash == leg.TxHash &&
+		o.Status == s.Status && text(o.Reason) == s.Reason && o.Leaf == s.Leaf && o.Authorization == s.Authorization && text(o.Transaction) == s.Tx &&
+		o.Block.Hash == s.BlockHash && o.Block.Number == strconv.FormatUint(s.Block, 10) && o.Block.Timestamp == strconv.FormatUint(s.Time, 10) &&
+		// no release of this format names an asserter, so nothing is declared, and nothing is to be explained
+		e.Verdict == s.Effect && e.Declaration == nil && e.Why == nil && len(e.Which) == 0
+}
+
+// note writes a state down together with what the gateway is to hear of it.
+func (w *Worker) note(ctx context.Context, leg store.Leg, s store.State) error {
+	in, err := accumulate.Open(leg.Record.Transaction)
+	if err != nil {
+		return err
+	}
+	before, err := w.Store.Pushes(ctx, leg.Key)
+	if err != nil {
+		return err
+	}
+	news, err := status.News(leg, in.Legs, s, before)
+	if err != nil {
+		return err
+	}
+	return w.Store.SetState(ctx, leg.Key, s, news...)
+}

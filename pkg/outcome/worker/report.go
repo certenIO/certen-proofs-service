@@ -1,0 +1,38 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"time"
+)
+
+// Report says what a person must look at, in the form of the watch: {"at": unix seconds, "alarms": {name: [level, text, first step]}}. Its time is the
+// end of the chain's round that ended longest ago, so that the report of a worker of which one chain hangs grows old too.
+func (w *Worker) Report(ctx context.Context) ([]byte, error) {
+	at := w.now()
+	w.beats.Range(func(_, t any) bool {
+		if t := t.(time.Time); t.Before(at) {
+			at = t
+		}
+		return true
+	})
+	list, err := w.Store.Alarms(ctx)
+	if err != nil {
+		return nil, err
+	}
+	alarms := map[string][3]string{}
+	for _, a := range list {
+		name, _, _ := strings.Cut(a.Kind, ":")
+		level := "urgent"
+		if patience[name] >= 24*time.Hour && name != stillHeld { // what a stranger can cause
+			level = "warn"
+		}
+		alarms[a.Subject+": "+name] = [3]string{level, a.Subject + ": " + a.Kind + ", since " + a.Since.UTC().Format("2006-01-02 15:04") + " UTC",
+			"docker logs of the outcome worker, the lines with this name"}
+	}
+	return json.Marshal(struct {
+		At     int64                `json:"at"`
+		Alarms map[string][3]string `json:"alarms"`
+	}{at.Unix(), alarms})
+}

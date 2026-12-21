@@ -1,0 +1,9662 @@
+{
+ "format": "certen-outcome-vectors/4",
+ "anchorOf": {
+  "A1": "N1",
+  "A2": "N2",
+  "X9": "N9"
+ },
+ "legs": [
+  {
+   "name": "executed through a release adapter",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "A1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 3,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "executed",
+    "block": 3,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "window passed, never proven",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "window passed, proven, and a later proof elsewhere ignored",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "A2",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N2",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 14,
+      "time": 1400
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "epoch moved, same set",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "a future epoch is not a moved epoch",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "e1",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "A1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 5,
+      "time": 500
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 4,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "executed",
+    "block": 4,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "execute and control in one block",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "A1"
+        }
+       },
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 3,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "executed",
+    "block": 3,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "predecessor unused: decided at the end of the leg's own window",
+   "defect": "D1",
+   "predecessor": {
+    "notAfter": 500,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 6,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "predecessor landed on Accumulate after its own window: the same word",
+   "defect": "D1",
+   "predecessor": {
+    "notAfter": 500,
+    "time": 501
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "another leaf for our hash",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "V1",
+           "codeHash": "quorum"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "Z",
+         "verifier": "V1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "hold": "foreign_leaf"
+   },
+   "draft1": {
+    "hold": "foreign_leaf"
+   }
+  },
+  {
+   "name": "a control leg that ran",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "c1",
+     "kind": 2,
+     "leaf": "c",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "c1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 3,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "executed",
+    "block": 3,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "the control that ends the epoch removes the adapter that held the proof",
+   "defect": "F1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "e1",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "changes": [
+          {
+           "add": {
+            "address": "A2",
+            "codeHash": "adapter"
+           }
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500,
+      "events": [
+       {
+        "control": {
+         "txHash": "c2",
+         "leaf": "c",
+         "verifier": "A2",
+         "newEpoch": "e2",
+         "changes": [
+          {
+           "remove": "A1"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 6,
+      "time": 600
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 5,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 5,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "the control that ends the epoch adds the adapter that held the proof",
+   "defect": "F1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N2",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "changes": [
+          {
+           "add": {
+            "address": "A2",
+            "codeHash": "adapter"
+           }
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 4,
+    "authorization": "proven_on_chain",
+    "adapter": "A2"
+   }
+  },
+  {
+   "name": "the epoch begins and ends inside one block",
+   "defect": "F1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "e1",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N2",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "changes": [
+          {
+           "add": {
+            "address": "A2",
+            "codeHash": "adapter"
+           }
+          }
+         ]
+        }
+       },
+       {
+        "control": {
+         "txHash": "c2",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e2",
+         "changes": [
+          {
+           "remove": "A2"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 4,
+    "authorization": "proven_on_chain",
+    "adapter": "A2"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "a verifier outside the release has an anchor that says proven",
+   "defect": "F2",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "X9",
+           "codeHash": "impostor"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N9",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "verifier_not_in_release"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "X9"
+   }
+  },
+  {
+   "name": "a release address with other code",
+   "defect": "F2",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "other"
+          },
+          {
+           "address": "A2",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "verifier_not_in_release"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "two proven adapters: release order, not time order",
+   "defect": "F2",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "A2",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N2",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A2"
+   }
+  },
+  {
+   "name": "the release changes: the one in force at the deciding block counts",
+   "defect": "F2",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     },
+     {
+      "validFrom": 1200,
+      "rows": [
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "another verifier can still run the predecessor's hash, and does",
+   "defect": "F3",
+   "predecessor": {
+    "notAfter": 500,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "V1",
+           "codeHash": "quorum"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "events": [
+       {
+        "run": {
+         "txHash": "pre",
+         "leaf": "Z",
+         "verifier": "V1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "A1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 9,
+      "time": 900
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 8,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 6,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "the leg's epoch lies ahead and brings a verifier that runs the predecessor's hash",
+   "defect": "F3",
+   "predecessor": {
+    "notAfter": 500,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "e1",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "changes": [
+          {
+           "add": {
+            "address": "V1",
+            "codeHash": "quorum"
+           }
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "events": [
+       {
+        "run": {
+         "txHash": "pre",
+         "leaf": "Z",
+         "verifier": "V1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "A1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 10,
+      "time": 1000
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 9,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 6,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "another verifier in the set: wait for the window",
+   "defect": "F3",
+   "predecessor": {
+    "notAfter": 500,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "V1",
+           "codeHash": "quorum"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "verifier_not_in_release"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 6,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "the epoch ahead never comes",
+   "defect": "F3",
+   "predecessor": {
+    "notAfter": 500,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "e1",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 6,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "executed through a verifier that is not in the release",
+   "defect": "F4",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "V1",
+           "codeHash": "quorum"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "V1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 3,
+    "authorization": "verifier_not_in_release"
+   },
+   "draft1": {
+    "status": "executed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "the epoch had moved long before the leg existed",
+   "defect": "F5",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 550
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 6,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 2,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "the same, and the old set held the proof",
+   "defect": "F5",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 550
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "A2",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A2",
+         "newEpoch": "e1",
+         "changes": [
+          {
+           "remove": "A1"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 6,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 2,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "the window had closed before the leg was on Accumulate",
+   "defect": "F5",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 200,
+     "time": 750
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 8,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "the kernel is deployed after the window",
+   "defect": "F5",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 300,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 6,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "no kernel at the address",
+   "defect": "M7",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 300,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "hold": "kernel_not_deployed"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "a window no release adapter can accept",
+   "defect": "M6",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 32503680000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "hold": "window_too_far"
+   },
+   "draft1": {
+    "hold": "open"
+   }
+  },
+  {
+   "name": "still open",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     }
+    ],
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "hold": "open"
+   },
+   "draft1": {
+    "hold": "open"
+   }
+  },
+  {
+   "name": "afterTx is a hash that names nothing",
+   "defect": "D1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "ff"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "afterTx names a control that ran: not an EXECUTE",
+   "defect": "D1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "e1",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "c1"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "afterTx is the leg itself",
+   "defect": "D1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "leg"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "afterTx ran, the leg did not",
+   "defect": "",
+   "predecessor": {
+    "notAfter": 500,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "run": {
+         "txHash": "pre",
+         "leaf": "P",
+         "verifier": "A1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "afterTx ran under another leaf: the kernel counts it",
+   "defect": "D1",
+   "predecessor": {
+    "notAfter": 500,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "V1",
+           "codeHash": "quorum"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "run": {
+         "txHash": "pre",
+         "leaf": "Z",
+         "verifier": "V1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "verifier_not_in_release"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "afterTx runs in the deciding block",
+   "defect": "",
+   "predecessor": {
+    "notAfter": 2000,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "events": [
+       {
+        "run": {
+         "txHash": "pre",
+         "leaf": "P",
+         "verifier": "A1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "afterTx runs after the deciding block",
+   "defect": "D1",
+   "predecessor": {
+    "notAfter": 2000,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "events": [
+       {
+        "run": {
+         "txHash": "pre",
+         "leaf": "P",
+         "verifier": "A1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "a control leg that waits for a payment",
+   "defect": "D1",
+   "predecessor": {
+    "notAfter": 2000,
+    "time": 100
+   },
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 2,
+     "leaf": "c",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "epoch moves in the block that ends the window: the epoch is named",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "afterTx": "pre"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "N11: the set lists the adapters in another order than the release",
+   "defect": "N11",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A2",
+           "codeHash": "adapter"
+          },
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N2",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "N11: a block at exactly T counts for the floor",
+   "defect": "N11",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 300
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 2,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "N11: a release whose validFrom is exactly the time of D is in force",
+   "defect": "N11",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     },
+     {
+      "validFrom": 1100,
+      "rows": [
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "verifier_not_in_release"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "N11: a window that ends exactly seven days after T is not too far",
+   "defect": "N11",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 604900,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "hold": "open"
+   },
+   "draft1": {
+    "hold": "open"
+   }
+  },
+  {
+   "name": "an earlier pair of blocks runs back: only D and its parent count",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 450
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "D is earlier than its parent",
+   "defect": "N5",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 250,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     }
+    ]
+   },
+   "want": {
+    "hold": "block_time_invalid"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "equal block times, as on Adiri",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 200
+     },
+     {
+      "number": 4,
+      "time": 200
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1001
+     },
+     {
+      "number": 12,
+      "time": 1001
+     },
+     {
+      "number": 13,
+      "time": 1300
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "D has the time of its parent",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 300,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "a CONTROL with the hash of an EXECUTE leg does not decide it",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 500,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "control": {
+         "txHash": "leg",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 3,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 3,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "a CONTROL with the hash of an EXECUTE leg of the next epoch: the leg runs after it",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "e1",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "control": {
+         "txHash": "leg",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "A1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 4,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "executed",
+    "block": 4,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "an EXECUTE with the hash of a CONTROL leg does not decide it",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 2,
+     "leaf": "C",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "A1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500,
+      "events": [
+       {
+        "control": {
+         "txHash": "leg",
+         "leaf": "C",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 5,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "executed",
+    "block": 5,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "one CONTROL removes A1 and adds it again: A1 is still there",
+   "defect": "B1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "e1",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "changes": [
+          {
+           "remove": "A1"
+          },
+          {
+           "add": {
+            "address": "A1",
+            "codeHash": "adapter"
+           }
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "one CONTROL adds A2 and removes it again: A2 is not there",
+   "defect": "B1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "e1",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "changes": [
+          {
+           "add": {
+            "address": "A2",
+            "codeHash": "adapter"
+           }
+          },
+          {
+           "remove": "A2"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N2",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "a list whose later entry names an earlier time: in force by validFrom, not by place",
+   "defect": "B3",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 5000,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     },
+     {
+      "validFrom": 300,
+      "rows": [
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "verifier_not_in_release"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "D before every validFrom: the first of the list, not the lowest validFrom",
+   "defect": "B3",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 5000,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     },
+     {
+      "validFrom": 3000,
+      "rows": [
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "two releases, the second from D on",
+   "defect": "B4",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     },
+     {
+      "validFrom": 1100,
+      "rows": [
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600
+     },
+     {
+      "number": 7,
+      "time": 700
+     },
+     {
+      "number": 8,
+      "time": 800
+     },
+     {
+      "number": 9,
+      "time": 900
+     },
+     {
+      "number": 10,
+      "time": 1000
+     },
+     {
+      "number": 11,
+      "time": 1100
+     },
+     {
+      "number": 12,
+      "time": 1200
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "verifier_not_in_release"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the window has passed, the next epoch has not started",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     }
+    ]
+   },
+   "want": {
+    "hold": "awaiting_next_epoch"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "the same on a chain without epochs",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the first block of the next epoch is there",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     },
+     {
+      "number": 13,
+      "time": 1300,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: it has the last second of the window: the leg can run again",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     },
+     {
+      "number": 13,
+      "time": 1000,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "hold": "open"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: it is one second after the window",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     },
+     {
+      "number": 13,
+      "time": 1001,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the leg runs in the next epoch, whose time has gone back",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     },
+     {
+      "number": 13,
+      "time": 900,
+      "chainEpoch": 2
+     },
+     {
+      "number": 14,
+      "time": 950,
+      "chainEpoch": 2,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "A1"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 14,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   }
+  },
+  {
+   "name": "Adiri: time goes back and passes the window again, the epoch after it has not started",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     },
+     {
+      "number": 13,
+      "time": 900,
+      "chainEpoch": 2
+     },
+     {
+      "number": 14,
+      "time": 950,
+      "chainEpoch": 2
+     },
+     {
+      "number": 15,
+      "time": 1500,
+      "chainEpoch": 2
+     },
+     {
+      "number": 16,
+      "time": 1600,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "hold": "awaiting_next_epoch"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: time goes back, then a CONTROL",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     },
+     {
+      "number": 13,
+      "time": 900,
+      "chainEpoch": 2
+     },
+     {
+      "number": 14,
+      "time": 950,
+      "chainEpoch": 2,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 15,
+      "time": 1500,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 14,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the same, then a CONTROL",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     },
+     {
+      "number": 13,
+      "time": 900,
+      "chainEpoch": 2
+     },
+     {
+      "number": 14,
+      "time": 1400,
+      "chainEpoch": 2
+     },
+     {
+      "number": 15,
+      "time": 1500,
+      "chainEpoch": 2,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 16,
+      "time": 1600,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "hold": "awaiting_next_epoch"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: a CONTROL after the window, the next epoch has not started",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "hold": "awaiting_next_epoch"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: after_tx_unused waits too",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true,
+     "afterTx": "pre"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     }
+    ]
+   },
+   "want": {
+    "hold": "awaiting_next_epoch"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: after_tx_unused, the next epoch has started",
+   "defect": "D1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true,
+     "afterTx": "pre"
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     },
+     {
+      "number": 13,
+      "time": 1300,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "after_tx_unused",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: a moved epoch waits for nothing",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 8,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 8,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: written to an epoch long left, and the time falls below T again",
+   "defect": "F5",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 500,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 450,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 5,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 2,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the window passed before, time goes back, and a CONTROL comes before T",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 1050,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     },
+     {
+      "number": 4,
+      "time": 400
+     },
+     {
+      "number": 5,
+      "time": 500
+     },
+     {
+      "number": 6,
+      "time": 600,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 700,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 800,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 900,
+      "chainEpoch": 1
+     },
+     {
+      "number": 10,
+      "time": 1000,
+      "chainEpoch": 1
+     },
+     {
+      "number": 11,
+      "time": 1100,
+      "chainEpoch": 1
+     },
+     {
+      "number": 12,
+      "time": 1200,
+      "chainEpoch": 1
+     },
+     {
+      "number": 13,
+      "time": 950,
+      "chainEpoch": 2,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 14,
+      "time": 1400,
+      "chainEpoch": 2
+     },
+     {
+      "number": 15,
+      "time": 1500,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 14,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 11,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "D is earlier than its parent, and the leg runs after it",
+   "defect": "N5",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100
+     },
+     {
+      "number": 2,
+      "time": 1200,
+      "events": [
+       {
+        "proof": {
+         "anchor": "N1",
+         "txHash": "leg"
+        }
+       }
+      ]
+     },
+     {
+      "number": 3,
+      "time": 1100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 900,
+      "events": [
+       {
+        "run": {
+         "txHash": "leg",
+         "leaf": "L",
+         "verifier": "A1"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "status": "executed",
+    "block": 4,
+    "authorization": "proven_on_chain",
+    "adapter": "A1"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 2,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "D is earlier than its parent: a later block does not take its place",
+   "defect": "N5",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100
+     },
+     {
+      "number": 2,
+      "time": 1200
+     },
+     {
+      "number": 3,
+      "time": 1100,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 4,
+      "time": 900
+     },
+     {
+      "number": 5,
+      "time": 1300
+     },
+     {
+      "number": 6,
+      "time": 1400
+     }
+    ]
+   },
+   "want": {
+    "hold": "block_time_invalid"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 2,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "no kernel, and a window too far away: the first is the name",
+   "defect": "D1",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 1000000000,
+     "time": 100
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 100
+     },
+     {
+      "number": 2,
+      "time": 200
+     },
+     {
+      "number": 3,
+      "time": 300
+     }
+    ]
+   },
+   "want": {
+    "hold": "kernel_not_deployed"
+   },
+   "draft1": {
+    "hold": "open"
+   }
+  },
+  {
+   "name": "Adiri: the window passed, opened again, and passed for good",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 14,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 15
+     },
+     {
+      "number": 4,
+      "time": 16
+     },
+     {
+      "number": 5,
+      "time": 12,
+      "chainEpoch": 1
+     },
+     {
+      "number": 6,
+      "time": 14,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 68,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 7,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the kernel leaves the epoch in the first block, which is earlier than its parent",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 14,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 15
+     },
+     {
+      "number": 4,
+      "time": 16
+     },
+     {
+      "number": 5,
+      "time": 14,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 6,
+      "time": 15,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 68,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 5,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the window passed, the leg could still run in the next epoch, then the kernel leaves the epoch",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 14,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 15
+     },
+     {
+      "number": 4,
+      "time": 16,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 5,
+      "time": 12,
+      "chainEpoch": 1
+     },
+     {
+      "number": 6,
+      "time": 14,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 68,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the kernel leaves the epoch after the window, the next epoch has not started",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 14,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 15
+     },
+     {
+      "number": 4,
+      "time": 16,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "want": {
+    "hold": "awaiting_next_epoch"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the kernel leaves the epoch after the leg was dead for good",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 14,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 13
+     },
+     {
+      "number": 4,
+      "time": 13
+     },
+     {
+      "number": 5,
+      "time": 14,
+      "chainEpoch": 1
+     },
+     {
+      "number": 6,
+      "time": 15,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 16,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 8,
+      "time": 17,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 6,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 6,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the kernel leaves the epoch in the first block, and the leg was dead before",
+   "defect": "",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 14,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 15
+     },
+     {
+      "number": 4,
+      "time": 16
+     },
+     {
+      "number": 5,
+      "time": 16,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 6,
+      "time": 17,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 68,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: older than T, then younger, and the kernel leaves the epoch",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 10,
+     "time": 18,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 12,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 15
+     },
+     {
+      "number": 3,
+      "time": 16
+     },
+     {
+      "number": 4,
+      "time": 18
+     },
+     {
+      "number": 5,
+      "time": 15,
+      "chainEpoch": 1
+     },
+     {
+      "number": 6,
+      "time": 68,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 7,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 6,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 1,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the next epoch starts at T",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 10,
+     "time": 18,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 12,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 15
+     },
+     {
+      "number": 3,
+      "time": 16
+     },
+     {
+      "number": 4,
+      "time": 18
+     },
+     {
+      "number": 5,
+      "time": 18,
+      "chainEpoch": 1
+     },
+     {
+      "number": 6,
+      "time": 68,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 7,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 1,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the kernel is made in a first block that is earlier than its parent, and leaves the epoch there",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 10,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 15
+     },
+     {
+      "number": 4,
+      "time": 16
+     },
+     {
+      "number": 5,
+      "time": 12,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       },
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 6,
+      "time": 20,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 5,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: a block inside an epoch that is earlier than its parent",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 10,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 13
+     },
+     {
+      "number": 4,
+      "time": 13
+     },
+     {
+      "number": 5,
+      "time": 10,
+      "chainEpoch": 1
+     },
+     {
+      "number": 6,
+      "time": 13,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 12,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 8,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 9,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "hold": "block_time_invalid"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 7,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the kernel is made after the window and leaves the epoch in the same block",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 10,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 13
+     },
+     {
+      "number": 4,
+      "time": 13
+     },
+     {
+      "number": 5,
+      "time": 15,
+      "chainEpoch": 1
+     },
+     {
+      "number": 6,
+      "time": 16,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       },
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 7,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 6,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 5,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the kernel is made after the window in a first block and leaves the epoch there",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 10,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 15
+     },
+     {
+      "number": 4,
+      "time": 16
+     },
+     {
+      "number": 5,
+      "time": 17,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       },
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 6,
+      "time": 18,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 5,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 3,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the kernel is made after the window in a first block that is earlier than its parent",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 14,
+     "time": 10,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 13
+     },
+     {
+      "number": 4,
+      "time": 20
+     },
+     {
+      "number": 5,
+      "time": 16,
+      "chainEpoch": 1,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 6,
+      "time": 21,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 5,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   }
+  },
+  {
+   "name": "Adiri: the kernel leaves the epoch in the last block of a chain epoch, and the time falls below T again",
+   "defect": "D13",
+   "facts": {
+    "leg": {
+     "txHash": "leg",
+     "kind": 1,
+     "leaf": "L",
+     "epoch": "0",
+     "notAfter": 11,
+     "time": 16,
+     "byEpoch": true
+    },
+    "releases": [
+     {
+      "validFrom": 0,
+      "rows": [
+       {
+        "adapter": "A1",
+        "codeHash": "adapter",
+        "anchor": "N1"
+       },
+       {
+        "adapter": "A2",
+        "codeHash": "adapter",
+        "anchor": "N2"
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "number": 1,
+      "time": 10,
+      "events": [
+       {
+        "create": {
+         "set": [
+          {
+           "address": "A1",
+           "codeHash": "adapter"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "number": 2,
+      "time": 12
+     },
+     {
+      "number": 3,
+      "time": 13
+     },
+     {
+      "number": 4,
+      "time": 16,
+      "events": [
+       {
+        "control": {
+         "txHash": "c1",
+         "leaf": "c",
+         "verifier": "A1",
+         "newEpoch": "e1",
+         "salt": "s1"
+        }
+       }
+      ]
+     },
+     {
+      "number": 5,
+      "time": 15,
+      "chainEpoch": 1
+     },
+     {
+      "number": 6,
+      "time": 17,
+      "chainEpoch": 1
+     },
+     {
+      "number": 7,
+      "time": 70,
+      "chainEpoch": 1
+     },
+     {
+      "number": 8,
+      "time": 168,
+      "chainEpoch": 2
+     }
+    ]
+   },
+   "want": {
+    "status": "not_executed",
+    "reason": "epoch_moved",
+    "block": 4,
+    "authorization": "not_proven_on_chain"
+   },
+   "draft1": {
+    "status": "not_executed",
+    "reason": "window_passed",
+    "block": 2,
+    "authorization": "not_proven_on_chain"
+   }
+  }
+ ],
+ "effects": [
+  {
+   "name": "event seen",
+   "defect": "",
+   "executed": true,
+   "direct": true,
+   "declared": [
+    {
+     "seen": true
+    }
+   ],
+   "want": {
+    "verdict": "met",
+    "which": []
+   },
+   "draft1": "met"
+  },
+  {
+   "name": "event absent",
+   "defect": "",
+   "executed": true,
+   "direct": true,
+   "declared": [
+    {
+     "seen": true
+    },
+    {
+     "seen": false
+    }
+   ],
+   "want": {
+    "verdict": "unmet",
+    "which": [
+     1
+    ]
+   },
+   "draft1": "unmet"
+  },
+  {
+   "name": "nothing declared",
+   "defect": "",
+   "executed": true,
+   "direct": true,
+   "declared": [],
+   "want": {
+    "verdict": "no_effect_declared",
+    "which": []
+   },
+   "draft1": "no_effect_declared"
+  },
+  {
+   "name": "not executed",
+   "defect": "",
+   "executed": false,
+   "direct": false,
+   "declared": [
+    {
+     "seen": false
+    }
+   ],
+   "want": {
+    "verdict": "not_executed",
+    "which": []
+   },
+   "draft1": "not_executed"
+  },
+  {
+   "name": "wrapped execution",
+   "defect": "",
+   "executed": true,
+   "direct": false,
+   "declared": [
+    {
+     "seen": true
+    }
+   ],
+   "want": {
+    "verdict": "unprovable",
+    "which": []
+   },
+   "draft1": "unprovable"
+  },
+  {
+   "name": "the leg wrote the slot, a later transaction of the block changed it",
+   "defect": "F7",
+   "executed": true,
+   "direct": true,
+   "declared": [
+    {
+     "slot": true,
+     "seen": false
+    }
+   ],
+   "want": {
+    "verdict": "only_slots_declared",
+    "which": []
+   },
+   "draft1": "unmet"
+  },
+  {
+   "name": "a later transaction of the block wrote what the leg did not",
+   "defect": "F7",
+   "executed": true,
+   "direct": true,
+   "declared": [
+    {
+     "slot": true,
+     "seen": true
+    }
+   ],
+   "want": {
+    "verdict": "only_slots_declared",
+    "which": []
+   },
+   "draft1": "met"
+  },
+  {
+   "name": "event met, slot changed later in the block",
+   "defect": "F7",
+   "executed": true,
+   "direct": true,
+   "declared": [
+    {
+     "seen": true
+    },
+    {
+     "slot": true,
+     "seen": false
+    }
+   ],
+   "want": {
+    "verdict": "met",
+    "which": []
+   },
+   "draft1": "unmet"
+  },
+  {
+   "name": "N11: a slot declared before an event that is seen",
+   "defect": "N11",
+   "executed": true,
+   "direct": true,
+   "declared": [
+    {
+     "slot": true,
+     "seen": false
+    },
+    {
+     "seen": true
+    }
+   ],
+   "want": {
+    "verdict": "met",
+    "which": []
+   },
+   "draft1": "unmet"
+  }
+ ],
+ "entryEffects": [
+  {
+   "name": "executed, the batch does not name the asserter",
+   "executed": true,
+   "asserter": false,
+   "want": {
+    "verdict": "no_effect_declared",
+    "which": []
+   }
+  },
+  {
+   "name": "executed, the batch names the asserter: held until certen-effects/1 is frozen",
+   "executed": true,
+   "asserter": true,
+   "want": {
+    "verdict": "",
+    "which": null
+   },
+   "hold": "effects_format_unfrozen"
+  },
+  {
+   "name": "not executed, whatever the batch names",
+   "executed": false,
+   "asserter": true,
+   "want": {
+    "verdict": "not_executed",
+    "which": []
+   }
+  }
+ ]
+}
