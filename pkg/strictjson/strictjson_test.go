@@ -2,8 +2,14 @@ package strictjson
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 )
@@ -12,12 +18,10 @@ type inner struct {
 	Host string `json:"host"`
 }
 
-type base struct {
-	Shared int `json:"shared"`
-}
-
 type doc struct {
-	base
+	Shared int                            `json:"shared"`
+	Two    [2]int                         `json:"two"`
+	Units  map[uint64]int                 `json:"units"`
 	Name   string                         `json:"name"`
 	In     *inner                         `json:"in"`
 	List   []inner                        `json:"list"`
@@ -55,6 +59,9 @@ func TestWhatDoesNotSayWhatItSeemsToSayIsRefused(t *testing.T) {
 		`{"Name":"a"}`:                                    `"Name", which is not the exact name`,
 		`{"name":"a","NAME":"b"}`:                         `"NAME", which is not the exact name`,
 		`{"name":"a","name":"b"}`:                         `"name" twice`,
+		`{"two":[1,2,3]}`:                                 `the document.two has 3 elements, not 2`,
+		`{"two":[1]}`:                                     `the document.two has 1 elements, not 2`,
+		`{"units":{"1":1,"01":2}}`:                        `"01" twice`,
 		`{"SHARED":3}`:                                    `"SHARED", which is not the exact name`,
 		`{"in":{"Host":"b"}}`:                             `the document.in has "Host"`,
 		`{"in":{"host":"b","host":"c"}}`:                  `the document.in has "host" twice`,
@@ -99,5 +106,87 @@ func TestDecodeReadsAll(t *testing.T) {
 	}
 	if err := Decode(strings.NewReader(`{"name":"a"}{}`), &d); err == nil {
 		t.Fatal("two documents were read as one")
+	}
+}
+
+type embeds struct {
+	inner
+	Host string `json:"host"`
+}
+
+func TestATypeThatIsNotPlainIsRefused(t *testing.T) {
+	number := reflect.TypeOf(0)
+	twice := reflect.New(reflect.StructOf([]reflect.StructField{{Name: "A", Type: number, Tag: `json:"x"`}, {Name: "B", Type: number, Tag: `json:"x"`}})).Interface()
+	for _, v := range []interface{}{&embeds{}, twice} {
+		if err := Unmarshal([]byte(`{"host":"a"}`), v); err == nil || !strings.Contains(err.Error(), "strictjson: ") {
+			t.Errorf("%T: %v", v, err)
+		}
+	}
+}
+
+// own reads its object by itself: its names are its own affair, but no name stands in it twice.
+type own struct{ got string }
+
+func (o *own) UnmarshalJSON(b []byte) error { o.got = string(b); return nil }
+
+func TestATypeThatReadsItselfKeepsItsNames(t *testing.T) {
+	var v struct {
+		O own `json:"o"`
+	}
+	if err := Unmarshal([]byte(`{"o":{"Any":1,"any":2}}`), &v); err != nil || v.O.got != `{"Any":1,"any":2}` {
+		t.Fatalf("%+v %v", v, err)
+	}
+	if err := Unmarshal([]byte(`{"o":{"any":1,"any":2}}`), &v); err == nil {
+		t.Fatal("a name twice was taken")
+	}
+}
+
+func TestABodyThatBreaksOffIsNotADocument(t *testing.T) {
+	var d doc
+	r := io.MultiReader(strings.NewReader(`{"name":"a"}`), iotest.ErrReader(errors.New("cut")))
+	if err := Decode(r, &d); err == nil || err.Error() != "cut" {
+		t.Fatalf("%+v %v", d, err)
+	}
+}
+
+// What a hostile document of the size the gate's door takes may cost: memory of the order of the document, whatever its shape.
+func TestAHostileDocumentCostsLittle(t *testing.T) {
+	const size = 4 << 20
+	for name, doct := range map[string]string{
+		"deep arrays":     strings.Repeat("[", size),
+		"deep objects":    strings.Repeat(`{"any":`, size/7),
+		"deep in any":     `{"any":` + strings.Repeat("[", size),
+		"a long name":     `{"any":{"` + strings.Repeat("a", size/2) + `":[` + strings.Repeat("1,", size/4) + `1]}}`,
+		"long names deep": `{"any":` + strings.Repeat(`{"`+strings.Repeat("a", size/64)+`":`, 40),
+	} {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		var d doc
+		err := Unmarshal([]byte(doct), &d)
+		runtime.ReadMemStats(&after)
+		if (err == nil) != (name == "a long name") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err != nil && len(err.Error()) > 8000 {
+			t.Errorf("%s: an error of %d bytes", name, len(err.Error()))
+		}
+		if used := after.TotalAlloc - before.TotalAlloc; used > 400<<20 {
+			t.Errorf("%s: %d MiB allocated", name, used>>20)
+		} else {
+			t.Logf("%s: %d MiB, %s", name, used>>20, time.Since(start).Round(time.Millisecond))
+		}
+	}
+}
+
+func TestTheDepthThatIsTaken(t *testing.T) {
+	nest := func(n int) []byte { return []byte(`{"any":` + strings.Repeat("[", n) + strings.Repeat("]", n) + `}`) }
+	var d doc
+	if err := Unmarshal(nest(MaxDepth-1), &d); err != nil {
+		t.Fatal(err)
+	}
+	if err := Unmarshal(nest(MaxDepth), &d); err == nil || !strings.Contains(err.Error(), "deeper than 32") {
+		t.Fatal(err)
 	}
 }

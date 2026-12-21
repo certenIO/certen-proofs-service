@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/status"
@@ -70,6 +71,15 @@ type verdict struct {
 	} `json:"effects"`
 }
 
+// folded is one letter for all that encoding/json takes for the same: the least of them.
+func folded(r rune) rune {
+	least := r
+	for q := unicode.SimpleFold(r); q != r; q = unicode.SimpleFold(q) {
+		least = min(least, q)
+	}
+	return least
+}
+
 // read takes one JSON object in which no name stands twice, not even in another case: encoding/json would take the last of them and say nothing.
 func (a *verdict) read(line []byte) error {
 	d := json.NewDecoder(bytes.NewReader(line))
@@ -86,9 +96,9 @@ func (a *verdict) read(line []byte) error {
 				if err != nil {
 					return err
 				}
-				n := strings.ToLower(name.(string))
+				n := strings.Map(folded, name.(string))
 				if names[n] {
-					return fmt.Errorf("the name %q stands twice", n)
+					return fmt.Errorf("the name %q stands twice", name)
 				}
 				names[n] = true
 			}
