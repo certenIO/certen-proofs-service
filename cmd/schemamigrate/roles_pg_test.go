@@ -906,3 +906,16 @@ func TestANewDatabaseOnTheSameServerIsMigratedThenSetUp(t *testing.T) {
 		t.Errorf("the runtime login on the first database: %v", err)
 	}
 }
+
+// A role that does not exist yet is never created without a password: setup stops before it creates anything.
+func TestSetupRefusesToCreateARoleWithoutAPassword(t *testing.T) {
+	_, _, super, roles := liveShaped(t)
+	err := SetupRoles(context.Background(), super, roles, "", "", testLocking)
+	if err == nil || !strings.Contains(err.Error(), "does not exist yet: its password is required") {
+		t.Fatalf("setup with no passwords on a server without the roles: %v", err)
+	}
+	var n int
+	if err := super.QueryRow("SELECT count(*) FROM pg_roles WHERE rolname IN ($1, $2)", roles.Migrator, roles.Runtime).Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d roles were created without a password (%v)", n, err)
+	}
+}
