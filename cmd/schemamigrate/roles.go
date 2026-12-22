@@ -2,170 +2,468 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/lib/pq"
 )
 
-// The database roles of certen_proofs (VR C14 WP3 review 2):
-//   - the migrator owns every object of schema public and is the only login schemamigrate accepts (beside a superuser,
-//     which is the migrator until the owner switches the logins);
-//   - the runtime role, for the validators and the proofs API, may read and change rows of every table and use the
-//     sequences, and may not create, alter, drop or truncate anything.
+// The database roles of certen_proofs (VR C14 WP3 reviews 2 and 3):
+//   - the migrator owns every object of schema public; schemamigrate applies the catalog as it. A superuser login is
+//     admitted too (it is today's migrator, and the way back): once the migrator role exists, a superuser acts as it, so
+//     what it creates belongs to the migrator;
+//   - the runtime role, for the validators and the proofs API, may read and change rows of every table except the schema
+//     history, which it may only read, and may use the sequences. It may not create, alter, drop or truncate anything,
+//     grant what it has, create roles or databases.
 const (
 	DefaultMigratorRole = "certen_migrator"
 	DefaultRuntimeRole  = "certen_runtime"
+	historyTable        = "public.certen_schema_history"
 )
 
 // Roles names the two roles; tests use their own names.
 type Roles struct{ Migrator, Runtime string }
 
-// SetupRoles creates or updates the two login roles, makes the migrator the owner of every object of schema public (the
-// objects an extension owns excepted), and grants the runtime role rows only, now and for every object the migrator makes
-// later. It runs once, as a superuser, and may run again: each step is idempotent. The passwords are set as given.
-func SetupRoles(ctx context.Context, db *sql.DB, r Roles, migratorPassword, runtimePassword string) error {
-	if r.Migrator == "" || r.Runtime == "" || r.Migrator == r.Runtime {
-		return errors.New("two different role names are required")
+// Locking bounds how long a role step may hold others up. Every ownership change and grant takes a lock on its object;
+// each runs in its own transaction with lock_timeout, so a reader that arrives behind a waiting step waits at most
+// LockTimeout, and a step that cannot have its lock is tried again after Pause, until Deadline.
+type Locking struct {
+	LockTimeout, Pause, Deadline time.Duration
+	Log                          func(format string, args ...any)
+}
+
+// DefaultLocking keeps any reader's wait under a second.
+var DefaultLocking = Locking{LockTimeout: 500 * time.Millisecond, Pause: 2 * time.Second, Deadline: 30 * time.Minute}
+
+// step runs one statement in its own transaction under lock_timeout.
+type step struct{ what, sql string }
+
+// runSteps runs every step; a step refused for its lock (55P03) or chosen as a deadlock victim (40P01) is put back and
+// tried again in the next round, after the others. Any other error stops.
+func runSteps(ctx context.Context, db *sql.DB, steps []step, l Locking) error {
+	end := time.Now().Add(l.Deadline)
+	ms := l.LockTimeout.Milliseconds()
+	if ms < 1 {
+		ms = 1
 	}
-	if len(migratorPassword) < 24 || len(runtimePassword) < 24 || migratorPassword == runtimePassword {
-		return errors.New("two different passwords of at least 24 characters are required")
+	for round := 1; len(steps) > 0; round++ {
+		var again []step
+		for _, s := range steps {
+			err := func() error {
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer tx.Rollback()
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = %d", ms)); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, s.sql); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}()
+			switch code := pqCodeOf(err); {
+			case err == nil:
+			case code == "55P03" || code == "40P01":
+				again = append(again, s)
+			default:
+				return fmt.Errorf("%s: %w", s.what, err)
+			}
+		}
+		if len(again) == 0 {
+			return nil
+		}
+		if time.Now().After(end) {
+			return fmt.Errorf("after %d rounds, %d steps still wait for their locks (first: %s); run again when the long transactions end", round, len(again), again[0].what)
+		}
+		if l.Log != nil {
+			l.Log("round %d: %d steps wait for a lock held by a longer transaction; again in %s", round, len(again), l.Pause)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(l.Pause):
+		}
+		steps = again
 	}
-	var super bool
-	if err := db.QueryRowContext(ctx, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user").Scan(&super); err != nil {
-		return err
+	return nil
+}
+
+func pqCodeOf(err error) string {
+	var pe *pq.Error
+	if errors.As(err, &pe) {
+		return string(pe.Code)
 	}
-	if !super {
-		return errors.New("role setup runs as a superuser")
+	return ""
+}
+
+// scramVerifier is the SCRAM-SHA-256 verifier PostgreSQL stores for a password (RFC 5802/7677). Sending it instead of
+// the password keeps the password out of the server's statement log.
+func scramVerifier(password string) (string, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	const iterations = 4096
+	salted, err := pbkdf2.Key(sha256.New, password, salt, iterations, 32)
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer tx.Rollback()
-	exec := func(q string, args ...any) error {
-		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
-			return fmt.Errorf("%s: %w", strings.SplitN(q, " ", 4)[:3], err)
-		}
-		return nil
+	mac := func(key []byte, msg string) []byte {
+		h := hmac.New(sha256.New, key)
+		h.Write([]byte(msg))
+		return h.Sum(nil)
 	}
-	m, rt := pq.QuoteIdentifier(r.Migrator), pq.QuoteIdentifier(r.Runtime)
-	for _, role := range []struct{ name, pass string }{{r.Migrator, migratorPassword}, {r.Runtime, runtimePassword}} {
-		var exists bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)", role.name).Scan(&exists); err != nil {
-			return err
-		}
-		verb := "CREATE"
-		if exists {
-			verb = "ALTER"
-		}
-		if err := exec(verb + " ROLE " + pq.QuoteIdentifier(role.name) + " LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD " + pq.QuoteLiteral(role.pass)); err != nil {
-			return err
+	stored := sha256.Sum256(mac(salted, "Client Key"))
+	b64 := base64.StdEncoding.EncodeToString
+	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", iterations, b64(salt), b64(stored[:]), b64(mac(salted, "Server Key"))), nil
+}
+
+func checkPassword(p string) error {
+	if len(p) < 24 {
+		return errors.New("at least 24 characters")
+	}
+	for _, c := range p {
+		if c < 0x21 || c > 0x7e { // printable ASCII: no SASLprep differences between client and server
+			return errors.New("printable ASCII without spaces only")
 		}
 	}
-	if err := exec("REVOKE CREATE ON SCHEMA public FROM PUBLIC"); err != nil {
-		return err
-	}
-	if err := exec("GRANT USAGE, CREATE ON SCHEMA public TO " + m); err != nil {
-		return err
-	}
-	// Every object of public, except those an extension owns and the sequences a column owns (they follow their table).
-	rows, err := tx.QueryContext(ctx, `
+	return nil
+}
+
+func isSuperuser(ctx context.Context, db *sql.DB) (bool, error) {
+	var super bool
+	err := db.QueryRowContext(ctx, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user").Scan(&super)
+	return super, err
+}
+
+// objectsOfPublic lists what the migrator must own: every relation, routine and type of public, except those an
+// extension owns, and sequences a column owns (they follow their table).
+const objectsOfPublic = `
 SELECT format('ALTER %s %s OWNER TO %I', CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'S' THEN 'SEQUENCE'
-       WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END, c.oid::regclass, $1::text)
+       WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END, c.oid::regclass, $1::text), pg_get_userbyid(c.relowner), c.relkind IN ('v','m')
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','S','f')
    AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
    AND NOT (c.relkind = 'S' AND EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
                                          AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a','i')))
 UNION ALL
-SELECT format('ALTER ROUTINE %s OWNER TO %I', p.oid::regprocedure, $1::text)
+SELECT format('ALTER ROUTINE %s OWNER TO %I', p.oid::regprocedure, $1::text), pg_get_userbyid(p.proowner), false
   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
  WHERE n.nspname = 'public' AND p.prokind IN ('f','p')
    AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
 UNION ALL
-SELECT format('ALTER %s %s OWNER TO %I', CASE t.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END, t.oid::regtype, $1::text)
+SELECT format('ALTER %s %s OWNER TO %I', CASE t.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END, t.oid::regtype, $1::text), pg_get_userbyid(t.typowner), false
   FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
- WHERE n.nspname = 'public' AND t.typtype IN ('e','d','r','m') AND t.typrelid = 0
-   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')`, r.Migrator)
+ WHERE n.nspname = 'public' AND t.typtype IN ('e','d','r','m','c') AND (t.typrelid = 0 OR (SELECT relkind FROM pg_class WHERE oid = t.typrelid) = 'c')
+   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+   AND NOT (t.typtype = 'm' OR EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'i'))`
+
+// ownerSteps are the ALTER ... OWNER TO steps for every object of public not yet owned by owner, views apart. A view
+// reads its tables with its owner's rights, so a view must never belong to a role that cannot yet read its tables:
+// views move to the migrator after every table, and back to the superuser before any table.
+func ownerSteps(ctx context.Context, db *sql.DB, owner string) (views, others []step, err error) {
+	rows, err := db.QueryContext(ctx, objectsOfPublic, owner)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var q, now string
+		var view bool
+		if err := rows.Scan(&q, &now, &view); err != nil {
+			return nil, nil, err
+		}
+		switch {
+		case now == owner:
+		case view:
+			views = append(views, step{q, q})
+		default:
+			others = append(others, step{q, q})
+		}
+	}
+	return views, others, rows.Err()
+}
+
+// SetupRoles creates or updates the two login roles, makes the migrator the owner of every object of schema public, and
+// grants the runtime role rows only (the history: SELECT only), now and for every table the migrator makes later. It
+// runs as a superuser on a database the catalog was applied to, and may run again: each step is idempotent. No step
+// holds more than one object's lock, and none waits longer than l.LockTimeout at a time.
+func SetupRoles(ctx context.Context, db *sql.DB, r Roles, migratorPassword, runtimePassword string, l Locking) error {
+	if r.Migrator == "" || r.Runtime == "" || r.Migrator == r.Runtime {
+		return errors.New("two different role names are required")
+	}
+	for _, p := range []string{migratorPassword, runtimePassword} {
+		if err := checkPassword(p); err != nil {
+			return fmt.Errorf("each password: %w", err)
+		}
+	}
+	if migratorPassword == runtimePassword {
+		return errors.New("the two passwords must differ")
+	}
+	super, err := isSuperuser(ctx, db)
 	if err != nil {
 		return err
 	}
-	var alters []string
+	if !super {
+		return errors.New("role setup runs as a superuser")
+	}
+	var history sql.NullString
+	if err := db.QueryRowContext(ctx, "SELECT to_regclass($1)::text", historyTable).Scan(&history); err != nil {
+		return err
+	}
+	if !history.Valid {
+		return errors.New("certen_schema_history does not exist: apply the catalog first (schemamigrate), then set the roles up")
+	}
+	m, rt := pq.QuoteIdentifier(r.Migrator), pq.QuoteIdentifier(r.Runtime)
+	var steps []step
+	for _, role := range []struct{ name, pass string }{{r.Migrator, migratorPassword}, {r.Runtime, runtimePassword}} {
+		var exists bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)", role.name).Scan(&exists); err != nil {
+			return err
+		}
+		verb := "CREATE"
+		if exists {
+			verb = "ALTER"
+		}
+		v, err := scramVerifier(role.pass)
+		if err != nil {
+			return err
+		}
+		steps = append(steps, step{verb + " ROLE " + role.name, verb + " ROLE " + pq.QuoteIdentifier(role.name) +
+			" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT PASSWORD " + pq.QuoteLiteral(v)})
+	}
+	if err := runSteps(ctx, db, steps, l); err != nil {
+		return err
+	}
+	// Neither role may hold the other, nor any role at all: a membership would carry the rights across.
+	steps = nil
+	rows, err := db.QueryContext(ctx, `SELECT format('REVOKE %I FROM %I', g.rolname, m.rolname)
+  FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member
+ WHERE m.rolname IN ($1, $2)`, r.Migrator, r.Runtime)
+	if err != nil {
+		return err
+	}
 	for rows.Next() {
 		var q string
 		if err := rows.Scan(&q); err != nil {
 			rows.Close()
 			return err
 		}
-		alters = append(alters, q)
+		steps = append(steps, step{q, q})
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil {
+	steps = append(steps,
+		step{"schema public: no CREATE for PUBLIC", "REVOKE CREATE ON SCHEMA public FROM PUBLIC"},
+		step{"schema public: the migrator creates", "GRANT USAGE, CREATE ON SCHEMA public TO " + m},
+		step{"schema public: the runtime role uses", "REVOKE ALL ON SCHEMA public FROM " + rt + "; GRANT USAGE ON SCHEMA public TO " + rt},
+	)
+	views, owners, err := ownerSteps(ctx, db, r.Migrator)
+	if err != nil {
 		return err
 	}
-	for _, q := range alters {
-		if err := exec(q); err != nil {
+	steps = append(steps, owners...)
+	if err := runSteps(ctx, db, steps, l); err != nil {
+		return err
+	}
+	steps = views
+	// Grants per object, each first cleared so no grant option or other right survives a re-run.
+	rows, err = db.QueryContext(ctx, `SELECT c.oid::regclass::text, c.relkind = 'S', c.oid = to_regclass($1)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','S','f')
+   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ ORDER BY 1`, historyTable)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var name string
+		var seq, hist bool
+		if err := rows.Scan(&name, &seq, &hist); err != nil {
+			rows.Close()
 			return err
 		}
+		grant := "SELECT, INSERT, UPDATE, DELETE"
+		switch {
+		case seq:
+			grant = "USAGE, SELECT, UPDATE"
+		case hist:
+			grant = "SELECT"
+		}
+		kind := "TABLE"
+		if seq {
+			kind = "SEQUENCE"
+		}
+		steps = append(steps, step{"grants on " + name, fmt.Sprintf("REVOKE ALL ON %s %s FROM %s; GRANT %s ON %s %s TO %s", kind, name, rt, grant, kind, name, rt)})
 	}
-	for _, q := range []string{
-		"GRANT USAGE ON SCHEMA public TO " + rt,
-		"REVOKE CREATE ON SCHEMA public FROM " + rt,
-		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO " + rt,
-		"GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO " + rt,
-		"ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO " + rt,
-		"ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO " + rt,
-	} {
-		if err := exec(q); err != nil {
+	rows.Close()
+	steps = append(steps,
+		step{"later tables", "ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public REVOKE ALL ON TABLES FROM " + rt +
+			"; ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO " + rt},
+		step{"later sequences", "ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public REVOKE ALL ON SEQUENCES FROM " + rt +
+			"; ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO " + rt},
+	)
+	return runSteps(ctx, db, steps, l)
+}
+
+// RemoveRoles is the way back of SetupRoles: it gives every object of public back to the superuser it runs as, one object
+// at a time under the same lock rule, then drops what the two roles still hold (grants, default privileges) and the
+// roles. The order matters: REASSIGN/ALTER OWNER first, DROP OWNED second (the migrator's rights on schema public and
+// its default privileges would otherwise keep DROP ROLE from running), DROP ROLE last.
+func RemoveRoles(ctx context.Context, db *sql.DB, r Roles, l Locking) error {
+	super, err := isSuperuser(ctx, db)
+	if err != nil {
+		return err
+	}
+	if !super {
+		return errors.New("role removal runs as a superuser")
+	}
+	var me string
+	if err := db.QueryRowContext(ctx, "SELECT session_user").Scan(&me); err != nil {
+		return err
+	}
+	views, owners, err := ownerSteps(ctx, db, me)
+	if err != nil {
+		return err
+	}
+	if err := runSteps(ctx, db, views, l); err != nil {
+		return err
+	}
+	if err := runSteps(ctx, db, owners, l); err != nil {
+		return err
+	}
+	var steps []step
+	for _, role := range []string{r.Migrator, r.Runtime} {
+		var exists bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)", role).Scan(&exists); err != nil {
 			return err
 		}
+		if exists {
+			q := pq.QuoteIdentifier(role)
+			steps = append(steps, step{"reassign " + role, "REASSIGN OWNED BY " + q + " TO " + pq.QuoteIdentifier(me)},
+				step{"drop owned " + role, "DROP OWNED BY " + q})
+		}
 	}
-	return tx.Commit()
+	if err := runSteps(ctx, db, steps, l); err != nil {
+		return err
+	}
+	steps = nil
+	for _, role := range []string{r.Runtime, r.Migrator} {
+		steps = append(steps, step{"drop role " + role, "DROP ROLE IF EXISTS " + pq.QuoteIdentifier(role)})
+	}
+	return runSteps(ctx, db, steps, l)
 }
 
 // ErrNotMigrator is the refusal of a login that may not change the schema.
 var ErrNotMigrator = errors.New("this login may not apply the schema")
 
-// CheckMigrator refuses, before anything is written, a login that cannot own the schema: one that is not a superuser and
-// is not (a member of) the owner of certen_schema_history, or, on a database without history, one without CREATE on
-// schema public. A member of the runtime role is refused by name, superuser or not: the API and validator login never
-// migrates. It returns the login's name.
-func CheckMigrator(ctx context.Context, db *sql.DB, runtimeRole string) (string, error) {
-	var user string
-	var super, runtime bool
-	err := db.QueryRowContext(ctx, `SELECT current_user, r.rolsuper,
-       EXISTS (SELECT 1 FROM pg_roles rt WHERE rt.rolname = $1 AND pg_has_role(current_user, rt.oid, 'MEMBER'))
-  FROM pg_roles r WHERE r.rolname = current_user`, runtimeRole).Scan(&user, &super, &runtime)
+// explicitMember reports whether the current login holds role through granted memberships. pg_has_role is true for any
+// role and any superuser; this is not.
+const explicitMember = `WITH RECURSIVE held(oid) AS (
+  SELECT oid FROM pg_roles WHERE rolname = current_user
+  UNION SELECT a.roleid FROM pg_auth_members a JOIN held ON a.member = held.oid)
+SELECT EXISTS (SELECT 1 FROM held JOIN pg_roles r ON r.oid = held.oid WHERE r.rolname = $1)`
+
+// CheckMigrator decides, before anything is written, whether the login may apply the schema. It refuses by name the
+// runtime role and any login that holds it; admits a superuser (today's migrator, and the way back) and reports with
+// actAs the migrator role to act as when that role exists; and otherwise admits only the owner (or a member of the
+// owner) of certen_schema_history, or, before the history exists, a login with CREATE on schema public.
+func CheckMigrator(ctx context.Context, db *sql.DB, r Roles) (user, actAs string, err error) {
+	var super, runtime, migratorExists bool
+	err = db.QueryRowContext(ctx, `SELECT current_user, r.rolsuper, (`+explicitMember+`),
+       EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2)
+  FROM pg_roles r WHERE r.rolname = current_user`, r.Runtime, r.Migrator).Scan(&user, &super, &runtime, &migratorExists)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if runtime && runtimeRole != "" {
-		return user, fmt.Errorf("%w: %s is the runtime login (role %s), which has rows only; use the migrator's login", ErrNotMigrator, user, runtimeRole)
+	if r.Runtime != "" && (runtime || user == r.Runtime) {
+		return user, "", fmt.Errorf("%w: %s is the runtime login (role %s), which has rows only; use the migrator's login", ErrNotMigrator, user, r.Runtime)
 	}
 	if super {
-		return user, nil
+		if migratorExists && r.Migrator != "" && user != r.Migrator {
+			return user, r.Migrator, nil
+		}
+		return user, "", nil
 	}
 	var owner sql.NullString
 	var member bool
 	err = db.QueryRowContext(ctx, `SELECT pg_get_userbyid(c.relowner), pg_has_role(current_user, c.relowner, 'MEMBER')
-  FROM pg_class c WHERE c.oid = to_regclass('public.certen_schema_history')`).Scan(&owner, &member)
+  FROM pg_class c WHERE c.oid = to_regclass($1)`, historyTable).Scan(&owner, &member)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		var create bool
 		if err := db.QueryRowContext(ctx, "SELECT has_schema_privilege(current_user, 'public', 'CREATE')").Scan(&create); err != nil {
-			return user, err
+			return user, "", err
 		}
 		if !create {
-			return user, fmt.Errorf("%w: %s has no CREATE on schema public", ErrNotMigrator, user)
+			return user, "", fmt.Errorf("%w: %s has no CREATE on schema public", ErrNotMigrator, user)
 		}
-		return user, nil
+		return user, "", nil
 	case err != nil:
-		return user, err
+		return user, "", err
 	case !member:
-		return user, fmt.Errorf("%w: %s does not own the schema (certen_schema_history belongs to %s)", ErrNotMigrator, user, owner.String)
+		return user, "", fmt.Errorf("%w: %s does not own the schema (certen_schema_history belongs to %s)", ErrNotMigrator, user, owner.String)
 	}
-	return user, nil
+	return user, "", nil
+}
+
+// withRole returns dsn with the startup option that makes every connection act as role (SET ROLE), so a pool cannot
+// lose it.
+func withRole(dsn, role string) (string, error) {
+	opt := "-c role=" + role
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return "", errors.New("the database URL cannot be read")
+		}
+		q := u.Query()
+		if o := q.Get("options"); o != "" {
+			opt = o + " " + opt
+		}
+		q.Set("options", opt)
+		u.RawQuery = q.Encode()
+		return u.String(), nil
+	}
+	return dsn + " options='" + strings.ReplaceAll(opt, "'", `\'`) + "'", nil
+}
+
+// OpenMigrator opens the handle schemamigrate applies through: the login itself, or, for a superuser once the migrator
+// role exists, the same login acting as the migrator, checked again as that role.
+func OpenMigrator(ctx context.Context, db *sql.DB, dsn string, r Roles) (*sql.DB, string, error) {
+	user, actAs, err := CheckMigrator(ctx, db, r)
+	if err != nil || actAs == "" {
+		return db, user, err
+	}
+	as, err := withRole(dsn, actAs)
+	if err != nil {
+		return nil, user, err
+	}
+	m, err := sql.Open("postgres", as)
+	if err != nil {
+		return nil, user, errors.New("the database URL cannot be read")
+	}
+	var cur string
+	if err := m.QueryRowContext(ctx, "SELECT current_user").Scan(&cur); err != nil {
+		m.Close()
+		return nil, user, fmt.Errorf("acting as %s: %w", actAs, err)
+	}
+	if cur != actAs {
+		m.Close()
+		return nil, user, fmt.Errorf("acting as %s did not take: current_user is %s", actAs, cur)
+	}
+	if _, _, err := CheckMigrator(ctx, m, r); err != nil {
+		m.Close()
+		return nil, user, err
+	}
+	return m, user + " acting as " + actAs, nil
 }

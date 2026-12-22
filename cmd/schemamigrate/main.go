@@ -9,9 +9,12 @@
 //	DATABASE_URL=... schemamigrate            # apply pending migrations
 //	DATABASE_URL=... schemamigrate -verify    # report the gap, change nothing
 //	DATABASE_URL=<superuser> CERTEN_MIGRATOR_PASSWORD=... CERTEN_RUNTIME_PASSWORD=... schemamigrate -setup-roles
-//	                                          # once: the migrator and runtime roles (roles.go)
+//	                                          # once, after the first apply: the migrator and runtime roles (roles.go)
+//	DATABASE_URL=<superuser> schemamigrate -remove-roles   # the way back: objects to the superuser, roles dropped
 //
-// Applying refuses, before it writes, a login that cannot own the schema, and the runtime login by name (CheckMigrator).
+// Applying refuses, before it writes, the runtime login by name and any login that does not own the schema; a superuser
+// is admitted and, once the migrator role exists, acts as it (CheckMigrator, OpenMigrator). Role steps hold one object's
+// lock at a time, each under -lock-timeout, and try again until -lock-deadline.
 package main
 
 import (
@@ -32,6 +35,9 @@ func main() {
 	setupRoles := flag.Bool("setup-roles", false, "as a superuser: create the migrator and runtime roles, give the migrator every object, grant the runtime role rows only")
 	migratorRole := flag.String("migrator-role", DefaultMigratorRole, "the role that owns the schema")
 	runtimeRole := flag.String("runtime-role", DefaultRuntimeRole, "the role the validators and the API log in as; it never migrates")
+	removeRoles := flag.Bool("remove-roles", false, "as a superuser: give every object of public back to this login and drop both roles")
+	lockTimeout := flag.Duration("lock-timeout", DefaultLocking.LockTimeout, "the longest a role step waits for one object's lock (and so holds others up)")
+	lockDeadline := flag.Duration("lock-deadline", DefaultLocking.Deadline, "how long role steps keep trying objects that are locked by longer transactions")
 	flag.Parse()
 
 	dsn := os.Getenv("DATABASE_URL")
@@ -54,13 +60,22 @@ func main() {
 	runner := schema.Runner{DB: db}
 	ctx := context.Background()
 
+	roles := Roles{Migrator: *migratorRole, Runtime: *runtimeRole}
+	locking := DefaultLocking
+	locking.LockTimeout, locking.Deadline, locking.Log = *lockTimeout, *lockDeadline, log.Printf
 	if *setupRoles {
-		err := SetupRoles(ctx, db, Roles{Migrator: *migratorRole, Runtime: *runtimeRole},
-			os.Getenv("CERTEN_MIGRATOR_PASSWORD"), os.Getenv("CERTEN_RUNTIME_PASSWORD"))
+		err := SetupRoles(ctx, db, roles, os.Getenv("CERTEN_MIGRATOR_PASSWORD"), os.Getenv("CERTEN_RUNTIME_PASSWORD"), locking)
 		if err != nil {
 			log.Fatalf("role setup failed: %v", err)
 		}
-		log.Printf("roles %s (owns schema public) and %s (rows only) are set up", *migratorRole, *runtimeRole)
+		log.Printf("roles %s (owns schema public) and %s (rows only; history read-only) are set up", *migratorRole, *runtimeRole)
+		return
+	}
+	if *removeRoles {
+		if err := RemoveRoles(ctx, db, roles, locking); err != nil {
+			log.Fatalf("role removal failed: %v", err)
+		}
+		log.Printf("roles %s and %s are removed; this login owns schema public's objects again", *migratorRole, *runtimeRole)
 		return
 	}
 
@@ -72,12 +87,15 @@ func main() {
 		return
 	}
 
-	user, err := CheckMigrator(ctx, db, *runtimeRole)
+	mdb, user, err := OpenMigrator(ctx, db, dsn, roles)
 	if err != nil {
 		log.Fatalf("refusing to migrate: %v", err)
 	}
+	if mdb != db {
+		defer mdb.Close()
+	}
 	log.Printf("applying catalog through %s as %s", required, user)
-	if err := runner.Up(ctx, *appliedBy); err != nil {
+	if err := (schema.Runner{DB: mdb}).Up(ctx, *appliedBy); err != nil {
 		log.Fatalf("migration failed: %v", err)
 	}
 	if err := runner.Verify(ctx, required); err != nil {

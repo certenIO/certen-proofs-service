@@ -150,13 +150,16 @@ A new migration: add the file and its `owned` row in `lift/PROVENANCE.tsv`, upda
 deploy and run schemamigrate, then copy the file to the validator. At startup the API service checks `certen_schema_history` for every migration in
 `database.RequiredSchema`, by version and SHA-256, and exits if any is missing or different.
 
-Roles. `schemamigrate -setup-roles`, run once as a superuser with `CERTEN_MIGRATOR_PASSWORD` and
-`CERTEN_RUNTIME_PASSWORD` set, creates `certen_migrator` (owns every object of schema `public`; the only login
-schemamigrate should use) and `certen_runtime` (rows of every table and its sequences, no CREATE, ALTER, DROP or
-TRUNCATE; for the validators and the API). An apply refuses, before writing, a login that does not own the schema
-and the runtime login by name. `cmd/schemamigrate/roles_pg_test.go` proves both and plans every SQL statement of this
-service and of the validators under the runtime login. Until the owner switches the logins, the migrator is today's
-superuser.
+Roles. `schemamigrate -setup-roles`, run once as a superuser after the first apply, with `CERTEN_MIGRATOR_PASSWORD`
+and `CERTEN_RUNTIME_PASSWORD` set (sent to the server as SCRAM verifiers, never as text), creates `certen_migrator`
+(owns every relation, routine and type of schema `public`) and `certen_runtime` (rows of every table and its sequences,
+`certen_schema_history` read-only; no CREATE, ALTER, DROP, TRUNCATE, grant option, role or database attribute; for the
+validators and the API). Each step holds one object's lock, under `-lock-timeout` (0.5 s), and is tried again until
+`-lock-deadline`; views move after their tables. An apply refuses, before writing, the runtime login by name and any
+login that does not own the schema; a superuser is admitted and, once the migrator role exists, acts as it.
+`-remove-roles` is the way back. `cmd/schemamigrate/roles_pg_test.go` proves all of it on PostgreSQL 15 and 16 and plans
+every SQL statement of this service and of the validators under the runtime login. Until the owner switches the logins,
+the migrator is today's superuser.
 
 `TestRepositorySQLPreparesAgainstSharedSchema` prepares every SQL statement in this service against a
 database migrated to that point (`CERTEN_TEST_DB`). Raise `RequiredSchema` only together with a green run

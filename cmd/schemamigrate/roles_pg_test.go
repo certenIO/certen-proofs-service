@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lib/pq"
 
@@ -69,65 +70,75 @@ func openDB(t *testing.T, dsn string) *sql.DB {
 	return db
 }
 
-// rolesWorld is a database migrated by the superuser, as the live one was, then given the two roles.
+// testLocking keeps the tests quick; the rule is the same as DefaultLocking.
+var testLocking = Locking{LockTimeout: 300 * time.Millisecond, Pause: 200 * time.Millisecond, Deadline: time.Minute}
+
+// rolesWorld is a database migrated by a superuser, as the live one was, then given the two roles.
 type rolesWorld struct {
+	base, name, mp, rp       string
 	super, migrator, runtime *sql.DB
 	roles                    Roles
 }
 
-func newRolesWorld(t *testing.T) rolesWorld {
+// liveShaped is a database migrated by the superuser, with what an older cluster may carry: CREATE on public for
+// PUBLIC, and a routine, an enum, a domain and a composite type the superuser made.
+func liveShaped(t *testing.T) (base, name string, super *sql.DB, roles Roles) {
 	t.Helper()
 	ctx := context.Background()
-	base := superServer(t)
+	base = superServer(t)
 	admin := openDB(t, base)
-	name := "roles_" + randomHex(5)
+	name = "roles_" + randomHex(5)
 	if _, err := admin.Exec("CREATE DATABASE " + pq.QuoteIdentifier(name)); err != nil {
 		t.Fatal(err)
 	}
-	roles := Roles{Migrator: "mig_" + randomHex(4), Runtime: "rt_" + randomHex(4)}
-	mp, rp := randomHex(16), randomHex(16)
+	roles = Roles{Migrator: "mig_" + randomHex(4), Runtime: "rt_" + randomHex(4)}
 	t.Cleanup(func() {
 		_, _ = admin.Exec("DROP DATABASE IF EXISTS " + pq.QuoteIdentifier(name) + " WITH (FORCE)")
 		_, _ = admin.Exec("DROP ROLE IF EXISTS " + pq.QuoteIdentifier(roles.Migrator))
 		_, _ = admin.Exec("DROP ROLE IF EXISTS " + pq.QuoteIdentifier(roles.Runtime))
 	})
-	super := openDB(t, dsnAs(t, base, name, "", ""))
+	super = openDB(t, dsnAs(t, base, name, "", ""))
 	if err := (schema.Runner{DB: super}).Up(ctx, "validator-1"); err != nil {
 		t.Fatalf("the superuser's schema: %v", err)
 	}
-	if err := SetupRoles(ctx, super, roles, mp, rp); err != nil {
+	for _, q := range []string{
+		"GRANT CREATE ON SCHEMA public TO PUBLIC",
+		"CREATE FUNCTION public.c14_f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+		"CREATE TYPE public.c14_enum AS ENUM ('a', 'b')",
+		"CREATE DOMAIN public.c14_dom AS int CHECK (VALUE > 0)",
+		"CREATE TYPE public.c14_pair AS (a int, b int)",
+	} {
+		if _, err := super.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	return base, name, super, roles
+}
+
+func newRolesWorld(t *testing.T) rolesWorld {
+	t.Helper()
+	ctx := context.Background()
+	base, name, super, roles := liveShaped(t)
+	mp, rp := randomHex(16), randomHex(16)
+	if err := SetupRoles(ctx, super, roles, mp, rp, testLocking); err != nil {
 		t.Fatalf("SetupRoles: %v", err)
 	}
-	if err := SetupRoles(ctx, super, roles, mp, rp); err != nil {
+	if err := SetupRoles(ctx, super, roles, mp, rp, testLocking); err != nil {
 		t.Fatalf("SetupRoles a second time: %v", err)
 	}
-	return rolesWorld{super: super, migrator: openDB(t, dsnAs(t, base, name, roles.Migrator, mp)),
+	return rolesWorld{base: base, name: name, mp: mp, rp: rp, super: super, migrator: openDB(t, dsnAs(t, base, name, roles.Migrator, mp)),
 		runtime: openDB(t, dsnAs(t, base, name, roles.Runtime, rp)), roles: roles}
 }
 
-func pqCode(err error) string {
-	var pe *pq.Error
-	if errors.As(err, &pe) {
-		return string(pe.Code)
-	}
-	return ""
-}
+func pqCode(err error) string { return pqCodeOf(err) }
 
 // The migrator owns the schema and can change it; the runtime role is refused every change by name (SQLSTATE 42501,
-// insufficient_privilege) and keeps its rows, also on a table the migrator adds later.
+// insufficient_privilege), may only read the history, and keeps its rows, also on a table the migrator adds later.
 func TestTheRuntimeRoleCannotChangeTheSchemaAndTheMigratorCan(t *testing.T) {
 	w := newRolesWorld(t)
 	ctx := context.Background()
-	var foreign int
-	if err := w.super.QueryRow(`SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','S') AND pg_get_userbyid(c.relowner) <> $1`, w.roles.Migrator).Scan(&foreign); err != nil {
-		t.Fatal(err)
-	}
-	if foreign != 0 {
-		t.Errorf("%d relations of public are not owned by the migrator", foreign)
-	}
-	if u, err := CheckMigrator(ctx, w.migrator, w.roles.Runtime); err != nil || u != w.roles.Migrator {
-		t.Fatalf("the migrator was refused: %q %v", u, err)
+	if u, act, err := CheckMigrator(ctx, w.migrator, w.roles); err != nil || u != w.roles.Migrator || act != "" {
+		t.Fatalf("the migrator was refused: %q %q %v", u, act, err)
 	}
 	if err := (schema.Runner{DB: w.migrator}).Up(ctx, "proofs-service"); err != nil {
 		t.Fatalf("the migrator's Up: %v", err)
@@ -136,6 +147,10 @@ func TestTheRuntimeRoleCannotChangeTheSchemaAndTheMigratorCan(t *testing.T) {
 		"ALTER TABLE proof_requests ADD COLUMN c14_probe int",
 		"ALTER TABLE proof_requests DROP COLUMN c14_probe",
 		"CREATE TABLE c14_new (id bigserial PRIMARY KEY, note text)",
+		"CREATE OR REPLACE FUNCTION public.c14_f() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+		"ALTER TYPE public.c14_enum ADD VALUE 'c'",
+		"INSERT INTO certen_schema_history (version, name, sha256, applied_by, duration_ms) VALUES ('99997','m',repeat('0',64),'m',0)",
+		"DELETE FROM certen_schema_history WHERE version = '99997'",
 	} {
 		if _, err := w.migrator.Exec(q); err != nil {
 			t.Fatalf("migrator: %s: %v", q, err)
@@ -144,15 +159,16 @@ func TestTheRuntimeRoleCannotChangeTheSchemaAndTheMigratorCan(t *testing.T) {
 	if _, err := w.runtime.Exec("INSERT INTO c14_new (note) VALUES ('rows of a later table')"); err != nil {
 		t.Errorf("runtime cannot write a table the migrator made later (default privileges): %v", err)
 	}
-	if _, err := CheckMigrator(ctx, w.runtime, w.roles.Runtime); !errors.Is(err, ErrNotMigrator) || !strings.Contains(err.Error(), w.roles.Runtime) {
+	if _, _, err := CheckMigrator(ctx, w.runtime, w.roles); !errors.Is(err, ErrNotMigrator) || !strings.Contains(err.Error(), w.roles.Runtime) {
 		t.Errorf("the runtime login was not refused by name: %v", err)
 	}
 	// Any other login that does not own the schema is refused as well, runtime role or not.
-	if _, err := CheckMigrator(ctx, w.runtime, ""); !errors.Is(err, ErrNotMigrator) || !strings.Contains(err.Error(), "does not own the schema") {
+	if _, _, err := CheckMigrator(ctx, w.runtime, Roles{Migrator: w.roles.Migrator}); !errors.Is(err, ErrNotMigrator) || !strings.Contains(err.Error(), "does not own the schema") {
 		t.Errorf("a login that does not own the schema was not refused: %v", err)
 	}
-	ddl := []string{
+	for _, q := range []string{
 		"CREATE TABLE c14_rt (x int)",
+		"CREATE TABLE public.c14_rt2 (x int)",
 		"ALTER TABLE proof_requests ADD COLUMN c14_rt int",
 		"ALTER TABLE certen_schema_history ADD COLUMN c14_rt int",
 		"DROP TABLE proof_requests",
@@ -161,28 +177,232 @@ func TestTheRuntimeRoleCannotChangeTheSchemaAndTheMigratorCan(t *testing.T) {
 		"TRUNCATE proof_requests",
 		"ALTER TABLE proof_requests OWNER TO CURRENT_USER",
 		"CREATE FUNCTION c14_rt() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+		"CREATE OR REPLACE FUNCTION public.c14_f() RETURNS int LANGUAGE sql AS 'SELECT 3'",
 		"COMMENT ON TABLE proof_requests IS 'x'",
-		"INSERT INTO certen_schema_history (version, name, sha256, applied_by, duration_ms) VALUES ('99998','x',repeat('0',64),'rt',0)",
-	}
-	for i, q := range ddl {
+		"INSERT INTO certen_schema_history (version, name, sha256, applied_by, duration_ms) VALUES ('99998','forged',repeat('0',64),'rt',0)",
+		"UPDATE certen_schema_history SET applied_by = 'forged'",
+		"DELETE FROM certen_schema_history",
+		"GRANT " + pq.QuoteIdentifier(w.roles.Migrator) + " TO CURRENT_USER",
+		"CREATE ROLE c14_rt_role",
+		"CREATE DATABASE c14_rt_db",
+	} {
 		_, err := w.runtime.Exec(q)
-		want := "42501"
-		if i == len(ddl)-1 {
-			// The history is a table like the others for rows; its protection is that only the runner writes it and the
-			// runtime login never runs the runner (CheckMigrator). It is listed so a change of this grant is seen.
-			want = ""
-		}
-		if got := pqCode(err); got != want {
-			t.Errorf("runtime: %s: got SQLSTATE %q (%v), want %q", q, got, err, want)
+		if got := pqCode(err); got != "42501" {
+			t.Errorf("runtime: %s: got SQLSTATE %q (%v), want 42501", q, got, err)
 		}
 	}
-	if _, err := w.super.Exec("DELETE FROM certen_schema_history WHERE version = '99998'"); err != nil {
-		t.Fatal(err)
+	var n int
+	if err := w.runtime.QueryRow("SELECT count(*) FROM certen_schema_history").Scan(&n); err != nil || n < 35 {
+		t.Errorf("runtime cannot read the history: %d %v", n, err)
 	}
 	// The validators' start check runs as the runtime login.
 	if err := (schema.Runner{DB: w.runtime}).Verify(ctx, ""); err != nil {
 		t.Errorf("Verify as the runtime login: %v", err)
 	}
+}
+
+// Neither role holds more than it needs: no role attribute, no membership, no grant option, no CREATE on public for
+// anybody but the migrator, and the migrator owns every relation, routine and type of public.
+func TestTheRolesHoldNoMoreThanTheyNeed(t *testing.T) {
+	w := newRolesWorld(t)
+	for _, role := range []string{w.roles.Migrator, w.roles.Runtime} {
+		var super, createRole, createDB, repl, bypass, login bool
+		if err := w.super.QueryRow(`SELECT rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls, rolcanlogin FROM pg_roles WHERE rolname = $1`, role).
+			Scan(&super, &createRole, &createDB, &repl, &bypass, &login); err != nil {
+			t.Fatal(err)
+		}
+		if super || createRole || createDB || repl || bypass || !login {
+			t.Errorf("%s: super=%v createrole=%v createdb=%v replication=%v bypassrls=%v login=%v", role, super, createRole, createDB, repl, bypass, login)
+		}
+		var held int
+		if err := w.super.QueryRow(`SELECT count(*) FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member WHERE m.rolname = $1`, role).Scan(&held); err != nil {
+			t.Fatal(err)
+		}
+		if held != 0 {
+			t.Errorf("%s is a member of %d roles", role, held)
+		}
+	}
+	var grantable int
+	if err := w.super.QueryRow(`SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
+  WHERE n.nspname = 'public' AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $1) AND a.is_grantable`, w.roles.Runtime).Scan(&grantable); err != nil {
+		t.Fatal(err)
+	}
+	if grantable != 0 {
+		t.Errorf("the runtime role may pass on %d of its rights", grantable)
+	}
+	var histRights string
+	if err := w.super.QueryRow(`SELECT coalesce(string_agg(a.privilege_type, ',' ORDER BY a.privilege_type), '') FROM pg_class c, aclexplode(c.relacl) a
+  WHERE c.oid = 'public.certen_schema_history'::regclass AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $1)`, w.roles.Runtime).Scan(&histRights); err != nil {
+		t.Fatal(err)
+	}
+	if histRights != "SELECT" {
+		t.Errorf("the runtime role's rights on the history are %q, want SELECT only", histRights)
+	}
+	var publicCreate, runtimeCreate bool
+	if err := w.super.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_namespace n, aclexplode(n.nspacl) a WHERE n.nspname = 'public' AND a.grantee = 0 AND a.privilege_type = 'CREATE'),
+  has_schema_privilege($1, 'public', 'CREATE')`, w.roles.Runtime).Scan(&publicCreate, &runtimeCreate); err != nil {
+		t.Fatal(err)
+	}
+	if publicCreate || runtimeCreate {
+		t.Errorf("CREATE on public: PUBLIC=%v runtime=%v", publicCreate, runtimeCreate)
+	}
+	rows, err := w.super.Query(`SELECT 'relation ' || c.oid::regclass::text, pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','S','f','c')
+UNION ALL SELECT 'routine ' || p.oid::regprocedure::text, pg_get_userbyid(p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public'
+UNION ALL SELECT 'type ' || t.oid::regtype::text, pg_get_userbyid(t.typowner) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 'public'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	kinds := map[string]int{}
+	for rows.Next() {
+		var what, owner string
+		if err := rows.Scan(&what, &owner); err != nil {
+			t.Fatal(err)
+		}
+		kinds[strings.SplitN(what, " ", 2)[0]]++
+		if owner != w.roles.Migrator {
+			t.Errorf("%s belongs to %s, not the migrator", what, owner)
+		}
+	}
+	if kinds["routine"] < 1 || kinds["type"] < 4 || kinds["relation"] < 50 {
+		t.Errorf("the ownership check saw too little: %v", kinds)
+	}
+}
+
+// A superuser login (today's migrator, and the way back) is admitted and, once the migrator role exists, acts as it:
+// what it creates belongs to the migrator, and the runtime role gets its rows. A superuser that holds the runtime role
+// is refused by name.
+func TestASuperuserActsAsTheMigrator(t *testing.T) {
+	w := newRolesWorld(t)
+	ctx := context.Background()
+	dsn := dsnAs(t, w.base, w.name, "", "")
+	m, user, err := OpenMigrator(ctx, w.super, dsn, w.roles)
+	if err != nil || !strings.HasSuffix(user, " acting as "+w.roles.Migrator) {
+		t.Fatalf("the superuser was not admitted as the migrator: %q %v", user, err)
+	}
+	defer m.Close()
+	m.SetMaxOpenConns(3)
+	for i := 0; i < 3; i++ { // every pooled connection acts as the migrator
+		if _, err := m.Exec(fmt.Sprintf("CREATE TABLE c14_su_%d (x int)", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var foreign int
+	if err := w.super.QueryRow(`SELECT count(*) FROM pg_class WHERE relname LIKE 'c14_su_%' AND pg_get_userbyid(relowner) <> $1`, w.roles.Migrator).Scan(&foreign); err != nil {
+		t.Fatal(err)
+	}
+	if foreign != 0 {
+		t.Errorf("%d tables the superuser made do not belong to the migrator", foreign)
+	}
+	if _, err := w.runtime.Exec("INSERT INTO c14_su_0 VALUES (1)"); err != nil {
+		t.Errorf("runtime has no rows on a table the superuser made as the migrator: %v", err)
+	}
+
+	// Before any role exists, a superuser applies as itself.
+	if u, act, err := CheckMigrator(ctx, w.super, Roles{Migrator: "c14_none_" + randomHex(3), Runtime: "c14_none_" + randomHex(3)}); err != nil || act != "" || u == "" {
+		t.Errorf("a superuser without roles: %q %q %v", u, act, err)
+	}
+
+	su, pass := "su_"+randomHex(4), randomHex(16)
+	t.Cleanup(func() {
+		_, _ = w.super.Exec("REVOKE " + pq.QuoteIdentifier(w.roles.Runtime) + " FROM " + pq.QuoteIdentifier(su))
+		_, _ = w.super.Exec("DROP ROLE IF EXISTS " + pq.QuoteIdentifier(su))
+	})
+	for _, q := range []string{
+		"CREATE ROLE " + pq.QuoteIdentifier(su) + " LOGIN SUPERUSER PASSWORD " + pq.QuoteLiteral(pass),
+		"GRANT " + pq.QuoteIdentifier(w.roles.Runtime) + " TO " + pq.QuoteIdentifier(su),
+	} {
+		if _, err := w.super.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := openDB(t, dsnAs(t, w.base, w.name, su, pass))
+	if _, _, err := CheckMigrator(ctx, held, w.roles); !errors.Is(err, ErrNotMigrator) || !strings.Contains(err.Error(), "runtime login") {
+		t.Errorf("a superuser holding the runtime role was not refused: %v", err)
+	}
+}
+
+// Role setup and removal never hold an unrelated reader up for more than about a second, while a long reader keeps one
+// table locked; setup waits for that table and finishes once the reader ends. On PG15 and PG16 alike.
+func TestRoleStepsNeverHoldReadersUp(t *testing.T) {
+	_, name, super, roles := liveShaped(t)
+	base := superServer(t)
+	ctx := context.Background()
+	long := openDB(t, dsnAs(t, base, name, "", ""))
+	tx, err := long.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := tx.QueryRow("SELECT count(*) FROM proof_requests").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	probe := openDB(t, dsnAs(t, base, name, "", ""))
+	probe.SetMaxOpenConns(4)
+	type result struct {
+		err     error
+		elapsed time.Duration
+	}
+	run := func(f func() error) <-chan result {
+		ch := make(chan result, 1)
+		go func() {
+			start := time.Now()
+			err := f()
+			ch <- result{err, time.Since(start)}
+		}()
+		return ch
+	}
+	measure := func(label string, hold time.Duration, op func() error) {
+		done := run(op)
+		var worst time.Duration
+		probes := 0
+		deadline := time.Now().Add(hold)
+		for time.Now().Before(deadline) {
+			for _, q := range []string{"SELECT count(*) FROM certen_schema_history", "SELECT count(*) FROM proof_requests", "SELECT count(*) FROM v_attestation_stats"} {
+				start := time.Now()
+				var x int
+				if err := probe.QueryRow(q).Scan(&x); err != nil {
+					t.Fatalf("%s: probe %s: %v", label, q, err)
+				}
+				if d := time.Since(start); d > worst {
+					worst = d
+				}
+				probes++
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		select {
+		case r := <-done:
+			t.Fatalf("%s finished in %s while a reader still held proof_requests (%v): it did not wait for that table", label, r.elapsed, r.err)
+		default:
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		r := <-done
+		if r.err != nil {
+			t.Fatalf("%s after the reader ended: %v", label, r.err)
+		}
+		t.Logf("%s: %d probes while a reader held proof_requests for %s, worst wait %s; finished after %s", label, probes, hold, worst, r.elapsed)
+		if worst > time.Second {
+			t.Errorf("%s: a reader waited %s (more than 1 s)", label, worst)
+		}
+	}
+	mp, rp := randomHex(16), randomHex(16)
+	measure("setup", 4*time.Second, func() error { return SetupRoles(ctx, super, roles, mp, rp, testLocking) })
+	var owner string
+	if err := super.QueryRow("SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'public.proof_requests'::regclass").Scan(&owner); err != nil || owner != roles.Migrator {
+		t.Fatalf("proof_requests belongs to %q after setup (%v)", owner, err)
+	}
+	tx, err = long.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow("SELECT count(*) FROM proof_requests").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	measure("removal", 4*time.Second, func() error { return RemoveRoles(ctx, super, roles, testLocking) })
 }
 
 var statementStart = regexp.MustCompile(`(?is)^\s*(SELECT|INSERT|UPDATE|DELETE|WITH)\s`)
@@ -370,5 +590,65 @@ func TestTheSchemamigrateCommandRefusesTheRuntimeLogin(t *testing.T) {
 	}
 	if got := history(); got != before {
 		t.Errorf("the migrator's apply: history %d rows, want %d", got, before)
+	}
+
+	// The way back (OWNER_QUEUE 5e): the superuser's URL again, the roles still there: the apply runs, acting as the
+	// migrator, and the proofs service's depends_on would pass.
+	out, err = run(super, "-applied-by", "proofs-service")
+	if err != nil || !strings.Contains(out, "acting as "+roles.Migrator) {
+		t.Errorf("apply as the superuser with the roles in place: %v\n%s", err, out)
+	}
+	// Then the roles go: every object back to the superuser, both roles dropped, and the superuser applies as itself.
+	if out, err := run(super, "-remove-roles"); err != nil {
+		t.Fatalf("-remove-roles: %v\n%s", err, out)
+	}
+	var left int
+	if err := db.QueryRow("SELECT count(*) FROM pg_roles WHERE rolname IN ($1, $2)", roles.Migrator, roles.Runtime).Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d roles left after -remove-roles (%v)", left, err)
+	}
+	var foreign int
+	if err := db.QueryRow(`SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','S') AND c.relowner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)`).Scan(&foreign); err != nil || foreign != 0 {
+		t.Errorf("%d relations not given back to the superuser (%v)", foreign, err)
+	}
+	out, err = run(super, "-applied-by", "proofs-service")
+	if err != nil || strings.Contains(out, "acting as") {
+		t.Errorf("apply as the superuser after removal: %v\n%s", err, out)
+	}
+	if got := history(); got != before {
+		t.Errorf("after the way back: history %d rows, want %d", got, before)
+	}
+}
+
+// removalSQL is the hand-run way back in OWNER_QUEUE C14 WP3 5e, in its order: ownership back first, then what the roles
+// still hold (the migrator's rights on public and its default privileges would block DROP ROLE), then the roles.
+const removalSQL = `SET lock_timeout = '1s';
+REASSIGN OWNED BY %[1]s TO CURRENT_USER;
+DROP OWNED BY %[1]s;
+DROP OWNED BY %[2]s;
+DROP ROLE %[2]s;
+DROP ROLE %[1]s;`
+
+func TestTheQueueRemovalSQLRuns(t *testing.T) {
+	w := newRolesWorld(t)
+	q := fmt.Sprintf(removalSQL, pq.QuoteIdentifier(w.roles.Migrator), pq.QuoteIdentifier(w.roles.Runtime))
+	conn, err := w.super.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), q); err != nil {
+		t.Fatalf("the queue's removal SQL failed: %v", err)
+	}
+	var left, foreign int
+	if err := w.super.QueryRow("SELECT count(*) FROM pg_roles WHERE rolname IN ($1, $2)", w.roles.Migrator, w.roles.Runtime).Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d roles left (%v)", left, err)
+	}
+	if err := w.super.QueryRow(`SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relowner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)`).Scan(&foreign); err != nil || foreign != 0 {
+		t.Errorf("%d relations not given back (%v)", foreign, err)
+	}
+	if err := (schema.Runner{DB: w.super}).Up(context.Background(), "proofs-service"); err != nil {
+		t.Errorf("apply after removal: %v", err)
 	}
 }
