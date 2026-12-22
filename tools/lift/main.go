@@ -38,6 +38,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// The schema catalog is owned here (C14 WP3): it is never lifted, and its rows are carried over as they stand.
+	current, err := os.ReadFile(filepath.Join(*root, liftcheck.File))
+	if err != nil {
+		log.Fatal(err)
+	}
+	rows, err = withOwned(rows, string(current))
+	if err != nil {
+		log.Fatal(err)
+	}
 	prov := liftcheck.Format(rows)
 	if *check {
 		bad := 0
@@ -111,6 +120,9 @@ func plan(src map[string]string) (map[string][]byte, []liftcheck.Row, error) {
 			if _, left := leftOut[rel]; left {
 				return nil
 			}
+			if liftcheck.OwnedPath(rel) {
+				return nil // owned here; the source's file is the copy
+			}
 			return whole(d.repo, rel)
 		})
 		if err != nil {
@@ -138,6 +150,22 @@ func plan(src map[string]string) (map[string][]byte, []liftcheck.Row, error) {
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Path < rows[j].Path })
 	return files, rows, nil
+}
+
+// withOwned adds the owned rows of the current provenance table to the lifted rows, in path order.
+func withOwned(rows []liftcheck.Row, current string) ([]liftcheck.Row, error) {
+	have, err := liftcheck.Parse(current)
+	if err != nil {
+		return nil, err
+	}
+	out := append([]liftcheck.Row{}, rows...)
+	for _, r := range have {
+		if r.Kind == liftcheck.Owned {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
 }
 
 // extract builds a file from the named declarations of src, in source order, each with its doc comment.

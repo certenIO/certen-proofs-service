@@ -1,8 +1,10 @@
 // schemamigrate applies the shared schema catalog (lift/db/migrations) to a database, once, and exits.
 //
-// The catalog used to be applied by the validators, and this service refused to start without them. It lives here now,
-// with the same files, order and checksums: the runner writes each history row with the SHA-256 of the file, so a
-// database the validators migrated and one this command migrated cannot be told apart.
+// The catalog used to be applied by the validators, and this service refused to start without them. It is owned here now
+// (VR C14 WP3), with the same files, order and checksums: the runner writes each history row with the SHA-256 of the
+// file, so a database the validators migrated and one this command migrated cannot be told apart. The validators keep a
+// copy of the catalog (certen-validator db/migrations, checked against this one by owner_test.go) and only verify it.
+// A new migration is added here first, applied by this command, and copied to the validator after.
 //
 //	DATABASE_URL=... schemamigrate            # apply pending migrations
 //	DATABASE_URL=... schemamigrate -verify    # report the gap, change nothing

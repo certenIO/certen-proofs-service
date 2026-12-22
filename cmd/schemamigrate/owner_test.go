@@ -1,0 +1,116 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	schema "github.com/certen/proofs-service/lift/db"
+)
+
+// catalogFile is one migration: its file name (version and slug, which fix the order) and the SHA-256 of its bytes.
+type catalogFile struct{ Name, SHA256 string }
+
+func readCatalogDir(dir string) ([]catalogFile, error) {
+	names, err := filepath.Glob(filepath.Join(dir, "*.sql"))
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(names)
+	var out []catalogFile
+	for _, n := range names {
+		b, err := os.ReadFile(n)
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(b)
+		out = append(out, catalogFile{filepath.Base(n), hex.EncodeToString(sum[:])})
+	}
+	return out, nil
+}
+
+// compareCopy returns every way a copy of the catalog differs from this one, the owner's. The copy may be behind (the
+// owner applies a migration first); it may not hold a file the owner lacks, nor differ in a name, an order or a byte.
+func compareCopy(owner, copy []catalogFile) []string {
+	if len(owner) == 0 || len(copy) == 0 {
+		return []string{fmt.Sprintf("empty catalog: %d at the owner, %d in the copy", len(owner), len(copy))}
+	}
+	var bad []string
+	for i, c := range copy {
+		if i >= len(owner) {
+			bad = append(bad, fmt.Sprintf("%s is only in the copy: its holder would demand a schema the owner never applies", c.Name))
+			continue
+		}
+		if c.Name != owner[i].Name {
+			bad = append(bad, fmt.Sprintf("position %d: %s at the owner, %s in the copy", i, owner[i].Name, c.Name))
+			continue
+		}
+		if c.SHA256 != owner[i].SHA256 {
+			bad = append(bad, fmt.Sprintf("%s: SHA-256 %s at the owner, %s in the copy", c.Name, owner[i].SHA256, c.SHA256))
+		}
+	}
+	return bad
+}
+
+// ValidatorEnv names a checkout of certen-validator, whose db/migrations is a copy of this catalog that its verify-only
+// start checks against.
+const ValidatorEnv = "CERTEN_VALIDATOR_DIR"
+
+// The validator's copy of the catalog is this one, file for file, byte for byte, in the same order.
+func TestTheValidatorCatalogIsACopyOfThisOne(t *testing.T) {
+	dir := strings.TrimSpace(os.Getenv(ValidatorEnv))
+	if dir == "" {
+		t.Fatalf("%s is required: it names a checkout of certen-validator, whose catalog copy is checked here (a skipped gate is not a green gate)", ValidatorEnv)
+	}
+	owner, err := readCatalogDir("../../lift/db/migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := readCatalogDir(filepath.Join(dir, "db", "migrations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range compareCopy(owner, cp) {
+		t.Error(b)
+	}
+	embedded, err := schema.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(embedded) != len(owner) {
+		t.Fatalf("the binary embeds %d migrations, the directory holds %d", len(embedded), len(owner))
+	}
+	for i, m := range embedded {
+		if m.Name != owner[i].Name || hex.EncodeToString(m.SHA256[:]) != owner[i].SHA256 {
+			t.Errorf("embedded %s differs from the file %s", m.Name, owner[i].Name)
+		}
+	}
+	t.Logf("the validator's %d migrations equal the first %d of the owner's %d", len(cp), len(cp), len(owner))
+}
+
+func TestCatalogCopyComparisonReportsEachDrift(t *testing.T) {
+	owner := []catalogFile{{"00000_a.sql", "aa"}, {"00001_b.sql", "bb"}, {"00002_c.sql", "cc"}}
+	if bad := compareCopy(owner, owner[:2]); len(bad) != 0 {
+		t.Fatalf("a copy behind the owner was refused: %v", bad)
+	}
+	for name, tc := range map[string]struct {
+		copy []catalogFile
+		want string
+	}{
+		"a changed byte":               {[]catalogFile{{"00000_a.sql", "aa"}, {"00001_b.sql", "bX"}}, "SHA-256"},
+		"a migration only in the copy": {append(append([]catalogFile{}, owner...), catalogFile{"00003_d.sql", "dd"}), "only in the copy"},
+		"a renamed migration":          {[]catalogFile{{"00000_a.sql", "aa"}, {"00001_x.sql", "bb"}}, "position 1"},
+		"a swapped order":              {[]catalogFile{{"00001_b.sql", "bb"}, {"00000_a.sql", "aa"}}, "position 0"},
+		"an empty copy":                {nil, "empty catalog"},
+	} {
+		bad := compareCopy(owner, tc.copy)
+		if len(bad) == 0 || !strings.Contains(strings.Join(bad, "\n"), tc.want) {
+			t.Errorf("%s: got %v, want a report containing %q", name, bad, tc.want)
+		}
+	}
+}

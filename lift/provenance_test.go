@@ -15,6 +15,7 @@ import (
 // ours are the files under lift/ that are not lifted.
 var ours = map[string]bool{
 	liftcheck.File: true, "README.md": true, "provenance_test.go": true, "deps_test.go": true, "writers_test.go": true,
+	"owned_test.go": true, "owners_test.go": true, "db/OWNERS.tsv": true, "db/owner_test.go": true, // the schema's owner (C14 WP3)
 	"pkg/finality/repo_root_test.go":        true,
 	"pkg/chain/strategy/observer_test.go":   true,
 	"pkg/kernel/outcome/repository_test.go": true,
@@ -47,13 +48,26 @@ func checkProvenance(files map[string][]byte, rows []liftcheck.Row) []string {
 			say("%s is listed but absent", r.Path)
 			continue
 		}
-		if liftcheck.RepoName(r.Repo) == "" || r.Source == "" || !commit.MatchString(r.Commit) || !sum.MatchString(r.SourceSHA256) {
+		origin := liftcheck.RepoName(r.Repo) != "" && r.Source != "" && commit.MatchString(r.Commit) && sum.MatchString(r.SourceSHA256)
+		switch {
+		case r.Kind == liftcheck.Owned:
+			if !origin && r.Repo+r.Source+r.Commit+r.SourceSHA256 != "" {
+				say("%s: an owned file names all of its origin (repository, path, commit, SHA-256) or none of it", r.Path)
+			}
+		case !origin:
 			say("%s: source repository, path, commit or SHA-256 is missing", r.Path)
 		}
 		if liftcheck.Sum(b) != r.SHA256 {
 			say("%s: its bytes are not the listed ones", r.Path)
 		}
+		if liftcheck.OwnedPath(r.Path) && r.Kind != liftcheck.Owned {
+			say("%s is owned here: the schema catalog is not lifted (kind %q)", r.Path, r.Kind)
+		}
 		switch r.Kind {
+		case liftcheck.Owned:
+			if !liftcheck.OwnedPath(r.Path) {
+				say("%s: only the schema catalog is owned; lifted code is a copy or an extract", r.Path)
+			}
 		case liftcheck.Copy:
 			src := b
 			if strings.HasSuffix(r.Path, ".go") {

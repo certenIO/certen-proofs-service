@@ -64,10 +64,10 @@ docker-compose up -d
 ### Manual Setup
 
 ```bash
-# Start PostgreSQL and apply the shared schema. It is owned by certen-validator
-# (db/migrations); this service never runs DDL and refuses to start without it.
+# Start PostgreSQL and apply the shared schema. It is owned by this repository
+# (lift/db/migrations); the service itself never runs DDL and refuses to start without it.
 psql -U postgres -c "CREATE DATABASE certen_proofs;"
-(cd ../certen-validator &&   DATABASE_URL="postgres://postgres@localhost:5432/certen_proofs?sslmode=disable"   go run ./cmd/schemamigrate)
+DATABASE_URL="postgres://postgres@localhost:5432/certen_proofs?sslmode=disable" go run ./cmd/schemamigrate
 
 # Build and run the API service
 go build -o proof-service ./cmd/proof-service
@@ -141,9 +141,13 @@ npm run dev
 
 ### Database Schema
 
-This service owns no schema. `certen_proofs` is shared with the validators, and its one migration stream
-lives in `certen-validator` (`db/migrations`, applied by `schemamigrate` or `validator migrate up` during
-the validator deploy). At startup the service checks `certen_schema_history` for every migration in
+This repository owns the shared schema of `certen_proofs` (VR C14 WP3). Its one migration stream is
+`lift/db/migrations`, applied by `cmd/schemamigrate` (the `schema-migrate` one-shot in `docker-compose.yml`) before
+the API and before the validators roll. `certen-validator` keeps a byte-identical copy in `db/migrations` and only
+verifies it; `cmd/schemamigrate/owner_test.go` (with `CERTEN_VALIDATOR_DIR`) fails when the copy differs.
+`lift/db/OWNERS.tsv` names, for every table, its owner after the validators retire or the label `archive`.
+A new migration: add the file and its `owned` row in `lift/PROVENANCE.tsv`, update `lift/db/schema.fingerprint`,
+deploy and run schemamigrate, then copy the file to the validator. At startup the API service checks `certen_schema_history` for every migration in
 `database.RequiredSchema`, by version and SHA-256, and exits if any is missing or different.
 
 `TestRepositorySQLPreparesAgainstSharedSchema` prepares every SQL statement in this service against a
