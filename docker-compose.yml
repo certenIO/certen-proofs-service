@@ -10,7 +10,12 @@ services:
       dockerfile: Dockerfile
     container_name: certen-proofs-schema-migrate
     restart: "no" # a one-shot: a failure stays visible
-    command: ["./schemamigrate", "-applied-by", "proofs-service"]
+    # The image's ENTRYPOINT is ./proof-service: without this override compose would start a second API with these
+    # words as its arguments, and nothing would be migrated (C14 WP3 review 1). compose_test.go resolves the argv.
+    entrypoint: ["./schemamigrate"]
+    command: ["-applied-by", "proofs-service"]
+    healthcheck:
+      disable: true # the image's check probes the API port, which a one-shot never opens
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-certen}:${POSTGRES_PASSWORD:-certen_dev}@certen-postgres:5432/${POSTGRES_DB:-certen_proofs}?sslmode=disable
     networks:

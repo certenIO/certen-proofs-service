@@ -106,28 +106,8 @@ func plan(src map[string]string) (map[string][]byte, []liftcheck.Row, error) {
 		}
 		return put(liftcheck.Row{Path: p, Kind: liftcheck.Copy, Repo: repo, Source: p, Commit: commits[repo], SourceSHA256: liftcheck.Sum(b)}, out)
 	}
-	for _, d := range dirs {
-		base := filepath.Join(src[d.repo], filepath.FromSlash(d.path))
-		err := filepath.WalkDir(base, func(path string, e fs.DirEntry, err error) error {
-			if err != nil || e.IsDir() {
-				return err
-			}
-			rel, err := filepath.Rel(src[d.repo], path)
-			if err != nil {
-				return err
-			}
-			rel = filepath.ToSlash(rel)
-			if _, left := leftOut[rel]; left {
-				return nil
-			}
-			if liftcheck.OwnedPath(rel) {
-				return nil // owned here; the source's file is the copy
-			}
-			return whole(d.repo, rel)
-		})
-		if err != nil {
-			return nil, nil, err
-		}
+	if err := walkDirs(src, dirs, whole); err != nil {
+		return nil, nil, err
 	}
 	for _, f := range wholeFiles {
 		if err := whole(f.repo, f.path); err != nil {
@@ -150,6 +130,35 @@ func plan(src map[string]string) (map[string][]byte, []liftcheck.Row, error) {
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Path < rows[j].Path })
 	return files, rows, nil
+}
+
+// walkDirs hands every file of the lifted directories to whole, except the files left out and the owned schema catalog:
+// a lift never copies the validator's catalog over the one this repository owns.
+func walkDirs(src map[string]string, ds []item, whole func(repo, p string) error) error {
+	for _, d := range ds {
+		base := filepath.Join(src[d.repo], filepath.FromSlash(d.path))
+		err := filepath.WalkDir(base, func(path string, e fs.DirEntry, err error) error {
+			if err != nil || e.IsDir() {
+				return err
+			}
+			rel, err := filepath.Rel(src[d.repo], path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if _, left := leftOut[rel]; left {
+				return nil
+			}
+			if liftcheck.OwnedPath(rel) {
+				return nil // owned here; the source's file is the copy
+			}
+			return whole(d.repo, rel)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // withOwned adds the owned rows of the current provenance table to the lifted rows, in path order.

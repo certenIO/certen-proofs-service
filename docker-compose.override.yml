@@ -14,6 +14,14 @@ services:
     networks:
       - certen-validators_certen-net
 
+  # The schema owner's one-shot (C14 WP3) logs in as the owner of the certen_proofs tables: DDL needs ownership, and
+  # the API's login may hold less. No default: compose refuses to start anything until it is set.
+  schema-migrate:
+    environment:
+      DATABASE_URL: ${PROOFS_SCHEMA_DATABASE_URL:?set PROOFS_SCHEMA_DATABASE_URL to a login that owns the certen_proofs tables}
+    networks:
+      - certen-validators_certen-net
+
   proof-service:
     environment:
       DATABASE_URL: ${PROOFS_DATABASE_URL}
