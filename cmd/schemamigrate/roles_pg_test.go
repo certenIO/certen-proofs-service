@@ -655,3 +655,167 @@ func TestTheQueueRemovalSQLRuns(t *testing.T) {
 		t.Errorf("apply after removal: %v", err)
 	}
 }
+
+// holdReader opens a transaction that reads proof_requests and keeps it open until the returned func ends it.
+func holdReader(t *testing.T, base, name string) func() {
+	t.Helper()
+	long := openDB(t, dsnAs(t, base, name, "", ""))
+	tx, err := long.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := tx.QueryRow("SELECT count(*) FROM proof_requests").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return func() { _ = tx.Commit() }
+}
+
+// A step that keeps losing its lock stops the run at the deadline, naming the object; the half state it leaves is
+// refused by name for every applying login until -setup-roles is run again, which then completes it.
+func TestASetupStoppedHalfWayIsRefusedThenResumed(t *testing.T) {
+	base, name, super, roles := liveShaped(t)
+	release := holdReader(t, base, name)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	mp, rp := randomHex(16), randomHex(16)
+	start := time.Now()
+	err := SetupRoles(ctx, super, roles, mp, rp, Locking{LockTimeout: 200 * time.Millisecond, Pause: 200 * time.Millisecond, Deadline: time.Second})
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "still wait for their locks") || !strings.Contains(err.Error(), "proof_requests") {
+		t.Fatalf("setup with a table held past the deadline: %v", err)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("setup stopped only after %s; the deadline was 1 s", elapsed)
+	}
+	dsn := dsnAs(t, base, name, "", "")
+	if _, _, err := OpenMigrator(context.Background(), super, dsn, roles); !errors.Is(err, ErrSetupIncomplete) || !strings.Contains(err.Error(), "-setup-roles") {
+		t.Errorf("a superuser apply on the half state: %v", err)
+	}
+	migrator := openDB(t, dsnAs(t, base, name, roles.Migrator, mp))
+	if _, _, err := CheckMigrator(context.Background(), migrator, roles); !errors.Is(err, ErrSetupIncomplete) {
+		t.Errorf("the migrator's apply on the half state: %v", err)
+	}
+	release()
+	if err := SetupRoles(context.Background(), super, roles, mp, rp, testLocking); err != nil {
+		t.Fatalf("setup again: %v", err)
+	}
+	m, user, err := OpenMigrator(context.Background(), super, dsn, roles)
+	if err != nil {
+		t.Fatalf("after the resumed setup: %q %v", user, err)
+	}
+	defer m.Close()
+	if err := (schema.Runner{DB: m}).Up(context.Background(), "proofs-service"); err != nil {
+		t.Errorf("apply after the resumed setup: %v", err)
+	}
+	if _, _, err := CheckMigrator(context.Background(), migrator, roles); err != nil {
+		t.Errorf("the migrator after the resumed setup: %v", err)
+	}
+}
+
+// A step that fails for any reason but a lost lock stops the run at once: it is not retried until the deadline.
+func TestRoleStepsStopAtOnceOnAnyOtherError(t *testing.T) {
+	_, _, super, _ := liveShaped(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sent := 0
+	l := Locking{LockTimeout: 200 * time.Millisecond, Pause: 100 * time.Millisecond, Deadline: 20 * time.Second, Observe: func(string) { sent++ }}
+	start := time.Now()
+	err := runSteps(ctx, super, []step{{"ok", "SELECT 1"}, {"owner of c14_missing", "ALTER TABLE public.c14_missing OWNER TO CURRENT_USER"}, {"after", "SELECT 2"}}, l)
+	if err == nil || !strings.Contains(err.Error(), "owner of c14_missing") || pqCode(err) != "42P01" {
+		t.Fatalf("a missing table: %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second || sent != 2 {
+		t.Errorf("the run went on after a non-lock error: %s, %d statements sent", d, sent)
+	}
+	for _, code := range []string{"55P03", "40P01", "40001"} {
+		if !retryable[code] {
+			t.Errorf("%s is not retried", code)
+		}
+	}
+	if len(retryable) != 3 {
+		t.Errorf("retried SQLSTATEs: %v, want exactly lock_not_available, deadlock_detected, serialization_failure", retryable)
+	}
+}
+
+// The passwords reach the server only as SCRAM-SHA-256 verifiers: no statement holds either password, and the stored
+// secrets are SCRAM with 4096 iterations (a plaintext or MD5 password fails here).
+func TestPasswordsReachTheServerOnlyAsSCRAMVerifiers(t *testing.T) {
+	_, _, super, roles := liveShaped(t)
+	mp, rp := randomHex(16), randomHex(16)
+	var sent []string
+	l := testLocking
+	l.Observe = func(q string) { sent = append(sent, q) }
+	if err := SetupRoles(context.Background(), super, roles, mp, rp, l); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) < 10 {
+		t.Fatalf("only %d statements observed", len(sent))
+	}
+	for _, q := range sent {
+		if strings.Contains(q, mp) || strings.Contains(q, rp) {
+			t.Errorf("a statement holds a password in clear: %.60s...", q)
+		}
+	}
+	for _, role := range []string{roles.Migrator, roles.Runtime} {
+		var stored string
+		if err := super.QueryRow("SELECT rolpassword FROM pg_authid WHERE rolname = $1", role).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(stored, "SCRAM-SHA-256$4096:") {
+			t.Errorf("%s's stored secret is not a SCRAM-SHA-256 verifier with 4096 iterations: %.14s...", role, stored)
+		}
+	}
+}
+
+// The runtime role reads every view of public and does nothing else with them; a view a migration adds (here one over
+// the history, through which a write would act with the migrator's rights) is read-only for it once the apply has run
+// GrantRuntime.
+func TestTheRuntimeRoleOnlyReadsViews(t *testing.T) {
+	w := newRolesWorld(t)
+	rows, err := w.super.Query(`SELECT c.oid::regclass::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('v','m') ORDER BY 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var views []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		views = append(views, v)
+	}
+	rows.Close()
+	if len(views) < 7 {
+		t.Fatalf("only %d views found", len(views))
+	}
+	rights := func(rel string) string {
+		var got string
+		if err := w.super.QueryRow(`SELECT coalesce(string_agg(a.privilege_type, ',' ORDER BY a.privilege_type), '') FROM pg_class c, aclexplode(c.relacl) a
+  WHERE c.oid = $1::regclass AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $2)`, rel, w.roles.Runtime).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	for _, v := range views {
+		if _, err := w.runtime.Exec("SELECT * FROM " + v + " LIMIT 0"); err != nil {
+			t.Errorf("runtime cannot read %s: %v", v, err)
+		}
+		if got := rights(v); got != "SELECT" {
+			t.Errorf("runtime's rights on %s are %q, want SELECT", v, got)
+		}
+	}
+	if _, err := w.migrator.Exec("CREATE VIEW public.c14_hist_v AS SELECT * FROM certen_schema_history"); err != nil {
+		t.Fatal(err)
+	}
+	if err := GrantRuntime(context.Background(), w.migrator, w.roles, testLocking); err != nil {
+		t.Fatalf("GrantRuntime as the migrator: %v", err)
+	}
+	if got := rights("public.c14_hist_v"); got != "SELECT" {
+		t.Errorf("runtime's rights on a view a migration added: %q, want SELECT", got)
+	}
+	_, err = w.runtime.Exec("INSERT INTO c14_hist_v (version, name, sha256, applied_by, duration_ms) VALUES ('99996','forged',repeat('0',64),'rt',0)")
+	if pqCode(err) != "42501" {
+		t.Errorf("runtime wrote the history through a view: %v", err)
+	}
+}

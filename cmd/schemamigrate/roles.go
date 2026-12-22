@@ -39,6 +39,8 @@ type Roles struct{ Migrator, Runtime string }
 type Locking struct {
 	LockTimeout, Pause, Deadline time.Duration
 	Log                          func(format string, args ...any)
+	// Observe, when set, sees each statement before it is sent (tests check that no password is in one).
+	Observe func(sql string)
 }
 
 // DefaultLocking keeps any reader's wait under a second.
@@ -47,8 +49,12 @@ var DefaultLocking = Locking{LockTimeout: 500 * time.Millisecond, Pause: 2 * tim
 // step runs one statement in its own transaction under lock_timeout.
 type step struct{ what, sql string }
 
-// runSteps runs every step; a step refused for its lock (55P03) or chosen as a deadlock victim (40P01) is put back and
-// tried again in the next round, after the others. Any other error stops.
+// retryable are the SQLSTATEs of a step that lost to another transaction, not of a wrong step: lock_not_available
+// (the lock_timeout), deadlock_detected and serialization_failure. Any other error stops the run at once.
+var retryable = map[string]bool{"55P03": true, "40P01": true, "40001": true}
+
+// runSteps runs every step; a step that lost to another transaction (retryable) is put back and tried again in the
+// next round, after the others, until l.Deadline, when the run stops naming the first step still waiting.
 func runSteps(ctx context.Context, db *sql.DB, steps []step, l Locking) error {
 	end := time.Now().Add(l.Deadline)
 	ms := l.LockTimeout.Milliseconds()
@@ -67,6 +73,9 @@ func runSteps(ctx context.Context, db *sql.DB, steps []step, l Locking) error {
 				if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = %d", ms)); err != nil {
 					return err
 				}
+				if l.Observe != nil {
+					l.Observe(s.sql)
+				}
 				if _, err := tx.ExecContext(ctx, s.sql); err != nil {
 					return err
 				}
@@ -74,7 +83,7 @@ func runSteps(ctx context.Context, db *sql.DB, steps []step, l Locking) error {
 			}()
 			switch code := pqCodeOf(err); {
 			case err == nil:
-			case code == "55P03" || code == "40P01":
+			case retryable[code]:
 				again = append(again, s)
 			default:
 				return fmt.Errorf("%s: %w", s.what, err)
@@ -276,43 +285,64 @@ func SetupRoles(ctx context.Context, db *sql.DB, r Roles, migratorPassword, runt
 	if err := runSteps(ctx, db, steps, l); err != nil {
 		return err
 	}
-	steps = views
-	// Grants per object, each first cleared so no grant option or other right survives a re-run.
-	rows, err = db.QueryContext(ctx, `SELECT c.oid::regclass::text, c.relkind = 'S', c.oid = to_regclass($1)
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
- WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','S','f')
-   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
- ORDER BY 1`, historyTable)
+	if err := runSteps(ctx, db, views, l); err != nil {
+		return err
+	}
+	steps, err = runtimeGrantSteps(ctx, db, r)
 	if err != nil {
 		return err
 	}
-	for rows.Next() {
-		var name string
-		var seq, hist bool
-		if err := rows.Scan(&name, &seq, &hist); err != nil {
-			rows.Close()
-			return err
-		}
-		grant := "SELECT, INSERT, UPDATE, DELETE"
-		switch {
-		case seq:
-			grant = "USAGE, SELECT, UPDATE"
-		case hist:
-			grant = "SELECT"
-		}
-		kind := "TABLE"
-		if seq {
-			kind = "SEQUENCE"
-		}
-		steps = append(steps, step{"grants on " + name, fmt.Sprintf("REVOKE ALL ON %s %s FROM %s; GRANT %s ON %s %s TO %s", kind, name, rt, grant, kind, name, rt)})
-	}
-	rows.Close()
 	steps = append(steps,
 		step{"later tables", "ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public REVOKE ALL ON TABLES FROM " + rt +
 			"; ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO " + rt},
 		step{"later sequences", "ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public REVOKE ALL ON SEQUENCES FROM " + rt +
 			"; ALTER DEFAULT PRIVILEGES FOR ROLE " + m + " IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO " + rt},
 	)
+	return runSteps(ctx, db, steps, l)
+}
+
+// runtimeGrantSteps gives the runtime role, on every relation of public: rows of tables (the history: read only),
+// read of views, use of sequences; each first cleared, so no grant option or other right survives.
+func runtimeGrantSteps(ctx context.Context, db *sql.DB, r Roles) ([]step, error) {
+	rt := pq.QuoteIdentifier(r.Runtime)
+	rows, err := db.QueryContext(ctx, `SELECT c.oid::regclass::text, c.relkind, c.oid = to_regclass($1)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','S','f')
+   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ ORDER BY 1`, historyTable)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var steps []step
+	for rows.Next() {
+		var name, kind string
+		var hist bool
+		if err := rows.Scan(&name, &kind, &hist); err != nil {
+			return nil, err
+		}
+		obj, grant := "TABLE", "SELECT, INSERT, UPDATE, DELETE"
+		switch {
+		case kind == "S":
+			obj, grant = "SEQUENCE", "USAGE, SELECT, UPDATE"
+		case kind == "v" || kind == "m":
+			grant = "SELECT" // a view acts with its owner's rights: writing through one could reach the history
+		case hist:
+			grant = "SELECT"
+		}
+		steps = append(steps, step{"grants on " + name, fmt.Sprintf("REVOKE ALL ON %s %s FROM %s; GRANT %s ON %s %s TO %s", obj, name, rt, grant, obj, name, rt)})
+	}
+	return steps, rows.Err()
+}
+
+// GrantRuntime sets the runtime role's rights on every relation of public again (runtimeGrantSteps). schemamigrate
+// runs it after each apply once the roles exist, so a view or table a migration adds gets exactly these rights, not
+// the wider default ones.
+func GrantRuntime(ctx context.Context, db *sql.DB, r Roles, l Locking) error {
+	steps, err := runtimeGrantSteps(ctx, db, r)
+	if err != nil {
+		return err
+	}
 	return runSteps(ctx, db, steps, l)
 }
 
@@ -367,6 +397,22 @@ func RemoveRoles(ctx context.Context, db *sql.DB, r Roles, l Locking) error {
 // ErrNotMigrator is the refusal of a login that may not change the schema.
 var ErrNotMigrator = errors.New("this login may not apply the schema")
 
+// ErrSetupIncomplete is the refusal to apply while the migrator role exists but does not own every object of public:
+// a role setup or removal that stopped half way. A migration would fail on the first object it does not own.
+var ErrSetupIncomplete = errors.New("role setup incomplete")
+
+func checkComplete(ctx context.Context, db *sql.DB, migrator string) error {
+	views, others, err := ownerSteps(ctx, db, migrator)
+	if err != nil {
+		return err
+	}
+	if n := len(views) + len(others); n > 0 {
+		first := append(others, views...)[0].what
+		return fmt.Errorf("%w: %d objects of public are not owned by %s (first: %s); re-run schemamigrate -setup-roles as the superuser (or finish -remove-roles), then apply", ErrSetupIncomplete, n, migrator, first)
+	}
+	return nil
+}
+
 // explicitMember reports whether the current login holds role through granted memberships. pg_has_role is true for any
 // role and any superuser; this is not.
 const explicitMember = `WITH RECURSIVE held(oid) AS (
@@ -388,6 +434,11 @@ func CheckMigrator(ctx context.Context, db *sql.DB, r Roles) (user, actAs string
 	}
 	if r.Runtime != "" && (runtime || user == r.Runtime) {
 		return user, "", fmt.Errorf("%w: %s is the runtime login (role %s), which has rows only; use the migrator's login", ErrNotMigrator, user, r.Runtime)
+	}
+	if migratorExists && r.Migrator != "" && (super || user == r.Migrator) {
+		if err := checkComplete(ctx, db, r.Migrator); err != nil {
+			return user, "", err
+		}
 	}
 	if super {
 		if migratorExists && r.Migrator != "" && user != r.Migrator {

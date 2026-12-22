@@ -101,5 +101,15 @@ func main() {
 	if err := runner.Verify(ctx, required); err != nil {
 		log.Fatalf("migration reported success but verification failed: %v", err)
 	}
+	var asMigrator, runtimeExists bool
+	if err := mdb.QueryRowContext(ctx, "SELECT current_user = $1, EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2)", roles.Migrator, roles.Runtime).Scan(&asMigrator, &runtimeExists); err != nil {
+		log.Fatalf("reading the roles: %v", err)
+	}
+	if asMigrator && runtimeExists {
+		if err := GrantRuntime(ctx, mdb, roles, locking); err != nil {
+			log.Fatalf("setting %s's rights on the new schema: %v", roles.Runtime, err)
+		}
+		log.Printf("%s's rights set on every relation of public", roles.Runtime)
+	}
 	log.Printf("schema now satisfies catalog version %s", required)
 }

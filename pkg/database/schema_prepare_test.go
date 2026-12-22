@@ -2,17 +2,63 @@ package database
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/lib/pq"
+
+	"github.com/certen/proofs-service/pkg/outcome/store"
 )
+
+// ownDatabases are the packages whose statements run against a database of their own, not the shared certen_proofs:
+// each is prepared against a throwaway database built from that package's schema (TestRepositorySQLPreparesAgainstSharedSchema).
+var ownDatabases = map[string]string{
+	"pkg/outcome/store/": store.Schema, // the outcome worker's database (OUTCOME_DATABASE_URL), C07 DESIGN 3.0
+}
+
+// openCondition is a statement fragment that ends where a run-time condition is appended.
+var openCondition = regexp.MustCompile(`(?i)\b(WHERE|AND|OR)\s*$`)
+
+// ownDatabase creates a throwaway database next to CERTEN_TEST_DB, applies schemaSQL and drops it at the end.
+func ownDatabase(t *testing.T, schemaSQL string) *sql.DB {
+	t.Helper()
+	b := make([]byte, 5)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	name := "prep_own_" + hex.EncodeToString(b)
+	if _, err := testDB.Exec("CREATE DATABASE " + pq.QuoteIdentifier(name)); err != nil {
+		t.Fatalf("a throwaway database for a package's own schema: %v", err)
+	}
+	t.Cleanup(func() { _, _ = testDB.Exec("DROP DATABASE IF EXISTS " + pq.QuoteIdentifier(name) + " WITH (FORCE)") })
+	u, err := url.Parse(os.Getenv("CERTEN_TEST_DB"))
+	if err != nil {
+		t.Fatal("CERTEN_TEST_DB is not a URL")
+	}
+	u.Path = "/" + name
+	db, err := sql.Open("postgres", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(schemaSQL); err != nil {
+		t.Fatalf("applying the package's schema: %v", err)
+	}
+	return db
+}
 
 // TestRepositorySQLPreparesAgainstSharedSchema is the schema/code compatibility gate. Every complete SQL
 // literal in the service's non-test code is prepared against the shared schema (see TestMain), so a table
@@ -30,13 +76,38 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 		t.Fatal("no SQL statements discovered")
 	}
 	t.Logf("preparing %d distinct statements", len(statements))
+	targets := map[string]*sql.DB{}
+	counts := map[string]int{}
 	for _, statement := range statements {
-		prepared, err := testDB.PrepareContext(ctx, statement.SQL)
+		target, where := testDB, "certen_proofs"
+		for prefix, schemaSQL := range ownDatabases {
+			if strings.HasPrefix(statement.Source, prefix) {
+				if targets[prefix] == nil {
+					targets[prefix] = ownDatabase(t, schemaSQL)
+				}
+				target, where = targets[prefix], prefix
+			}
+		}
+		counts[where]++
+		text := statement.SQL
+		if openCondition.MatchString(text) {
+			// A fragment whose condition is concatenated at run time ("... WHERE " + where): its tables and columns are
+			// still checked, with the condition held open by TRUE.
+			text += " TRUE"
+			counts["fragments completed with TRUE"]++
+		}
+		prepared, err := target.PrepareContext(ctx, text)
 		if err != nil {
-			t.Errorf("prepare %s: %v", statement.Source, err)
+			t.Errorf("prepare %s (against %s): %v", statement.Source, where, err)
 			continue
 		}
 		prepared.Close()
+	}
+	t.Logf("prepared per database: %v", counts)
+	for prefix := range ownDatabases {
+		if counts[prefix] == 0 {
+			t.Errorf("no statement of %s was found: the routing to its own database checks nothing", prefix)
+		}
 	}
 }
 
