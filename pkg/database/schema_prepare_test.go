@@ -77,7 +77,13 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 	}
 	t.Logf("preparing %d distinct statements", len(statements))
 	targets := map[string]*sql.DB{}
-	counts := map[string]int{}
+	counts := map[string]int{} // statements prepared without error, per database, and completed fragments
+	fragments := 0
+	for _, statement := range statements {
+		if openCondition.MatchString(statement.SQL) {
+			fragments++
+		}
+	}
 	for _, statement := range statements {
 		target, where := testDB, "certen_proofs"
 		for prefix, schemaSQL := range ownDatabases {
@@ -88,13 +94,12 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 				target, where = targets[prefix], prefix
 			}
 		}
-		counts[where]++
 		text := statement.SQL
-		if openCondition.MatchString(text) {
+		fragment := openCondition.MatchString(text)
+		if fragment {
 			// A fragment whose condition is concatenated at run time ("... WHERE " + where): its tables and columns are
 			// still checked, with the condition held open by TRUE.
 			text += " TRUE"
-			counts["fragments completed with TRUE"]++
 		}
 		prepared, err := target.PrepareContext(ctx, text)
 		if err != nil {
@@ -102,11 +107,33 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 			continue
 		}
 		prepared.Close()
+		counts[where]++
+		if fragment {
+			counts["fragments completed with TRUE"]++
+		}
 	}
 	t.Logf("prepared per database: %v", counts)
+	// Every statement was prepared somewhere, every open fragment among them, and each package with its own database
+	// had every statement of its own (scanned on its own, not a fixed number) prepared against that database.
+	total := 0
+	for k, n := range counts {
+		if k != "fragments completed with TRUE" {
+			total += n
+		}
+	}
+	if total != len(statements) {
+		t.Errorf("%d of %d statements were prepared", total, len(statements))
+	}
+	if fragments == 0 || counts["fragments completed with TRUE"] != fragments {
+		t.Errorf("%d open fragments found, %d prepared", fragments, counts["fragments completed with TRUE"])
+	}
 	for prefix := range ownDatabases {
-		if counts[prefix] == 0 {
-			t.Errorf("no statement of %s was found: the routing to its own database checks nothing", prefix)
+		own, err := serviceSQLStatements(filepath.Join("..", "..", filepath.FromSlash(prefix)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(own) == 0 || counts[prefix] != len(own) {
+			t.Errorf("%s has %d statements of its own; %d were prepared against its database", prefix, len(own), counts[prefix])
 		}
 	}
 }

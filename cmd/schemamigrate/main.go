@@ -105,11 +105,15 @@ func main() {
 	if err := mdb.QueryRowContext(ctx, "SELECT current_user = $1, EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2)", roles.Migrator, roles.Runtime).Scan(&asMigrator, &runtimeExists); err != nil {
 		log.Fatalf("reading the roles: %v", err)
 	}
+	// The runtime role's rights are declared state: a migration changes them, never a hand-made GRANT or REVOKE, and
+	// every apply restores them (runtimeGrantSteps), with or without a pending migration.
 	if asMigrator && runtimeExists {
 		if err := GrantRuntime(ctx, mdb, roles, locking); err != nil {
 			log.Fatalf("setting %s's rights on the new schema: %v", roles.Runtime, err)
 		}
-		log.Printf("%s's rights set on every relation of public", roles.Runtime)
+		log.Printf("%s's rights set on every relation of public (declared grants restored)", roles.Runtime)
+	} else if runtimeExists {
+		log.Printf("roles %s and %s exist on this server but are not set up in this database: run schemamigrate -setup-roles here (passwords may be left out)", roles.Migrator, roles.Runtime)
 	}
 	log.Printf("schema now satisfies catalog version %s", required)
 }

@@ -555,10 +555,7 @@ func TestTheSchemamigrateCommandRefusesTheRuntimeLogin(t *testing.T) {
 		_, _ = admin.Exec("DROP ROLE IF EXISTS " + pq.QuoteIdentifier(roles.Migrator))
 		_, _ = admin.Exec("DROP ROLE IF EXISTS " + pq.QuoteIdentifier(roles.Runtime))
 	})
-	exe := filepath.Join(t.TempDir(), "schemamigrate.exe")
-	if out, err := exec.Command("go", "build", "-o", exe, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
+	exe := buildSchemamigrate(t)
 	run := func(dsn string, args ...string) (string, error) {
 		cmd := exec.Command(exe, append([]string{"-migrator-role", roles.Migrator, "-runtime-role", roles.Runtime}, args...)...)
 		cmd.Env = append(os.Environ(), "DATABASE_URL="+dsn, "CERTEN_MIGRATOR_PASSWORD="+mp, "CERTEN_RUNTIME_PASSWORD="+rp)
@@ -593,6 +590,40 @@ func TestTheSchemamigrateCommandRefusesTheRuntimeLogin(t *testing.T) {
 	}
 	if got := history(); got != before {
 		t.Errorf("the migrator's apply: history %d rows, want %d", got, before)
+	}
+
+	// The grants are declared state: a hand-made REVOKE and the wider default rights on a view the migrator made are both
+	// put back to the declared grants by the next apply, also with nothing pending.
+	if _, err := db.Exec("REVOKE DELETE ON proof_requests FROM " + pq.QuoteIdentifier(roles.Runtime)); err != nil {
+		t.Fatal(err)
+	}
+	mig := openDB(t, dsnAs(t, base, name, roles.Migrator, mp))
+	if _, err := mig.Exec("CREATE VIEW public.c14_cmd_hist_v AS SELECT * FROM certen_schema_history"); err != nil {
+		t.Fatal(err)
+	}
+	rightsOf := func(rel string) string {
+		var got string
+		if err := db.QueryRow(`SELECT coalesce(string_agg(a.privilege_type, ',' ORDER BY a.privilege_type), '') FROM pg_class c, aclexplode(c.relacl) a
+  WHERE c.oid = $1::regclass AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $2)`, rel, roles.Runtime).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := rightsOf("public.c14_cmd_hist_v"); got == "SELECT" {
+		t.Fatalf("the view did not get the default (wider) rights first: %q", got)
+	}
+	out, err = run(dsnAs(t, base, name, roles.Migrator, mp), "-applied-by", "proofs-service")
+	if err != nil || !strings.Contains(out, "declared grants restored") {
+		t.Errorf("apply as the migrator: %v\n%s", err, out)
+	}
+	if got := rightsOf("public.c14_cmd_hist_v"); got != "SELECT" {
+		t.Errorf("after an apply, runtime's rights on a view the migrator made: %q, want SELECT", got)
+	}
+	if got := rightsOf("public.proof_requests"); got != "DELETE,INSERT,SELECT,UPDATE" {
+		t.Errorf("after an apply, runtime's rights on proof_requests: %q, want the declared DELETE,INSERT,SELECT,UPDATE", got)
+	}
+	if _, err := mig.Exec("DROP VIEW public.c14_cmd_hist_v"); err != nil {
+		t.Fatal(err)
 	}
 
 	// The way back (OWNER_QUEUE 5e): the superuser's URL again, the roles still there: the apply runs, acting as the
@@ -682,7 +713,8 @@ func TestASetupStoppedHalfWayIsRefusedThenResumed(t *testing.T) {
 	start := time.Now()
 	err := SetupRoles(ctx, super, roles, mp, rp, Locking{LockTimeout: 200 * time.Millisecond, Pause: 200 * time.Millisecond, Deadline: time.Second})
 	elapsed := time.Since(start)
-	if err == nil || !strings.Contains(err.Error(), "still wait for their locks") || !strings.Contains(err.Error(), "proof_requests") {
+	if err == nil || !strings.Contains(err.Error(), "still wait for their locks") || !strings.Contains(err.Error(), "proof_requests") ||
+		!strings.Contains(err.Error(), "every apply on this database is refused") {
 		t.Fatalf("setup with a table held past the deadline: %v", err)
 	}
 	if elapsed > 10*time.Second {
@@ -693,6 +725,9 @@ func TestASetupStoppedHalfWayIsRefusedThenResumed(t *testing.T) {
 		t.Errorf("a superuser apply on the half state: %v", err)
 	}
 	migrator := openDB(t, dsnAs(t, base, name, roles.Migrator, mp))
+	if _, _, err := CheckMigrator(context.Background(), super, roles); !errors.Is(err, ErrSetupIncomplete) {
+		t.Errorf("the superuser's check on the half state: %v", err)
+	}
 	if _, _, err := CheckMigrator(context.Background(), migrator, roles); !errors.Is(err, ErrSetupIncomplete) {
 		t.Errorf("the migrator's apply on the half state: %v", err)
 	}
@@ -817,5 +852,57 @@ func TestTheRuntimeRoleOnlyReadsViews(t *testing.T) {
 	_, err = w.runtime.Exec("INSERT INTO c14_hist_v (version, name, sha256, applied_by, duration_ms) VALUES ('99996','forged',repeat('0',64),'rt',0)")
 	if pqCode(err) != "42501" {
 		t.Errorf("runtime wrote the history through a view: %v", err)
+	}
+}
+
+func buildSchemamigrate(t *testing.T) string {
+	t.Helper()
+	exe := filepath.Join(t.TempDir(), "schemamigrate.exe")
+	if out, err := exec.Command("go", "build", "-o", exe, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	return exe
+}
+
+// Roles are the server's; ownership and grants each database's. On a server where the roles are set up in one
+// database, a new database (a restore, a second one) is applied by the superuser as itself, set up with -setup-roles
+// without passwords (the roles keep theirs), and then applied as the migrator; the first database is untouched.
+func TestANewDatabaseOnTheSameServerIsMigratedThenSetUp(t *testing.T) {
+	w := newRolesWorld(t)
+	exe := buildSchemamigrate(t)
+	admin := openDB(t, w.base)
+	second := "second_" + randomHex(5)
+	if _, err := admin.Exec("CREATE DATABASE " + pq.QuoteIdentifier(second)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec("DROP DATABASE IF EXISTS " + pq.QuoteIdentifier(second) + " WITH (FORCE)") })
+	run := func(dsn string, args ...string) (string, error) {
+		cmd := exec.Command(exe, append([]string{"-migrator-role", w.roles.Migrator, "-runtime-role", w.roles.Runtime}, args...)...)
+		cmd.Env = append(os.Environ(), "DATABASE_URL="+dsn, "CERTEN_MIGRATOR_PASSWORD=", "CERTEN_RUNTIME_PASSWORD=")
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	super2 := dsnAs(t, w.base, second, "", "")
+	out, err := run(super2, "-applied-by", "restore")
+	if err != nil || strings.Contains(out, "acting as") || !strings.Contains(out, "not set up in this database") {
+		t.Fatalf("apply on a new database: %v\n%s", err, out)
+	}
+	if out, err := run(super2, "-setup-roles"); err != nil {
+		t.Fatalf("-setup-roles on the new database without passwords: %v\n%s", err, out)
+	}
+	out, err = run(super2, "-applied-by", "proofs-service")
+	if err != nil || !strings.Contains(out, "acting as "+w.roles.Migrator) {
+		t.Errorf("apply on the new database after its setup: %v\n%s", err, out)
+	}
+	rt2 := openDB(t, dsnAs(t, w.base, second, w.roles.Runtime, w.rp))
+	var n int
+	if err := rt2.QueryRow("SELECT count(*) FROM certen_schema_history").Scan(&n); err != nil || n < 35 {
+		t.Errorf("the runtime login (its password unchanged) on the new database: %d %v", n, err)
+	}
+	if out, err := run(dsnAs(t, w.base, w.name, w.roles.Migrator, w.mp), "-applied-by", "proofs-service"); err != nil {
+		t.Errorf("the first database after the second was set up: %v\n%s", err, out)
+	}
+	if err := w.runtime.QueryRow("SELECT count(*) FROM certen_schema_history").Scan(&n); err != nil {
+		t.Errorf("the runtime login on the first database: %v", err)
 	}
 }

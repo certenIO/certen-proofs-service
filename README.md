@@ -157,7 +157,12 @@ and `CERTEN_RUNTIME_PASSWORD` set (sent to the server as SCRAM verifiers, never 
 validators and the API). Each step holds one object's lock, under `-lock-timeout` (0.5 s), and is tried again until
 `-lock-deadline`; views move after their tables. An apply refuses, before writing, the runtime login by name and any
 login that does not own the schema; a superuser is admitted and, once the migrator role exists, acts as it.
-`-remove-roles` is the way back. `cmd/schemamigrate/roles_pg_test.go` proves all of it on PostgreSQL 15 and 16 and plans
+`-remove-roles` is the way back. The runtime role's rights are declared state: rights are changed by a migration,
+never by hand; every apply as the migrator restores the declared grants ("certen_runtime's rights set on every relation
+of public (declared grants restored)"), with or without a pending migration. Roles belong to the server, ownership and
+grants to each database: in a database the migrator owns nothing in (a new one, or a restore taken without the roles)
+a superuser applies as itself and is told to run `-setup-roles` there (passwords may be left out); a database where
+setup stopped half way refuses every apply until `-setup-roles` completes. `cmd/schemamigrate/roles_pg_test.go` proves all of it on PostgreSQL 15 and 16 and plans
 every SQL statement of this service and of the validators under the runtime login. Until the owner switches the logins,
 the migrator is today's superuser.
 

@@ -209,15 +209,30 @@ func ownerSteps(ctx context.Context, db *sql.DB, owner string) (views, others []
 // runs as a superuser on a database the catalog was applied to, and may run again: each step is idempotent. No step
 // holds more than one object's lock, and none waits longer than l.LockTimeout at a time.
 func SetupRoles(ctx context.Context, db *sql.DB, r Roles, migratorPassword, runtimePassword string, l Locking) error {
+	err := setupRoles(ctx, db, r, migratorPassword, runtimePassword, l)
+	if err != nil {
+		if here, herr := setUpHere(ctx, db, r.Migrator); herr == nil && here && checkComplete(ctx, db, r.Migrator) != nil {
+			return fmt.Errorf("role setup stopped half way; every apply on this database is refused until -setup-roles completes: %w", err)
+		}
+	}
+	return err
+}
+
+func setupRoles(ctx context.Context, db *sql.DB, r Roles, migratorPassword, runtimePassword string, l Locking) error {
 	if r.Migrator == "" || r.Runtime == "" || r.Migrator == r.Runtime {
 		return errors.New("two different role names are required")
 	}
+	// Roles are the server's, ownership and grants each database's: on a second database (a restore, a new one) the
+	// roles already exist and their passwords may be left out, which keeps them as they are.
 	for _, p := range []string{migratorPassword, runtimePassword} {
+		if p == "" {
+			continue
+		}
 		if err := checkPassword(p); err != nil {
 			return fmt.Errorf("each password: %w", err)
 		}
 	}
-	if migratorPassword == runtimePassword {
+	if migratorPassword != "" && migratorPassword == runtimePassword {
 		return errors.New("the two passwords must differ")
 	}
 	super, err := isSuperuser(ctx, db)
@@ -245,12 +260,19 @@ func SetupRoles(ctx context.Context, db *sql.DB, r Roles, migratorPassword, runt
 		if exists {
 			verb = "ALTER"
 		}
-		v, err := scramVerifier(role.pass)
-		if err != nil {
-			return err
+		password := ""
+		switch {
+		case role.pass != "":
+			v, err := scramVerifier(role.pass)
+			if err != nil {
+				return err
+			}
+			password = " PASSWORD " + pq.QuoteLiteral(v)
+		case !exists:
+			return fmt.Errorf("role %s does not exist yet: its password is required", role.name)
 		}
 		steps = append(steps, step{verb + " ROLE " + role.name, verb + " ROLE " + pq.QuoteIdentifier(role.name) +
-			" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT PASSWORD " + pq.QuoteLiteral(v)})
+			" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT" + password})
 	}
 	if err := runSteps(ctx, db, steps, l); err != nil {
 		return err
@@ -401,6 +423,16 @@ var ErrNotMigrator = errors.New("this login may not apply the schema")
 // a role setup or removal that stopped half way. A migration would fail on the first object it does not own.
 var ErrSetupIncomplete = errors.New("role setup incomplete")
 
+// setUpHere reports whether role setup has been run on this database: the migrator owns at least one object of public.
+// A database it owns nothing in (new, or restored without the roles) is applied to by the superuser as itself, and
+// set up after with -setup-roles.
+func setUpHere(ctx context.Context, db *sql.DB, migrator string) (bool, error) {
+	var owns bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND pg_get_userbyid(c.relowner) = $1)`, migrator).Scan(&owns)
+	return owns, err
+}
+
 func checkComplete(ctx context.Context, db *sql.DB, migrator string) error {
 	views, others, err := ownerSteps(ctx, db, migrator)
 	if err != nil {
@@ -435,13 +467,19 @@ func CheckMigrator(ctx context.Context, db *sql.DB, r Roles) (user, actAs string
 	if r.Runtime != "" && (runtime || user == r.Runtime) {
 		return user, "", fmt.Errorf("%w: %s is the runtime login (role %s), which has rows only; use the migrator's login", ErrNotMigrator, user, r.Runtime)
 	}
+	here := false
 	if migratorExists && r.Migrator != "" && (super || user == r.Migrator) {
-		if err := checkComplete(ctx, db, r.Migrator); err != nil {
+		if here, err = setUpHere(ctx, db, r.Migrator); err != nil {
 			return user, "", err
+		}
+		if here || user == r.Migrator {
+			if err := checkComplete(ctx, db, r.Migrator); err != nil {
+				return user, "", err
+			}
 		}
 	}
 	if super {
-		if migratorExists && r.Migrator != "" && user != r.Migrator {
+		if here && user != r.Migrator {
 			return user, r.Migrator, nil
 		}
 		return user, "", nil
