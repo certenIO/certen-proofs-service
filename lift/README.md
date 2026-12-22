@@ -7,8 +7,8 @@ for that is the validator's. It is copied here so the worker needs no validator 
   on a file without a row, a changed byte, or a difference from the source other than the module path.
 - A `copy` is the whole source file. An `extract` is whole declarations of a source file whose other parts need
   validator code.
-- An `owned` file is the shared schema catalog (`db/migrations/*.sql`, `db/schema.fingerprint`,
-  `db/baseline.fingerprint`): owned by this repository since VR C14 WP3, never lifted, its bytes still pinned. Its origin
+- An `owned` file is the shared schema catalog (`db/migrations/*.sql`, `db/schema.fingerprint` (PostgreSQL 15),
+  `db/schema.pg16.fingerprint` (PostgreSQL 16), `db/baseline.fingerprint` (PostgreSQL 15 only)): owned by this repository since VR C14 WP3, never lifted, its bytes still pinned. Its origin
   columns name the validator file it began as, or are empty for a migration that began here. The validator's
   `db/migrations` is the copy (`cmd/schemamigrate/owner_test.go`); `owned_test.go` checks the kind and `db/OWNERS.tsv`
   (`owners_test.go`) gives every table an owner or the label `archive`.

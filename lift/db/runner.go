@@ -100,6 +100,39 @@ func (r Runner) Fingerprint(ctx context.Context) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// ServerMajor is the PostgreSQL major of the server, from server_version_num. The catalog text, and so the fingerprint, depends
+// on it (see ApprovedFingerprint).
+func (r Runner) ServerMajor(ctx context.Context) (int, error) {
+	if r.DB == nil {
+		return 0, errors.New("schema runner requires a database")
+	}
+	var num int
+	if err := r.DB.QueryRowContext(ctx, "SELECT current_setting('server_version_num')::int").Scan(&num); err != nil {
+		return 0, fmt.Errorf("read server_version_num: %w", err)
+	}
+	return MajorOfVersionNum(num)
+}
+
+// ApprovedFingerprint is the reviewed fresh-install fingerprint for this server's PostgreSQL major; an unreviewed major is
+// refused by name (ErrUnknownServerMajor).
+func (r Runner) ApprovedFingerprint(ctx context.Context) (string, error) {
+	major, err := r.ServerMajor(ctx)
+	if err != nil {
+		return "", err
+	}
+	return ApprovedFingerprint(major)
+}
+
+// BaselineFingerprint is the adoption baseline, given only when this server runs the major it was captured on
+// (ErrBaselineMajor otherwise).
+func (r Runner) BaselineFingerprint(ctx context.Context) (string, error) {
+	major, err := r.ServerMajor(ctx)
+	if err != nil {
+		return "", err
+	}
+	return BaselineFingerprint(major)
+}
+
 // Catalog returns the normalized, ordered entries which are hashed by Fingerprint. It is exposed so
 // adoption tooling can show an actionable catalog diff rather than merely two unrelated digests.
 func (r Runner) Catalog(ctx context.Context) ([]string, error) {

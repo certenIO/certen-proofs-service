@@ -30,8 +30,8 @@ func TestTheSchemaCatalogIsOwnedHere(t *testing.T) {
 			catalog++
 		}
 	}
-	if catalog < 37 || n != catalog {
-		t.Fatalf("%d catalog files, %d owned rows: want one row for each of at least 37 (00000-00034 and two fingerprints)", catalog, n)
+	if catalog < 38 || n != catalog {
+		t.Fatalf("%d catalog files, %d owned rows: want one row for each of at least 38 (00000-00034 and three fingerprints)", catalog, n)
 	}
 }
 
@@ -87,6 +87,8 @@ func TestOwnedPathIsTheCatalogOnly(t *testing.T) {
 	for p, want := range map[string]bool{
 		"db/migrations/00000_baseline.sql": true,
 		"db/schema.fingerprint":            true,
+		"db/schema.pg16.fingerprint":       true,
+		"db/schema.pg17.fingerprint":       false,
 		"db/baseline.fingerprint":          true,
 		"db/runner.go":                     false,
 		"db/migration_00033_test.go":       false,

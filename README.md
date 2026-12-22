@@ -146,7 +146,8 @@ This repository owns the shared schema of `certen_proofs` (VR C14 WP3). Its one 
 the API and before the validators roll. `certen-validator` keeps a byte-identical copy in `db/migrations` and only
 verifies it; `cmd/schemamigrate/owner_test.go` (with `CERTEN_VALIDATOR_DIR`) fails when the copy differs.
 `lift/db/OWNERS.tsv` names, for every table, its owner after the validators retire or the label `archive`.
-A new migration: add the file and its `owned` row in `lift/PROVENANCE.tsv`, update `lift/db/schema.fingerprint`,
+A new migration: add the file and its `owned` row in `lift/PROVENANCE.tsv`, update the approved fingerprint of each reviewed
+PostgreSQL major (`lift/db/schema.fingerprint` for 15, `lift/db/schema.pg16.fingerprint` for 16; any other major is refused by name),
 deploy and run schemamigrate, then copy the file to the validator. At startup the API service checks `certen_schema_history` for every migration in
 `database.RequiredSchema`, by version and SHA-256, and exits if any is missing or different.
 

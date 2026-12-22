@@ -3,6 +3,9 @@ package schema
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -25,17 +28,70 @@ func TestCatalogIsOrderedAndLintClean(t *testing.T) {
 	}
 }
 
-func TestApprovedFingerprintIsValid(t *testing.T) {
-	for name, fingerprintFn := range map[string]func() (string, error){
-		"approved": ApprovedFingerprint,
-		"baseline": BaselineFingerprint,
-	} {
-		fingerprint, err := fingerprintFn()
+// T-44. A fresh install's catalog is the server's own deparse of it, and that text changes between PostgreSQL majors (16 drops
+// the table prefix in a single-relation view). So each reviewed major has its own approved fingerprint, read from its own
+// file; any other major is refused by name, never given another major's value.
+func TestApprovedFingerprintIsPerServerMajor(t *testing.T) {
+	for major, file := range map[int]string{15: "schema.fingerprint", 16: "schema.pg16.fingerprint"} {
+		got, err := ApprovedFingerprint(major)
 		if err != nil {
-			t.Fatalf("%s fingerprint: %v", name, err)
+			t.Fatalf("PostgreSQL %d: %v", major, err)
 		}
-		if len(fingerprint) != 64 {
-			t.Fatalf("%s fingerprint length = %d", name, len(fingerprint))
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := strings.TrimSpace(string(b)); got != want || len(got) != 64 {
+			t.Errorf("PostgreSQL %d: approved fingerprint %q, want the content of %s %q", major, got, file, want)
+		}
+	}
+	for _, major := range []int{-1, 0, 9, 10, 14, 17, 18, 150, 160} {
+		got, err := ApprovedFingerprint(major)
+		if !errors.Is(err, ErrUnknownServerMajor) || got != "" {
+			t.Errorf("PostgreSQL %d: got %q, %v; want ErrUnknownServerMajor and no fingerprint", major, got, err)
+			continue
+		}
+		if want := fmt.Sprintf("PostgreSQL major %d", major); !strings.Contains(err.Error(), want) {
+			t.Errorf("PostgreSQL %d: refusal %q does not name %q", major, err, want)
+		}
+	}
+}
+
+// The adoption baseline was captured from production's catalog on PostgreSQL 15. On any other major it would be compared
+// with text that server never prints, so it is refused by name instead of failing as a mismatch.
+func TestBaselineFingerprintIsPostgres15Only(t *testing.T) {
+	got, err := BaselineFingerprint(15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile("baseline.fingerprint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.TrimSpace(string(b)); got != want || len(got) != 64 {
+		t.Fatalf("baseline %q, want the content of baseline.fingerprint %q", got, want)
+	}
+	for _, major := range []int{0, 14, 16, 17} {
+		got, err := BaselineFingerprint(major)
+		if !errors.Is(err, ErrBaselineMajor) || got != "" {
+			t.Errorf("PostgreSQL %d: got %q, %v; want ErrBaselineMajor and no fingerprint", major, got, err)
+			continue
+		}
+		if want := fmt.Sprintf("PostgreSQL major %d", major); !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "PostgreSQL 15") {
+			t.Errorf("PostgreSQL %d: refusal %q does not name %q and the baseline's PostgreSQL 15", major, err, want)
+		}
+	}
+}
+
+func TestServerMajorIsReadFromServerVersionNum(t *testing.T) {
+	for num, want := range map[int]int{100000: 10, 150020: 15, 160016: 16, 170002: 17, 189999: 18} {
+		if got, err := MajorOfVersionNum(num); err != nil || got != want {
+			t.Errorf("server_version_num %d: major %d, %v; want %d", num, got, err, want)
+		}
+	}
+	for _, num := range []int{-1, 0, 90624, 99999} {
+		if got, err := MajorOfVersionNum(num); err == nil || !strings.Contains(err.Error(), fmt.Sprint(num)) {
+			t.Errorf("server_version_num %d: major %d, %v; want a refusal naming %d", num, got, err, num)
 		}
 	}
 }

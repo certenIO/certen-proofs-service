@@ -27,10 +27,11 @@ const (
 )
 
 // OwnedPath reports whether a path of the lift tree is part of the schema catalog: a migration file directly under
-// db/migrations, or one of the two fingerprints of db/.
+// db/migrations, or one of the fingerprints of db/: the approved one of each reviewed PostgreSQL major (15, 16) and the
+// adoption baseline.
 func OwnedPath(p string) bool {
 	switch p {
-	case "db/schema.fingerprint", "db/baseline.fingerprint":
+	case "db/schema.fingerprint", "db/schema.pg16.fingerprint", "db/baseline.fingerprint":
 		return true
 	}
 	name, ok := strings.CutPrefix(p, "db/migrations/")
