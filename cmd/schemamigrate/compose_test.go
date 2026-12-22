@@ -104,8 +104,8 @@ func TestTheComposeSchemaMigrateServiceRunsSchemamigrate(t *testing.T) {
 		if o.Command != nil {
 			svc.Command = o.Command
 		}
-		if o.Env["DATABASE_URL"] == "" {
-			t.Error("the override does not give schema-migrate its own DATABASE_URL (the login that owns the tables)")
+		if got := o.Env["DATABASE_URL"]; !strings.HasPrefix(got, "${PROOFS_SCHEMA_DATABASE_URL:?") || !strings.HasSuffix(got, "}") {
+			t.Errorf("the override's schema-migrate DATABASE_URL is %q; it must be ${PROOFS_SCHEMA_DATABASE_URL:?...}, the migrator's own login, required (never the API's PROOFS_DATABASE_URL and never an empty default)", got)
 		}
 	} else {
 		t.Error("docker-compose.override.yml does not configure schema-migrate; on the host it would log in with the default credentials")

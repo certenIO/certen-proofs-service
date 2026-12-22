@@ -150,6 +150,14 @@ A new migration: add the file and its `owned` row in `lift/PROVENANCE.tsv`, upda
 deploy and run schemamigrate, then copy the file to the validator. At startup the API service checks `certen_schema_history` for every migration in
 `database.RequiredSchema`, by version and SHA-256, and exits if any is missing or different.
 
+Roles. `schemamigrate -setup-roles`, run once as a superuser with `CERTEN_MIGRATOR_PASSWORD` and
+`CERTEN_RUNTIME_PASSWORD` set, creates `certen_migrator` (owns every object of schema `public`; the only login
+schemamigrate should use) and `certen_runtime` (rows of every table and its sequences, no CREATE, ALTER, DROP or
+TRUNCATE; for the validators and the API). An apply refuses, before writing, a login that does not own the schema
+and the runtime login by name. `cmd/schemamigrate/roles_pg_test.go` proves both and plans every SQL statement of this
+service and of the validators under the runtime login. Until the owner switches the logins, the migrator is today's
+superuser.
+
 `TestRepositorySQLPreparesAgainstSharedSchema` prepares every SQL statement in this service against a
 database migrated to that point (`CERTEN_TEST_DB`). Raise `RequiredSchema` only together with a green run
 of that test against the newer catalog.

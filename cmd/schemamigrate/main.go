@@ -8,6 +8,10 @@
 //
 //	DATABASE_URL=... schemamigrate            # apply pending migrations
 //	DATABASE_URL=... schemamigrate -verify    # report the gap, change nothing
+//	DATABASE_URL=<superuser> CERTEN_MIGRATOR_PASSWORD=... CERTEN_RUNTIME_PASSWORD=... schemamigrate -setup-roles
+//	                                          # once: the migrator and runtime roles (roles.go)
+//
+// Applying refuses, before it writes, a login that cannot own the schema, and the runtime login by name (CheckMigrator).
 package main
 
 import (
@@ -25,6 +29,9 @@ import (
 func main() {
 	verifyOnly := flag.Bool("verify", false, "report whether the schema satisfies this catalog; write nothing")
 	appliedBy := flag.String("applied-by", "schemamigrate", "recorded in certen_schema_history.applied_by")
+	setupRoles := flag.Bool("setup-roles", false, "as a superuser: create the migrator and runtime roles, give the migrator every object, grant the runtime role rows only")
+	migratorRole := flag.String("migrator-role", DefaultMigratorRole, "the role that owns the schema")
+	runtimeRole := flag.String("runtime-role", DefaultRuntimeRole, "the role the validators and the API log in as; it never migrates")
 	flag.Parse()
 
 	dsn := os.Getenv("DATABASE_URL")
@@ -47,6 +54,16 @@ func main() {
 	runner := schema.Runner{DB: db}
 	ctx := context.Background()
 
+	if *setupRoles {
+		err := SetupRoles(ctx, db, Roles{Migrator: *migratorRole, Runtime: *runtimeRole},
+			os.Getenv("CERTEN_MIGRATOR_PASSWORD"), os.Getenv("CERTEN_RUNTIME_PASSWORD"))
+		if err != nil {
+			log.Fatalf("role setup failed: %v", err)
+		}
+		log.Printf("roles %s (owns schema public) and %s (rows only) are set up", *migratorRole, *runtimeRole)
+		return
+	}
+
 	if *verifyOnly {
 		if err := runner.Verify(ctx, required); err != nil {
 			log.Fatalf("schema does NOT satisfy catalog version %s: %v", required, err)
@@ -55,7 +72,11 @@ func main() {
 		return
 	}
 
-	log.Printf("applying catalog through %s", required)
+	user, err := CheckMigrator(ctx, db, *runtimeRole)
+	if err != nil {
+		log.Fatalf("refusing to migrate: %v", err)
+	}
+	log.Printf("applying catalog through %s as %s", required, user)
 	if err := runner.Up(ctx, *appliedBy); err != nil {
 		log.Fatalf("migration failed: %v", err)
 	}
