@@ -362,7 +362,10 @@ func TestRoleStepsNeverHoldReadersUp(t *testing.T) {
 			for _, q := range []string{"SELECT count(*) FROM certen_schema_history", "SELECT count(*) FROM proof_requests", "SELECT count(*) FROM v_attestation_stats"} {
 				start := time.Now()
 				var x int
-				if err := probe.QueryRow(q).Scan(&x); err != nil {
+				pctx, cancel := context.WithTimeout(ctx, 3*time.Second) // a stuck probe is a finding, not a hang
+				err := probe.QueryRowContext(pctx, q).Scan(&x)
+				cancel()
+				if err != nil && time.Since(start) < 3*time.Second {
 					t.Fatalf("%s: probe %s: %v", label, q, err)
 				}
 				if d := time.Since(start); d > worst {
