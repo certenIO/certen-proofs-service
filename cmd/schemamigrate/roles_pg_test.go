@@ -147,6 +147,10 @@ func TestTheRuntimeRoleCannotChangeTheSchemaAndTheMigratorCan(t *testing.T) {
 	if _, err := CheckMigrator(ctx, w.runtime, w.roles.Runtime); !errors.Is(err, ErrNotMigrator) || !strings.Contains(err.Error(), w.roles.Runtime) {
 		t.Errorf("the runtime login was not refused by name: %v", err)
 	}
+	// Any other login that does not own the schema is refused as well, runtime role or not.
+	if _, err := CheckMigrator(ctx, w.runtime, ""); !errors.Is(err, ErrNotMigrator) || !strings.Contains(err.Error(), "does not own the schema") {
+		t.Errorf("a login that does not own the schema was not refused: %v", err)
+	}
 	ddl := []string{
 		"CREATE TABLE c14_rt (x int)",
 		"ALTER TABLE proof_requests ADD COLUMN c14_rt int",
