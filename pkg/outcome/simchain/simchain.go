@@ -169,13 +169,17 @@ func (s *Sim) Do(out any, method string, args ...any) {
 
 const callTries = 4
 
-// repeatable: the chain is the same whether the call reached it once or twice.
+// repeatable: the chain is the same whether the call reached it once or twice: reads, and settings to a given value. Named one by one, so a
+// call added later is not repeated until it is put here.
 func repeatable(method string) bool {
 	switch method {
-	case "evm_setAutomine", "evm_setNextBlockTimestamp", "anvil_setBalance", "anvil_setCode", "anvil_setStorageAt", "anvil_setNonce":
+	case "eth_blockNumber", "eth_chainId", "eth_accounts", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts",
+		"eth_getTransactionReceipt", "eth_getTransactionByHash", "eth_getTransactionCount", "eth_getCode", "eth_getStorageAt", "eth_getBalance",
+		"eth_getProof", "eth_getLogs", "eth_call", "eth_gasPrice", "debug_traceTransaction",
+		"evm_setAutomine", "evm_setNextBlockTimestamp", "anvil_setBalance", "anvil_setCode", "anvil_setStorageAt", "anvil_setNonce":
 		return true
 	}
-	return strings.HasPrefix(method, "eth_") && method != "eth_sendRawTransaction" && method != "eth_sendTransaction" || strings.HasPrefix(method, "debug_")
+	return false
 }
 
 // dropped: the connection to the local chain went away (reset, closed, cut short), so its answer, if any, was not read. Not an answer of the chain.
@@ -186,7 +190,7 @@ func dropped(err error) bool {
 	}
 	m := strings.ToLower(err.Error())
 	return strings.Contains(m, "connection reset") || strings.Contains(m, "forcibly closed") || strings.Contains(m, "wsarecv") ||
-		strings.Contains(m, "broken pipe") || strings.Contains(m, "connection was aborted") || strings.Contains(m, "eof")
+		strings.Contains(m, "broken pipe") || strings.Contains(m, "connection was aborted")
 }
 
 // mine makes one block. A dropped connection is judged by the chain's head: unchanged, it is made again; one more, it was made.
@@ -197,6 +201,12 @@ func (s *Sim) mine(raw *json.RawMessage, args ...any) error {
 	}
 	for try := 1; ; try++ {
 		err = s.RPC.Call(raw, "evm_mine", args...)
+		if err == nil && try > 1 {
+			// made again after a drop: one block more than before, or the first was made after all and this is a second
+			if now, herr := s.head(); herr != nil || now != before+1 {
+				return fmt.Errorf("evm_mine made again after a dropped connection: the head is %d, it was %d (%v)", now, before, herr)
+			}
+		}
 		if err == nil || !dropped(err) {
 			return err
 		}
