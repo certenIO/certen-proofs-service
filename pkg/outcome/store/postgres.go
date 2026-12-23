@@ -169,7 +169,7 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 	var said [][]byte
 	if len(pushes) > 0 {
 		var all []Push
-		if all, err = pushesIn(ctx, tx, ofLeg, n(k.ChainID), k.Kernel, k.Kind, k.TxHash); err != nil {
+		if all, err = pushesIn(ctx, tx, pushesOfLeg, n(k.ChainID), k.Kernel, k.Kind, k.TxHash); err != nil {
 			return err
 		}
 		for _, x := range all {
@@ -199,10 +199,19 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 
 const ofLeg = `chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`
 
+// The two reads of pushes, each one whole statement: a query put together at run time cannot be prepared by the
+// schema gate (pkg/database TestRepositorySQLPreparesAgainstSharedSchema), and its fragments fail there (T-36).
+const pushColumns = `id, chain_id, kernel, kind, tx_hash, body, coalesce(end_state, '')`
+
+const pushesOfLeg = `SELECT ` + pushColumns + ` FROM kernel_status_pushes p WHERE ` + ofLeg + ` ORDER BY id`
+
+const waitingPushes = `SELECT ` + pushColumns + ` FROM kernel_status_pushes p WHERE end_state IS NULL AND NOT EXISTS (SELECT 1 FROM kernel_status_pushes r WHERE r.end_state = 'refused'
+		AND (r.chain_id, r.kernel, r.kind, r.tx_hash) = (p.chain_id, p.kernel, p.kind, p.tx_hash)) ORDER BY id`
+
 func pushesIn(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, where string, args ...any) ([]Push, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id, chain_id, kernel, kind, tx_hash, body, coalesce(end_state, '') FROM kernel_status_pushes p WHERE `+where+` ORDER BY id`, args...)
+}, query string, args ...any) ([]Push, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -219,12 +228,11 @@ func pushesIn(ctx context.Context, db interface {
 }
 
 func (p *Postgres) Pushes(ctx context.Context, k Key) ([]Push, error) {
-	return pushesIn(ctx, p.db, ofLeg, n(k.ChainID), k.Kernel, k.Kind, k.TxHash)
+	return pushesIn(ctx, p.db, pushesOfLeg, n(k.ChainID), k.Kernel, k.Kind, k.TxHash)
 }
 
 func (p *Postgres) WaitingPushes(ctx context.Context) ([]Push, error) {
-	return pushesIn(ctx, p.db, `end_state IS NULL AND NOT EXISTS (SELECT 1 FROM kernel_status_pushes r WHERE r.end_state = 'refused'
-		AND (r.chain_id, r.kernel, r.kind, r.tx_hash) = (p.chain_id, p.kernel, p.kind, p.tx_hash))`)
+	return pushesIn(ctx, p.db, waitingPushes)
 }
 
 func (p *Postgres) EndPush(ctx context.Context, id int64, end string) error {

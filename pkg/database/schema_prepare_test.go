@@ -30,7 +30,12 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 		t.Fatal("no SQL statements discovered")
 	}
 	t.Logf("preparing %d distinct statements", len(statements))
+	own := map[string][]serviceSQL{}
 	for _, statement := range statements {
+		if prefix := ownSchemaOf(statement.Source); prefix != "" {
+			own[prefix] = append(own[prefix], statement)
+			continue
+		}
 		prepared, err := testDB.PrepareContext(ctx, statement.SQL)
 		if err != nil {
 			t.Errorf("prepare %s: %v", statement.Source, err)
@@ -38,6 +43,69 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 		}
 		prepared.Close()
 	}
+	for prefix, list := range own {
+		prepareAgainstOwnSchema(t, ctx, prefix, list)
+	}
+}
+
+// ownSchemas: packages whose SQL runs against a database of their own, not the shared schema, with the file that
+// makes it. Their statements are prepared against that schema instead (T-36): every statement is still checked,
+// against the tables it really meets. The outcome worker's store is in its own database (C07 DESIGN 3.0).
+var ownSchemas = map[string]string{
+	"pkg/outcome/store/": "pkg/outcome/store/schema.sql",
+}
+
+func ownSchemaOf(source string) string {
+	for prefix := range ownSchemas {
+		if strings.HasPrefix(source, prefix) {
+			return prefix
+		}
+	}
+	return ""
+}
+
+// prepareAgainstOwnSchema applies the package's schema file in a throwaway namespace inside one transaction, prepares
+// each statement there and rolls everything back, so the shared test database is left as it was.
+func prepareAgainstOwnSchema(t *testing.T, ctx context.Context, prefix string, list []serviceSQL) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(ownSchemas[prefix])))
+	if err != nil {
+		t.Fatalf("read the schema of %s: %v", prefix, err)
+	}
+	var body []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed == "BEGIN;" || trimmed == "COMMIT;" {
+			continue // the file is its own transaction; here it runs inside ours
+		}
+		body = append(body, line)
+	}
+	tx, err := testDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "CREATE SCHEMA t36_own; SET LOCAL search_path = t36_own, pg_catalog"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, strings.Join(body, "\n")); err != nil {
+		t.Fatalf("apply %s: %v", ownSchemas[prefix], err)
+	}
+	for _, statement := range list {
+		// One savepoint each, so a statement that fails does not abort the transaction for the rest.
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT t36_each"); err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := tx.PrepareContext(ctx, statement.SQL)
+		if err != nil {
+			t.Errorf("prepare %s against %s: %v", statement.Source, ownSchemas[prefix], err)
+			if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT t36_each"); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		prepared.Close()
+	}
+	t.Logf("prepared %d statements of %s against %s", len(list), prefix, ownSchemas[prefix])
 }
 
 type serviceSQL struct {
