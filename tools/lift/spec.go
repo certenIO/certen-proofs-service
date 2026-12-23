@@ -4,7 +4,7 @@ import "strings"
 
 // The pinned sources. A change of either is a new lift: run the tool again and review the diff.
 const (
-	ivCommit = "5abef2fbc921b002e24dc40b5cbe170bd72b4ea0"
+	ivCommit = "0151a8c3c4707eb956af0d86b0cdd66d2befcca2"
 	maCommit = "a8c9131ec48bce668c5d70ec2ae4e115e09b1386"
 )
 
