@@ -58,9 +58,14 @@ func dropping(t *testing.T) (*Sim, *dropper) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mine := strings.Contains(string(body), `"`+d.which.Load().(string)+`"`)
-		if mine && d.late != nil {
-			forward(d.late) // the call that was on its way lands first
+		d.mu.Lock()
+		late := d.late
+		if mine {
 			d.late = nil
+		}
+		d.mu.Unlock()
+		if mine && late != nil {
+			forward(late) // the call that was on its way lands first
 		}
 		if m := d.mode.Load(); m != keep && mine {
 			d.mode.Store(keep) // one drop
@@ -71,7 +76,9 @@ func dropping(t *testing.T) (*Sim, *dropper) {
 				forward(body)
 				forward(body)
 			case dropLate:
+				d.mu.Lock()
 				d.late = body
+				d.mu.Unlock()
 			}
 			conn, _, err := w.(http.Hijacker).Hijack()
 			if err != nil {
