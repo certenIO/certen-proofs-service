@@ -141,17 +141,89 @@ func Start(t testing.TB, chainID uint64) *Sim {
 	return s
 }
 
-// Do is one call to the chain itself; the test ends when it fails.
+// Do is one call to the chain itself; the test ends when it fails. The local chain may drop a connection under load (the call did
+// or did not reach it): a read or a setting that is the same when made twice is asked again, a block is made again only when the
+// chain shows none was made, and anything else ends the test as before.
 func (s *Sim) Do(out any, method string, args ...any) {
 	s.t.Helper()
 	var raw json.RawMessage
-	err := s.RPC.Call(&raw, method, args...)
+	var err error
+	if method == "evm_mine" {
+		err = s.mine(&raw, args...)
+	} else {
+		for try := 1; ; try++ {
+			raw = nil
+			if err = s.RPC.Call(&raw, method, args...); err == nil || try == callTries || !repeatable(method) || !dropped(err) {
+				break
+			}
+			time.Sleep(time.Duration(try) * 100 * time.Millisecond)
+		}
+	}
 	if err == nil && out != nil {
 		err = json.Unmarshal(raw, out)
 	}
 	if err != nil {
 		s.t.Fatalf("%s: %v", method, err)
 	}
+}
+
+const callTries = 4
+
+// repeatable: the chain is the same whether the call reached it once or twice.
+func repeatable(method string) bool {
+	switch method {
+	case "evm_setAutomine", "evm_setNextBlockTimestamp", "anvil_setBalance", "anvil_setCode", "anvil_setStorageAt", "anvil_setNonce":
+		return true
+	}
+	return strings.HasPrefix(method, "eth_") && method != "eth_sendRawTransaction" && method != "eth_sendTransaction" || strings.HasPrefix(method, "debug_")
+}
+
+// dropped: the connection to the local chain went away (reset, closed, cut short), so its answer, if any, was not read. Not an answer of the chain.
+func dropped(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "connection reset") || strings.Contains(m, "forcibly closed") || strings.Contains(m, "wsarecv") ||
+		strings.Contains(m, "broken pipe") || strings.Contains(m, "connection was aborted") || strings.Contains(m, "eof")
+}
+
+// mine makes one block. A dropped connection is judged by the chain's head: unchanged, it is made again; one more, it was made.
+func (s *Sim) mine(raw *json.RawMessage, args ...any) error {
+	before, err := s.head()
+	if err != nil {
+		return err
+	}
+	for try := 1; ; try++ {
+		err = s.RPC.Call(raw, "evm_mine", args...)
+		if err == nil || !dropped(err) {
+			return err
+		}
+		now, herr := s.head()
+		switch {
+		case herr != nil:
+			return fmt.Errorf("%w; and the head cannot be read after it: %v", err, herr)
+		case now == before+1:
+			return nil // it was made; its answer is lost
+		case now != before || try == callTries:
+			return fmt.Errorf("%w; the head is %d, it was %d", err, now, before)
+		}
+		time.Sleep(time.Duration(try) * 100 * time.Millisecond)
+	}
+}
+
+// head is the newest block's number, asked again when the connection drops.
+func (s *Sim) head() (uint64, error) {
+	var n hexutil.Uint64
+	var err error
+	for try := 1; try <= callTries; try++ {
+		if err = s.RPC.Call(&n, "eth_blockNumber"); err == nil || !dropped(err) {
+			break
+		}
+		time.Sleep(time.Duration(try) * 100 * time.Millisecond)
+	}
+	return uint64(n), err
 }
 
 // Find is the transaction of the history whose hash begins so.
