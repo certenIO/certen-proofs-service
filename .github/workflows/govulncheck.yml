@@ -4,9 +4,9 @@ name: govulncheck
 # build. There is no continue-on-error and no allowlist. A finding is fixed by raising the dependency (or the Go patch
 # release, which setup-go resolves to the newest 1.26.x) and never by excluding the advisory.
 #
-# The Go line of go.mod is 1.26.10 on purpose: with Go 1.25.14, the last release of the 1.25 line, govulncheck reports
-# reachable standard-library advisories (crypto/x509, net/http, net/textproto) whose fixes exist only from 1.26.9 and 1.26.10,
-# so a 1.25 build of this service ships known vulnerable code. go.mod refuses a toolchain older than the first fixed one.
+# The Go line of go.mod is the first patch release that fixes every reachable standard-library advisory: 1.26.12 since
+# 2026-12-23 (net/http and mime/multipart, fixed in 1.26.11 and 1.26.12), after 1.26.10 (crypto/x509, net/http,
+# net/textproto). go.mod refuses a toolchain older than the first fixed one, so no build ships known vulnerable code.
 #
 # govulncheck is pinned to an exact release (v1.7.0 is the newest release whose own go.mod needs only Go 1.25.0, so it
 # builds under the toolchain this job installs). Raise the pin deliberately, in a commit of its own.

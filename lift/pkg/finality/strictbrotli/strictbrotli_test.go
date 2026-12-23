@@ -133,20 +133,21 @@ func TestEveryTruncationIsRefusedAndEveryCompleteStreamAccepted(t *testing.T) {
 	}
 }
 
-func TestTheEmptyStreamIsRefusedAndTheLibraryAloneIsLenient(t *testing.T) {
+func TestTheEmptyStreamIsRefusedAndACutStreamIsRefusedByTheLibraryToo(t *testing.T) {
 	if _, _, err := Decompress(nil, 10); !errors.Is(err, ErrEmpty) {
 		t.Fatalf("nil: %v", err)
 	}
 	if _, _, err := Decompress([]byte{}, 10); !errors.Is(err, ErrEmpty) {
 		t.Fatalf("empty: %v", err)
 	}
-	// the defect this package exists for, pinned: the library returns a prefix and a nil error for a stream cut by one byte. If
-	// a library update fixes it this test fails: re-derive the soundness argument in the package comment before relaxing it.
+	// The library's own answer to a stream cut by one byte, pinned. Up to v1.1.1 it returned a prefix and a nil error (the defect
+	// this package was written for); from v1.2.7 its Reader turns the source's io.EOF before the stream's end into
+	// io.ErrUnexpectedEOF. Decompress does not rely on either: its source never answers io.EOF (see the package comment). If the
+	// library's answer changes again this test fails: re-derive the argument in the package comment before changing the pin.
 	msg := bytes.Repeat([]byte("0123456789"), 4)[:35]
 	c := compress(t, msg, 5, 22)
-	lenient, err := io.ReadAll(brotli.NewReader(bytes.NewReader(c[:len(c)-1])))
-	if err != nil || len(lenient) >= len(msg) || len(lenient) == 0 {
-		t.Fatalf("the library's behaviour on a stream cut by one byte changed (%d of %d bytes, err %v)", len(lenient), len(msg), err)
+	if _, err := io.ReadAll(brotli.NewReader(bytes.NewReader(c[:len(c)-1]))); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("the library's answer to a stream cut by one byte changed: err %v", err)
 	}
 	if _, _, err := Decompress(c[:len(c)-1], 100); err == nil {
 		t.Fatal("the wrapper accepted a stream cut by one byte")

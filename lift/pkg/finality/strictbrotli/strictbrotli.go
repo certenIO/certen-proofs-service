@@ -2,11 +2,13 @@
 
 // Package strictbrotli is the one Brotli decompression the finality verifiers use (Arbitrum batches and messages, OP channels).
 //
-// Why it exists. github.com/andybalholm/brotli's Reader answers a clean io.EOF when its source is exhausted while the decoder
-// still needs input and has no output pending (reader.go: `if m == 0 { return 0, readErr }` at the top of Read). io.ReadAll over
-// it therefore returns a PREFIX of a stream that was cut short, with a nil error. Nitro's arbcompress (the reference brotli C
-// decoder) and every standard decoder refuse such a stream, so a verifier built on the library alone could accept a message the
-// sequencer never posted. Decompress here refuses every incomplete stream, the empty stream, and any byte after a complete one.
+// Why it exists. Up to v1.1.1, github.com/andybalholm/brotli's Reader answered a clean io.EOF when its source was exhausted while
+// the decoder still needed input and had no output pending (reader.go: `if m == 0 { return 0, readErr }` at the top of Read).
+// io.ReadAll over it therefore returned a PREFIX of a stream that was cut short, with a nil error. Nitro's arbcompress (the
+// reference brotli C decoder) and every standard decoder refuse such a stream, so a verifier built on the library alone could
+// accept a message the sequencer never posted. From v1.2.7 the library turns that io.EOF into io.ErrUnexpectedEOF; the verdict
+// stays here all the same, in one place that does not depend on how the library treats its source's io.EOF (the source below
+// never answers io.EOF). Decompress refuses every incomplete stream, the empty stream, and any byte after a complete one.
 //
 // How completeness is established. The source handed to the decoder serves the input, then ONE probe byte, then a non-EOF
 // error. After a complete stream the decoder is in its done state, where it consumes nothing and Read returns
