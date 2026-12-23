@@ -43,8 +43,12 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 		}
 		prepared.Close()
 	}
-	for prefix, list := range own {
-		prepareAgainstOwnSchema(t, ctx, prefix, list)
+	for prefix := range ownSchemas {
+		if len(own[prefix]) == 0 {
+			t.Errorf("no statement of %s was collected: its own-schema check would pass without checking anything", prefix)
+			continue
+		}
+		prepareAgainstOwnSchema(t, ctx, prefix, own[prefix])
 	}
 }
 
@@ -86,6 +90,14 @@ func prepareAgainstOwnSchema(t *testing.T, ctx context.Context, prefix string, l
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, "CREATE SCHEMA t36_own; SET LOCAL search_path = t36_own, pg_catalog"); err != nil {
 		t.Fatal(err)
+	}
+	// Only the throwaway namespace may resolve a table name: a shared table of the same name must not satisfy a statement.
+	var schemas string
+	if err := tx.QueryRowContext(ctx, "SELECT array_to_string(current_schemas(false), ',')").Scan(&schemas); err != nil {
+		t.Fatal(err)
+	}
+	if schemas != "t36_own,pg_catalog" {
+		t.Fatalf("own-schema search path is %q, want only t36_own and pg_catalog", schemas)
 	}
 	if _, err := tx.ExecContext(ctx, strings.Join(body, "\n")); err != nil {
 		t.Fatalf("apply %s: %v", ownSchemas[prefix], err)
