@@ -364,6 +364,22 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 			return err
 		}
 	}
+	// Whoever builds the evidence of an outcome, and whenever, makes the same core. The verifier is asked after this: what it refuses contradicts all the same.
+	known := []store.State{l.Own}
+	for _, x := range lines {
+		if x.State != nil {
+			known = append(known, *x.State)
+		}
+	}
+	for _, x := range known {
+		if x.BlockHash == is.BlockHash && x.Evidence != is.Evidence {
+			about, kind := worker.Contradiction(l.Key, is.Block)
+			if err := r.Trouble(all, about, kind, worker.Differ(x.Evidence, is.Evidence)); err != nil {
+				return err
+			}
+			break
+		}
+	}
 	rests, err := r.Rests(ctx, file, l.Leg, is)
 	if err != nil {
 		return err
