@@ -33,7 +33,7 @@ var patience = map[string]time.Duration{
 	// It lasts until the chain has been read once more.
 	"contradictory_entry": 3 * time.Hour,
 	// These are no holds, but standstills.
-	outcomeLate: 10 * time.Minute, poolWaits: 5 * time.Minute, lockWaits: 5 * time.Minute,
+	pinsUnread: 24 * time.Hour, outcomeLate: 10 * time.Minute, poolWaits: 5 * time.Minute, lockWaits: 5 * time.Minute,
 	noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
 

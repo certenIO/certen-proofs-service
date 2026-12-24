@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"strings"
 	"testing"
@@ -146,6 +147,34 @@ func TestFinalityOverdue(t *testing.T) {
 	look(23*time.Hour, "urgent")
 	w.Level3 = nil
 	look(24*time.Hour, "urgent")
+}
+
+func TestPins(t *testing.T) {
+	w, _, _ := alone(t)
+	var missing []string
+	var fails error
+	began := w.now()
+	look := func(after time.Duration, want, unread string) {
+		t.Helper()
+		at := began.Add(after)
+		w.Now = func() time.Time { return at }
+		if err := w.pins(ctx, base, func(context.Context, uint64) ([]string, error) { return missing, fails }); err != nil {
+			t.Fatal(err)
+		}
+		if a, b := level(t, w, notPinned), level(t, w, pinsUnread); a != want || b != unread {
+			t.Errorf("after %s: %q and %q, not %q and %q", after, a, b, want, unread)
+		}
+	}
+	look(0, "", "")
+	missing = []string{"game_impl 0x01"}
+	look(time.Hour, "warn", "")
+	missing, fails = nil, errors.New("no node answers")
+	look(2*time.Hour, "warn", "") // an error is not the end of it
+	look(27*time.Hour, "warn", "warn")
+	missing, fails = []string{"game_impl 0x01"}, nil
+	look(28*time.Hour, "warn", "")
+	missing = nil
+	look(29*time.Hour, "", "")
 }
 
 func TestContradiction(t *testing.T) {

@@ -51,7 +51,7 @@ func TestRunBringsFinality(t *testing.T) {
 	if err := s.SetState(ctx, l.Key, is); err != nil {
 		t.Fatal(err)
 	}
-	c.Finality = &final.Config{L1Archive: []string{"http://127.0.0.1:1"}}
+	c.Finality = &final.Config{L1Archive: []string{"http://127.0.0.1:1"}, L1RPC: []string{"http://127.0.0.1:1"}}
 	var out lockedBuffer
 	done := make(chan error)
 	running, end := context.WithCancel(ctx)
