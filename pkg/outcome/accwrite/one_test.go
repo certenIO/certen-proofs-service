@@ -1,0 +1,99 @@
+package accwrite
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+)
+
+// A test network with one operator: two of its nodes do, when the config names the network as the nodes do. Everywhere else two operators are needed.
+func TestOneOperatorNetwork(t *testing.T) {
+	leg := func(w *world) store.Leg { // as the worker keeps it when one operator's nodes gave it
+		l := w.leg(store.NewMemory(), base, 1, "")
+		l.Operators = 1
+		s := w.outcome[l.Key]
+		raw := []byte(`{"additions":[{"core":"` + s.Evidence + `","kind":"state"}],"core":{"leg":1},"format":"zkev-file/1","segments":[]}`)
+		if err := errors.Join(w.store.AddLeg(ctx, l), w.store.PutFile(ctx, s.File, raw), w.store.SetState(ctx, l.Key, s)); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	on := func(name string) *world {
+		w := newWorld(t)
+		w.l.network, w.one = "DevNet", name
+		return w
+	}
+
+	w := on("DevNet")
+	l := leg(w)
+	w.read = func(accumulate.Node) (accumulate.Record, error) { return l.Record, nil }
+	w.passes(w.start(), 3)
+	w.written(l)
+	if !strings.Contains(strings.Join(w.heard, "\n"), `NOTE: the writer takes two nodes of one operator for two operators, for this is the test network "DevNet"`) {
+		t.Error("nobody hears of it")
+	}
+
+	for name, x := range map[string]struct {
+		one   string
+		spoil func(*world)
+		want  string
+	}{
+		"another network":  {"Kermit", func(*world) {}, `of the network "DevNet"`},
+		"another case":     {"devnet", func(*world) {}, `of the network "DevNet"`},
+		"the main network": {"MainNet", func(w *world) { w.l.network = "MainNet" }, "never for the main network"},
+		"one node":         {"DevNet", func(w *world) { w.nodes = w.nodes[:1] }, "two nodes"},
+		"one node is away": {"DevNet", func(w *world) { w.nodes[1].set(func(string, map[string]any, map[string]any) error { return errDead }) }, "two nodes"},
+		"one node, twice":  {"DevNet", func(w *world) { w.nodes[1] = w.nodes[0] }, "lead to one node"},
+		"one is of another": {"DevNet", func(w *world) {
+			w.nodes[1].set(func(kind string, _ map[string]any, a map[string]any) error {
+				if kind == "node-info" {
+					a["network"] = "MainNet"
+				}
+				return nil
+			})
+		}, `of the network "MainNet"`},
+	} {
+		w := on(x.one)
+		x.spoil(w)
+		if _, err := w.writer(w.store); err == nil || !strings.Contains(err.Error(), x.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+
+	// one of the two nodes must not be silent about the leg, nor say something else of it
+	for name, second := range map[string]func(l store.Leg) (accumulate.Record, error){
+		"silent":       func(store.Leg) (accumulate.Record, error) { return accumulate.Record{}, errDead },
+		"another time": func(l store.Leg) (accumulate.Record, error) { l.Record.Time++; return l.Record, nil },
+	} {
+		w := on("DevNet")
+		l := leg(w)
+		w.read = func(n accumulate.Node) (accumulate.Record, error) {
+			if n.API == w.nodes[1].url {
+				return second(l)
+			}
+			return l.Record, nil
+		}
+		w.passes(w.start(), 3)
+		if w.l.submitted != 0 || w.alarms("too_few_operators") != 1 {
+			t.Errorf("%s: written on the word of one node", name)
+		}
+	}
+
+	// one node shows nothing of the account: nothing is known, and nothing written
+	w = on("DevNet")
+	l = leg(w)
+	w.read = func(accumulate.Node) (accumulate.Record, error) { return l.Record, nil }
+	x := w.start()
+	w.nodes[1].set(func(kind string, _ map[string]any, _ map[string]any) error {
+		if kind == "chain" {
+			return errDead
+		}
+		return nil
+	})
+	if w.passes(x, 3); w.l.submitted != 0 {
+		t.Error("written though one node only shows the account")
+	}
+}

@@ -54,7 +54,8 @@ type Writer struct {
 	Name     string // of this worker, for people
 	Log      func(format string, args ...any)
 	Now      func() time.Time
-	Beat     func() // after each pass, for the watch; nil: nobody listens
+	Read     func(ctx context.Context, n accumulate.Node, txHash [32]byte) (accumulate.Record, error) // a transaction from one node; nil: accumulate.Read
+	Beat     func()                                                                                   // after each pass, for the watch; nil: nobody listens
 	key      ed25519.PrivateKey
 	own      [32]byte
 	known    map[string]bool // keys of the book
@@ -79,7 +80,7 @@ func New(ctx context.Context, w Writer) (*Writer, error) {
 	for _, n := range w.Nodes {
 		operators[n.Operator] = true
 	}
-	if len(operators) < 2 {
+	if len(operators) < 2 && w.OneOperatorNetwork == "" {
 		return nil, errors.New("the writer needs the Accumulate nodes of two operators, whatever accumulateOperators says")
 	}
 	var err error
@@ -101,9 +102,18 @@ func New(ctx context.Context, w Writer) (*Writer, error) {
 	if w.Now == nil {
 		w.Now = time.Now
 	}
+	if w.Read == nil {
+		w.Read = func(ctx context.Context, n accumulate.Node, txHash [32]byte) (accumulate.Record, error) {
+			r, _, err := accumulate.Read(ctx, []accumulate.Node{n}, txHash)
+			return r, err
+		}
+	}
 	p, err := w.rules(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("the writer: %w", err)
+	}
+	if w.OneOperatorNetwork != "" {
+		w.Log("NOTE: the writer takes two nodes of one operator for two operators, for this is the test network %q", w.OneOperatorNetwork)
 	}
 	w.Log("the writer: key %x on %s, %d.%02d credits, open chains %v", w.own[:4], w.Page, p.credits/100, p.credits%100, w.Chains)
 	return &w, nil
@@ -496,7 +506,7 @@ func (w *Writer) claim(ctx context.Context, v view, due []task, rulings []store.
 		if !open && none { // the gate of the worker says `verified` without us
 			continue
 		}
-		if t.leg.Operators < 2 {
+		if !w.given(ctx, t.leg) {
 			if err := w.trouble(ctx, subject(k), "too_few_operators", "no entry for a leg that the nodes of two operators have not given"); err != nil {
 				return made, err
 			}

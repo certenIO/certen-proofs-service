@@ -315,6 +315,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		if err != nil {
 			return err
 		}
+		w.OneOperatorNetwork = c.Writer.OneOperatorNetwork
 		w.Beat("writer")
 		writing, stop := context.WithCancel(ctx)
 		wrote := make(chan struct{})

@@ -262,6 +262,17 @@ func (n Node) commit(ctx context.Context, url string, height uint64) (time.Time,
 	}
 }
 
+// Info is what a node says of itself: the name of its network, and which node it is.
+type Info struct {
+	Peer    string `json:"peerID"`
+	Network string `json:"network"`
+}
+
+// Info asks for it.
+func (n Node) Info(ctx context.Context) (i Info, err error) {
+	return i, n.ask(ctx, "node-info", map[string]any{}, &i)
+}
+
 func (n Node) query(ctx context.Context, scope string, query map[string]any, out any) error {
 	return n.ask(ctx, "query", map[string]any{"scope": scope, "query": query}, out)
 }

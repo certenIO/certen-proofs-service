@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
 // Config is the writer's part of the worker's config. Without it nothing is written.
@@ -31,6 +32,9 @@ type Config struct {
 	Pinned []string `json:"pinned"`
 	// Chains are those whose legs get an entry. Every other chain is closed.
 	Chains []uint64 `json:"chains"`
+	// OneOperatorNetwork is the name of a test network that one operator runs, as its nodes say it (node-info: Kermit calls itself "DevNet"). There two
+	// nodes of that operator do for what elsewhere needs two operators. "": nowhere. It is never taken for the main network.
+	OneOperatorNetwork string `json:"oneOperatorNetwork"`
 }
 
 // check looks at the form only.
@@ -43,6 +47,9 @@ func (c Config) check() error {
 		if b, err := hex.DecodeString(h); err != nil || len(b) != 32 || h != strings.ToLower(h) {
 			return errors.New("the writer: a key or a transaction that is not named by 64 small hex digits")
 		}
+	}
+	if strings.Contains(strings.ToLower(c.OneOperatorNetwork), "main") {
+		return errors.New("the writer: oneOperatorNetwork is for test networks, and never for the main network")
 	}
 	for i, x := range c.Chains {
 		if x == 0 || slices.Contains(c.Chains[:i], x) {
@@ -92,9 +99,12 @@ type page struct {
 var errRules = errors.New("the account is not the writer's alone")
 
 func (w *Writer) rules(ctx context.Context) (p page, err error) {
+	if err := w.oneOperator(ctx); err != nil {
+		return page{}, err
+	}
 	seen, answers := map[string]bool{}, 0
 	var errs []error
-	for _, n := range w.Nodes {
+	for i, n := range w.Nodes {
 		x, err := w.rulesOn(ctx, n)
 		if errors.Is(err, errRules) {
 			return page{}, fmt.Errorf("%s: %w", n.Operator, err)
@@ -110,12 +120,78 @@ func (w *Writer) rules(ctx context.Context) (p page, err error) {
 			return page{}, errors.New("the nodes show two versions of the key page")
 		}
 		p.last, p.credits = max(p.last, x.last), min(p.credits, x.credits)
-		seen[n.Operator] = true
+		seen[w.witness(i)] = true
 	}
 	if len(seen) < 2 {
-		return page{}, errors.Join(append(errs, errors.New("the nodes of two operators must say who may write to the account"))...)
+		return page{}, errors.Join(append(errs, fmt.Errorf("the nodes of two %s must say who may write to the account", w.witnesses()))...)
 	}
 	return p, nil
+}
+
+// witness is who speaks through a node: its operator, or on a network of one operator the node itself.
+func (w *Writer) witness(i int) string {
+	if w.OneOperatorNetwork != "" {
+		return fmt.Sprint(i)
+	}
+	return w.Nodes[i].Operator
+}
+
+func (w *Writer) witnesses() string {
+	if w.OneOperatorNetwork != "" {
+		return "machines"
+	}
+	return "operators"
+}
+
+// oneOperator holds the setting against what the nodes say: every one that answers is of just that network, two answer, and no two are the same.
+func (w *Writer) oneOperator(ctx context.Context) error {
+	if w.OneOperatorNetwork == "" {
+		return nil
+	}
+	var errs []error
+	peers := map[string]bool{}
+	for _, n := range w.Nodes {
+		i, err := n.Info(ctx)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", n.Operator, err))
+			continue
+		}
+		if i.Network != w.OneOperatorNetwork {
+			return fmt.Errorf("%w: a node of %s is of the network %.40q, and oneOperatorNetwork is %q", errRules, n.Operator, i.Network, w.OneOperatorNetwork)
+		}
+		if i.Peer == "" || peers[i.Peer] {
+			return fmt.Errorf("%w: two addresses lead to one node, or a node does not say which it is", errRules)
+		}
+		peers[i.Peer] = true
+	}
+	if len(peers) < 2 {
+		return errors.Join(append(errs, errors.New("two nodes of the network's operator must answer"))...)
+	}
+	return nil
+}
+
+// given is whether two witnesses have given the leg. On a network of one operator the store cannot say so, for it counts operators: there every node is
+// asked for the transaction again, and two must give just what the store has.
+func (w *Writer) given(ctx context.Context, l store.Leg) bool {
+	if l.Operators >= 2 || w.OneOperatorNetwork == "" {
+		return l.Operators >= 2
+	}
+	hash, err := hex.DecodeString(strings.TrimPrefix(l.TxHash, "0x"))
+	if err != nil || len(hash) != 32 {
+		return false
+	}
+	same := 0
+	for _, n := range w.Nodes {
+		r, err := w.Read(ctx, n, [32]byte(hash))
+		if err != nil {
+			continue // it says nothing
+		}
+		if !bytes.Equal(r.Transaction, l.Record.Transaction) || r.Block != l.Record.Block || r.Time != l.Record.Time {
+			return false
+		}
+		same++
+	}
+	return same >= 2
 }
 
 func (w *Writer) rulesOn(ctx context.Context, n accumulate.Node) (p page, err error) {

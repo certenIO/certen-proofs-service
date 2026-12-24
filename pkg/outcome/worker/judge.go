@@ -95,6 +95,8 @@ type Worker struct {
 	Build string
 	// Now is the clock; nil is the real one.
 	Now func() time.Time
+	// OneOperatorNetwork is the test network on which one operator's word is taken for two, for the report; "": none.
+	OneOperatorNetwork string
 	// Others gives the legs that another writer serves, for the report; nil: nobody knows them.
 	Others func() []store.Elsewhere
 

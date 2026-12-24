@@ -54,6 +54,7 @@ type ledger struct {
 	submitted int
 	authority string
 	keys      []string
+	network   string
 	keep      bool // nothing that was sent reaches a block
 }
 
@@ -146,6 +147,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	records := l.records[:max(len(l.records)-s.lag, 0)]
 	switch rng, _ := q.Params.Query["range"].(map[string]any); {
+	case kind == "node-info":
+		out = map[string]any{"network": l.network, "peerID": s.url}
 	case kind == "submit":
 		l.submitted++
 		l.waiting = append(l.waiting, q.Params.Envelope)
@@ -214,6 +217,8 @@ type world struct {
 	verify  func(file []byte, k store.Key) error // may spoil the verifier
 	outcome map[store.Key]store.State
 	chains  []uint64
+	one     string // oneOperatorNetwork: then both nodes are of one operator
+	read    func(n accumulate.Node) (accumulate.Record, error)
 }
 
 func newWorld(t *testing.T) *world {
@@ -236,7 +241,7 @@ func newWorld(t *testing.T) *world {
 }
 
 func (w *world) config() Config {
-	return Config{Account: account, Page: pageURL, KeyFile: w.key, OtherKeys: []string{hashName(keyOf(1)), hashName(keyOf(3))}, Chains: w.chains}
+	return Config{OneOperatorNetwork: w.one, Account: account, Page: pageURL, KeyFile: w.key, OtherKeys: []string{hashName(keyOf(1)), hashName(keyOf(3))}, Chains: w.chains}
 }
 
 func (w *world) time() time.Time { w.l.mu.Lock(); defer w.l.mu.Unlock(); return w.l.now }
@@ -259,9 +264,14 @@ func (w *world) writer(s store.Store) (*Writer, error) {
 	gate := &worker.Worker{Store: s, Log: w.log, Now: w.time, Build: "test"}
 	var nodes []accumulate.Node
 	for i, n := range w.nodes {
-		nodes = append(nodes, accumulate.Node{Operator: fmt.Sprint("op", i), API: n.url})
+		operator := fmt.Sprint("op", i)
+		if w.one != "" {
+			operator = "op"
+		}
+		nodes = append(nodes, accumulate.Node{Operator: operator, API: n.url})
 	}
 	return New(ctx, Writer{Config: w.config(), Nodes: nodes, Store: s, Log: w.log, Now: w.time, Name: "w",
+		Read: func(_ context.Context, n accumulate.Node, _ [32]byte) (accumulate.Record, error) { return w.read(n) },
 		Gate: func(ctx context.Context, l store.Leg) (*worker.Verified, error) {
 			return gate.Gate(ctx, honest{w, l}, l)
 		}})

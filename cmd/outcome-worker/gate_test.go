@@ -164,6 +164,31 @@ func TestRunAsksTheVerifier(t *testing.T) {
 		s := store.NewMemory()
 		verified(t, s, built(t, s))
 	})
+	t.Run("then its evidence is served, and not before", func(t *testing.T) {
+		c.Evidence = "127.0.0.1:0"
+		defer func() { c.Evidence = "" }()
+		for name, want := range map[string]int{"good": http.StatusOK, "other": http.StatusNotFound} {
+			s := store.NewMemory()
+			l := built(t, s)
+			got := 0
+			until(t, s, l, name, func(is store.State, out string) bool {
+				_, at, ok := strings.Cut(out, "evidence is served on ")
+				if at, _, _ = strings.Cut(at, "\n"); !ok || is.Phase == store.Built {
+					return false
+				}
+				a, err := http.Get("http://" + at + "/v1/evidence/" + is.Evidence[2:] + "/files")
+				if err != nil {
+					return false
+				}
+				defer a.Body.Close()
+				got = a.StatusCode
+				return true
+			})
+			if got != want {
+				t.Errorf("%s: %d", name, got)
+			}
+		}
+	})
 	t.Run("no verifier", func(t *testing.T) {
 		s := store.NewMemory()
 		l := built(t, s)

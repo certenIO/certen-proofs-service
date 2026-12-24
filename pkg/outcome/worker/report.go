@@ -47,5 +47,6 @@ func (w *Worker) Report(ctx context.Context) ([]byte, error) {
 		At     int64                `json:"at"`
 		Alarms map[string][3]string `json:"alarms"`
 		Others *[]store.Elsewhere   `json:"servedElsewhere,omitempty"`
-	}{at.Unix(), alarms, others})
+		One    string               `json:"oneOperatorNetwork,omitempty"`
+	}{at.Unix(), alarms, others, w.OneOperatorNetwork})
 }
