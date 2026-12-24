@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -75,8 +76,10 @@ func TestLibraryJudges(t *testing.T) {
 	}
 }
 
-// TestLive makes the proofs of level 3 for one block of each chain in the file that CERTEN_FINALITY_LIVE names: a list of
-// {"chainId", "pin", "providers", "number", "finality"}. It reads only. Level 2 needs an hour of watching first, and is for the running worker.
+// TestLive makes the proofs of level 3 for blocks of each chain in the file that CERTEN_FINALITY_LIVE names: a list of
+// {"chainId", "pin", "providers", "numbers", "finality", "file", "out", "waitMinutes"}. It reads only. With "file", a file that `outcome-worker leg` wrote, the
+// proofs are put beside its core and the whole is written to "out", as the worker does it; without "file" each
+// proof goes to a file of its own, its block's header beside it. Level 2 needs an hour of watching first, and is for the running worker.
 func TestLive(t *testing.T) {
 	name := os.Getenv("CERTEN_FINALITY_LIVE")
 	if name == "" {
@@ -91,8 +94,11 @@ func TestLive(t *testing.T) {
 		ID        uint64           `json:"chainId"`
 		Pin       *chain.Pin       `json:"pin"`
 		Providers []chain.Provider `json:"providers"`
-		Number    uint64           `json:"number"`
+		Numbers   []uint64         `json:"numbers"`
 		Finality  Config           `json:"finality"`
+		File      string           `json:"file"`
+		Out       string           `json:"out"`
+		Wait      uint32           `json:"waitMinutes"`
 	}
 	if err := json.Unmarshal(raw, &all); err != nil {
 		t.Fatal(err)
@@ -111,23 +117,59 @@ func TestLive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h, err := to.Header(ctx, x.Number)
-		if err != nil {
-			t.Fatal(err)
+		var proofs []proof
+		for _, number := range x.Numbers {
+			h, err := to.Header(ctx, number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			header, err := evidence.Header(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			began := time.Now()
+			b := lift.BlockRef{Chain: x.ID, Number: number, Hash: h.Hash(), HeaderRLP: common.FromHex(header)}
+			raw, waits, err := l.Make(ctx, h, b, lift.LevelFinalized)
+			for waits != nil && time.Since(began) < time.Duration(x.Wait)*time.Minute {
+				t.Logf("chain %d, block %d: %v", x.ID, number, waits)
+				time.Sleep(time.Minute)
+				raw, waits, err = l.Make(ctx, h, b, lift.LevelFinalized)
+			}
+			if waits != nil {
+				err = errors.Join(err, waits)
+			}
+			if err != nil {
+				t.Fatalf("chain %d, block %d: %v", x.ID, number, err)
+			}
+			t.Logf("chain %d, block %d: %d bytes in %s", x.ID, number, len(raw), time.Since(began))
+			if err := l.Judge(b, lift.LevelFinalized, raw); err != nil {
+				t.Fatalf("chain %d, block %d: %v", x.ID, number, err)
+			}
+			if x.File == "" && x.Out != "" {
+				at := fmt.Sprintf("%s-%d", x.Out, number)
+				if err := errors.Join(os.WriteFile(at+".bin", raw, 0o644), os.WriteFile(at+".header", b.HeaderRLP, 0o644)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			proofs = append(proofs, proof{h.Hash().Hex(), uint8(lift.LevelFinalized), raw})
 		}
-		header, err := evidence.Header(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		began := time.Now()
-		proof, waits, err := l.Make(ctx, h, lift.BlockRef{Chain: x.ID, Number: x.Number, Hash: h.Hash(), HeaderRLP: common.FromHex(header)}, lift.LevelFinalized)
-		if waits != nil {
-			err = errors.Join(err, waits)
-		}
-		if err != nil {
-			t.Errorf("chain %d, block %d: %v", x.ID, x.Number, err)
+		if x.File == "" {
 			continue
 		}
-		t.Logf("chain %d, block %d: %d bytes in %s", x.ID, x.Number, len(proof), time.Since(began))
+		file, err := os.ReadFile(x.File)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f evidence.File
+		if err := json.Unmarshal(file, &f); err != nil {
+			t.Fatal(err)
+		}
+		whole, err := with(file, evidence.Hash(f.Core), proofs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(x.Out, whole, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
