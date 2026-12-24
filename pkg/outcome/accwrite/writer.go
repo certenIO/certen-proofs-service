@@ -26,7 +26,7 @@ const (
 	batch     = 20               // claims in one pass
 	reconcile = 10 * time.Minute
 	settled   = 10 * time.Minute // a trouble with the nodes that lasts so long holds the legs, by name
-	regate    = 10 * time.Minute // before the verifier is asked again after a crash
+	regate    = 10 * time.Minute // before the gate is asked again about a leg of which nothing came
 	week      = 7 * 24 * time.Hour
 	perWeek   = 70  // entries, when fewer were written
 	usual     = 100 // hundredths of a credit for an entry
@@ -220,8 +220,7 @@ func (w *Writer) due(ctx context.Context, legs []store.Leg, claims []store.Write
 				}
 				continue
 			}
-		case store.OfWriter(s.Hold) || s.Hold == "verifier_crashed":
-		case s.Retry == 0 || unix(now) < s.Retry:
+		case !store.OfWriter(s.Hold): // it is the gate's, or the worker's
 			continue
 		}
 		if now.Sub(w.asked[l.Key]) < regate { // the gate was asked, and nothing came of it
@@ -494,7 +493,7 @@ func (w *Writer) claim(ctx context.Context, v view, due []task, rulings []store.
 		}
 		k, open := t.leg.Key, w.open[t.leg.ChainID]
 		none := !slices.ContainsFunc(named(v.list, k), func(f *found) bool { return f.whose != foreign })
-		if !open && t.state.Phase == store.Verified && none {
+		if !open && none { // the gate of the worker says `verified` without us
 			continue
 		}
 		if t.leg.Operators < 2 {

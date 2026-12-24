@@ -24,11 +24,13 @@ type Program struct {
 	Hash     string // of File, as it was when the worker started: another file is another verifier, and refused
 	Releases string // the release list, as a file
 	Timeout  time.Duration
+	Apart    bool // start it without a network, where Apart says that this can be done
 }
 
 const (
-	most      = 1 << 20 // bytes of an answer
-	mostNamed = 256     // blocks
+	most      = 1 << 20                     // bytes of an answer
+	memory    = "--max-old-space-size=1024" // MiB, by node
+	mostNamed = 256                         // blocks
 )
 
 var blockHash = regexp.MustCompile(`^0x[0-9a-f]{64}$`)
@@ -97,11 +99,14 @@ func (p Program) run(ctx context.Context, dir, file string, more ...string) (ans
 	args := append([]string{file, "--json", "--release-list", p.Releases}, more...)
 	program := p.File
 	if p.Node != "" {
-		program, args = p.Node, append([]string{p.File}, args...)
+		program, args = p.Node, append([]string{memory, p.File}, args...)
 	}
 	c := exec.CommandContext(ctx, program, args...)
 	c.Env = []string{"PATH=" + os.Getenv("PATH"), "SYSTEMROOT=" + os.Getenv("SYSTEMROOT")} // no secret of the worker reaches it
 	c.Dir, c.WaitDelay = dir, 5*time.Second
+	if p.Apart {
+		c.SysProcAttr = apart()
+	}
 	var out, bad limited
 	c.Stdout, c.Stderr = &out, &bad
 	err := c.Run()

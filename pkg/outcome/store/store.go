@@ -170,6 +170,9 @@ type Store interface {
 	// Troubles are all that are not over, by subject and kind.
 	Troubles(ctx context.Context) ([]InTrouble, error)
 
+	// CloseAlarm ends all troubles of a subject by the word of a person. lasting: it never has one again (only `payment <hash>`).
+	CloseAlarm(ctx context.Context, subject, operator, reason string, lasting bool) error
+
 	// Logs are all logs of an address up to the cursor. AddLogs adds those of the blocks after `from` up to `to` for several addresses that
 	// stand at `from`, and moves them there, or does nothing.
 	Logs(ctx context.Context, chainID uint64, address common.Address) (lights.Cursor, []types.Log, error)
@@ -203,6 +206,7 @@ type Memory struct {
 	troubles map[[2]string]*trouble
 	claims   []WriteBack
 	rulings  []Ruling
+	closed   map[string]bool // subjects that never have a trouble again
 }
 
 type trouble struct{ since, alarmed time.Time }
@@ -352,6 +356,9 @@ func (m *Memory) Transaction(_ context.Context, hash common.Hash) ([]byte, error
 func (m *Memory) Trouble(_ context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed[subject] {
+		return false, nil
+	}
 	t := m.troubles[[2]string{subject, kind}]
 	if t == nil {
 		t = &trouble{since: now}

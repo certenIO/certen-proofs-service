@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"time"
 )
@@ -172,4 +173,26 @@ func (m *Memory) Rulings(context.Context) ([]Ruling, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return slices.Clone(m.rulings), nil
+}
+
+var payment = regexp.MustCompile(`^payment [0-9a-f]{64}$`)
+
+func closing(subject, operator, reason string, lasting bool) error {
+	if subject == "" || operator == "" || reason == "" || lasting && !payment.MatchString(subject) {
+		return errors.New("an alarm is ended by its subject, an operator and a reason, and for good only that of `payment <hash>`")
+	}
+	return nil
+}
+
+func (m *Memory) CloseAlarm(ctx context.Context, subject, operator, reason string, lasting bool) error {
+	if err := closing(subject, operator, reason, lasting); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.closed == nil {
+		m.closed = map[string]bool{}
+	}
+	m.closed[subject] = m.closed[subject] || lasting
+	m.mu.Unlock()
+	return m.TroubleOver(ctx, subject)
 }

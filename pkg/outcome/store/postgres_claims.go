@@ -158,3 +158,16 @@ func (p *Postgres) Rulings(ctx context.Context) ([]Ruling, error) {
 	}
 	return out, rows.Err()
 }
+
+func (p *Postgres) CloseAlarm(ctx context.Context, subject, operator, reason string, lasting bool) error {
+	if err := closing(subject, operator, reason, lasting); err != nil {
+		return err
+	}
+	return p.within(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO kernel_alarm_closings (subject, lasting, operator, reason) VALUES ($1, $2, $3, $4)`, subject, lasting, operator, reason); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM kernel_troubles WHERE subject = $1`, subject)
+		return err
+	})
+}

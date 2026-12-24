@@ -124,6 +124,8 @@ var plain = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 // is held, with an alarm, and there is nothing to write from. What was refused is not asked about again until worker or verifier is another one. What
 // could not be judged may be asked about again after a while: what is missing, such as a certificate, may come.
 func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified, error) {
+	w.gate.Lock() // one verifier at a time, whoever asks
+	defer w.gate.Unlock()
 	s, err := w.Store.State(ctx, leg.Key)
 	if err != nil {
 		return nil, err
@@ -171,6 +173,57 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 	}
 	return nil, h
 }
+
+// Gates takes the legs with finished evidence through the gate, one after the other, until ctx ends. What crashed, or could not be judged, is asked
+// about again after a while; what was refused waits for another version, by which one judges it anew. Whether an entry is written is not its affair.
+func (w *Worker) Gates(ctx context.Context, v Verifier, every time.Duration) {
+	asked := map[store.Key]time.Time{}
+	w.Beat("gate")
+	for ctx.Err() == nil {
+		legs, err := w.Store.Unwritten(ctx)
+		if err != nil && ctx.Err() == nil {
+			w.Log("the gate: %v", err)
+		}
+		for _, l := range legs {
+			if ctx.Err() != nil {
+				return
+			}
+			s, err := w.Store.State(ctx, l.Key)
+			if err != nil {
+				w.Log("the gate: %v", err)
+				break
+			}
+			now := w.now()
+			waits := s.Hold == crashed || !store.OfWriter(s.Hold) && s.Retry != 0 && uint64(now.Unix()) >= s.Retry && s.Hold != store.Checking
+			if s.Phase != store.Built && !(s.Phase == store.Held && waits) || now.Sub(asked[l.Key]) < pause {
+				continue
+			}
+			asked[l.Key] = now
+			err = w.safely(func() error { _, err := w.Gate(ctx, v, l); return err })
+			var h *hold
+			switch {
+			case err == nil:
+				w.Log("%s: verified", subject(l.Key))
+			case errors.Is(err, errPanic):
+				_ = w.trouble(ctx, subject(l.Key), panicked, err.Error())
+			case ctx.Err() == nil && !errors.Is(err, store.ErrDecided): // else the writer was faster
+				w.Log("%s: the gate: %v", subject(l.Key), err)
+			}
+			if err == nil || errors.As(err, &h) && h.name != crashed {
+				delete(asked, l.Key)
+			}
+			w.Beat("gate")
+		}
+		w.Beat("gate")
+		select {
+		case <-ctx.Done():
+		case <-time.After(every):
+		}
+	}
+}
+
+// pause is how long the gate leaves a leg alone about which it got no answer.
+const pause = 10 * time.Minute
 
 // says is whether the answer is about this leg, this evidence and this outcome.
 func (a *verdict) says(leg store.Leg, s store.State) bool {

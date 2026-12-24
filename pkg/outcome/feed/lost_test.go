@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"slices"
 	"testing"
 	"time"
@@ -90,7 +91,11 @@ func TestAChainIsTakenOut(t *testing.T) {
 			t.Fatal(legs, err)
 		}
 		if phase != store.Open {
-			if err := r.m.SetState(context.Background(), legs[0].Key, store.State{Phase: phase}); err != nil {
+			is := store.State{Phase: phase}
+			if phase == store.Written { // no store takes one whose entry is not known
+				is.EntryTx, is.EntryHash = "0x"+strings.Repeat("ab", 32), "0x"+strings.Repeat("cd", 32)
+			}
+			if err := r.m.SetState(context.Background(), legs[0].Key, is); err != nil {
 				t.Fatal(phase, err)
 			}
 		}

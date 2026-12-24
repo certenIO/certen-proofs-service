@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/lift/pkg/ethrpc"
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 )
 
 var (
@@ -108,6 +109,25 @@ func Transaction(ctx context.Context, nodes []Node, txHash [32]byte) ([]byte, er
 		errs = append(errs, fmt.Errorf("%s: %w", n.Operator, err))
 	}
 	return nil, errors.Join(errs...)
+}
+
+// NoIntent asks every node whether a hash is that of an intent, executed or not. operators is how many say that it is none: they have no such
+// transaction, or one of another kind. An error: one of them has the intent. A node that does not answer says nothing.
+func NoIntent(ctx context.Context, nodes []Node, txHash [32]byte) (operators int, err error) {
+	seen := map[string]bool{}
+	for _, n := range nodes {
+		raw, _, err := n.transaction(ctx, txHash)
+		if err == nil {
+			_, err = Open(raw)
+		}
+		switch {
+		case err == nil:
+			return 0, fmt.Errorf("%s has the intent %x", n.Operator, txHash)
+		case errors.Is(err, ErrNotOnMainChain) || errors.Is(err, errForm) || errors.Is(err, derivation.ErrIndex):
+			seen[n.Operator] = true
+		}
+	}
+	return len(seen), nil
 }
 
 // transaction gives the bytes as well, and whether the node says that it waits for signatures.

@@ -276,3 +276,28 @@ func TestSubmitAndAccount(t *testing.T) {
 		t.Error("a node that is away")
 	}
 }
+
+// Before the alarm of a payment is ended for good: every node must say that there is no such intent.
+func TestNoIntent(t *testing.T) {
+	say := map[string]string{
+		"none":   `{"error":{"code":-33404,"message":"not found"}}`,
+		"broken": `{"error":{"code":-32000,"message":"busy"}}`,
+	}
+	node := func(operator, what string) Node {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, say[what]) }))
+		t.Cleanup(s.Close)
+		return Node{Operator: operator, API: s.URL}
+	}
+	for name, x := range map[string]struct {
+		nodes []Node
+		want  int
+	}{
+		"two operators":            {[]Node{node("a", "none"), node("b", "none")}, 2},
+		"one operator, two nodes":  {[]Node{node("a", "none"), node("a", "none")}, 1},
+		"a node that says nothing": {[]Node{node("a", "none"), node("b", "broken")}, 1},
+	} {
+		if n, err := NoIntent(context.Background(), x.nodes, [32]byte{1}); n != x.want || err != nil {
+			t.Errorf("%s: %d %v", name, n, err)
+		}
+	}
+}

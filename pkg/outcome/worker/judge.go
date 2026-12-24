@@ -99,6 +99,7 @@ type Worker struct {
 	Others func() []store.Elsewhere
 
 	beats sync.Map // *Chain: when its last round ended
+	gate  sync.Mutex
 }
 
 func (w *Worker) now() time.Time {

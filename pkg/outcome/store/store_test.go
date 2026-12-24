@@ -141,7 +141,8 @@ func TestPostgres(t *testing.T) {
 		t.Fatalf("the owner of a table: %v", err)
 	}
 	for _, q := range []string{"DELETE FROM kernel_evidence", "UPDATE kernel_evidence SET size = 1", "TRUNCATE kernel_evidence CASCADE",
-		"DELETE FROM kernel_write_backs", "TRUNCATE kernel_write_backs", "DELETE FROM kernel_outcome_rulings", "UPDATE kernel_outcome_rulings SET reason = 'x'", "TRUNCATE kernel_outcome_rulings"} {
+		"DELETE FROM kernel_write_backs", "TRUNCATE kernel_write_backs", "DELETE FROM kernel_outcome_rulings", "UPDATE kernel_outcome_rulings SET reason = 'x'", "TRUNCATE kernel_outcome_rulings",
+		"DELETE FROM kernel_alarm_closings", "UPDATE kernel_alarm_closings SET reason = 'x'", "TRUNCATE kernel_alarm_closings"} {
 		if _, err := one.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "append-only") {
 			t.Errorf("%s: %v", q, err)
 		}
@@ -482,6 +483,24 @@ func conformance(t *testing.T, s store.Store) {
 	}
 	same(alarms, []store.Alarm{{Subject: "c", Kind: "x", Since: now.UTC()}, {Subject: "d", Kind: "y", Since: now.UTC()}, {Subject: "b", Kind: "x", Since: now.Add(25 * time.Hour).UTC()}})
 
+	pay := "payment " + strings.Repeat("ab", 32)
+	for _, last := range []bool{false, true} { // ended by a person: once, then for good
+		if at, err := s.Trouble(ctx, pay, "x", now, 0); err != nil || !at {
+			t.Fatalf("after an end that is not for good: %v %v", at, err)
+		}
+		ok(s.CloseAlarm(ctx, pay, "eva", "why", last))
+	}
+	if at, err := s.Trouble(ctx, pay, "y", now, 0); err != nil || at {
+		t.Fatalf("after an end for good: %v %v", at, err)
+	}
+	for _, x := range []struct {
+		subject, who, why string
+		last              bool
+	}{{"", "eva", "why", false}, {"b", "", "why", false}, {"b", "eva", "", false}, {"b", "eva", "why", true}, {pay + "0", "eva", "why", true}} {
+		if err := s.CloseAlarm(ctx, x.subject, x.who, x.why, x.last); err == nil {
+			t.Fatalf("ended: %+v", x)
+		}
+	}
 	troubles, err := s.Troubles(ctx) // those that nobody was called for as well
 	ok(err)
 	same(troubles, []store.InTrouble{{Subject: "a", Kind: "x"}, {Subject: "b", Kind: "x", Raised: true}, {Subject: "c", Kind: "x", Raised: true},

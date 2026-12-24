@@ -199,6 +199,22 @@ CREATE TABLE kernel_outcome_rulings (
 CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_outcome_rulings FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
 CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_outcome_rulings FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
 
+-- Alarms that a person has ended, and why. lasting: this subject never has a trouble again. That is for a hash that is no payment, and for nothing else.
+CREATE TABLE kernel_alarm_closings (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    subject    text NOT NULL CHECK (subject <> ''),
+    lasting    boolean NOT NULL CHECK (NOT lasting OR subject ~ '^payment [0-9a-f]{64}$'),
+    operator   text NOT NULL CHECK (operator <> ''),
+    reason     text NOT NULL CHECK (reason <> ''),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ON kernel_alarm_closings (subject) WHERE lasting;
+CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_alarm_closings FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_alarm_closings FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
+-- The evidence server looks for a leg by the hash of its evidence.
+CREATE INDEX IF NOT EXISTS leg_by_evidence ON kernel_leg_outcomes (evidence_sha256) WHERE evidence_sha256 IS NOT NULL;
+
 -- Who may write the worker's rows may write these: the login that has it for the messages gets it here, without a hand step.
 DO $$
 DECLARE who text;
@@ -207,7 +223,7 @@ BEGIN
         WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
     LOOP
         EXECUTE format('GRANT SELECT, INSERT, UPDATE ON kernel_write_backs TO %I', who);
-        EXECUTE format('GRANT SELECT, INSERT ON kernel_outcome_rulings TO %I', who);
+        EXECUTE format('GRANT SELECT, INSERT ON kernel_outcome_rulings, kernel_alarm_closings TO %I', who);
     END LOOP;
 END $$;
 

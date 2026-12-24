@@ -40,10 +40,10 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 	err = db.QueryRowContext(ctx, `SELECT coalesce((SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user), true)
 			OR coalesce(bool_or(pg_has_role(current_user, c.relowner, 'MEMBER')), false), count(*)
 		FROM unnest(ARRAY['kernel_leg_outcomes', 'kernel_evidence', 'kernel_step_hops', 'kernel_troubles', 'kernel_log_cursors', 'kernel_logs',
-			'kernel_transactions', 'kernel_status_pushes', 'kernel_write_backs', 'kernel_outcome_rulings']) t JOIN pg_class c ON c.oid = to_regclass(t)`).Scan(&strong, &tables)
+			'kernel_transactions', 'kernel_status_pushes', 'kernel_write_backs', 'kernel_outcome_rulings', 'kernel_alarm_closings']) t JOIN pg_class c ON c.oid = to_regclass(t)`).Scan(&strong, &tables)
 	switch {
 	case err != nil:
-	case tables != 10:
+	case tables != 11:
 		err = errors.New("the database does not have the worker's tables, or not all: run schemamigrate -outcome")
 	case strong:
 		err = errors.New("the worker's login is a superuser or owns the tables")
@@ -290,7 +290,8 @@ func (p *Postgres) Hop(ctx context.Context, chainID uint64, client string, from,
 
 // Trouble takes the turn to raise the alarm in one statement, so that it is raised once.
 func (p *Postgres) Trouble(ctx context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error) {
-	if err := p.exec(ctx, `INSERT INTO kernel_troubles (subject, kind, since) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, subject, kind, now.UTC()); err != nil {
+	if err := p.exec(ctx, `INSERT INTO kernel_troubles (subject, kind, since) SELECT $1, $2, $3
+		WHERE NOT EXISTS (SELECT 1 FROM kernel_alarm_closings WHERE subject = $1 AND lasting) ON CONFLICT DO NOTHING`, subject, kind, now.UTC()); err != nil {
 		return false, err
 	}
 	res, err := p.db.ExecContext(ctx, `UPDATE kernel_troubles SET alarmed_at = $3 WHERE subject = $1 AND kind = $2 AND since <= $4

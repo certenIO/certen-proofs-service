@@ -408,6 +408,14 @@ func TestClosedChain(t *testing.T) {
 	l := w.leg(w.store, base, 1, "")
 	x := w.start()
 	w.passes(x, 30)
+	if s := w.state(l); s.Phase != store.Built || w.l.submitted != 0 {
+		t.Fatal(s, w.l.submitted)
+	}
+	// the gate of the worker verifies it all the same, and the entry still waits
+	gating, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	(&worker.Worker{Store: w.store, Log: w.log, Now: w.time, Build: "test"}).Gates(gating, honest{w, l}, time.Second)
+	w.passes(x, 5)
 	if s := w.state(l); s.Phase != store.Verified || w.l.submitted != 0 {
 		t.Fatal(s, w.l.submitted)
 	}

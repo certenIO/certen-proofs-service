@@ -5,6 +5,7 @@
 //	outcome-worker add --config FILE --chain ID --kernel ADDR --kind N --tx HASH               put a leg into the database
 //	outcome-worker run --config FILE                                                           all legs of the database, until stopped
 //	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --entry HASH --ruling same_outcome|entry_wrong --operator NAME --reason TEXT [--evidence FILE]
+//	outcome-worker close --config FILE --subject TEXT --operator NAME --reason TEXT                end the alarm of one subject, as the report names it
 //	                                                                                              what an operator says of an entry on the account that is not the worker's
 //
 // add, run and rule take the database from OUTCOME_DATABASE_URL.
@@ -91,15 +92,15 @@ func main() {
 }
 
 func command(ctx context.Context, args []string, out io.Writer, every time.Duration) error {
-	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "rule" {
-		return errors.New("say leg, add, run or rule")
+	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "rule" && args[0] != "close" {
+		return errors.New("say leg, add, run, rule or close")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	config := f.String("config", "", "the config file")
 	var k store.Key
 	var kind uint
 	var dir string
-	if args[0] != "run" {
+	if args[0] != "run" && args[0] != "close" {
 		f.Uint64Var(&k.ChainID, "chain", 0, "the chain's id")
 		f.StringVar(&k.Kernel, "kernel", "", "the kernel's address")
 		f.UintVar(&kind, "kind", 1, "1 EXECUTE, 2 CONTROL")
@@ -116,6 +117,12 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		f.StringVar(&r.Operator, "operator", "", "who says so")
 		f.StringVar(&r.Reason, "reason", "", "why")
 		f.StringVar(&file, "evidence", "", "the entry's evidence, a file of the form zkev-file/1")
+	}
+	var about string
+	if args[0] == "close" {
+		f.StringVar(&about, "subject", "", "what the alarm is about, as the report says it")
+		f.StringVar(&r.Operator, "operator", "", "who ends it")
+		f.StringVar(&r.Reason, "reason", "", "why")
 	}
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -176,6 +183,14 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		defer p.Close()
 		say := func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }
 		return rule(ctx, c, p, r, evidence, say)
+	}
+	if args[0] == "close" {
+		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		return end(ctx, c, p, about, r.Operator, r.Reason, func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) })
 	}
 	if args[0] == "run" {
 		if build() == "" {
@@ -271,11 +286,22 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		go func() { f.Run(feeding, every); close(fed) }()
 		defer func() { stop(); <-fed }() // before the store is closed
 	}
-	if c.Writer != nil {
-		v, err := program(c)
-		if err != nil {
+	var v verify.Program
+	if c.Verifier == "" {
+		say("no verifier in the config: evidence stays unverified, so no leg becomes `verified`")
+	} else {
+		if v, err = program(c); err != nil {
 			return err
 		}
+		if v.Apart = verify.Apart(); !v.Apart {
+			say("this machine lets us start no program without a network: the verifier has the one of this worker")
+		}
+		gating, stop := context.WithCancel(ctx)
+		gated := make(chan struct{})
+		go func() { defer close(gated); w.Gates(gating, v, every) }()
+		defer func() { stop(); <-gated }() // before the store is closed
+	}
+	if c.Writer != nil {
 		for _, id := range c.Writer.Chains {
 			if w.Chains[id] == nil {
 				return fmt.Errorf("the config opens chain %d for the writer, and has no such chain", id)
@@ -313,13 +339,16 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	return err
 }
 
+// patience is how long the verifier may take for one answer. It needs three seconds.
+var patience = 2 * time.Minute
+
 // program is the separate verifier as the config names it.
 func program(c Config) (verify.Program, error) {
 	raw, err := os.ReadFile(c.Verifier)
 	if err != nil {
 		return verify.Program{}, fmt.Errorf("the verifier: %w", err)
 	}
-	return verify.Program{Node: c.VerifierNode, File: c.Verifier, Hash: evidence.Hash(raw), Releases: c.ReleaseList, Timeout: 2 * time.Minute}, nil
+	return verify.Program{Node: c.VerifierNode, File: c.Verifier, Hash: evidence.Hash(raw), Releases: c.ReleaseList, Timeout: patience}, nil
 }
 
 func rule(ctx context.Context, c Config, s store.Store, r store.Ruling, evidence []byte, say func(string, ...any)) error {
@@ -338,14 +367,56 @@ func rule(ctx context.Context, c Config, s store.Store, r store.Ruling, evidence
 	return nil
 }
 
+// end ends the alarms of one subject by the word of a person, with a reason. A hash that is no payment never raises one again, and that needs as many
+// operators as a payment does. What goes on for another reason is reported again: a person can end an alarm, and not its cause.
+func end(ctx context.Context, c Config, s store.Store, subject, operator, reason string, say func(string, ...any)) error {
+	all, err := s.Troubles(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(all, func(x store.InTrouble) bool { return x.Subject == subject }) {
+		return fmt.Errorf("there is no trouble with %q", subject)
+	}
+	tx, payment := strings.CutPrefix(subject, "payment ")
+	if payment {
+		hash, err := hex.DecodeString(tx)
+		if err != nil || len(hash) != 32 {
+			return errors.New("the subject names no transaction")
+		}
+		n, err := accumulate.NoIntent(ctx, c.Accumulate, [32]byte(hash))
+		if err != nil {
+			return fmt.Errorf("it is a payment, and its alarm ends when it is taken: %w", err)
+		}
+		if n < operators(c) {
+			return fmt.Errorf("the nodes of %d operators say that it is no payment, and the config wants %d", n, operators(c))
+		}
+	}
+	if err := s.CloseAlarm(ctx, subject, operator, reason, payment); err != nil {
+		return err
+	}
+	say("ALARM ENDED %s: by %s: %s", subject, operator, reason)
+	return nil
+}
+
+// mostReport is the size of a report that is read again.
+const mostReport = 32 << 20
+
 // before gives the legs that another writer serves, from the report of the last run: names only, for the feed reads each payment from Accumulate.
 func before(path string) ([]store.Elsewhere, error) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if path == "" || errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, mostReport+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > mostReport {
+		return nil, errors.New("it is larger than 32 MiB")
 	}
 	var last struct {
 		Others []store.Elsewhere `json:"servedElsewhere"`
