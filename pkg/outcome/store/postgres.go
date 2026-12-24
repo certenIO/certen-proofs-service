@@ -35,16 +35,18 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 	if err != nil {
 		return nil, errors.New("the database URL cannot be read") // the driver's own text may hold the password
 	}
+	db.SetMaxOpenConns(20) // a program that never waits for one would take all that the server has
 	var tables int
 	var strong bool
 	err = db.QueryRowContext(ctx, `SELECT coalesce((SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user), true)
 			OR coalesce(bool_or(pg_has_role(current_user, c.relowner, 'MEMBER')), false), count(*)
 		FROM unnest(ARRAY['kernel_leg_outcomes', 'kernel_evidence', 'kernel_step_hops', 'kernel_troubles', 'kernel_log_cursors', 'kernel_logs',
-			'kernel_transactions', 'kernel_status_pushes']) t JOIN pg_class c ON c.oid = to_regclass(t)`).Scan(&strong, &tables)
+			'kernel_transactions', 'kernel_status_pushes', 'kernel_write_backs', 'kernel_outcome_rulings', 'kernel_alarm_closings',
+			'kernel_finality_additions', 'kernel_leg_finality', 'proof_finality_capture']) t JOIN pg_class c ON c.oid = to_regclass(t)`).Scan(&strong, &tables)
 	switch {
 	case err != nil:
-	case tables != 8:
-		err = errors.New("the database does not have the worker's tables")
+	case tables != 14:
+		err = errors.New("the database does not have the worker's tables, or not all: run schemamigrate -outcome")
 	case strong:
 		err = errors.New("the worker's login is a superuser or owns the tables")
 	}
@@ -128,17 +130,35 @@ func (p *Postgres) State(ctx context.Context, k Key) (s State, err error) {
 	err = p.db.QueryRowContext(ctx, `SELECT coalesce(phase, ''), coalesce(hold_reason, ''), coalesce(hold_detail, ''), coalesce(status, ''), coalesce(reason, ''),
 			coalesce(authorization_status, ''), coalesce(effects, ''), coalesce(deciding_block, 0), coalesce(deciding_block_hash, ''), coalesce(evm_tx, ''),
 			coalesce(leaf, ''), coalesce(evidence_sha256, ''), coalesce(evidence_size, 0), coalesce(deciding_block_time, 0), coalesce(file_sha256, ''),
-			coalesce(refused_by, ''), final, coalesce(retry_at, 0)
+			coalesce(refused_by, ''), final, coalesce(retry_at, 0), coalesce(entry_hash, ''), coalesce(entry_tx, ''), coalesce(entry_position, 0)
 		FROM kernel_leg_outcomes WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash).
-		Scan(&s.Phase, &s.Hold, &s.Detail, &s.Status, &s.Reason, &s.Authorization, &s.Effect, &s.Block, &s.BlockHash, &s.Tx, &s.Leaf, &s.Evidence, &s.Size, &s.Time, &s.File, &s.Refused, &s.Final, &s.Retry)
+		Scan(&s.Phase, &s.Hold, &s.Detail, &s.Status, &s.Reason, &s.Authorization, &s.Effect, &s.Block, &s.BlockHash, &s.Tx, &s.Leaf, &s.Evidence, &s.Size, &s.Time, &s.File, &s.Refused, &s.Final, &s.Retry,
+			&s.EntryHash, &s.EntryTx, &s.EntryPosition)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrAbsent
 	}
 	return s, err
 }
 
-func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byte) (err error) {
-	var block, at, size, retry any
+func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error {
+	return p.within(ctx, func(tx *sql.Tx) error { return setState(ctx, tx, k, s, pushes) })
+}
+
+// within does all of it, or nothing.
+func (p *Postgres) within(ctx context.Context, do func(*sql.Tx) error) error {
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := do(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func setState(ctx context.Context, tx *sql.Tx, k Key, s State, pushes [][]byte) error {
+	var block, at, size, retry, position any
 	if s.BlockHash != "" {
 		block, at = n(s.Block), n(s.Time)
 	}
@@ -148,17 +168,11 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 	if s.Retry != 0 {
 		retry = n(s.Retry)
 	}
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	if s.EntryTx != "" {
+		position = n(s.EntryPosition)
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
-		}
-	}()
 	var was State // the row stays locked until the end
-	err = tx.QueryRowContext(ctx, `SELECT coalesce(phase, ''), coalesce(evidence_sha256, '') FROM kernel_leg_outcomes
+	err := tx.QueryRowContext(ctx, `SELECT coalesce(phase, ''), coalesce(evidence_sha256, '') FROM kernel_leg_outcomes
 		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4 FOR UPDATE`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash).Scan(&was.Phase, &was.Evidence)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrAbsent
@@ -182,9 +196,11 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 	_, err = tx.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
 			status = nullif($8, ''), reason = nullif($9, ''), authorization_status = nullif($10, ''), effects = nullif($11, ''), deciding_block = $12,
 			deciding_block_hash = nullif($13, ''), evm_tx = nullif($14, ''), leaf = nullif($15, ''), evidence_sha256 = nullif($16, ''), evidence_size = $17,
-			updated_at = $18, deciding_block_time = $19, file_sha256 = nullif($20, ''), refused_by = nullif($21, ''), final = $22, retry_at = $23
+			updated_at = $18, deciding_block_time = $19, file_sha256 = nullif($20, ''), refused_by = nullif($21, ''), final = $22, retry_at = $23,
+			entry_hash = nullif($24, ''), entry_tx = nullif($25, ''), entry_position = $26
 		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, s.Phase, s.Hold, s.Detail, s.Status,
-		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused, s.Final, retry)
+		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused, s.Final, retry,
+		s.EntryHash, s.EntryTx, position)
 	if err != nil {
 		return err
 	}
@@ -194,7 +210,7 @@ func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byt
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 const ofLeg = `chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`
@@ -276,7 +292,8 @@ func (p *Postgres) Hop(ctx context.Context, chainID uint64, client string, from,
 
 // Trouble takes the turn to raise the alarm in one statement, so that it is raised once.
 func (p *Postgres) Trouble(ctx context.Context, subject, kind string, now time.Time, limit time.Duration) (bool, error) {
-	if err := p.exec(ctx, `INSERT INTO kernel_troubles (subject, kind, since) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, subject, kind, now.UTC()); err != nil {
+	if err := p.exec(ctx, `INSERT INTO kernel_troubles (subject, kind, since) SELECT $1, $2, $3
+		WHERE NOT EXISTS (SELECT 1 FROM kernel_alarm_closings WHERE subject = $1 AND lasting) ON CONFLICT DO NOTHING`, subject, kind, now.UTC()); err != nil {
 		return false, err
 	}
 	res, err := p.db.ExecContext(ctx, `UPDATE kernel_troubles SET alarmed_at = $3 WHERE subject = $1 AND kind = $2 AND since <= $4
@@ -306,6 +323,30 @@ func (p *Postgres) Alarms(ctx context.Context) ([]Alarm, error) {
 		}
 		a.Since = a.Since.UTC()
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// Waits is that of the pool of this program, and of every session of this database. Of others' sessions a limited login sees that they wait, and no more.
+func (p *Postgres) Waits(ctx context.Context) (pool int64, locks int, err error) {
+	err = p.db.QueryRowContext(ctx, `SELECT count(DISTINCT l.pid) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+		WHERE NOT l.granted AND a.datname = current_database() AND l.waitstart < now() - interval '1 second'`).Scan(&locks)
+	return p.db.Stats().WaitCount, locks, err
+}
+
+func (p *Postgres) Troubles(ctx context.Context) ([]InTrouble, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT subject, kind, alarmed_at IS NOT NULL FROM kernel_troubles ORDER BY subject COLLATE "C", kind COLLATE "C"`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []InTrouble{}
+	for rows.Next() {
+		var x InTrouble
+		if err := rows.Scan(&x.Subject, &x.Kind, &x.Raised); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
 	}
 	return out, rows.Err()
 }

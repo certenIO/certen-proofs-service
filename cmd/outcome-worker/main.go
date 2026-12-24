@@ -1,13 +1,19 @@
-// Command outcome-worker says of kernel legs, with evidence, whether they ran or can never run. It writes nothing to Accumulate.
+// Command outcome-worker says of kernel legs, with evidence, whether they ran or can never run. With "writer" in the config it also writes the permanent
+// entry of each leg to Accumulate; without, nothing.
 //
 //	outcome-worker leg --config FILE --chain ID --kernel ADDR --kind N --tx HASH [--out DIR]   one leg, without a database
 //	outcome-worker add --config FILE --chain ID --kernel ADDR --kind N --tx HASH               put a leg into the database
 //	outcome-worker run --config FILE                                                           all legs of the database, until stopped
+//	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --entry HASH --ruling same_outcome|entry_wrong --operator NAME --reason TEXT [--evidence FILE]
+//	outcome-worker verifier --socket FILE --file FILE --release-list FILE [--node FILE]         the separate verifier, in a container without a network
+//	outcome-worker close --config FILE --subject TEXT --operator NAME --reason TEXT                end the alarm of one subject, as the report names it
+//	                                                                                              what an operator says of an entry on the account that is not the worker's
 //
-// add and run take the database from OUTCOME_DATABASE_URL.
+// add, run and rule take the database from OUTCOME_DATABASE_URL.
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -26,15 +33,21 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/certen/proofs-service/lift/pkg/ethproof"
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/accwrite"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
+	final "github.com/certen/proofs-service/pkg/outcome/finality"
 	"github.com/certen/proofs-service/pkg/outcome/release"
+	"github.com/certen/proofs-service/pkg/outcome/serve"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/verify"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
 	"github.com/certen/proofs-service/pkg/strictjson"
 )
@@ -55,15 +68,31 @@ type Config struct {
 		Providers []chain.Provider `json:"providers"`
 		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
 		Salts map[common.Address]common.Hash `json:"salts"`
+		// FinalityHours after its block a verified leg must have evidence of finality level 3, or a person is called. Missing: the measured bound of the
+		// chain (package finality, Bounds). 0: nobody watches that.
+		FinalityHours *uint32 `json:"finalityHours"`
 	} `json:"chains"`
+	// ServedElsewhere are the chains whose legs another writer serves: {"chainId": 6436001, "by": "midnight-attestor-writer"}. A leg on one of them is
+	// named in the report and otherwise left alone. A chain that stands neither here nor in chains is refused, with an alarm.
+	ServedElsewhere []feed.Other `json:"servedElsewhere"`
 	// Payments are the lists that say which payments there are. Without one, legs come in by "add" only.
 	Payments []feed.List `json:"payments"`
 	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
 	Verifier string `json:"verifier"`
+	// VerifierNode is the program that runs it, such as /usr/bin/node. "": the file runs by itself.
+	VerifierNode string `json:"verifierNode"`
+	// VerifierSocket is the unix socket behind which `outcome-worker verifier` runs it in a container without a network. "": it runs beside this worker.
+	VerifierSocket string `json:"verifierSocket"`
+	// Writer is who writes the entries, where, and for which chains. Missing: nobody, and the worker ends at the evidence.
+	Writer *accwrite.Config `json:"writer"`
+	// Finality adds the proofs that the blocks of finished legs are final. Missing: nobody makes them, and each leg stays at finality level 1.
+	Finality *final.Config `json:"finality"`
 	// Gateway hears how far each leg is, when it is set (https://host), and may be asked for a list of payments. Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
 	Gateway string `json:"gateway"`
 	// Report is the file that says, twice a minute, what a person must look at: for the watch that calls one.
 	Report string `json:"report"`
+	// Evidence is the address, such as ":8092", on which the verified evidence is given to the gateway (package serve). It belongs on an inner network. Missing: closed.
+	Evidence string `json:"evidenceListen"`
 }
 
 // every is the time between two looks.
@@ -79,15 +108,18 @@ func main() {
 }
 
 func command(ctx context.Context, args []string, out io.Writer, every time.Duration) error {
-	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" {
-		return errors.New("say leg, add or run")
+	if len(args) > 0 && args[0] == "verifier" {
+		return serveVerifier(ctx, args[1:], out)
+	}
+	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "rule" && args[0] != "close" {
+		return errors.New("say leg, add, run, rule, close or verifier")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	config := f.String("config", "", "the config file")
 	var k store.Key
 	var kind uint
 	var dir string
-	if args[0] != "run" {
+	if args[0] != "run" && args[0] != "close" {
 		f.Uint64Var(&k.ChainID, "chain", 0, "the chain's id")
 		f.StringVar(&k.Kernel, "kernel", "", "the kernel's address")
 		f.UintVar(&kind, "kind", 1, "1 EXECUTE, 2 CONTROL")
@@ -95,6 +127,21 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	}
 	if args[0] == "leg" {
 		f.StringVar(&dir, "out", "", "the folder for the files (default: outcome-<tx>)")
+	}
+	var r store.Ruling
+	var file string
+	if args[0] == "rule" {
+		f.StringVar(&r.EntryTx, "entry", "", "the hash of the transaction that holds the entry")
+		f.StringVar(&r.Ruling, "ruling", "", "same_outcome or entry_wrong")
+		f.StringVar(&r.Operator, "operator", "", "who says so")
+		f.StringVar(&r.Reason, "reason", "", "why")
+		f.StringVar(&file, "evidence", "", "the entry's evidence, a file of the form zkev-file/1")
+	}
+	var about string
+	if args[0] == "close" {
+		f.StringVar(&about, "subject", "", "what the alarm is about, as the report says it")
+		f.StringVar(&r.Operator, "operator", "", "who ends it")
+		f.StringVar(&r.Reason, "reason", "", "why")
 	}
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -124,6 +171,51 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	}
 	if err := feed.Check(c.Payments, c.Gateway != ""); err != nil {
 		return fmt.Errorf("the config: %w", err)
+	}
+	var own []uint64
+	for _, x := range c.Chains {
+		own = append(own, x.ID)
+	}
+	if err := feed.CheckOthers(c.ServedElsewhere, own); err != nil {
+		return fmt.Errorf("the config: %w", err)
+	}
+	if by := elsewhere(c)[k.ChainID]; by != "" {
+		return fmt.Errorf("the legs of chain %d are served by %s, not by this worker", k.ChainID, by)
+	}
+	if c.VerifierSocket != "" && c.Verifier == "" {
+		return errors.New("the config: with verifierSocket, verifier names the same program as in the verifier's container, for its hash")
+	}
+	if c.Writer != nil && c.Verifier == "" {
+		return errors.New("the config: a writer needs the separate verifier, for nothing is written without its word")
+	}
+	if c.Finality != nil && c.Verifier == "" {
+		return errors.New("the config: finality needs the separate verifier, for no file is kept without its word")
+	}
+	if args[0] == "rule" {
+		if r.Key, r.EntryTx = k, "0x"+strings.TrimPrefix(strings.ToLower(r.EntryTx), "0x"); c.Writer == nil {
+			return errors.New("the config has no writer")
+		}
+		var evidence []byte
+		if file != "" {
+			if evidence, err = os.ReadFile(file); err != nil {
+				return err
+			}
+		}
+		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		say := func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }
+		return rule(ctx, c, p, r, evidence, say)
+	}
+	if args[0] == "close" {
+		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		return end(ctx, c, p, about, r.Operator, r.Reason, func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) })
 	}
 	if args[0] == "run" {
 		if build() == "" {
@@ -177,6 +269,15 @@ func operators(c Config) int {
 	return 2
 }
 
+// elsewhere gives the name of the writer that serves a chain in place of this worker.
+func elsewhere(c Config) map[uint64]string {
+	out := map[uint64]string{}
+	for _, x := range c.ServedElsewhere {
+		out[x.ChainID] = x.By
+	}
+	return out
+}
+
 // run looks at the legs of the store and tells the gateway, until ctx ends.
 func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time.Duration) error {
 	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
@@ -185,11 +286,23 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		return err
 	}
 	say("this is outcome-worker %s", w.Build)
-	w.Operators = operators(c)
+	w.Operators, w.Ends = operators(c), map[uint64]string{}
+	for _, x := range c.Chains {
+		if c.Verifier != "" {
+			w.Ends[x.ID] = store.Verified
+		}
+		if c.Writer != nil && slices.Contains(c.Writer.Chains, x.ID) {
+			w.Ends[x.ID] = store.Written
+		}
+		if w.Chains[x.ID].FinalityWithin == 0 {
+			say("chain %d: nobody watches when its legs get evidence of finality level 3 (finalityHours)", x.ID)
+		}
+	}
+	w.Level3 = final.Level3(s)
 	if len(c.Payments) == 0 {
 		say("no list of payments in the config: legs come in by `outcome-worker add` only")
 	} else {
-		f := &feed.Feed{Lists: c.Payments, Need: operators(c), Serves: map[uint64]bool{}, Store: s, Log: say, Now: time.Now,
+		f := &feed.Feed{Lists: c.Payments, Need: operators(c), Serves: map[uint64]bool{}, Elsewhere: elsewhere(c), Store: s, Log: say, Now: time.Now,
 			Read: func(ctx context.Context, hash [32]byte) (accumulate.Record, int, error) {
 				return accumulate.Read(ctx, c.Accumulate, hash)
 			}}
@@ -201,16 +314,70 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		for id := range w.Chains {
 			f.Serves[id] = true
 		}
+		if f.Before, err = before(c.Report); err != nil {
+			say("the report of the last run cannot be read, so a leg that another writer serves is named again only when a list names its payment: %v", err)
+		}
+		w.Others = f.Others
 		feeding, stop := context.WithCancel(ctx)
 		fed := make(chan struct{})
 		go func() { f.Run(feeding, every); close(fed) }()
 		defer func() { stop(); <-fed }() // before the store is closed
+	}
+	var v worker.Verifier
+	if c.Verifier == "" {
+		say("no verifier in the config: evidence stays unverified, so no leg becomes `verified`")
+	} else {
+		if v, err = program(c, say); err != nil {
+			return err
+		}
+		gating, stop := context.WithCancel(ctx)
+		gated := make(chan struct{})
+		go func() { defer close(gated); w.Gates(gating, v, every) }()
+		defer func() { stop(); <-gated }() // before the store is closed
+	}
+	if c.Finality == nil {
+		say("no finality in the config: every leg stays at finality level 1")
+	} else {
+		stop, err := finish(ctx, c, w, v, s, say, every)
+		if err != nil {
+			return err
+		}
+		defer stop() // before the store is closed
+	}
+	if c.Writer != nil {
+		for _, id := range c.Writer.Chains {
+			if w.Chains[id] == nil {
+				return fmt.Errorf("the config opens chain %d for the writer, and has no such chain", id)
+			}
+		}
+		x, err := accwrite.New(ctx, accwrite.Writer{Config: *c.Writer, Nodes: c.Accumulate, Store: s, Log: say, Name: w.Build, Beat: func() { w.Beat("writer") },
+			Gate: func(ctx context.Context, l store.Leg) (*worker.Verified, error) { return w.Gate(ctx, v, l) }})
+		if err != nil {
+			return err
+		}
+		w.OneOperatorNetwork = c.Writer.OneOperatorNetwork
+		w.Beat("writer")
+		writing, stop := context.WithCancel(ctx)
+		wrote := make(chan struct{})
+		go func() { defer close(wrote); x.Run(writing, every) }()
+		defer func() { stop(); <-wrote }() // before the store is closed
 	}
 	if c.Report != "" {
 		reporting, stop := context.WithCancel(ctx)
 		reported := make(chan struct{})
 		go func() { defer close(reported); report(reporting, w, c.Report, every) }()
 		defer func() { stop(); <-reported }() // before the store is closed
+	}
+	if c.Evidence != "" {
+		source, ok := s.(serve.Source)
+		if !ok {
+			return errors.New("evidenceListen: this store cannot give evidence")
+		}
+		stop, err := serve.Start(c.Evidence, source, say)
+		if err != nil {
+			return fmt.Errorf("evidenceListen: %w", err)
+		}
+		defer stop() // before the store is closed
 	}
 	if c.Gateway == "" {
 		say("no gateway in the config: the status messages wait in the store")
@@ -225,6 +392,193 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	err = w.Run(ctx, every)
 	<-ended // before the store is closed
 	return err
+}
+
+// finish starts what brings finished legs to their highest finality, and gives the function that ends it.
+func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, s store.Store, say func(string, ...any), every time.Duration) (stop func(), err error) {
+	nodes := map[uint64][]string{}
+	for _, x := range c.Chains {
+		if final.Bounds[x.ID] == 0 {
+			say("chain %d has no rule of finality: its legs stay at level 1", x.ID)
+			continue
+		}
+		for _, p := range x.Providers {
+			if strings.HasPrefix(p.URL, "http") {
+				nodes[x.ID] = append(nodes[x.ID], p.URL)
+			}
+		}
+	}
+	library, err := final.NewLibrary(*c.Finality, nodes, s.Captures(), func(ctx context.Context, id uint64, h *types.Header) (*ethproof.Block, error) {
+		return w.Chains[id].Block(ctx, h)
+	}, say)
+	if err != nil {
+		return nil, err
+	}
+	keeper := &final.Keeper{Store: s, Maker: library, Build: w.Build, Builders: cmp.Or(c.Finality.Builders, 2), Log: say, Beat: func() { w.Beat("finality") },
+		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
+			return w.Chains[id].Header(ctx, number)
+		},
+		Rests: func(ctx context.Context, file []byte, l store.Leg, is store.State) ([]worker.Rests, error) {
+			return w.Rests(ctx, v, file, l, is)
+		}}
+	w.Beat("finality")
+	ctx, end := context.WithCancel(ctx)
+	watched, kept := library.Watch(ctx), make(chan struct{})
+	go func() { defer close(kept); keeper.Run(ctx, max(every, time.Minute)) }()
+	return func() { end(); <-kept; watched() }, nil
+}
+
+// patience is how long the verifier may take for one answer. It needs three seconds, and with proofs of finality in the file up to a minute and a half for each
+// epoch of Adiri (V2_SPEC_S7 8.1).
+var patience = 5 * time.Minute
+
+// program is the separate verifier as the config names it.
+func program(c Config, say func(string, ...any)) (worker.Verifier, error) {
+	raw, err := os.ReadFile(c.Verifier)
+	if err != nil {
+		return nil, fmt.Errorf("the verifier: %w", err)
+	}
+	if c.VerifierSocket != "" {
+		list, err := os.ReadFile(c.ReleaseList)
+		if err != nil {
+			return nil, err
+		}
+		say("the verifier runs behind %s", c.VerifierSocket)
+		return verify.Remote{Socket: c.VerifierSocket, Hash: evidence.Hash(raw), Releases: evidence.Hash(list), Timeout: 2*patience + 30*time.Second}, nil // it is run twice
+	}
+	p := verify.Program{Node: c.VerifierNode, File: c.Verifier, Hash: evidence.Hash(raw), Releases: c.ReleaseList, Timeout: patience, Apart: verify.Apart()}
+	if !p.Apart {
+		say("this machine lets us start no program without a network, and the config has no verifierSocket: the verifier has the network of this worker")
+	}
+	return p, nil
+}
+
+// serveVerifier is the whole of the verifier's container: no config, no secret, no database.
+func serveVerifier(ctx context.Context, args []string, out io.Writer) error {
+	f := flag.NewFlagSet("verifier", flag.ContinueOnError)
+	socket := f.String("socket", "", "the unix socket to answer on")
+	node := f.String("node", "", "the program that runs the verifier, such as /usr/bin/node; empty: it runs by itself")
+	file := f.String("file", "", "the verifier's program")
+	list := f.String("release-list", "", "the release list")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() > 0 || *socket == "" || *file == "" || *list == "" {
+		return errors.New("verifier needs --socket, --file and --release-list")
+	}
+	raw, err := os.ReadFile(*file)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(*list); err != nil {
+		return err
+	}
+	if up := networks(); up != "" {
+		return fmt.Errorf("this container has the network %s: give it none (network_mode: none)", up)
+	}
+	l, err := verify.Listen(*socket)
+	if err != nil {
+		return err
+	}
+	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
+	say("verifier %s on %s", evidence.Hash(raw), *socket)
+	return verify.Serve(ctx, l, verify.Program{Node: *node, File: *file, Hash: evidence.Hash(raw), Releases: *list, Timeout: patience}, say)
+}
+
+// networks names a network interface with an address that leads out of the machine; "" when there is none. A variable for the tests, which run on machines
+// that have one.
+var networks = func() string {
+	all, err := net.Interfaces()
+	if err != nil {
+		return "that cannot be told: " + err.Error()
+	}
+	for _, i := range all {
+		if at, _ := i.Addrs(); i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 && len(at) > 0 {
+			return i.Name
+		}
+	}
+	return ""
+}
+
+func rule(ctx context.Context, c Config, s store.Store, r store.Ruling, evidence []byte, say func(string, ...any)) error {
+	v, err := program(c, say)
+	if err != nil {
+		return err
+	}
+	w, err := accwrite.New(ctx, accwrite.Writer{Config: *c.Writer, Nodes: c.Accumulate, Store: s, Log: say})
+	if err != nil {
+		return err
+	}
+	if err := w.Rule(ctx, r, v, evidence); err != nil {
+		return err
+	}
+	say("%s: entry %s: %s, says %s", worker.Subject(r.Key), r.EntryTx, r.Ruling, r.Operator)
+	return nil
+}
+
+// end ends the alarms of one subject by the word of a person, with a reason. A hash that is no payment never raises one again, and that needs as many
+// operators as a payment does. What goes on for another reason is reported again: a person can end an alarm, and not its cause.
+func end(ctx context.Context, c Config, s store.Store, subject, operator, reason string, say func(string, ...any)) error {
+	all, err := s.Troubles(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(all, func(x store.InTrouble) bool { return x.Subject == subject }) {
+		return fmt.Errorf("there is no trouble with %q", subject)
+	}
+	tx, payment := strings.CutPrefix(subject, "payment ")
+	if payment {
+		hash, err := hex.DecodeString(tx)
+		if err != nil || len(hash) != 32 {
+			return errors.New("the subject names no transaction")
+		}
+		n, err := accumulate.NoIntent(ctx, c.Accumulate, [32]byte(hash))
+		if err != nil {
+			return fmt.Errorf("it is a payment, and its alarm ends when it is taken: %w", err)
+		}
+		if n < operators(c) {
+			return fmt.Errorf("the nodes of %d operators say that it is no payment, and the config wants %d", n, operators(c))
+		}
+	}
+	if err := s.CloseAlarm(ctx, subject, operator, reason, payment); err != nil {
+		return err
+	}
+	say("ALARM ENDED %s: by %s: %s", subject, operator, reason)
+	return nil
+}
+
+// mostReport is the size of a report that is read again.
+const mostReport = 32 << 20
+
+// before gives the legs that another writer serves, from the report of the last run: names only, for the feed reads each payment from Accumulate.
+func before(path string) ([]store.Elsewhere, error) {
+	f, err := os.Open(path)
+	if path == "" || errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, mostReport+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > mostReport {
+		return nil, errors.New("it is larger than 32 MiB")
+	}
+	var last struct {
+		Others []store.Elsewhere `json:"servedElsewhere"`
+	}
+	if err := json.Unmarshal(raw, &last); err != nil {
+		return nil, err
+	}
+	for _, e := range last.Others {
+		if b, err := hex.DecodeString(e.Tx); err != nil || len(b) != 32 || hex.EncodeToString(b) != e.Tx {
+			return nil, errors.New("one of its legs has no transaction hash")
+		}
+	}
+	return last.Others, nil
 }
 
 // report writes the worker's report, now and again. When it cannot, the file grows old, and that calls a person as well.
@@ -287,7 +641,10 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 				return nil, err
 			}
 		}
-		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From, Salts: x.Salts}
+		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From, Salts: x.Salts, FinalityWithin: final.Bounds[x.ID]}
+		if x.FinalityHours != nil {
+			w.Chains[x.ID].FinalityWithin = time.Duration(*x.FinalityHours) * time.Hour
+		}
 		if x.ID == chain.Adiri {
 			pins, err := finality.EmbeddedPins()
 			if err != nil {

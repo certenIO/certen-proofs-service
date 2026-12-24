@@ -6,6 +6,9 @@
 //
 //	DATABASE_URL=... schemamigrate            # apply pending migrations
 //	DATABASE_URL=... schemamigrate -verify    # report the gap, change nothing
+//	DATABASE_URL=... schemamigrate -outcome   # the outcome worker's own database: its tables, or those it lacks
+//
+// The outcome worker keeps its state in a database of its own (C07 DESIGN.md 3.0), which is no part of the catalog.
 package main
 
 import (
@@ -18,11 +21,13 @@ import (
 	_ "github.com/lib/pq"
 
 	schema "github.com/certen/proofs-service/lift/db"
+	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
 func main() {
 	verifyOnly := flag.Bool("verify", false, "report whether the schema satisfies this catalog; write nothing")
 	appliedBy := flag.String("applied-by", "schemamigrate", "recorded in certen_schema_history.applied_by")
+	outcome := flag.Bool("outcome", false, "DATABASE_URL is the outcome worker's own database: give it the tables of pkg/outcome/store/schema.sql that it lacks, and change no row")
 	flag.Parse()
 
 	dsn := os.Getenv("DATABASE_URL")
@@ -36,6 +41,17 @@ func main() {
 	defer db.Close()
 	if err := db.Ping(); err != nil {
 		log.Fatalf("connecting to database: %v", err)
+	}
+
+	if *outcome {
+		if *verifyOnly {
+			log.Fatal("-outcome has nothing to verify: outcome-worker checks its tables when it starts")
+		}
+		if err := store.Migrate(context.Background(), db); err != nil {
+			log.Fatalf("the outcome worker's tables: %v", err)
+		}
+		log.Print("the outcome worker's database has all its tables")
+		return
 	}
 
 	required, err := schema.LatestVersion()

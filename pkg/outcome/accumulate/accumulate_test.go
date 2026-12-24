@@ -93,6 +93,9 @@ func TestRead(t *testing.T) {
 		if raw, err := Transaction(context.Background(), []Node{{"none", "http://127.0.0.1:1", nil}, good}, hash); err != nil || !bytes.Equal(raw, r.Transaction) {
 			t.Errorf("the transaction alone: %v", err)
 		}
+		if _, err := NoIntent(context.Background(), []Node{{"none", "http://127.0.0.1:1", nil}, good}, hash); err == nil {
+			t.Error("an intent is called none")
+		}
 		if _, err := Transaction(context.Background(), []Node{good}, [32]byte{1}); err == nil {
 			t.Error("another transaction than asked for")
 		}

@@ -134,6 +134,51 @@ func TestNews(t *testing.T) {
 }
 
 // The gateway reads the numbers of JSON as JavaScript does. It refuses a window that ends at 2^53 or later, so nothing is sent.
+// Phase 9 is told with the transaction of the entry, which is all of it that the gateway takes, and every message of before keeps its bytes.
+func TestNewsOfTheEntry(t *testing.T) {
+	at := func(phase string) store.State {
+		s := ran
+		if s.Phase = phase; phase == store.Written {
+			s.EntryHash, s.EntryTx, s.EntryPosition = hash("d1"), hash("d2"), 9
+		}
+		return s
+	}
+	waits := at(store.Held)
+	waits.Hold = store.SubmitUnknown
+	for name, x := range map[string]struct {
+		states []store.State
+		want   string
+	}{
+		"written":                {[]store.State{ran, at(store.Verified), at(store.Writing), at(store.Written)}, "seen observed evidence_built verified writing written"},
+		"it stood there already": {[]store.State{ran, at(store.Verified), at(store.Written)}, "seen observed evidence_built verified written"},
+		"it was sent a second time": {[]store.State{ran, at(store.Verified), at(store.Writing), waits, at(store.Verified), at(store.Writing), at(store.Written)},
+			"seen observed evidence_built verified writing held:submit_unknown held: written"},
+	} {
+		s := store.NewMemory()
+		put(t, s, leg("aa"), x.states...)
+		all, _ := s.Pushes(ctx, leg("aa").Key)
+		var got []string
+		for _, p := range all {
+			var m map[string]any
+			if err := json.Unmarshal(p.Body, &m); err != nil {
+				t.Fatal(err)
+			}
+			phase := m["phase"].(string)
+			if phase == store.Held {
+				name, _ := m["holdReason"].(string)
+				phase += ":" + name
+			}
+			if want := map[bool]any{true: strings.Repeat("d2", 32), false: nil}[phase == store.Written]; m["entryTx"] != want {
+				t.Errorf("%s: entryTx %v in %s", name, m["entryTx"], p.Body)
+			}
+			got = append(got, phase)
+		}
+		if strings.Join(got, " ") != x.want {
+			t.Errorf("%s: %s", name, strings.Join(got, " "))
+		}
+	}
+}
+
 func TestNoNumberThatTheGatewayCannotRead(t *testing.T) {
 	far := []derivation.Leg{{}, legs[1]}
 	for at, want := range map[uint64]int{MaxNumber: 3, MaxNumber + 1: 0} {

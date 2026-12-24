@@ -11,3 +11,5 @@ pkg/outcome/rules/testdata/* -text
 pkg/outcome/rules/testdata/kernel/* -text
 pkg/outcome/simchain/testdata/* -text
 pkg/outcome/accumulate/testdata/* -text
+pkg/outcome/finality/finality-pins.json -text
+pkg/outcome/finality/testdata/* -text

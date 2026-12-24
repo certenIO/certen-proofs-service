@@ -69,6 +69,17 @@ type verdict struct {
 		Which       []int   `json:"which"`
 		Why         *string `json:"why"`
 	} `json:"effects"`
+	Blocks []Rests `json:"blocks"`
+}
+
+// Rests is a block that the evidence rests on, and by what the separate verifier takes it for final: "finality" is a proof in the file, and then Level is
+// that proof's.
+type Rests struct {
+	Role   string `json:"role"`
+	Number string `json:"number"`
+	Hash   string `json:"hash"`
+	Basis  string `json:"basis"`
+	Level  uint8  `json:"level"`
 }
 
 // folded is one letter for all that encoding/json takes for the same: the least of them.
@@ -124,6 +135,8 @@ var plain = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 // is held, with an alarm, and there is nothing to write from. What was refused is not asked about again until worker or verifier is another one. What
 // could not be judged may be asked about again after a while: what is missing, such as a certificate, may come.
 func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified, error) {
+	w.gate.Lock() // one verifier at a time, whoever asks
+	defer w.gate.Unlock()
 	s, err := w.Store.State(ctx, leg.Key)
 	if err != nil {
 		return nil, err
@@ -172,6 +185,82 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 	return nil, h
 }
 
+// ErrOther: the separate verifier has answered, and did not call this file verified for this leg and outcome.
+var ErrOther = errors.New("the separate verifier does not confirm the file")
+
+// Rests asks the separate verifier about a file with this leg's evidence, whatever stands beside it, and gives the blocks that it rests on. It changes nothing.
+func (w *Worker) Rests(ctx context.Context, v Verifier, file []byte, leg store.Leg, s store.State) ([]Rests, error) {
+	w.gate.Lock() // one verifier at a time, whoever asks
+	defer w.gate.Unlock()
+	line, err := v.Verify(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+	var a verdict
+	if err := a.read(line); err != nil {
+		return nil, err
+	}
+	if a.Verdict != "verified" || !a.says(leg, s) || len(a.Blocks) == 0 {
+		why := ""
+		if a.Reason != nil {
+			why = *a.Reason
+		}
+		return nil, fmt.Errorf("%w: %.20q %.64q", ErrOther, a.Verdict, why)
+	}
+	return a.Blocks, nil
+}
+
+// Gates takes the legs with finished evidence through the gate, one after the other, until ctx ends. What crashed, or could not be judged, is asked
+// about again after a while; what was refused waits for another version, by which one judges it anew. Whether an entry is written is not its affair.
+func (w *Worker) Gates(ctx context.Context, v Verifier, every time.Duration) {
+	asked := map[store.Key]time.Time{}
+	w.Beat("gate")
+	for ctx.Err() == nil {
+		legs, err := w.Store.Unwritten(ctx)
+		if err != nil && ctx.Err() == nil {
+			w.Log("the gate: %v", err)
+		}
+		for _, l := range legs {
+			if ctx.Err() != nil {
+				return
+			}
+			s, err := w.Store.State(ctx, l.Key)
+			if err != nil {
+				w.Log("the gate: %v", err)
+				break
+			}
+			now := w.now()
+			waits := s.Hold == crashed || !store.OfWriter(s.Hold) && s.Retry != 0 && uint64(now.Unix()) >= s.Retry && s.Hold != store.Checking
+			if s.Phase != store.Built && !(s.Phase == store.Held && waits) || now.Sub(asked[l.Key]) < pause {
+				continue
+			}
+			asked[l.Key] = now
+			err = w.safely(func() error { _, err := w.Gate(ctx, v, l); return err })
+			var h *hold
+			switch {
+			case err == nil:
+				w.Log("%s: verified", subject(l.Key))
+			case errors.Is(err, errPanic):
+				_ = w.trouble(ctx, subject(l.Key), panicked, err.Error())
+			case ctx.Err() == nil && !errors.Is(err, store.ErrDecided): // else the writer was faster
+				w.Log("%s: the gate: %v", subject(l.Key), err)
+			}
+			if err == nil || errors.As(err, &h) && h.name != crashed {
+				delete(asked, l.Key)
+			}
+			w.Beat("gate")
+		}
+		w.Beat("gate")
+		select {
+		case <-ctx.Done():
+		case <-time.After(every):
+		}
+	}
+}
+
+// pause is how long the gate leaves a leg alone about which it got no answer.
+const pause = 10 * time.Minute
+
 // says is whether the answer is about this leg, this evidence and this outcome.
 func (a *verdict) says(leg store.Leg, s store.State) bool {
 	text := func(p *string) string {
@@ -191,17 +280,35 @@ func (a *verdict) says(leg store.Leg, s store.State) bool {
 
 // note writes a state down together with what the gateway is to hear of it.
 func (w *Worker) note(ctx context.Context, leg store.Leg, s store.State) error {
-	in, err := accumulate.Open(leg.Record.Transaction)
-	if err != nil {
-		return err
-	}
-	before, err := w.Store.Pushes(ctx, leg.Key)
-	if err != nil {
-		return err
-	}
-	news, err := status.News(leg, in.Legs, s, before)
+	news, err := News(ctx, w.Store, leg, s)
 	if err != nil {
 		return err
 	}
 	return w.Store.SetState(ctx, leg.Key, s, news...)
+}
+
+// News is what the gateway is to hear of a state, to be written together with it.
+func News(ctx context.Context, from store.Store, leg store.Leg, s store.State) ([][]byte, error) {
+	in, err := accumulate.Open(leg.Record.Transaction)
+	if err != nil {
+		return nil, err
+	}
+	before, err := from.Pushes(ctx, leg.Key)
+	if err != nil {
+		return nil, err
+	}
+	return status.News(leg, in.Legs, s, before)
+}
+
+// SaysTheSame is whether the separate verifier has called a file with this evidence verified, for this leg and with this outcome. It is for an entry
+// whose evidence is not ours: s is our outcome, with the hash that the entry names (DESIGN 4).
+func SaysTheSame(line []byte, leg store.Leg, s store.State) error {
+	var a verdict
+	if err := a.read(line); err != nil {
+		return err
+	}
+	if a.Verdict != "verified" || !a.says(leg, s) {
+		return fmt.Errorf("the separate verifier says %.20q, and not our outcome of that evidence", a.Verdict)
+	}
+	return nil
 }

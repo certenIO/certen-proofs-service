@@ -118,3 +118,171 @@ CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_evidence FOR EACH R
 CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_evidence FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
 
 COMMIT;
+
+-- What the writer of the permanent entries keeps (C07 DESIGN.md 3.1 and 4). Everything from here on is run alone on a database that has the tables
+-- above already: Migrate does that, and changes no row.
+BEGIN;
+
+ALTER TABLE kernel_leg_outcomes
+    ADD COLUMN entry_hash     text CHECK (entry_hash ~ '^0x[0-9a-f]{64}$'),
+    ADD COLUMN entry_tx       text CHECK (entry_tx ~ '^0x[0-9a-f]{64}$'),
+    ADD COLUMN entry_position numeric(20,0) CHECK (entry_position >= 0),
+    ADD CONSTRAINT written_has_its_entry CHECK ((phase IS NOT DISTINCT FROM 'written') = (entry_tx IS NOT NULL)
+        AND (entry_tx IS NULL) = (entry_hash IS NULL) AND (entry_tx IS NULL) = (entry_position IS NULL));
+
+-- A row is made, with the signed envelope in it, before anything is sent, and only its bytes are ever sent. `written`: the entry was read back from the
+-- account. `not_sent`: a block of the account's partition later than expire exists, and the whole account does not have the transaction, so it never will.
+CREATE TABLE kernel_write_backs (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    chain_id        numeric(20,0) NOT NULL,
+    kernel          text NOT NULL,
+    kind            smallint NOT NULL,
+    tx_hash         text NOT NULL,
+    state           text NOT NULL CHECK (state IN ('claimed', 'written', 'not_sent')),
+    account         text NOT NULL,
+    worker          text NOT NULL,
+    entry           bytea NOT NULL,
+    entry_hash      text NOT NULL CHECK (entry_hash = '0x' || encode(sha256(sha256(entry)), 'hex')),
+    -- NULL: the entry stood on the account before it was claimed
+    envelope        bytea CHECK (envelope <> ''),
+    envelope_tx     text UNIQUE CHECK (envelope_tx ~ '^0x[0-9a-f]{64}$'),
+    expire          numeric(20,0),
+    -- where the entry was read back
+    accumulate_tx   text CHECK (accumulate_tx ~ '^0x[0-9a-f]{64}$'),
+    position        numeric(20,0) CHECK (position >= 0),
+    receipt         jsonb,
+    -- the time of the partition when the claim was given up
+    given_up_at     numeric(20,0),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    ended_at        timestamptz,
+    FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes,
+    CHECK ((envelope IS NULL) = (envelope_tx IS NULL) AND (envelope IS NULL) = (expire IS NULL)),
+    CHECK (state = 'written' OR envelope IS NOT NULL),
+    CHECK ((state = 'written') = (accumulate_tx IS NOT NULL) AND (state = 'written') = (position IS NOT NULL) AND (state = 'written') = (receipt IS NOT NULL)),
+    CHECK ((state = 'not_sent') = (given_up_at IS NOT NULL) AND (given_up_at IS NULL OR given_up_at > expire))
+);
+-- One claim for each leg, for ever, but for those that can come to nothing any more.
+CREATE UNIQUE INDEX one_claim ON kernel_write_backs (chain_id, kernel, kind, tx_hash) WHERE state <> 'not_sent';
+CREATE INDEX ON kernel_write_backs (state, id);
+
+CREATE FUNCTION kernel_claim_rules() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.state <> 'claimed' THEN
+        RAISE EXCEPTION 'a claim that has ended does not change';
+    END IF;
+    IF (NEW.id, NEW.chain_id, NEW.kernel, NEW.kind, NEW.tx_hash, NEW.account, NEW.worker, NEW.entry, NEW.entry_hash, NEW.envelope, NEW.envelope_tx, NEW.expire, NEW.created_at)
+        IS DISTINCT FROM
+       (OLD.id, OLD.chain_id, OLD.kernel, OLD.kind, OLD.tx_hash, OLD.account, OLD.worker, OLD.entry, OLD.entry_hash, OLD.envelope, OLD.envelope_tx, OLD.expire, OLD.created_at) THEN
+        RAISE EXCEPTION 'what was claimed does not change';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER claim_rules BEFORE UPDATE ON kernel_write_backs FOR EACH ROW EXECUTE FUNCTION kernel_claim_rules();
+CREATE TRIGGER no_delete BEFORE DELETE ON kernel_write_backs FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_write_backs FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
+-- What an operator has said of an entry on the account that is not the one this worker would write (DESIGN 4).
+CREATE TABLE kernel_outcome_rulings (
+    id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    chain_id       numeric(20,0) NOT NULL,
+    kernel         text NOT NULL,
+    kind           smallint NOT NULL,
+    tx_hash        text NOT NULL,
+    entry_tx       text NOT NULL CHECK (entry_tx ~ '^0x[0-9a-f]{64}$'),
+    entry_position numeric(20,0) NOT NULL CHECK (entry_position >= 0),
+    ruling         text NOT NULL CHECK (ruling IN ('same_outcome', 'entry_wrong')),
+    operator       text NOT NULL CHECK (operator <> ''),
+    reason         text NOT NULL CHECK (reason <> ''),
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (chain_id, kernel, kind, tx_hash, entry_tx)
+);
+CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_outcome_rulings FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_outcome_rulings FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
+-- Alarms that a person has ended, and why. lasting: this subject never has a trouble again. That is for a hash that is no payment, and for nothing else.
+CREATE TABLE kernel_alarm_closings (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    subject    text NOT NULL CHECK (subject <> ''),
+    lasting    boolean NOT NULL CHECK (NOT lasting OR subject ~ '^payment [0-9a-f]{64}$'),
+    operator   text NOT NULL CHECK (operator <> ''),
+    reason     text NOT NULL CHECK (reason <> ''),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ON kernel_alarm_closings (subject) WHERE lasting;
+CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_alarm_closings FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_alarm_closings FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
+-- The evidence server looks for a leg by the hash of its evidence.
+CREATE INDEX IF NOT EXISTS leg_by_evidence ON kernel_leg_outcomes (evidence_sha256) WHERE evidence_sha256 IS NOT NULL;
+
+-- Who may write the worker's rows may write these: the login that has it for the messages gets it here, without a hand step.
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE ON kernel_write_backs TO %I', who);
+        EXECUTE format('GRANT SELECT, INSERT ON kernel_outcome_rulings, kernel_alarm_closings TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;
+
+-- What the finality of finished legs needs (C07-FIN). Everything from here on is run alone on a database that has the tables above already: Migrate does that,
+-- and changes no row.
+BEGIN;
+
+-- The proofs that a block is final, each by its block and level. Nobody trusts a row: its bytes are hashed and judged when they are read, and a wrong one is
+-- made again. That is why it may be replaced.
+CREATE TABLE kernel_finality_additions (
+    chain_id   numeric(20,0) NOT NULL,
+    block_hash text NOT NULL CHECK (block_hash ~ '^0x[0-9a-f]{64}$'),
+    level      smallint NOT NULL CHECK (level IN (2, 3)),
+    number     numeric(20,0) NOT NULL,
+    evidence   bytea NOT NULL,
+    sha256     text NOT NULL CHECK (sha256 = '0x' || encode(sha256(evidence), 'hex')),
+    made_at    timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain_id, block_hash, level)
+);
+
+-- For each core: the blocks that it rests on, as the separate verifier named them; and the newest file that holds the core with its finality, the level
+-- that the separate verifier gave that file, and which build of the worker asked. Level 1: there is no such file, and the leg's own is the newest.
+CREATE TABLE kernel_leg_finality (
+    evidence_sha256 text PRIMARY KEY CHECK (evidence_sha256 ~ '^0x[0-9a-f]{64}$'),
+    blocks          jsonb NOT NULL CHECK (jsonb_typeof(blocks) = 'array'),
+    level           smallint NOT NULL DEFAULT 1 CHECK (level IN (1, 2, 3)),
+    file_sha256     text REFERENCES kernel_evidence (sha256),
+    checked_by      text,
+    waits           text,
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+    CHECK ((level > 1) = (file_sha256 IS NOT NULL) AND (level > 1) = (checked_by IS NOT NULL))
+);
+
+-- What was seen on Ethereum Sepolia while it could be seen: blobs, headers, proofs. The table and its two rules are those of the finality library
+-- (lift/db/migrations 00028 and 00030), which reads and writes it by this name.
+CREATE TABLE proof_finality_capture (
+    chain      bigint NOT NULL CHECK (chain > 0),
+    l1_block   bigint NOT NULL CHECK (l1_block >= 0),
+    l1_hash    bytea NOT NULL CHECK (length(l1_hash) = 32),
+    item       character varying(160) NOT NULL CHECK (item ~ '^[a-z0-9_-]+(/[a-z0-9_-]+)*$'),
+    bytes      bytea NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain, l1_block, l1_hash, item)
+);
+CREATE INDEX proof_finality_capture_item_idx ON proof_finality_capture (chain, item text_pattern_ops, l1_block);
+CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON proof_finality_capture FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON proof_finality_capture FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE ON kernel_finality_additions, kernel_leg_finality TO %I', who);
+        EXECUTE format('GRANT SELECT, INSERT ON proof_finality_capture TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;
