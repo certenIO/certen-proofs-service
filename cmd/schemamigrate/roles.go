@@ -445,6 +445,27 @@ func checkComplete(ctx context.Context, db *sql.DB, migrator string) error {
 	return nil
 }
 
+// ErrUndeclaredRight is the refusal to apply while one of the two roles holds a right that role setup never gives and
+// always clears: a membership in another role, or, for the runtime role, CREATE on schema public (its own or PUBLIC's).
+// Both reach past the grants that every apply puts back, and only a superuser can take them away (T-47).
+var ErrUndeclaredRight = errors.New("a role holds a right nobody declared")
+
+func checkNoUndeclaredRight(ctx context.Context, db *sql.DB, r Roles) error {
+	var found []string
+	err := db.QueryRowContext(ctx, `SELECT array(
+  SELECT format('%s is a member of %s', m.rolname, g.rolname)
+    FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE m.rolname IN ($1, $2)
+  UNION SELECT format('%s may CREATE in schema public', rolname) FROM pg_roles WHERE rolname = $2 AND has_schema_privilege(oid, 'public', 'CREATE')
+  ORDER BY 1)`, r.Migrator, r.Runtime).Scan(pq.Array(&found))
+	if err != nil {
+		return err
+	}
+	if len(found) > 0 {
+		return fmt.Errorf("%w: %s; re-run schemamigrate -setup-roles as the superuser, which clears it, then apply", ErrUndeclaredRight, strings.Join(found, "; "))
+	}
+	return nil
+}
+
 // explicitMember reports whether the current login holds role through granted memberships. pg_has_role is true for any
 // role and any superuser; this is not.
 const explicitMember = `WITH RECURSIVE held(oid) AS (
@@ -474,6 +495,9 @@ func CheckMigrator(ctx context.Context, db *sql.DB, r Roles) (user, actAs string
 		}
 		if here || user == r.Migrator {
 			if err := checkComplete(ctx, db, r.Migrator); err != nil {
+				return user, "", err
+			}
+			if err := checkNoUndeclaredRight(ctx, db, r); err != nil {
 				return user, "", err
 			}
 		}

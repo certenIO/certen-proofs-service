@@ -702,6 +702,54 @@ func holdReader(t *testing.T, base, name string) func() {
 	return func() { _ = tx.Commit() }
 }
 
+// A right given by hand that the declared grants do not cover stops every apply, by name, until -setup-roles clears it (T-47).
+func TestAnUndeclaredRightIsRefusedThenCleared(t *testing.T) {
+	base, name, super, roles := liveShaped(t)
+	mp, rp := randomHex(16), randomHex(16)
+	setup := func() {
+		t.Helper()
+		if err := SetupRoles(context.Background(), super, roles, mp, rp, testLocking); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setup()
+	migrator := openDB(t, dsnAs(t, base, name, roles.Migrator, mp))
+	other := roles.Runtime + "_other"
+	if _, err := super.Exec("CREATE ROLE " + pq.QuoteIdentifier(other)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = super.Exec("DROP ROLE IF EXISTS " + pq.QuoteIdentifier(other)) })
+	accepted := func(when string) {
+		t.Helper()
+		for who, db := range map[string]*sql.DB{"superuser": super, "migrator": migrator} {
+			if _, _, err := CheckMigrator(context.Background(), db, roles); err != nil {
+				t.Errorf("%s, %s: %v", when, who, err)
+			}
+		}
+	}
+	accepted("after setup")
+	rt, m := pq.QuoteIdentifier(roles.Runtime), pq.QuoteIdentifier(roles.Migrator)
+	for _, c := range []struct{ grant, names string }{
+		{"GRANT CREATE ON SCHEMA public TO " + rt, roles.Runtime + " may CREATE in schema public"},
+		{"GRANT CREATE ON SCHEMA public TO PUBLIC", roles.Runtime + " may CREATE in schema public"},
+		{"GRANT " + m + " TO " + rt, roles.Runtime + " is a member of " + roles.Migrator},
+		{"GRANT " + pq.QuoteIdentifier(other) + " TO " + rt, roles.Runtime + " is a member of " + other},
+		{"GRANT " + pq.QuoteIdentifier(other) + " TO " + m, roles.Migrator + " is a member of " + other},
+	} {
+		if _, err := super.Exec(c.grant); err != nil {
+			t.Fatal(err)
+		}
+		for who, db := range map[string]*sql.DB{"superuser": super, "migrator": migrator} {
+			_, _, err := CheckMigrator(context.Background(), db, roles)
+			if !errors.Is(err, ErrUndeclaredRight) || !strings.Contains(err.Error(), c.names) || !strings.Contains(err.Error(), "-setup-roles") {
+				t.Errorf("%s, %s: %v", c.grant, who, err)
+			}
+		}
+		setup()
+		accepted("cleared after " + c.grant)
+	}
+}
+
 // A step that keeps losing its lock stops the run at the deadline, naming the object; the half state it leaves is
 // refused by name for every applying login until -setup-roles is run again, which then completes it.
 func TestASetupStoppedHalfWayIsRefusedThenResumed(t *testing.T) {
