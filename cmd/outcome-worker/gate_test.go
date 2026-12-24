@@ -39,6 +39,10 @@ func TestMain(m *testing.M) {
 		}
 		switch name := filepath.Base(os.Args[0]); {
 		case strings.HasPrefix(name, "crash"):
+			if f, err := os.OpenFile(os.Args[0]+".asked", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString("x")
+				_ = f.Close()
+			}
 			panic("the verifier crashes")
 		case strings.HasPrefix(name, "hang"):
 			time.Sleep(time.Minute)
@@ -171,8 +175,12 @@ func TestRunAsksTheVerifier(t *testing.T) {
 	t.Run("a crash, then a start with one that works", func(t *testing.T) {
 		s := store.NewMemory()
 		l := built(t, s)
-		if is, _ := until(t, s, l, "crash", phase("held")); is.Hold != "verifier_crashed" {
+		start := time.Now()
+		if is, _ := until(t, s, l, "crash", func(store.State, string) bool { return time.Since(start) > 3*time.Second }); is.Hold != "verifier_crashed" {
 			t.Error(is.Hold, is.Detail)
+		}
+		if asked, err := os.ReadFile(filepath.Join(dir, "crash"+filepath.Ext(self)+".asked")); err != nil || len(asked) != 1 {
+			t.Errorf("asked %d times in three seconds: %v", len(asked), err)
 		}
 		verified(t, s, l)
 	})
