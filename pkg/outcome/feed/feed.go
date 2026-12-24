@@ -42,6 +42,7 @@ const (
 	silent   = 15 * time.Minute // a list that does not answer for so long raises an alarm
 	unread   = 24 * time.Hour   // so does a transaction that cannot be read
 	missing  = 24 * time.Hour   // and one that a complete list does not name
+	keep     = 6 * time.Hour    // so long after a start no payment in trouble is forgotten
 )
 
 // Feed is one feeder.
@@ -58,7 +59,7 @@ type Feed struct {
 	Log     func(string, ...any)
 	// Before are the legs that another writer served, as the report of the last run named them. Their payments are read again, named by a list or not.
 	Before []store.Elsewhere
-	Now     func() time.Time
+	Now    func() time.Time
 
 	done  map[string]bool // transactions whose legs are all in the store
 	again map[string]*wait
@@ -76,6 +77,8 @@ type wait struct {
 	pending bool
 	// read: it is a payment, whatever the lists say now. alarmed: somebody was called for it. Either way it is asked about until it is taken.
 	read, alarmed bool
+	// kept: it was in trouble at a start, and the store does not say whether it had been read. Until then it is asked about.
+	kept time.Time
 }
 
 func (w *wait) stays() bool { return w.read || w.alarmed }
@@ -241,7 +244,7 @@ func (f *Feed) round(ctx context.Context) (bad error) {
 	// A name that all lists have dropped is forgotten when it was asked about, was never seen to be a payment, and nobody was called for it. Any other
 	// one stays: a list that is shorter than it should be would else end an alarm that nobody has answered.
 	for tx, w := range f.again {
-		if named[tx] != nil || len(answered) < len(f.Lists) || w.stays() || w.tried == 0 && !w.pending {
+		if named[tx] != nil || len(answered) < len(f.Lists) || w.stays() || f.Now().Before(w.kept) || w.tried == 0 && !w.pending {
 			continue
 		}
 		if err := f.Store.TroubleOver(ctx, "payment "+tx); err != nil {
@@ -292,6 +295,10 @@ func (f *Feed) take(ctx context.Context, tx string) error {
 	}
 	for _, l := range legs {
 		if err := f.Store.AddLeg(ctx, l); err != nil {
+			if f.again[tx] == nil {
+				f.again[tx] = &wait{}
+			}
+			f.again[tx].read = true
 			return err
 		}
 	}
@@ -373,10 +380,36 @@ func (f *Feed) served(in accumulate.Intent, operators int, record accumulate.Rec
 	return out, elsewhere, err
 }
 
+// unfinished is the refusal of an intent by the config of now, or nil when each leg that it refuses has finished evidence: a chain that is taken out
+// of the config needs nobody for what is over.
+func (f *Feed) unfinished(ctx context.Context, in accumulate.Intent, legs []store.Leg, elsewhere []store.Elsewhere, refusal error) (error, error) {
+	for i, g := range in.Legs {
+		if slices.ContainsFunc(legs, func(l store.Leg) bool { return l.Index == i }) || slices.ContainsFunc(elsewhere, func(l store.Elsewhere) bool { return l.Leg == i }) {
+			continue
+		}
+		if !g.ChainID.IsUint64() {
+			return refusal, nil
+		}
+		s, err := f.Store.State(ctx, worker.Key(g, in.TxHash))
+		if errors.Is(err, store.ErrAbsent) {
+			return refusal, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch s.Phase {
+		case store.Built, store.Verified, "writing", "written":
+		default:
+			return refusal, nil
+		}
+	}
+	return nil, nil
+}
+
 // remember finds the transactions whose legs are all in the store, so that a start does not read every payment again. A payment that is in
 // trouble is read again all the same, named by a list or not, and so is one that the config of now refuses, and one of Before without a row. It writes
 // nothing: a trouble ends when its payment is taken.
-func (f *Feed) remember(ctx context.Context) error {
+func (f *Feed) remember(ctx context.Context) (bad error) {
 	all, err := f.Store.All(ctx)
 	if err != nil {
 		return err
@@ -390,16 +423,22 @@ func (f *Feed) remember(ctx context.Context) error {
 	for tx, l := range one {
 		in, err := accumulate.Open(l.Record.Transaction)
 		if err != nil {
-			continue // it is read again
+			again[tx] = &wait{read: true}
+			continue
 		}
 		legs, elsewhere, err := f.served(in, l.Operators, l.Record)
 		if len(elsewhere) > 0 {
 			other[tx] = elsewhere
 		}
 		if err != nil {
+			if err, bad = f.unfinished(ctx, in, legs, elsewhere, err); bad != nil {
+				return bad
+			}
+		}
+		// A row says that it is a payment. So one with a leg that has none, or that the config refuses, is asked about until it is taken.
+		if done[tx] = err == nil && !slices.ContainsFunc(legs, func(l store.Leg) bool { return !there[l.Key] }); !done[tx] {
 			again[tx] = &wait{read: true}
 		}
-		done[tx] = err == nil && !slices.ContainsFunc(legs, func(l store.Leg) bool { return !there[l.Key] })
 	}
 	for _, e := range f.Before {
 		if _, row := one[e.Tx]; !row {
@@ -417,7 +456,7 @@ func (f *Feed) remember(ctx context.Context) error {
 		}
 		tx := strings.TrimPrefix(x.Subject, "payment ")
 		if again[tx] == nil {
-			again[tx] = &wait{read: done[tx]}
+			again[tx] = &wait{read: done[tx], kept: f.Now().Add(keep)}
 		}
 		again[tx].alarmed, done[tx] = x.Raised, false
 	}
