@@ -301,8 +301,8 @@ func TestNoCertificateNoBlock(t *testing.T) {
 	}
 }
 
-// The leg ran, and what the committee says is an error. The customer hears that it ran, and not that this is final. Once the committee has signed
-// for the block of the run he hears that too, though no answer comes for another block.
+// The leg ran, and what the committee says is an error. The customer hears that it ran, and no outcome. Once the committee has signed for the block of the run the
+// state is final, though no answer comes for another block, and the customer hears nothing new before the evidence is built.
 func TestFinalIsToldWhenItIsKnown(t *testing.T) {
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
 	x.Chains[base] = x.Chains[chain.Adiri]
@@ -342,8 +342,11 @@ func TestFinalIsToldWhenItIsKnown(t *testing.T) {
 		}
 		return errors.New("busy")
 	}
-	if got := said(); !slices.Equal(got, []string{"seen false", "seen true"}) {
+	if got := said(); !slices.Equal(got, []string{"seen false"}) {
 		t.Errorf("its block has a certificate: %v", got)
+	}
+	if s, err := x.Store.State(ctx, l.Key); err != nil || !s.Final {
+		t.Errorf("its block has a certificate: %+v %v", s, err)
 	}
 }
 

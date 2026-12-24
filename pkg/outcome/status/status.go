@@ -36,7 +36,6 @@ type message struct {
 	PayloadHash    string `json:"payloadHash"`
 	NotAfter       uint64 `json:"notAfter"`
 	Phase          string `json:"phase"`
-	Final          bool   `json:"final,omitempty"`
 	Outcome        string `json:"outcome,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 	HoldReason     string `json:"holdReason,omitempty"`
@@ -61,9 +60,10 @@ func (m *message) about(leg store.Leg, legs []derivation.Leg) {
 const MaxNumber = 1<<53 - 1
 
 // News are the messages that a state adds to those made before for the leg. `observed` settles what the customer pays, so it waits until the
-// evidence is built. That a leg ran is told before that, as `seen`, which charges nothing; with `final` once its block is certain. Of a leg that
-// seems not to have run nothing is told before the evidence: the state at W may still show that a node has hidden the run. After the outcome itself
-// `seen` is not told any more, in whatever block.
+// evidence is built, and only from then on the customer hears an outcome. That a leg ran is told before that, as `seen`, with the transaction and its block and without
+// an outcome, however certain the block is: the gateway takes the word `final` for the outcome for good, and it may still be another one until its evidence is built. A leg
+// that is seen in another block is told again. Of a leg that seems not to have run nothing is told before the evidence: the state at W may still show that a node has
+// hidden the run. After the outcome itself `seen` is not told any more, in whatever block.
 func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Push) ([][]byte, error) {
 	g := legs[leg.Index]
 	if g.NotAfter > MaxNumber {
@@ -93,15 +93,16 @@ func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Pu
 	way := []string{store.Built, store.Verified, store.Writing, store.Written}
 	done := slices.Contains(way, s.Phase)
 	if s.Status == rules.Executed && s.Tx != "" && !slices.ContainsFunc(said, store.Decided) {
-		seen := m
-		seen.Phase = "seen"
-		now := body(seen)
-		seen.Final = true
-		if certain := body(seen); s.Final || has(certain) {
-			now = certain
+		seen := message{Phase: "seen", BlockNumber: m.BlockNumber, BlockHash: m.BlockHash, ExecuteTx: m.ExecuteTx}
+		var before message // the last that was told of it. An older version told an outcome as well, which counts for nothing here
+		for _, raw := range said {
+			var x message
+			if json.Unmarshal(raw, &x) == nil && x.Phase == seen.Phase {
+				before = message{Phase: x.Phase, BlockNumber: x.BlockNumber, BlockHash: x.BlockHash, ExecuteTx: x.ExecuteTx}
+			}
 		}
-		if !has(now) {
-			said = append(said, now)
+		if before != seen {
+			said = append(said, body(seen))
 		}
 	}
 	if done {
