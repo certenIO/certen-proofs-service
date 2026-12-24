@@ -1,4 +1,5 @@
-// Package release reads the release list (certen-release-list/1) for the rules of pkg/outcome/rules.
+// Package release reads the release list (certen-release-list/1) for the rules of pkg/outcome/rules. ParseDraft reads certen-release-list/2 as well,
+// whose releases may name effect asserters.
 package release
 
 import (
@@ -8,16 +9,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/strictjson"
 )
 
-const format = "certen-release-list/1"
+const (
+	format      = "certen-release-list/1"
+	formatDraft = "certen-release-list/2" // a DRAFT, as certen-effects/1 is (C07 DESIGN C9, C11)
+)
 
 // Row is a deployment on one chain.
 type Row struct {
@@ -64,13 +71,28 @@ type Release struct {
 	Kernels        []Build         `json:"kernels"`
 	EffectAsserter json.RawMessage `json:"effectAsserter"`
 	SHA256         string          `json:"-"`
+
+	asserters []Asserter
+}
+
+// Asserter is the contract of one chain to which a batch declares its effects. In a list of the second format effectAsserter is null, or a list of these,
+// one for a chain.
+type Asserter struct {
+	ChainID  string `json:"chainId"`
+	Address  string `json:"address"`
+	CodeHash string `json:"codeHash"`
 }
 
 // List is the releases in the order of the list.
 type List []Release
 
 // Parse reads a list file. The file's word is taken for which releases count: rules.ValidReleases needs the list's account.
-func Parse(raw []byte) (List, error) {
+func Parse(raw []byte) (List, error) { return parse(raw, false) }
+
+// ParseDraft reads a list of the first format as Parse does, and one of the second format too.
+func ParseDraft(raw []byte) (List, error) { return parse(raw, true) }
+
+func parse(raw []byte, draft bool) (List, error) {
 	var file struct {
 		Format   string            `json:"format"`
 		Releases []json.RawMessage `json:"releases"`
@@ -78,7 +100,8 @@ func Parse(raw []byte) (List, error) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return nil, err
 	}
-	if file.Format != format || len(file.Releases) == 0 {
+	second := draft && file.Format == formatDraft
+	if file.Format != format && !second || len(file.Releases) == 0 {
 		return nil, fmt.Errorf("not a %s with a release", format)
 	}
 	var out List
@@ -92,7 +115,11 @@ func Parse(raw []byte) (List, error) {
 		if err != nil || seen[from] || len(r.Deployments) == 0 || len(r.Kernels) == 0 {
 			return nil, fmt.Errorf("release %q: no validFrom of its own, no deployment or no kernel", r.ID)
 		}
-		if string(r.EffectAsserter) != "null" {
+		if second {
+			if r.asserters, err = r.readAsserters(); err != nil {
+				return nil, fmt.Errorf("release %q: its effect asserters: %w", r.ID, err)
+			}
+		} else if string(r.EffectAsserter) != "null" {
 			return nil, fmt.Errorf("release %q names an effect asserter, which %s does not have", r.ID, format)
 		}
 		seen[from] = true
@@ -137,6 +164,57 @@ func canonical(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimRight(out.Bytes(), "\n"), nil
+}
+
+var (
+	address = regexp.MustCompile(`^0x[0-9a-f]{40}$`)
+	hash    = regexp.MustCompile(`^0x[0-9a-f]{64}$`)
+)
+
+func (r Release) readAsserters() ([]Asserter, error) {
+	if len(r.EffectAsserter) == 0 {
+		return nil, errors.New("the key is missing")
+	}
+	if string(r.EffectAsserter) == "null" {
+		return nil, nil
+	}
+	var out []Asserter
+	if err := strictjson.Unmarshal(r.EffectAsserter, &out); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, errors.New("an empty list, where null is the word for none")
+	}
+	chains := map[string]bool{}
+	for _, a := range out {
+		switch n, err := strconv.ParseUint(a.ChainID, 10, 64); {
+		case err != nil || n == 0 || strconv.FormatUint(n, 10) != a.ChainID || len(r.On(n)) == 0:
+			return nil, fmt.Errorf("chain %.40q is none of the release's", a.ChainID)
+		case chains[a.ChainID]:
+			return nil, fmt.Errorf("chain %s has two", a.ChainID)
+		case !address.MatchString(a.Address) || common.HexToAddress(a.Address) == (common.Address{}):
+			return nil, fmt.Errorf("chain %s: %.60q is no address", a.ChainID, a.Address)
+		case !hash.MatchString(a.CodeHash) || common.HexToHash(a.CodeHash) == (common.Hash{}) || common.HexToHash(a.CodeHash) == types.EmptyCodeHash:
+			return nil, fmt.Errorf("chain %s: %.80q is the hash of no code", a.ChainID, a.CodeHash)
+		}
+		chains[a.ChainID] = true
+		for _, d := range r.Deployments {
+			if d.ChainID == a.ChainID && (a.Address == d.Adapter || a.Address == d.Anchor || a.Address == d.LightClient) {
+				return nil, fmt.Errorf("chain %s: %s is another contract of the release", a.ChainID, a.Address)
+			}
+		}
+	}
+	return out, nil
+}
+
+// Asserter is the effect asserter that the release names for a chain. false: it names none.
+func (r Release) Asserter(chainID uint64) (Asserter, bool) {
+	for _, a := range r.asserters {
+		if a.ChainID == strconv.FormatUint(chainID, 10) {
+			return a, true
+		}
+	}
+	return Asserter{}, false
 }
 
 func (r Release) from() uint64 {
