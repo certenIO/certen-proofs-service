@@ -304,18 +304,22 @@ func TestAUserCannotProveWithoutEnd(t *testing.T) {
 
 func TestTheSettings(t *testing.T) {
 	_, at := testDB(t)
-	node := `[{"operator":"a","api":"https://a.example/v3"}]`
+	one := `[{"operator":"a","api":"https://a.example/v3"}]`
+	node := `[{"operator":"a","api":"https://a.example/v3"},{"operator":"b","api":"https://b.example/v3"}]`
 	for _, c := range []struct {
 		name, url, nodes string
 		service, fail    bool
+		network          string
 	}{
-		{"nothing", "", "", false, false}, {"both", at, node, true, false}, {"no nodes", at, "", false, true}, {"no database", "", node, false, true},
-		{"an empty list", at, "[]", false, true}, {"no address", at, `[{"operator":"a","api":"a.example"}]`, false, true},
-		{"two on one host", at, `[{"operator":"a","api":"https://a.example/v3"},{"operator":"b","api":"https://a.example/v3"}]`, false, true},
-		{"no tables", os.Getenv("CERTEN_TEST_DB"), node, false, true},
+		{"nothing", "", "", false, false, ""}, {"both", at, node, true, false, ""}, {"no nodes", at, "", false, true, ""}, {"no database", "", node, false, true, ""},
+		{"one operator", at, one, false, true, ""}, {"one operator of a named test network", at, one, true, false, "DevNet"}, {"one operator of the main network", at, one, false, true, "MainNet"},
+		{"one operator with two nodes", at, strings.Replace(node, `"b"`, `"a"`, 1), false, true, ""},
+		{"an empty list", at, "[]", false, true, ""}, {"no address", at, `[{"operator":"a","api":"a.example"}]`, false, true, ""},
+		{"two on one host", at, `[{"operator":"a","api":"https://a.example/v3"},{"operator":"b","api":"https://a.example/v3"}]`, false, true, ""},
+		{"no tables", os.Getenv("CERTEN_TEST_DB"), node, false, true, ""},
 	} {
 		s, err := FromEnv(t.Context(), func(k string) string {
-			return map[string]string{"IDENTITY_DATABASE_URL": c.url, "IDENTITY_ACCUMULATE_NODES": c.nodes}[k]
+			return map[string]string{"IDENTITY_DATABASE_URL": c.url, "IDENTITY_ACCUMULATE_NODES": c.nodes, "IDENTITY_ONE_OPERATOR_NETWORK": c.network}[k]
 		}, log.New(io.Discard, "", 0))
 		if (s != nil) != c.service || (err != nil) != c.fail {
 			t.Errorf("%s: %v %v", c.name, s != nil, err)

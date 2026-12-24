@@ -1,9 +1,11 @@
 package accumulate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,7 +41,8 @@ func pageNode(t *testing.T, operator string, edit ...string) Node {
 }
 
 func TestAKeyStandsForTheIdentityOnlyFromAPageThatGovernsIt(t *testing.T) {
-	good := pageNode(t, "a")
+	good, second := pageNode(t, "a"), pageNode(t, "b")
+	newer := func(operator string) Node { return pageNode(t, operator, `"version":1`, `"version":3`) }
 	down := Node{Operator: "down", API: "http://127.0.0.1:1"}
 	for _, c := range []struct {
 		name  string
@@ -49,8 +52,13 @@ func TestAKeyStandsForTheIdentityOnlyFromAPageThatGovernsIt(t *testing.T) {
 		seen  uint64
 		want  error // nil: accepted; errAny: not refused, and not accepted
 	}{
-		{"as Kermit gives it", []Node{good}, tPage, tKey, 0, nil},
-		{"a node that is down has no say", []Node{down, good}, tPage, tKey, 0, nil},
+		{"as two operators give it", []Node{good, second}, tPage, tKey, 0, nil},
+		{"a third node that is down has no say", []Node{down, good, second}, tPage, tKey, 0, nil},
+		{"one node alone", []Node{good}, tPage, tKey, 0, errAny},
+		{"one node, and the other is down", []Node{down, good}, tPage, tKey, 0, errAny},
+		{"one node, and the other is behind", []Node{good, newer("b")}, tPage, tKey, 2, errAny},
+		{"two nodes of one operator", []Node{good, pageNode(t, "a")}, tPage, tKey, 0, errAny},
+		{"one node knows of a newer version", []Node{newer("c"), good, second}, tPage, tKey, 0, nil}, // the version that two know is given
 		{"another key", []Node{good}, tPage, strings.Repeat("0", 64), 0, ErrKeyNotOnPage},
 		{"one of two nodes says that the key is gone", []Node{good, pageNode(t, "b", tKey, strings.Repeat("1", 64))}, tPage, tKey, 0, ErrKeyNotOnPage},
 		{"no such page", []Node{good}, "acc://certen-kernel-t1.acme/book/2", tKey, 0, ErrNoSuchPage},
@@ -80,3 +88,52 @@ func TestAKeyStandsForTheIdentityOnlyFromAPageThatGovernsIt(t *testing.T) {
 }
 
 var errAny = errors.New("any")
+
+// On a test network that one operator runs, two of its machines do for two operators, and one when no second one is known. The nodes must say themselves that
+// they are of that network.
+func TestOneOperatorIsEnoughOnlyOnANamedTestNetwork(t *testing.T) {
+	node := func(peer, network string) Node {
+		n := pageNode(t, "a")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(raw), `"node-info"`) {
+				_, _ = w.Write([]byte(`{"result":{"peerID":"` + peer + `","network":"` + network + `"}}`))
+				return
+			}
+			res, err := http.Post(n.API, "application/json", bytes.NewReader(raw))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer res.Body.Close()
+			_, _ = io.Copy(w, res.Body)
+		}))
+		t.Cleanup(srv.Close)
+		return Node{Operator: "a", API: srv.URL}
+	}
+	one, two, down := node("p1", "DevNet"), node("p2", "DevNet"), Node{Operator: "a", API: "http://127.0.0.1:1"}
+	for _, c := range []struct {
+		name    string
+		nodes   []Node
+		network string
+		ok      bool
+	}{
+		{"one node, and no other is known", []Node{one}, "DevNet", true},
+		{"two machines", []Node{one, two}, "DevNet", true},
+		{"two are known, and one is down", []Node{one, down}, "DevNet", false},
+		{"two addresses of one machine", []Node{one, node("p1", "DevNet")}, "DevNet", false},
+		{"another network", []Node{node("p1", "MainNet")}, "DevNet", false},
+		{"no name of the machine", []Node{node("", "DevNet")}, "DevNet", false},
+		{"the main network is never one of these", []Node{node("p1", "MainNet")}, "MainNet", false},
+		{"no such network is set", []Node{one, two}, "", false},
+	} {
+		v, err := KeyOnNetwork(context.Background(), c.nodes, c.network, tIdentity, tPage, tKey, 0)
+		if c.ok != (err == nil) || c.ok != (v == 1) || Refused(err) {
+			t.Errorf("%s: %d %v", c.name, v, err)
+		}
+	}
+	gone := pageNode(t, "a", tKey, strings.Repeat("1", 64))
+	if _, err := KeyOnNetwork(context.Background(), []Node{gone}, "DevNet", tIdentity, tPage, tKey, 0); err == nil || Refused(err) {
+		t.Errorf("a node that does not say its network ended a proof: %v", err)
+	}
+}

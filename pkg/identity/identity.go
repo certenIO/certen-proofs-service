@@ -61,7 +61,7 @@ var (
 // Service keeps the proofs.
 type Service struct {
 	DB *sql.DB
-	// KeyOn is accumulate.KeyOn on the service's nodes.
+	// KeyOn is accumulate.KeyOnNetwork on the service's nodes.
 	KeyOn func(ctx context.Context, identity, page, keyHash string, seen uint64) (uint64, error)
 	Now   func() time.Time
 	Log   *log.Logger
@@ -302,9 +302,11 @@ func unhex(s string, size int) []byte {
 }
 
 // FromEnv reads the settings: IDENTITY_DATABASE_URL, where the tables of Schema are, and IDENTITY_ACCUMULATE_NODES, a list as
-// [{"operator":"..","api":"https://../v3"}]. Without the first the service cannot know a user's identities, and nil is given.
+// [{"operator":"..","api":"https://../v3"}]. Without the first the service cannot know a user's identities, and nil is given. The nodes are of two operators
+// at least; on a test network that one operator runs IDENTITY_ONE_OPERATOR_NETWORK is its name instead (accumulate.KeyOnNetwork).
 func FromEnv(ctx context.Context, env func(string) string, logger *log.Logger) (*Service, error) {
 	address, list := env("IDENTITY_DATABASE_URL"), env("IDENTITY_ACCUMULATE_NODES")
+	network := env("IDENTITY_ONE_OPERATOR_NETWORK")
 	if address == "" && list == "" {
 		return nil, nil
 	}
@@ -323,6 +325,16 @@ func FromEnv(ctx context.Context, env func(string) string, logger *log.Logger) (
 	if err := accumulate.Check(nodes); err != nil {
 		return nil, fmt.Errorf("IDENTITY_ACCUMULATE_NODES: %w", err)
 	}
+	operators := map[string]bool{}
+	for _, n := range nodes {
+		operators[n.Operator] = true
+	}
+	if strings.Contains(strings.ToLower(network), "main") {
+		return nil, errors.New("IDENTITY_ONE_OPERATOR_NETWORK is for test networks, and never for the main network")
+	}
+	if len(operators) < 2 && network == "" {
+		return nil, errors.New("IDENTITY_ACCUMULATE_NODES must name nodes of two operators: one alone cannot say whose an identity is")
+	}
 	db, err := sql.Open("postgres", address)
 	if err != nil {
 		return nil, errors.New("IDENTITY_DATABASE_URL cannot be read") // the error of the driver may hold the password
@@ -330,7 +342,7 @@ func FromEnv(ctx context.Context, env func(string) string, logger *log.Logger) (
 	db.SetMaxOpenConns(4)
 	db.SetConnMaxLifetime(time.Minute)
 	s := &Service{DB: db, Now: time.Now, Log: logger, KeyOn: func(ctx context.Context, identity, page, keyHash string, seen uint64) (uint64, error) {
-		return accumulate.KeyOn(ctx, nodes, identity, page, keyHash, seen)
+		return accumulate.KeyOnNetwork(ctx, nodes, network, identity, page, keyHash, seen)
 	}}
 	// A missing table is told at the start and not by each request.
 	if _, err := db.ExecContext(ctx, `SELECT c.uid, p.uid FROM user_identity_challenges c, user_identity_proofs p WHERE false`); err != nil {
