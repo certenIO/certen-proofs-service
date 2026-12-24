@@ -107,6 +107,7 @@ func TestASignedInUserSeesThePaymentsOfItsProvenIdentities(t *testing.T) {
 		{lc.HandleListByUser, service, "/api/v1/intent/user/" + uid, 200, []string{"alice"}},
 		{lc.HandleListRecent, user, "/api/v1/intent/recent", 200, []string{"alice"}},
 		{lc.HandleListRecent, other, "/api/v1/intent/recent", 200, nil},
+		{lc.HandleListRecent, &Principal{Type: PrincipalUser, UID: "bob" + tag + ".acme"}, "/api/v1/intent/recent", 200, nil}, // a user id proves nothing
 		{lc.HandleListRecent, service, "/api/v1/intent/recent", 200, []string{"alice", "bob"}},
 		{lc.HandleListByStatus, user, "/api/v1/intent/status/settling", 200, []string{"alice"}},
 		{lc.HandleGetByTxHash, user, "/api/v1/intent/tx/" + mine.TxHash + "/lifecycle", 200, []string{"alice"}},
@@ -220,7 +221,7 @@ func TestTheRoutesOfIdentities(t *testing.T) {
 		{user, "POST", base + "/prove", `{"identity":"acc://x.acme","public_key":"k","signature":"s"}`, 200, `"public_key":"ksuid1"`},
 		{user, "POST", base, "{}", 405, "METHOD_NOT_ALLOWED"}, {user, "GET", base + "/prove", "", 405, "METHOD_NOT_ALLOWED"}, {user, "GET", base + "/x", "", 404, "NOT_FOUND"},
 		{user, "POST", base + "/prove", "no", 400, "INVALID_REQUEST"}, {nil, "GET", base, "", 403, "USER_ONLY"},
-		{&Principal{Type: PrincipalService}, "POST", base + "/prove", "{}", 403, "USER_ONLY"},
+		{&Principal{Type: PrincipalService, UID: "uid1"}, "POST", base + "/prove", "{}", 403, "USER_ONLY"},
 	} {
 		code, body, _ := call(h.Handle, c.who, c.method, c.path, c.body)
 		if code != c.status || !strings.Contains(body, c.want) {
