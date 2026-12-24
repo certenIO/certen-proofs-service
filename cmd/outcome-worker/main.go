@@ -40,6 +40,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/accwrite"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
+	"github.com/certen/proofs-service/pkg/outcome/effects"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
 	final "github.com/certen/proofs-service/pkg/outcome/finality"
@@ -54,8 +55,12 @@ import (
 
 // Config is the file. The URLs may hold keys, so they are never printed.
 type Config struct {
-	ReleaseList string            `json:"releaseList"` // a file of the form certen-release-list/1
-	Accumulate  []accumulate.Node `json:"accumulate"`
+	ReleaseList string `json:"releaseList"` // a file of the form certen-release-list/1, or with draftEffects also /2
+	// DraftEffects is "certen-effects/1" to judge what the signers of a batch declared, by that format, which is a DRAFT. Then the release list may be a
+	// certen-release-list/2 that names effect asserters. Entries are for ever, so it belongs on test networks only until the format is frozen, and the
+	// separate verifier must know both formats, or it lets no leg through. Missing: off, and a list that names an asserter is refused.
+	DraftEffects string            `json:"draftEffects"`
+	Accumulate   []accumulate.Node `json:"accumulate"`
 	// AccumulateOperators is how many operators' nodes must give the same transaction and time before a leg goes into the database. Missing: 2.
 	// 1 is for a network whose nodes all belong to one party, where a second address of the same party shows nothing more.
 	AccumulateOperators *int `json:"accumulateOperators"`
@@ -620,7 +625,16 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 		Payload: func(ctx context.Context, txHash [32]byte) ([]byte, error) {
 			return accumulate.Transaction(ctx, c.Accumulate, txHash)
 		}}
-	if w.Releases, err = release.Parse(raw); err != nil {
+	read := release.Parse
+	switch c.DraftEffects {
+	case "":
+	case effects.Format:
+		read, w.DraftEffects = release.ParseDraft, true
+		say("declared effects are judged by %s, which is a DRAFT", effects.Format)
+	default:
+		return nil, fmt.Errorf("the config: draftEffects is %q or missing", effects.Format)
+	}
+	if w.Releases, err = read(raw); err != nil {
 		return nil, fmt.Errorf("the release list: %w", err)
 	}
 	for _, x := range c.Chains {

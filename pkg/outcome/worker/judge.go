@@ -48,6 +48,7 @@ type Chain struct {
 
 	step, good uint64                    // how many blocks one request for logs spans, and how many such requests went well
 	taken      map[store.Key]taken       // state proofs for legs that are not finished
+	asserters  map[release.Asserter]bool // whose code was proven
 	begun      map[store.Key]begun       // what was agreed on for a leg when the time of a round was over
 	births     map[common.Address]*birth // the search for the creation of kernels of which there is no log yet
 	dropped    map[common.Address]doubts // whose logs were thrown away
@@ -92,6 +93,9 @@ type Worker struct {
 	Releases release.List
 	Store    store.Store
 	Log      func(format string, args ...any)
+	// DraftEffects lets the worker judge declared effects by certen-effects/1, which is a draft. Without it a leg whose batch calls an asserter of the
+	// release is held.
+	DraftEffects bool
 	// Payload gives the bytes of a transaction on Accumulate, where the salt of a CONTROL stands.
 	Payload func(ctx context.Context, txHash [32]byte) ([]byte, error)
 	// Operators is how many operators' Accumulate nodes must have given a leg. One with fewer is left alone, and an operator hears of it.
@@ -390,7 +394,11 @@ func (p *pass) judge(ctx context.Context) error {
 	}
 	// Whatever is still missing, the answer of the chain is known now. That a leg ran is told at once; that one did not run is certain only with the
 	// state that shows it.
-	effect, _ := rules.EntryEffects(d.Status == rules.Executed, false) // no release of this format names an asserter
+	effect, _ := rules.EntryEffects(d.Status == rules.Executed, false)
+	asserter, declares := p.w.Releases.InForce(p.leg.ChainID, at.Time).Asserter(p.leg.ChainID)
+	if declares = declares && d.Status == rules.Executed && p.leg.Kind == 1; declares {
+		effect.Verdict = "" // the receipt says it, below
+	}
 	p.out = store.State{Phase: store.Observed, Status: d.Status, Reason: d.Reason, Authorization: d.Authorization, Effect: effect.Verdict,
 		Block: at.Number.Uint64(), BlockHash: at.Hash().Hex(), Time: at.Time, Leaf: p.rule.Leaf}
 	if p.out.Final = p.chain.Committee == nil; !p.out.Final {
@@ -401,10 +409,16 @@ func (p *pass) judge(ctx context.Context) error {
 	var run *evidence.Inclusion
 	if d.Status == rules.Executed {
 		l := p.kernelLog[p.ran()].log
-		if run, _, err = p.included(ctx, l); err != nil {
+		var receipt evidence.Receipt
+		if run, receipt, err = p.included(ctx, l); err != nil {
 			return err
 		}
 		p.out.Tx = l.TxHash.Hex()
+		if declares {
+			if err := p.effects(ctx, asserter, receipt); err != nil {
+				return err
+			}
+		}
 	}
 	was, err := p.w.Store.State(ctx, p.leg.Key)
 	if err != nil {
