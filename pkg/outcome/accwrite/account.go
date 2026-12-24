@@ -33,7 +33,8 @@ type Config struct {
 	// Chains are those whose legs get an entry. Every other chain is closed.
 	Chains []uint64 `json:"chains"`
 	// OneOperatorNetwork is the name of a test network that one operator runs, as its nodes say it (node-info: Kermit calls itself "DevNet"). There two
-	// nodes of that operator do for what elsewhere needs two operators. "": nowhere. It is never taken for the main network.
+	// nodes of that operator do for what elsewhere needs two operators; and one does when the config names one only, for Kermit shows no second one to
+	// the public. A config with two nodes needs both. "": nowhere. It is never taken for the main network.
 	OneOperatorNetwork string `json:"oneOperatorNetwork"`
 }
 
@@ -122,10 +123,18 @@ func (w *Writer) rules(ctx context.Context) (p page, err error) {
 		p.last, p.credits = max(p.last, x.last), min(p.credits, x.credits)
 		seen[w.witness(i)] = true
 	}
-	if len(seen) < 2 {
+	if len(seen) < w.need() {
 		return page{}, errors.Join(append(errs, fmt.Errorf("the nodes of two %s must say who may write to the account", w.witnesses()))...)
 	}
 	return p, nil
+}
+
+// need is how many witnesses must say the same.
+func (w *Writer) need() int {
+	if w.OneOperatorNetwork != "" && len(w.Nodes) == 1 {
+		return 1
+	}
+	return 2
 }
 
 // witness is who speaks through a node: its operator, or on a network of one operator the node itself.
@@ -143,7 +152,7 @@ func (w *Writer) witnesses() string {
 	return "operators"
 }
 
-// oneOperator holds the setting against what the nodes say: every one that answers is of just that network, two answer, and no two are the same.
+// oneOperator holds the setting against what the nodes say: every one that answers is of just that network, enough answer, and no two are the same.
 func (w *Writer) oneOperator(ctx context.Context) error {
 	if w.OneOperatorNetwork == "" {
 		return nil
@@ -164,14 +173,14 @@ func (w *Writer) oneOperator(ctx context.Context) error {
 		}
 		peers[i.Peer] = true
 	}
-	if len(peers) < 2 {
-		return errors.Join(append(errs, errors.New("two nodes of the network's operator must answer"))...)
+	if len(peers) < w.need() {
+		return errors.Join(append(errs, fmt.Errorf("nodes of the network's operator that must answer: %d", w.need()))...)
 	}
 	return nil
 }
 
 // given is whether two witnesses have given the leg. On a network of one operator the store cannot say so, for it counts operators: there every node is
-// asked for the transaction again, and two must give just what the store has.
+// asked for the transaction again, and enough of them must give just what the store has.
 func (w *Writer) given(ctx context.Context, l store.Leg) bool {
 	if l.Operators >= 2 || w.OneOperatorNetwork == "" {
 		return l.Operators >= 2
@@ -191,7 +200,7 @@ func (w *Writer) given(ctx context.Context, l store.Leg) bool {
 		}
 		same++
 	}
-	return same >= 2
+	return same >= w.need()
 }
 
 func (w *Writer) rulesOn(ctx context.Context, n accumulate.Node) (p page, err error) {

@@ -85,7 +85,7 @@ func (w *Writer) scan(ctx context.Context) (v view, err error) {
 		v.at, late, first = min(v.at, unix(at)), max(late, unix(at)), false
 		seen[w.witness(i)] = true
 	}
-	if len(seen) < 2 {
+	if len(seen) < w.need() {
 		return view{}, errors.Join(append(errs, fmt.Errorf("the nodes of two %s must show the account", w.witnesses()))...)
 	}
 	if late-v.at > uint64(apart/time.Second) {

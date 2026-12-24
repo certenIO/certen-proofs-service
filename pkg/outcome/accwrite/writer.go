@@ -80,6 +80,9 @@ func New(ctx context.Context, w Writer) (*Writer, error) {
 	for _, n := range w.Nodes {
 		operators[n.Operator] = true
 	}
+	if len(w.Nodes) == 0 {
+		return nil, errors.New("the writer needs Accumulate nodes")
+	}
 	if len(operators) < 2 && w.OneOperatorNetwork == "" {
 		return nil, errors.New("the writer needs the Accumulate nodes of two operators, whatever accumulateOperators says")
 	}
@@ -113,7 +116,7 @@ func New(ctx context.Context, w Writer) (*Writer, error) {
 		return nil, fmt.Errorf("the writer: %w", err)
 	}
 	if w.OneOperatorNetwork != "" {
-		w.Log("NOTE: the writer takes two nodes of one operator for two operators, for this is the test network %q", w.OneOperatorNetwork)
+		w.Log("NOTE: the writer takes %d node(s) of one operator for two operators, for this is the test network %q", w.need(), w.OneOperatorNetwork)
 	}
 	w.Log("the writer: key %x on %s, %d.%02d credits, open chains %v", w.own[:4], w.Page, p.credits/100, p.credits%100, w.Chains)
 	return &w, nil

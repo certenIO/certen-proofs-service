@@ -32,8 +32,23 @@ func TestOneOperatorNetwork(t *testing.T) {
 	w.read = func(accumulate.Node) (accumulate.Record, error) { return l.Record, nil }
 	w.passes(w.start(), 3)
 	w.written(l)
-	if !strings.Contains(strings.Join(w.heard, "\n"), `NOTE: the writer takes two nodes of one operator for two operators, for this is the test network "DevNet"`) {
+	if !strings.Contains(strings.Join(w.heard, "\n"), `NOTE: the writer takes 2 node(s) of one operator for two operators, for this is the test network "DevNet"`) {
 		t.Error("nobody hears of it")
+	}
+
+	// a config with one node: it writes, and still only what the node says of the leg
+	w = on("DevNet")
+	w.nodes = w.nodes[:1]
+	l = leg(w)
+	w.read = func(accumulate.Node) (accumulate.Record, error) { return l.Record, nil }
+	w.passes(w.start(), 3)
+	w.written(l)
+	w = on("DevNet")
+	w.nodes = w.nodes[:1]
+	l = leg(w)
+	w.read = func(accumulate.Node) (accumulate.Record, error) { r := l.Record; r.Time++; return r, nil }
+	if w.passes(w.start(), 3); w.l.submitted != 0 {
+		t.Error("written though the node says something else of the leg")
 	}
 
 	for name, x := range map[string]struct {
@@ -41,12 +56,14 @@ func TestOneOperatorNetwork(t *testing.T) {
 		spoil func(*world)
 		want  string
 	}{
-		"another network":  {"Kermit", func(*world) {}, `of the network "DevNet"`},
-		"another case":     {"devnet", func(*world) {}, `of the network "DevNet"`},
-		"the main network": {"MainNet", func(w *world) { w.l.network = "MainNet" }, "never for the main network"},
-		"one node":         {"DevNet", func(w *world) { w.nodes = w.nodes[:1] }, "two nodes"},
-		"one node is away": {"DevNet", func(w *world) { w.nodes[1].set(func(string, map[string]any, map[string]any) error { return errDead }) }, "two nodes"},
-		"one node, twice":  {"DevNet", func(w *world) { w.nodes[1] = w.nodes[0] }, "lead to one node"},
+		"another network":               {"Kermit", func(*world) {}, `of the network "DevNet"`},
+		"another case":                  {"devnet", func(*world) {}, `of the network "DevNet"`},
+		"the main network":              {"MainNet", func(w *world) { w.l.network = "MainNet" }, "never for the main network"},
+		"one node, and no such network": {"", func(w *world) { w.nodes = w.nodes[:1] }, "two operators"},
+		"one node of another network":   {"Kermit", func(w *world) { w.nodes = w.nodes[:1] }, `of the network "DevNet"`},
+		"no node":                       {"DevNet", func(w *world) { w.nodes = nil }, "needs Accumulate nodes"},
+		"one of two is away":            {"DevNet", func(w *world) { w.nodes[1].set(func(string, map[string]any, map[string]any) error { return errDead }) }, "must answer: 2"},
+		"one node, twice":               {"DevNet", func(w *world) { w.nodes[1] = w.nodes[0] }, "lead to one node"},
 		"one is of another": {"DevNet", func(w *world) {
 			w.nodes[1].set(func(kind string, _ map[string]any, a map[string]any) error {
 				if kind == "node-info" {
