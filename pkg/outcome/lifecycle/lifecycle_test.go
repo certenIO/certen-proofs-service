@@ -141,3 +141,17 @@ func TestTheEntryThatSaysWhatHolds(t *testing.T) {
 		}
 	}
 }
+
+// The first outcome holds with a file that was made again: the leg names that one, with the core and the entry of before, and there is no first outcome beside it.
+func TestTheFileThatWasMadeAgain(t *testing.T) {
+	l := Leg{Phase: "written", Status: "executed", WriteBackTx: "t1", CoreSHA256: "a", FileSHA256: "file a"}
+	now := store.State{Phase: store.Verified, Status: "executed", Evidence: "a", File: "file 2", BlockHash: "b"}
+	l.correct([]store.Correction{{ID: 1, About: store.Outcome, Hash: "b", State: &now}}, "a", "e1", nil)
+	if l.FileSHA256 != "file 2" || l.CoreSHA256 != "a" || l.WriteBackTx != "t1" || l.First != nil {
+		t.Fatalf("%+v", l)
+	}
+	l = Leg{Phase: "held", Status: "executed"} // it is not proven, and so names no file
+	if l.correct([]store.Correction{{ID: 1, About: store.Outcome, Hash: "b", State: &now}}, "a", "", nil); l.FileSHA256 != "" {
+		t.Fatalf("%+v", l)
+	}
+}

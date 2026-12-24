@@ -7,7 +7,8 @@
 //
 // A correction needs a replaced block. When the block that decided the outcome told before is still on the chain and a new judgement says something else, one of the
 // two is wrong: nothing is corrected, the outcome told first stands, both files are kept, and a person is called (worker.Contradiction). He ends the alarm, and the
-// first one stands; or he rules which one holds (Rule), and then the other one is corrected like any other.
+// first one stands; or he rules which one holds (Rule), and then the other one is corrected like any other. When the file of the one that holds rests on a later block
+// that is gone, what stands beside its core is made again on the blocks of now (anew). The core stays, and everybody names the outcome by it, so that is no correction.
 //
 // What stands on the Accumulate account is held against the store by the writer (accwrite).
 package reconcile
@@ -35,6 +36,7 @@ const (
 	oldest  = 24 * time.Hour   // between two looks at a leg, however old it is
 	budget  = 30 * time.Minute // for one leg to be judged again; the next one has its turn then
 	settled = 3                // the finality level after which a block is not replaced any more
+	pause   = time.Hour        // between two tries to make the file anew of an outcome that holds
 )
 
 // Reconciler does it. What it knows beside the store it can lose.
@@ -44,7 +46,8 @@ type Reconciler struct {
 	// Header gives the header that enough of the chain's operators agree on.
 	Header func(ctx context.Context, chain, number uint64) (*types.Header, error)
 	// Again judges a leg from the beginning, with a store that is empty, until its evidence is built or ctx ends, and gives the state and the file.
-	Again func(ctx context.Context, l store.Leg) (store.State, []byte, error)
+	// keep is a file whose core is to stay, so that only what stands beside it is new; nil: the chain gives the core. It fails when the chain gives another outcome.
+	Again func(ctx context.Context, l store.Leg, keep []byte) (store.State, []byte, error)
 	// Rests asks the separate verifier: see worker.Rests. nil: there is none, and then there are alarms, and no corrected outcomes.
 	Rests func(ctx context.Context, file []byte, l store.Leg, s store.State) ([]worker.Rests, error)
 	// Replaced calls a person for a block, and Trouble for what else goes wrong: see worker.Worker.
@@ -220,7 +223,7 @@ func (p *pass) leg(ctx context.Context, l store.Leg, lines []store.Correction) (
 	if err != nil {
 		return s, false, err
 	}
-	if !replaced && len(store.Stand(s, lines).Blocks) == 0 { // else a person has ruled, and an outcome holds that rests on blocks of its own
+	if now := store.Stand(s, lines); !replaced && len(now.Blocks) == 0 && !now.Old { // else a person has ruled, and an outcome holds that rests on blocks of its own
 		if !unknown {
 			// The older a block, the less often: after a day every quarter of an hour, after a month every seven hours.
 			age := p.now().Sub(time.Unix(int64(s.Time), 0))
@@ -232,9 +235,11 @@ func (p *pass) leg(ctx context.Context, l store.Leg, lines []store.Correction) (
 		if c.About != store.Outcome {
 			continue
 		}
-		gone, unknown, err := p.look(ctx, l, s, &lines, blocksOf(*c.State, c.Blocks))
+		there := slices.DeleteFunc(slices.Clone(c.Blocks), func(b store.Block) bool { return b.Gone })
+		gone, unknown, err := p.look(ctx, l, s, &lines, blocksOf(*c.State, there))
 		// When the leg's own outcome came back and has gone again, the blocks of the other one may all be there: it is judged anew all the same.
-		return s, (gone || !store.Stand(s, lines).Stands) && !unknown, err
+		now := store.Stand(s, lines)
+		return s, (gone || !now.Stands || now.Old && p.now().Sub(p.tried[l.Key]) >= pause) && !unknown, err
 	}
 	return s, !unknown, nil
 }
@@ -364,7 +369,7 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 	}()
 	ctx, stop := context.WithTimeout(all, budget)
 	defer stop()
-	is, file, err := r.Again(ctx, l.Leg)
+	is, file, err := r.Again(ctx, l.Leg, nil)
 	if err != nil {
 		return err
 	}
@@ -377,10 +382,10 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 	}
 	lines := store.ByLeg(list)[l.Key]
 	before := store.Stand(l.Own, lines)
-	if before.Stands { // it was settled meanwhile
+	if before.Stands && !before.Old { // it was settled meanwhile
 		return nil
 	}
-	if is.Evidence == before.Now.Evidence {
+	if is.Evidence == before.Now.Evidence && !before.Old {
 		// The same outcome. Either the chain has every block again, and the next pass says so, or a later block of the file is another one: then the new file counts.
 		gone, err := r.gone(ctx, l.ChainID, lines)
 		if err != nil || !gone {
@@ -398,15 +403,18 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 		if goesOn, err := r.contradiction(all, l, lines, *first, is); err != nil || !goesOn {
 			return err
 		}
-		is = *first // a person has decided for it, and it holds again
-		if file, err = r.Store.File(ctx, is.File); err != nil {
-			return err
-		}
 	}
-	c, err := r.outcome(ctx, l.Leg, is, file, first != nil)
+	var c store.Correction
+	if first == nil {
+		c, err = r.outcome(ctx, l.Leg, is, file, false)
+	} else if c, file, err = r.anew(ctx, l.Leg, *first); err != nil && c.State != nil && !before.Stands { // a person has decided for it, and it holds again
+		r.Log("%s: its evidence rests on a block that is gone, and is not made again yet: %v", worker.Subject(l.Key), ethrpc.RedactError(err))
+		err = nil
+	}
 	if err != nil {
 		return err
 	}
+	is = *c.State
 	if err := r.Store.PutFile(all, is.File, file); err != nil {
 		return err
 	}
@@ -415,6 +423,33 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 	}
 	r.Log("%s: the chain says now %s %s by block %d", worker.Subject(l.Key), is.Status, is.Reason, is.Block)
 	return nil
+}
+
+// anew makes the line that an outcome holds for which a person has decided. When its file rests on a block that the chain does not have any more, what stands beside the
+// core is made again on the blocks of now, and the separate verifier must confirm the new file for the same core. With an error c is the line with the file of before, if there can be one.
+func (r *Reconciler) anew(ctx context.Context, l store.Leg, is store.State) (c store.Correction, file []byte, err error) {
+	if file, err = r.Store.File(ctx, is.File); err != nil {
+		return c, nil, err
+	}
+	if c, err = r.outcome(ctx, l, is, file, true); err != nil {
+		return store.Correction{}, nil, err
+	}
+	if !slices.ContainsFunc(c.Blocks, func(b store.Block) bool { return b.Gone }) {
+		return c, file, nil
+	}
+	now, raw, err := r.Again(ctx, l, file)
+	if err != nil {
+		return c, file, err
+	}
+	if now.Phase != store.Built || now.Evidence != is.Evidence || evidence.Hash(raw) != now.File {
+		return c, file, errors.New("the file that was made again holds another core")
+	}
+	is.File = now.File
+	x, err := r.outcome(ctx, l, is, raw, false)
+	if err != nil {
+		return c, file, err
+	}
+	return x, raw, nil
 }
 
 // gone says whether the chain still lacks a block that the lines call replaced.
@@ -443,7 +478,7 @@ func (r *Reconciler) has(ctx context.Context, chain, number uint64, hash string)
 }
 
 // outcome makes the line that this outcome holds, when the separate verifier confirms it and the chain has the blocks that it rests on. person: he has decided for this
-// evidence. Then it holds also when the chain has replaced one of them that is not the deciding one, and that block is left out.
+// evidence. Then it holds also when the chain has replaced one of them that is not the deciding one, and the line says of that block that it is gone.
 func (r *Reconciler) outcome(ctx context.Context, l store.Leg, is store.State, file []byte, person bool) (c store.Correction, err error) {
 	rests, err := r.Rests(ctx, file, l, is)
 	if err != nil {
@@ -464,8 +499,8 @@ func (r *Reconciler) outcome(ctx context.Context, l store.Leg, is store.State, f
 			return c, err
 		} else if !still && !person {
 			return c, fmt.Errorf("the chain has another block %d again than the one on which the new evidence rests", number)
-		} else if still {
-			c.Blocks = append(c.Blocks, store.Block{Hash: b.Hash, Number: b.Number, Role: b.Role})
+		} else {
+			c.Blocks = append(c.Blocks, store.Block{Hash: b.Hash, Number: b.Number, Role: b.Role, Gone: !still})
 		}
 	}
 	is.Phase, is.Hold, is.Detail, is.Refused, is.Retry, is.EntryHash, is.EntryTx, is.EntryPosition = store.Verified, "", "", "", 0, "", "", 0

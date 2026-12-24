@@ -110,3 +110,36 @@ func TestNoLevelForWhatDoesNotStand(t *testing.T) {
 		t.Fatal("what holds now has no evidence of level 3", err)
 	}
 }
+
+// A person has decided for the outcome, and its file rests on a block that is gone: no proof is made for it. The file that is made again rises to level 3, and then nobody
+// is called for the leg any more.
+func TestTheFileThatWasMadeAgainRises(t *testing.T) {
+	w := begin(t)
+	w.open[2], w.open[3] = true, true
+	first := w.is
+	first.BlockHash = header(9).Hash().Hex()
+	w.is = first
+	w.row = &first
+	line := store.Correction{Key: w.leg.Key, About: store.Outcome, Number: 9, Hash: first.BlockHash, State: &w.is,
+		Blocks: []store.Block{{Hash: first.BlockHash, Number: "9", Role: "a block"}, {Hash: header(5).Hash().Hex(), Number: "5", Role: "a block", Gone: true}}}
+	if err := errors.Join(w.store.SetState(ctx, w.leg.Key, first), w.store.Correct(ctx, line)); err != nil {
+		t.Fatal(err)
+	}
+	k := w.keeper("one")
+	w.pass(k)
+	if len(w.made) != 0 || w.asked != 0 {
+		t.Fatalf("%v, the verifier %d times", w.made, w.asked)
+	}
+	w.own = []byte(strings.Replace(string(w.own), `"from":"1"`, `"from":"3"`, 1))
+	w.is.File, w.blocks = evidence.Hash(w.own), []uint64{9, 6}
+	line.Blocks = []store.Block{line.Blocks[0], {Hash: header(6).Hash().Hex(), Number: "6", Role: "a block"}}
+	if err := errors.Join(w.store.PutFile(ctx, w.is.File, w.own), w.store.Correct(ctx, line)); err != nil {
+		t.Fatal(err)
+	}
+	w.now = w.now.Add(time.Minute)
+	w.pass(k)
+	w.has(3)
+	if ok, err := Level3(w.store)(ctx, w.leg, first); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+}

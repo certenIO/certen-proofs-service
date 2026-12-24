@@ -17,6 +17,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
 
 // withBlocks is echo with the blocks that the evidence rests on.
@@ -88,6 +89,17 @@ func TestAWrittenLegIsJudgedAgain(t *testing.T) {
 		t.Fatalf("the leg has changed: %+v", is)
 	}
 	if _, err := s.Accepted(ctx, now.File); err != nil {
+		t.Fatal(err)
+	}
+	// With a file whose core is to stay the same parts make what stands beside it again, and they do not ask on and on when the chain gives another outcome.
+	file, err := s.File(ctx, now.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if is, raw, err := r.Again(ctx, l, file); err != nil || is.Evidence != now.Evidence || string(raw) != string(file) {
+		t.Fatalf("%+v %v", is, err)
+	}
+	if _, _, err := r.Again(ctx, l, []byte(strings.Replace(string(file), `"status":"executed"`, `"status":"not_executed"`, 1))); !errors.Is(err, worker.ErrCore) {
 		t.Fatal(err)
 	}
 }

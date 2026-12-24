@@ -444,3 +444,129 @@ func TestTheSameBlockNeedsNoNode(t *testing.T) {
 		t.Fatal(w.log)
 	}
 }
+
+// stale is a leg whose first file rests on block 20, which is gone, and that a new judgement contradicts by the block that decided it. The chain gives a new file for the
+// first core when it is asked for that.
+func stale(t *testing.T) (w *world, r *Reconciler, due Leg, second store.State, fresh string) {
+	w, r, due = later(t)
+	row, _ := w.store.Finality(ctx, w.own.Evidence)
+	first, _ := w.store.File(ctx, w.own.File)
+	w.files = map[string][]worker.Rests{w.own.File: {{Number: "9", Hash: w.hash(9), Role: "the deciding block"}, {Number: "20", Hash: row.Blocks[2].Hash, Role: "the state"}}}
+	second = w.gives("x", another)
+	raw := []byte("the first core with the state of now")
+	fresh = evidence.Hash(raw)
+	w.anew = func(keep []byte) (store.State, []byte, error) {
+		if string(keep) != string(first) {
+			t.Fatalf("another core is to stay: %s", keep)
+		}
+		is := w.own
+		is.Phase, is.EntryHash, is.EntryTx, is.File = store.Built, "", "", fresh
+		w.files[fresh] = []worker.Rests{{Number: "9", Hash: w.hash(9), Role: "the deciding block"}, {Number: "20", Hash: w.hash(20), Role: "the state"}}
+		return is, raw, nil
+	}
+	return w, r, due, second, fresh
+}
+
+// holds is a leg with its first outcome and that file, on blocks that the chain has. Nobody has heard of a correction, and it is not judged again.
+func (w *world) holds(file string) {
+	w.t.Helper()
+	list, _ := w.store.Corrections(ctx)
+	s := store.Stand(w.own, list)
+	if s.Now.Evidence != w.own.Evidence || s.Now.File != file || !s.Stands || s.Old || len(s.Blocks) != 2 || s.Blocks[1].Hash != w.hash(20) || len(s.Changes) != 0 || len(w.news) != 0 {
+		w.t.Fatalf("%+v %q", s, w.news)
+	}
+	if got, err := w.store.Whole(ctx, w.own.Evidence); err != nil || got != file {
+		w.t.Fatal("another file is served for the core: ", got, err)
+	}
+	r := w.reconciler()
+	for range 20 {
+		w.pass(r, 0)
+	}
+}
+
+// The first outcome holds by a person's word, and its file rests on a later block that is gone. What stands beside the core is made again on the blocks of now. The core
+// is the same, and so nothing is told.
+func TestTheFileOfTheFirstOutcomeIsMadeAgain(t *testing.T) {
+	w, r, due, _, fresh := stale(t)
+	if err := errors.Join(r.Judge(ctx, due), w.say(r, w.own.Evidence)); err != nil {
+		t.Fatal(err)
+	}
+	list := w.lines("block_replaced 20", "outcome 9")
+	if s := store.Stand(w.own, list); !s.Stands || !s.Old || len(s.Blocks) != 1 || s.Now.File != w.own.File || !list[1].Blocks[1].Gone {
+		t.Fatalf("%+v", s)
+	}
+	r = w.reconciler()
+	if err := r.Judge(ctx, w.pass(r, 1)[0]); err != nil {
+		t.Fatal(err)
+	}
+	if l := w.lines("block_replaced 20", "outcome 9", "outcome 9")[2]; l.Ruled() || w.contradictions() != 0 || w.called() != 1 {
+		t.Fatalf("%+v, %d calls", l, w.called())
+	}
+	w.holds(fresh)
+
+	// A person who only ends the alarm gets the same at once.
+	w, r, due, is, fresh := stale(t)
+	about, _ := worker.Contradiction(w.leg.Key, w.own, is.Evidence)
+	if err := errors.Join(r.Judge(ctx, due), w.store.CloseAlarm(ctx, about, "me", "a node lied", false), r.Judge(ctx, due)); err != nil {
+		t.Fatal(err)
+	}
+	w.lines("block_replaced 20", "outcome 9")
+	w.holds(fresh)
+}
+
+// While the file cannot be made again, the outcome holds with the file that it has, and is tried again, but not in every pass.
+func TestTheFileCannotBeMadeAgainYet(t *testing.T) {
+	w, r, due, is, fresh := stale(t)
+	good := w.anew
+	for name, bad := range map[string]func([]byte) (store.State, []byte, error){
+		"no answer":    func([]byte) (store.State, []byte, error) { return store.State{}, nil, errors.New("away") },
+		"another core": func([]byte) (store.State, []byte, error) { x, raw, _ := w.again(); return x, raw, nil },
+		"other bytes":  func(b []byte) (store.State, []byte, error) { x, _, _ := good(b); return x, []byte("x"), nil },
+	} {
+		w, r, due, is, fresh = stale(t)
+		good, w.anew = w.anew, bad
+		about, _ := worker.Contradiction(w.leg.Key, w.own, is.Evidence)
+		if err := errors.Join(r.Judge(ctx, due), w.store.CloseAlarm(ctx, about, "me", "a node lied", false), r.Judge(ctx, due)); err != nil {
+			t.Fatal(name, err)
+		}
+		list := w.lines("block_replaced 20", "outcome 9")
+		if s := store.Stand(w.own, list); !s.Stands || !s.Old || s.Now.File != w.own.File {
+			t.Fatalf("%s: %+v", name, s)
+		}
+		again := w.pass(r, 1)[0]
+		if err := r.Judge(ctx, again); err == nil {
+			t.Fatal(name, ": it says that all is well")
+		}
+		w.lines("block_replaced 20", "outcome 9")
+		r.tried[w.leg.Key] = w.now
+		w.pass(r, 0)
+		w.now = w.now.Add(pause)
+		again = w.pass(r, 1)[0]
+		w.anew = good
+		if err := r.Judge(ctx, again); err != nil {
+			t.Fatal(name, err)
+		}
+		w.lines("block_replaced 20", "outcome 9", "outcome 9")
+		w.holds(fresh)
+	}
+}
+
+// The second outcome holds by a person's word, and it is its file that rests on a block that is gone meanwhile: a pass finds it, and the next judgement has a new file.
+func TestTheFileOfTheSecondOutcomeIsMadeAgain(t *testing.T) {
+	w, r, due, is, _ := stale(t)
+	w.files[is.File] = []worker.Rests{{Number: "9", Hash: w.hash(9), Role: "the deciding block"}, {Number: "30", Hash: "0xdead", Role: "the state"}}
+	if err := errors.Join(r.Judge(ctx, due), w.say(r, is.Evidence)); err != nil {
+		t.Fatal(err)
+	}
+	r = w.reconciler()
+	due = w.pass(r, 1)[0]
+	now := w.gives("x, on the blocks of now", another)
+	if err := r.Judge(ctx, due); err != nil {
+		t.Fatal(err)
+	}
+	s := store.Stand(w.own, w.lines("block_replaced 20", "outcome 9", "outcome 9"))
+	if s.Now.File != now.File || s.Old || !s.Stands || len(s.Changes) != 1 || len(w.news) != 1 {
+		t.Fatalf("%+v %q", s, w.news)
+	}
+	w.pass(r, 0)
+}

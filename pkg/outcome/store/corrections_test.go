@@ -124,4 +124,20 @@ func corrections(t *testing.T, s store.Store) {
 	if x, err := s.State(ctx, key); err != nil || x != was {
 		t.Fatalf("the leg has changed: %+v %v", x, err)
 	}
+	// The first outcome shown again in another file: the newer file is served for its core, and the older one stays.
+	anew, still := []byte("the evidence that was written, on the blocks of now"), was
+	still.File = evidence.Hash(anew)
+	ok(s.PutFile(ctx, still.File, anew))
+	ok(s.Correct(ctx, store.Correction{Key: key, About: store.Outcome, Number: 7, Hash: hash("b7"), State: &still, Blocks: []store.Block{{Hash: hash("b7"), Number: "7"}, {Hash: hash("w"), Number: "8", Gone: true}}}))
+	if file, err := serves.Whole(ctx, was.Evidence); err != nil || file != still.File {
+		t.Fatal(file, err)
+	}
+	if list, err := s.Corrections(ctx); err != nil || !list[len(list)-1].Blocks[1].Gone || list[len(list)-1].Blocks[0].Gone {
+		t.Fatalf("%+v %v", list, err)
+	}
+	for _, file := range [][]byte{own, anew} {
+		if raw, err := serves.Accepted(ctx, evidence.Hash(file)); err != nil || string(raw) != string(file) {
+			t.Fatalf("%s %v", raw, err)
+		}
+	}
 }

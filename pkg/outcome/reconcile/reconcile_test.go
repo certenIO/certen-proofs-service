@@ -28,7 +28,9 @@ type world struct {
 	own    store.State
 	again  func() (store.State, []byte, error)
 	rests  error
-	more   []uint64 // later blocks that the evidence rests on too
+	files  map[string][]worker.Rests                      // the blocks of some files, by hash
+	anew   func(file []byte) (store.State, []byte, error) // what the chain gives for a core that is to stay
+	more   []uint64                                       // later blocks that the evidence rests on too
 	log    []string
 	news   []string // for the gateway
 }
@@ -81,8 +83,16 @@ func (w *world) reconciler() *Reconciler {
 			w.news = append(w.news, body)
 			return [][]byte{[]byte(body)}, nil
 		},
-		Again: func(context.Context, store.Leg) (store.State, []byte, error) { return w.again() },
+		Again: func(_ context.Context, _ store.Leg, keep []byte) (store.State, []byte, error) {
+			if keep != nil {
+				return w.anew(keep)
+			}
+			return w.again()
+		},
 		Rests: func(_ context.Context, file []byte, l store.Leg, s store.State) ([]worker.Rests, error) {
+			if out := w.files[evidence.Hash(file)]; out != nil {
+				return out, w.rests
+			}
 			out := []worker.Rests{{Number: fmt.Sprint(s.Block), Hash: s.BlockHash, Role: "the deciding block"}}
 			for _, n := range w.more {
 				out = append(out, worker.Rests{Number: fmt.Sprint(n), Hash: w.hash(n), Role: "a later block"})

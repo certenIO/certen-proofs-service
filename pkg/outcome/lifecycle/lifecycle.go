@@ -85,7 +85,10 @@ func (l *Leg) correct(lines []store.Correction, core, entry string, rows []store
 		by = ""
 	}
 	if is.Now.Evidence == own.Evidence {
-		l.WriteBackTx = by // the first outcome holds, maybe again
+		l.WriteBackTx = by // the first outcome holds, maybe again. What stands beside its core may have been made anew; the entry names the core, and so fits both files
+		if l.FileSHA256 != "" {
+			l.FileSHA256 = is.Now.File
+		}
 		return
 	}
 	l.First = &Outcome{l.Status, l.Reason, l.EVMTx, first, l.CoreSHA256, l.FileSHA256}

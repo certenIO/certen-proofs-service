@@ -74,6 +74,9 @@ type Standing struct {
 	Now     State    // the last one, or the own one when there is none. Its file may be another than that of the change: the same outcome was shown anew
 	Blocks  []Block  // those that Now rests on; none when it is the leg's own
 	Stands  bool     // the chain has these blocks, as far as anybody has seen
+	// Old: a person has decided for Now, and its file also rests on a later block that the chain does not have any more. The outcome holds, and no such file can reach
+	// a higher finality: what stands beside the core is to be made again.
+	Old bool
 }
 
 // Stand reads the lines of one leg, which are all of it. The own outcome counts again when the chain has all its blocks again, unless a person has ruled that
@@ -108,7 +111,7 @@ func Stand(own State, lines []Correction) (out Standing) {
 				if out.Now.Evidence != own.Evidence {
 					out.Changes = append(out.Changes, Change{Line: c.ID, State: own, Number: c.Number, Hash: was.Found, Found: c.Hash, At: c.At})
 				}
-				now, out.Now, out.Blocks = mine, own, nil
+				now, out.Now, out.Blocks, out.Old = mine, own, nil, false
 			}
 		case Outcome:
 			was := newest(now)
@@ -125,11 +128,16 @@ func Stand(own State, lines []Correction) (out Standing) {
 				out.Changes = append(out.Changes, Change{Line: c.ID, State: *c.State, Blocks: c.Blocks, Number: was.Number, Hash: was.Hash, Found: was.Found, At: c.At})
 			}
 			delete(gone, c.Hash) // what an outcome rests on is on the chain when it is found
+			out.Now, out.Blocks, out.Old = *c.State, nil, false
 			for _, b := range c.Blocks {
+				if b.Gone {
+					out.Old = true
+					continue
+				}
 				of[b.Hash] = i
 				delete(gone, b.Hash)
+				out.Blocks = append(out.Blocks, b)
 			}
-			out.Now, out.Blocks = *c.State, c.Blocks
 		}
 	}
 	out.Stands = newest(now).ID == 0

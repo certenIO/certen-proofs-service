@@ -145,8 +145,8 @@ func (k *Keeper) Pass(ctx context.Context) error {
 			continue
 		}
 		now := store.Stand(s, lines[l.Key]) // of a corrected leg it is the outcome that holds now which is to rise
-		if !now.Stands {
-			continue // a person was called, and the leg is judged again
+		if !now.Stands || now.Old {
+			continue // a person was called, and the leg is judged again; or its file rests on a block that is gone, and is made again
 		}
 		s = now.Now
 		w := &want{leg: l, is: s, blocks: now.Blocks, top: uint8(levels[len(levels)-1])}

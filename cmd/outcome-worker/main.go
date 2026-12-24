@@ -459,7 +459,7 @@ func reconciler(c Config, w *worker.Worker, v worker.Verifier, s store.Store, sa
 		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
 			return w.Chains[id].Header(ctx, number)
 		},
-		Again: func(ctx context.Context, l store.Leg) (store.State, []byte, error) {
+		Again: func(ctx context.Context, l store.Leg, keep []byte) (store.State, []byte, error) {
 			ctx, stop := context.WithCancel(ctx) // ends the connections of open
 			defer stop()
 			empty := store.NewMemory() // nothing that was kept has a say
@@ -470,8 +470,12 @@ func reconciler(c Config, w *worker.Worker, v worker.Verifier, s store.Store, sa
 			if err := empty.AddLeg(ctx, l); err != nil {
 				return store.State{}, nil, err
 			}
+			x.Keep = keep
 			for {
 				is, err := x.Judge(ctx, l)
+				if errors.Is(err, worker.ErrCore) { // asking again changes nothing
+					return store.State{}, nil, err
+				}
 				if err == nil && is.Phase == store.Built {
 					file, err := empty.File(ctx, is.File)
 					return is, file, err

@@ -3,6 +3,8 @@ package store_test
 import (
 	"errors"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/certen/proofs-service/pkg/outcome/entry"
@@ -167,6 +169,8 @@ func TestStand(t *testing.T) {
 	}
 	shown := ruled("a") // with another file than the leg's own
 	shown.State.File = "file 2"
+	old := ruled("a") // with the file of before, which names a block that is gone
+	old.Blocks = []store.Block{{Hash: "a"}, {Hash: "wa", Gone: true}}
 	other := now("a") // the same core, with another later block in its file
 	other.Blocks, other.State.File = []store.Block{{Hash: "a"}, {Hash: "w2"}}, "file 2"
 	type want struct {
@@ -195,12 +199,19 @@ func TestStand(t *testing.T) {
 		"and is there again":                                 {[]store.Correction{ruled("b"), gone("a", "c"), back("a")}, want{"core b: a>a; ", true, "file b"}},
 		"the own one stands, in spite of a later block":      {[]store.Correction{gone("wa", "x"), ruled("a")}, want{"", true, "file a"}},
 		"a later block of that file comes back":              {[]store.Correction{shown, gone("wa", "x"), back("wa")}, want{"", true, "file 2"}},
+		"OLD: he holds to the file of before":                {[]store.Correction{gone("wa", "x"), old}, want{"", true, "file a"}},
+		"OLD: another block of before is gone as well":        {[]store.Correction{gone("wa", "x"), old, gone("w9", "x")}, want{"", true, "file a"}},
+		"and that file was made again":                       {[]store.Correction{gone("wa", "x"), old, other}, want{"", true, "file 2"}},
+		"and its block has come back":                        {[]store.Correction{gone("wa", "x"), old, back("wa")}, want{"", true, "file a"}},
 		"and that file's block is gone":                      {[]store.Correction{gone("wa", "x"), other, gone("w2", "y")}, want{"", false, "file 2"}},
 	} {
 		for i := range c.lines {
 			c.lines[i].ID = int64(i + 1)
 		}
 		is := store.Stand(state("a"), c.lines)
+		if is.Old != strings.HasPrefix(name, "OLD:") || slices.ContainsFunc(is.Blocks, func(b store.Block) bool { return b.Gone }) {
+			t.Errorf("%s: its file is old: %v, on %v", name, is.Old, is.Blocks)
+		}
 		got := ""
 		for _, x := range is.Changes {
 			got += x.State.Evidence + ": " + x.Hash + ">" + x.Found + "; "

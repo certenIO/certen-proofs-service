@@ -113,6 +113,9 @@ type Worker struct {
 	Level3 func(ctx context.Context, l store.Leg, s store.State) (bool, error)
 	// OneOperatorNetwork is the test network on which one operator's word is taken for two, for the report; "": none.
 	OneOperatorNetwork string
+	// Keep is a file with evidence whose core is to stay: what stands beside it is made anew, on the blocks that the chain has now. Such a worker judges the leg of that
+	// file and no other, with a store of its own (ErrCore). nil: the chain gives the core.
+	Keep []byte
 	// Others gives the legs that another writer serves, for the report; nil: nobody knows them.
 	Others func() []store.Elsewhere
 
@@ -437,7 +440,7 @@ func (p *pass) judge(ctx context.Context) error {
 		return err
 	}
 	// No node may show the salt. That keeps the file back, and not the news that the leg ran. But until the address is proved to be a kernel's, any
-	// contract may have written these logs, so the news is not told as final: the gateway would take that for the outcome, for good.
+	// contract may have written these logs, so the state is not final.
 	launched := p.launch(ctx, created, kernel, args)
 	told, err := p.w.toldCore(ctx, p.leg.Key)
 	if err != nil {
@@ -470,6 +473,15 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 	if err != nil {
 		return err
 	}
+	var stays *stays
+	if p.w.Keep != nil {
+		if stays, err = keeps(p.w.Keep); err == nil {
+			rel, err = stays.release(p.w.Releases)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	p.rests = append(p.rests, at)
 	core := evidence.Core{
 		Release: evidence.Release{ID: rel.ID, SHA256: rel.SHA256},
@@ -492,7 +504,11 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 	var way *path
 	if d.Authorization == rules.ProvenOnChain {
 		rows := rel.On(p.leg.ChainID)
-		row = rows[slices.IndexFunc(rows, func(r release.Row) bool { return r.Adapter == d.Adapter })]
+		of := slices.IndexFunc(rows, func(r release.Row) bool { return r.Adapter == d.Adapter })
+		if of < 0 { // of a core that stays: the release in force always has it
+			return fmt.Errorf("%w: its release does not have the verifier %s", ErrCore, d.Adapter)
+		}
+		row = rows[of]
 		i := slices.IndexFunc(p.events, func(e logged) bool {
 			return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor && e.log.BlockNumber <= at.Number.Uint64()
 		})
@@ -507,6 +523,9 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 	}
 
 	raw, err := evidence.Bytes(&core)
+	if err == nil && stays != nil {
+		raw, err = stays.instead(&core, way)
+	}
 	if err != nil {
 		return err
 	}

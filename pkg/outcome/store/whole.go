@@ -11,18 +11,11 @@ import (
 var passed = []string{Verified, "writing", "written"}
 
 // Whole gives the hash of the newest file that holds the core with this hash, both with 0x, or ErrAbsent when no leg stands on it. The newest is the one with
-// the highest finality that the separate verifier has confirmed. So it is for the core of a corrected outcome.
+// the highest finality that the separate verifier has confirmed, else that of the last line with this core: the same outcome may have been shown anew. So it is
+// for the core of a corrected outcome.
 func (m *Memory) Whole(_ context.Context, core string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, s := range m.states {
-		if s.Evidence == core && slices.Contains(passed, s.Phase) {
-			if f := m.finality[core]; f.File != "" {
-				return f.File, nil
-			}
-			return s.File, nil
-		}
-	}
 	for _, c := range slices.Backward(m.corrections) {
 		if c.State != nil && c.State.Evidence == core {
 			if f := m.finality[core]; f.File != "" {
@@ -31,15 +24,24 @@ func (m *Memory) Whole(_ context.Context, core string) (string, error) {
 			return c.State.File, nil
 		}
 	}
+	for _, s := range m.states {
+		if s.Evidence == core && slices.Contains(passed, s.Phase) {
+			if f := m.finality[core]; f.File != "" {
+				return f.File, nil
+			}
+			return s.File, nil
+		}
+	}
 	return "", ErrAbsent
 }
 
 // Whole is that of Memory.
 func (p *Postgres) Whole(ctx context.Context, core string) (file string, err error) {
-	err = p.db.QueryRowContext(ctx, `(SELECT coalesce(f.file_sha256, o.file_sha256) FROM kernel_leg_outcomes o
-		LEFT JOIN kernel_leg_finality f ON f.evidence_sha256 = o.evidence_sha256 WHERE o.evidence_sha256 = $1 AND o.phase IN ($2, $3, $4) LIMIT 1)
-		UNION ALL (SELECT coalesce(f.file_sha256, c.file_sha256) FROM kernel_outcome_corrections c
-		LEFT JOIN kernel_leg_finality f ON f.evidence_sha256 = c.evidence_sha256 WHERE c.evidence_sha256 = $1 ORDER BY c.id DESC LIMIT 1) LIMIT 1`,
+	err = p.db.QueryRowContext(ctx, `SELECT file FROM (
+		(SELECT coalesce(f.file_sha256, c.file_sha256) AS file, 1 AS place FROM kernel_outcome_corrections c
+			LEFT JOIN kernel_leg_finality f ON f.evidence_sha256 = c.evidence_sha256 WHERE c.evidence_sha256 = $1 ORDER BY c.id DESC LIMIT 1)
+		UNION ALL (SELECT coalesce(f.file_sha256, o.file_sha256), 2 FROM kernel_leg_outcomes o
+			LEFT JOIN kernel_leg_finality f ON f.evidence_sha256 = o.evidence_sha256 WHERE o.evidence_sha256 = $1 AND o.phase IN ($2, $3, $4) LIMIT 1)) x ORDER BY place LIMIT 1`,
 		core, passed[0], passed[1], passed[2]).Scan(&file)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrAbsent

@@ -30,6 +30,8 @@ type Block struct {
 	Hash   string `json:"hash"`
 	Number string `json:"number"`
 	Role   string `json:"role"`
+	// Gone: the file of a corrected outcome names this block, and the chain did not have it any more when a person decided for the evidence. Of a line only: see Standing.
+	Gone bool `json:"gone,omitempty"`
 }
 
 func (f Finality) check() error {
