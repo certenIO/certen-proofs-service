@@ -304,13 +304,13 @@ func goesOn(s store.State) store.State {
 // wrong. told are all of them, now the one that holds, and has says whether the chain has the block that decided an outcome. nil: there is none, and the new one
 // may correct what holds now. An error is no answer yet: a block could not be read, or the chain has moved on since the leg was judged.
 func Against(told []store.State, now, is store.State, has func(store.State) (bool, error)) (*store.State, error) {
+	if is.Evidence == now.Evidence { // it holds already, maybe by a person's word against one that the same block gave
+		return nil, nil
+	}
 	for _, s := range slices.Backward(told) { // the same block needs no look at the chain. A person may have ruled which one holds, and that is the last
 		if s.Block == is.Block && s.BlockHash == is.BlockHash && s.Evidence != is.Evidence {
 			return &s, nil
 		}
-	}
-	if is.Evidence == now.Evidence {
-		return nil, nil
 	}
 	if still, err := has(is); err != nil {
 		return nil, fmt.Errorf("whether the chain still has block %d: %w", is.Block, err)
