@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -169,5 +170,76 @@ func TestTheRoundTellsAnUnexplainedExecution(t *testing.T) {
 	})
 	if !mine || !maps.Equal(want, got) {
 		t.Fatalf("%v\nwant %v", got, want)
+	}
+}
+
+// The leg is known, and what is recorded of it does not explain the run: it is recorded as not executed, or by another transaction, or it has run twice.
+func TestARunAgainstTheRecord(t *testing.T) {
+	ran := func(tx byte) store.State {
+		return store.State{Phase: store.Verified, Status: "executed", Tx: common.Hash{tx}.Hex(), Block: 6, BlockHash: "0xa6", Evidence: "0x01", File: "0x02"}
+	}
+	not := store.State{Phase: store.Verified, Status: "not_executed", Reason: "window_passed", Block: 4, BlockHash: "0xa4", Evidence: "0x03", File: "0x04"}
+	type run struct {
+		block uint64
+		index uint
+		tx    byte
+	}
+	for name, x := range map[string]struct {
+		own  store.State
+		now  *store.State // a correction
+		gone bool         // the block is replaced, and nobody knows by what
+		runs []run
+		want string // the transactions of which somebody is told
+	}{
+		"as it is recorded":               {ran(2), nil, false, []run{{6, 0, 2}}, ""},
+		"not executed":                    {not, nil, false, []run{{6, 0, 2}}, "2"},
+		"twice":                           {ran(2), nil, false, []run{{6, 0, 2}, {16, 0, 3}}, "3"},
+		"twice in one transaction":        {ran(2), nil, false, []run{{6, 0, 2}, {6, 1, 2}}, "2"},
+		"nothing is known yet":            {store.State{}, nil, false, []run{{6, 0, 2}}, ""},
+		"corrected to executed":           {not, new(ran(2)), false, []run{{6, 0, 2}}, ""},
+		"corrected to not executed":       {ran(2), &not, false, []run{{6, 0, 2}}, "2"},
+		"it is being judged once more":    {not, nil, true, []run{{6, 0, 2}}, ""},
+		"another transaction is recorded": {ran(9), nil, false, []run{{6, 0, 2}}, "2"},
+	} {
+		w, c, l := alone(t)
+		now := time.Unix(1797300000, 0)
+		w.Now = func() time.Time { return now }
+		set(t, w, l, x.own)
+		if x.now != nil || x.gone {
+			if err := w.Store.Correct(ctx, store.Correction{Key: l.Key, About: store.Replaced, Number: x.own.Block, Hash: x.own.BlockHash, Found: "0xff"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if x.now != nil {
+			if err := errors.Join(w.Store.PutFile(ctx, x.now.File, []byte("x")), w.Store.Correct(ctx, store.Correction{Key: l.Key, About: store.Outcome, Number: x.now.Block, Hash: x.now.BlockHash, State: x.now})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		kernel := common.HexToAddress(l.Kernel)
+		var logs []types.Log
+		for _, r := range x.runs {
+			logs = append(logs, types.Log{Address: kernel, BlockNumber: r.block, Index: r.index, TxHash: common.Hash{r.tx}, Topics: []common.Hash{executed, common.HexToHash(l.TxHash), {}}, Data: make([]byte, 32)})
+		}
+		if err := w.Store.AddLogs(ctx, base, []common.Address{kernel}, lights.Cursor{}, lights.Cursor{Number: 20, Hash: common.Hash{20}}, logs); err != nil {
+			t.Fatal(err)
+		}
+		for range 4 {
+			if err := w.strange(ctx, c, []store.Leg{l}); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(40 * time.Minute)
+		}
+		got := ""
+		all, _ := w.Store.Alarms(ctx)
+		for _, a := range all {
+			for tx := byte(1); tx < 10; tx++ {
+				if a.Kind == unexplained && strings.Contains(a.Subject, common.Hash{tx}.Hex()) {
+					got += fmt.Sprint(tx)
+				}
+			}
+		}
+		if got != x.want || len(all) != len(x.want) {
+			t.Errorf("%s: %q %+v, want %q", name, got, all, x.want)
+		}
 	}
 }
