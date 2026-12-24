@@ -185,6 +185,13 @@ func closing(subject, operator, reason string, lasting bool) error {
 	return nil
 }
 
+func (m *Memory) Ended(_ context.Context, subject string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.closed[subject]
+	return ok, nil
+}
+
 func (m *Memory) CloseAlarm(ctx context.Context, subject, operator, reason string, lasting bool) error {
 	if err := closing(subject, operator, reason, lasting); err != nil {
 		return err

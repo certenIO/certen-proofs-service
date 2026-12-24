@@ -34,7 +34,8 @@ var patience = map[string]time.Duration{
 	"contradictory_entry": 3 * time.Hour,
 	// These are no holds, but standstills.
 	pinsUnread: 24 * time.Hour, outcomeLate: 10 * time.Minute, poolWaits: 5 * time.Minute, lockWaits: 5 * time.Minute,
-	Unanswered: 3 * time.Hour, noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
+	unexplained: time.Hour, // the payment may still be on its way
+	Unanswered:  3 * time.Hour, noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
 
 const (
@@ -191,7 +192,7 @@ func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) (e
 		}
 		defer func() { // after the legs have been looked at
 			if after := context.WithoutCancel(all); all.Err() == nil {
-				err = errors.Join(err, w.late(after, c), w.finality(after, c))
+				err = errors.Join(err, w.late(after, c), w.finality(after, c), w.strange(after, c, legs))
 			}
 		}()
 		i := slices.IndexFunc(legs, func(l store.Leg) bool { return l.Key == c.last }) + 1

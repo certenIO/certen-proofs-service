@@ -59,7 +59,10 @@ type Chain struct {
 	last       store.Key                 // the leg that was looked at last
 	final      uint64
 	finalTime  uint64
-	watched    time.Time // when finality was looked at last
+	watched    time.Time          // when finality was looked at last
+	explained  map[store.Key]bool // executions of which the leg is known: see strange
+	odd        map[string]bool    // kernels with an execution that no leg explains
+	lookedBack bool               // since the start
 
 	// FinalityWithin is how long after its block a leg may be without evidence of finality level 3. 0: nobody watches that.
 	FinalityWithin time.Duration

@@ -185,6 +185,8 @@ type Store interface {
 
 	// CloseAlarm ends all troubles of a subject by the word of a person. lasting: it never has one again (only `payment <hash>`).
 	CloseAlarm(ctx context.Context, subject, operator, reason string, lasting bool) error
+	// Ended says whether a person has ever ended the troubles of this subject.
+	Ended(ctx context.Context, subject string) (bool, error)
 
 	// Logs are all logs of an address up to the cursor. AddLogs adds those of the blocks after `from` up to `to` for several addresses that
 	// stand at `from`, and moves them there, or does nothing.

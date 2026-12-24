@@ -578,7 +578,13 @@ func conformance(t *testing.T, s store.Store) {
 		if at, err := s.Trouble(ctx, pay, "x", now, 0); err != nil || !at {
 			t.Fatalf("after an end that is not for good: %v %v", at, err)
 		}
+		if ended, err := s.Ended(ctx, pay); err != nil || ended != last {
+			t.Errorf("ended before the call: %v %v", ended, err)
+		}
 		ok(s.CloseAlarm(ctx, pay, "eva", "why", last))
+		if ended, err := s.Ended(ctx, pay); err != nil || !ended {
+			t.Errorf("not ended after it: %v %v", ended, err)
+		}
 	}
 	if at, err := s.Trouble(ctx, pay, "y", now, 0); err != nil || at {
 		t.Fatalf("after an end for good: %v %v", at, err)

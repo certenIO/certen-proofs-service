@@ -166,6 +166,11 @@ func (p *Postgres) Rulings(ctx context.Context) ([]Ruling, error) {
 	return out, rows.Err()
 }
 
+func (p *Postgres) Ended(ctx context.Context, subject string) (ended bool, err error) {
+	err = p.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM kernel_alarm_closings WHERE subject = $1)`, subject).Scan(&ended)
+	return ended, err
+}
+
 func (p *Postgres) CloseAlarm(ctx context.Context, subject, operator, reason string, lasting bool) error {
 	if err := closing(subject, operator, reason, lasting); err != nil {
 		return err
