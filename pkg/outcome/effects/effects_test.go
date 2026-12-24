@@ -198,6 +198,33 @@ func TestTheDeclarationOfABatch(t *testing.T) {
 	}
 }
 
+// The hash that the signers signed is that of the payload that ran. Another payload on Accumulate declares nothing about the run, nor does it show that
+// nothing was declared.
+func TestAPayloadThatDidNotRunIsNoDeclaration(t *testing.T) {
+	with, without := payload(t, to(asserter, pack(t, "declare", encode(t, event(things, nil))))), payload(t, to(things, nil))
+	for name, x := range map[string]struct {
+		payload    []byte
+		signed     common.Hash
+		at         common.Address
+		targeted   bool
+		verdict    string
+		unreadable bool
+	}{
+		"nothing declared":              {without, crypto.Keccak256Hash(without), asserter, false, rules.NoEffectDeclared, false},
+		"declared, and another one ran": {with, crypto.Keccak256Hash(without), asserter, true, rules.Unprovable, true},
+		"none here, and another ran":    {without, crypto.Keccak256Hash(with), asserter, true, rules.Unprovable, true},
+		"no asserter":                   {with, crypto.Keccak256Hash(with), common.Address{}, false, rules.NoEffectDeclared, false},
+	} {
+		v, err := Of(x.payload, x.signed, x.at, nil, nil, common.Address{}, common.Hash{})
+		if v.Verdict != x.verdict || (v.Why == InvalidDeclaration) != x.unreadable || errors.Is(err, ErrDeclaration) != x.unreadable || (err != nil) != x.unreadable || v.Declaration != "" {
+			t.Errorf("%s: %+v %v", name, v, err)
+		}
+		if got := Targets(x.payload, x.signed, x.at); got != x.targeted {
+			t.Errorf("%s: targeted %v", name, got)
+		}
+	}
+}
+
 func TestJudgeWithoutAChain(t *testing.T) {
 	kernel, tx := common.Address{0xc1}, common.Hash{0xab}
 	input := pack(t, "execute", Fields{TxHash: tx}, []Call{}, verifier, []byte{})
