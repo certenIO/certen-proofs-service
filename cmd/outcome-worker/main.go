@@ -56,6 +56,9 @@ type Config struct {
 		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
 		Salts map[common.Address]common.Hash `json:"salts"`
 	} `json:"chains"`
+	// ServedElsewhere are the chains whose legs another writer serves: {"chainId": 6436001, "by": "midnight-attestor-writer"}. A leg on one of them is
+	// named in the report and otherwise left alone. A chain that stands neither here nor in chains is refused, with an alarm.
+	ServedElsewhere []feed.Other `json:"servedElsewhere"`
 	// Payments are the lists that say which payments there are. Without one, legs come in by "add" only.
 	Payments []feed.List `json:"payments"`
 	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
@@ -125,6 +128,16 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if err := feed.Check(c.Payments, c.Gateway != ""); err != nil {
 		return fmt.Errorf("the config: %w", err)
 	}
+	var own []uint64
+	for _, x := range c.Chains {
+		own = append(own, x.ID)
+	}
+	if err := feed.CheckOthers(c.ServedElsewhere, own); err != nil {
+		return fmt.Errorf("the config: %w", err)
+	}
+	if by := elsewhere(c)[k.ChainID]; by != "" {
+		return fmt.Errorf("the legs of chain %d are served by %s, not by this worker", k.ChainID, by)
+	}
 	if args[0] == "run" {
 		if build() == "" {
 			return errors.New("this program does not know the commit it was made from, so no refusal would ever wait for another version: build it in the repository, or with -ldflags '-X main.commit=...'")
@@ -177,6 +190,15 @@ func operators(c Config) int {
 	return 2
 }
 
+// elsewhere gives the name of the writer that serves a chain in place of this worker.
+func elsewhere(c Config) map[uint64]string {
+	out := map[uint64]string{}
+	for _, x := range c.ServedElsewhere {
+		out[x.ChainID] = x.By
+	}
+	return out
+}
+
 // run looks at the legs of the store and tells the gateway, until ctx ends.
 func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time.Duration) error {
 	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
@@ -189,7 +211,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	if len(c.Payments) == 0 {
 		say("no list of payments in the config: legs come in by `outcome-worker add` only")
 	} else {
-		f := &feed.Feed{Lists: c.Payments, Need: operators(c), Serves: map[uint64]bool{}, Store: s, Log: say, Now: time.Now,
+		f := &feed.Feed{Lists: c.Payments, Need: operators(c), Serves: map[uint64]bool{}, Elsewhere: elsewhere(c), Store: s, Log: say, Now: time.Now,
 			Read: func(ctx context.Context, hash [32]byte) (accumulate.Record, int, error) {
 				return accumulate.Read(ctx, c.Accumulate, hash)
 			}}
@@ -201,6 +223,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		for id := range w.Chains {
 			f.Serves[id] = true
 		}
+		w.Others = f.Others
 		feeding, stop := context.WithCancel(ctx)
 		fed := make(chan struct{})
 		go func() { f.Run(feeding, every); close(fed) }()

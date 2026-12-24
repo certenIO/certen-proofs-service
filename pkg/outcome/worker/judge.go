@@ -95,6 +95,8 @@ type Worker struct {
 	Build string
 	// Now is the clock; nil is the real one.
 	Now func() time.Time
+	// Others gives the legs that another writer serves, for the report; nil: nobody knows them.
+	Others func() []store.Elsewhere
 
 	beats sync.Map // *Chain: when its last round ended
 }

@@ -111,17 +111,20 @@ type rig struct {
 	fails map[string]error
 	ops   int
 	log   []string
+	// elsewhere is what the config gives to another writer.
+	elsewhere map[uint64]string
 }
 
 func newRig(lists ...List) *rig {
-	r := &rig{m: store.NewMemory(), p: payments{}, now: time.Unix(1_800_000_000, 0), asked: map[string]int{}, fails: map[string]error{}, ops: 2}
+	r := &rig{m: store.NewMemory(), p: payments{}, now: time.Unix(1_800_000_000, 0), asked: map[string]int{}, fails: map[string]error{}, ops: 2,
+		elsewhere: map[uint64]string{6436000: MidnightWriter, 6436001: MidnightWriter, 6436002: MidnightWriter, 6436099: MidnightWriter}}
 	r.Feed = r.feed(lists...)
 	return r
 }
 
 // feed is the same worker after a start.
 func (r *rig) feed(lists ...List) *Feed {
-	return &Feed{Lists: lists, Need: 2, Serves: map[uint64]bool{84532: true}, Store: r.m, Now: func() time.Time { return r.now },
+	return &Feed{Lists: lists, Need: 2, Serves: map[uint64]bool{84532: true}, Elsewhere: r.elsewhere, Store: r.m, Now: func() time.Time { return r.now },
 		Log: func(f string, a ...any) { r.log = append(r.log, fmt.Sprintf(f, a...)) },
 		Read: func(_ context.Context, h [32]byte) (accumulate.Record, int, error) {
 			tx := hex.EncodeToString(h[:])
@@ -516,7 +519,7 @@ func TestAMidnightLegIsServedElsewhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	named := func(tx string, leg int) string {
-		return fmt.Sprintf("payment %s: leg %d on chain 6436001: %s: evidence by the Midnight writer, module mn", tx, leg, ServedElsewhere)
+		return fmt.Sprintf("payment %s: leg %d on chain 6436001: %s by %s", tx, leg, ServedElsewhere, MidnightWriter)
 	}
 	if r.legs(t) != 1 || len(alarms) != 0 || r.said("ALARM") != 0 || r.said("cannot_be_taken") != 0 || len(r.again) != 0 ||
 		r.asked[only] != 1 || r.asked[both] != 1 || !r.done[only] || !r.done[both] || r.said(named(only, 0)) != 1 || r.said(named(both, 1)) != 1 {
@@ -533,8 +536,8 @@ func TestAMidnightLegIsServedElsewhere(t *testing.T) {
 	}
 }
 
-// Midnight is the four networks that CERTEN reserves for it, and nothing else: another chain that the config does not have stays a refusal, and a
-// Midnight network that the config has is served like any other.
+// What the config gives to the Midnight writer is the four networks that CERTEN reserves for it, and nothing else: another chain that the config does
+// not have stays a refusal, and a Midnight network that the config has is served like any other.
 func TestOnlyMidnightIsServedElsewhere(t *testing.T) {
 	r := newRig()
 	b := r.p.add(t, 84532)
@@ -549,7 +552,7 @@ func TestOnlyMidnightIsServedElsewhere(t *testing.T) {
 		return x
 	}
 	for _, c := range []int64{6436000, 6436001, 6436002, 6436099} {
-		if legs, elsewhere, err := r.served(leg(c), 2, r.p[b]); err != nil || len(legs) != 0 || len(elsewhere) != 1 || elsewhere[0].ChainID != uint64(c) || elsewhere[0].Index != 0 {
+		if legs, elsewhere, err := r.served(leg(c), 2, r.p[b]); err != nil || len(legs) != 0 || len(elsewhere) != 1 || elsewhere[0].ChainID != uint64(c) || elsewhere[0].Leg != 0 || elsewhere[0].By != MidnightWriter {
 			t.Errorf("%d: %v %v %v", c, legs, elsewhere, err)
 		}
 	}

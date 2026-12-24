@@ -37,6 +37,14 @@ type Leg struct {
 	Record    accumulate.Record
 }
 
+// Elsewhere is a leg that another writer serves, named By. It is never a row of the store: it is read from Accumulate and the config after each start.
+type Elsewhere struct {
+	Tx      string `json:"tx"`
+	Leg     int    `json:"leg"`
+	ChainID uint64 `json:"chainId"`
+	By      string `json:"by"`
+}
+
 // Phases of DESIGN 2.1 that the worker sets before it writes to Accumulate. A leg without an answer has none.
 const (
 	Open     = ""

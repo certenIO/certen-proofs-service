@@ -3,6 +3,7 @@
 package feed
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
@@ -47,7 +49,9 @@ type Feed struct {
 	Lists  []List
 	Need   int             // how many operators' Accumulate nodes must give the same transaction
 	Serves map[uint64]bool // the chains of the worker
-	Store  store.Store
+	// Elsewhere names the writer that serves a chain in place of this worker (Writers).
+	Elsewhere map[uint64]string
+	Store     store.Store
 	// Gateway asks the gateway for its list. Only a list of it needs this.
 	Gateway func(context.Context) (*http.Response, error)
 	Read    func(ctx context.Context, txHash [32]byte) (accumulate.Record, int, error)
@@ -58,6 +62,9 @@ type Feed struct {
 	again map[string]*wait
 
 	absent map[string]bool // whether a complete list leaves a payment out; nothing: not looked at since the start
+
+	mu    sync.Mutex
+	other map[string][]store.Elsewhere // by transaction, the legs that another writer serves; nil: the store has not been read yet
 }
 
 type wait struct {
@@ -82,6 +89,57 @@ func Check(lists []List, gateway bool) error {
 		seen[l.Name] = true
 	}
 	return nil
+}
+
+// Other is a chain whose legs another writer of CERTEN serves, by the writer's name.
+type Other struct {
+	ChainID uint64 `json:"chainId"`
+	By      string `json:"by"`
+}
+
+// MidnightWriter writes the outcome of every leg on a Midnight network: an entry certen-exec-result/1 with module mn, on the word of the attestors
+// (DESIGN_SPEC of the Midnight attestor, 9 W3 and 15.4). Of a leg that was never handed to it the relayer tells the gateway how it ended.
+const MidnightWriter = "midnight-attestor-writer"
+
+// Writers are the other writers that there are, each with the chains that it can serve. Any other chain cannot be put into the config as served
+// elsewhere: its payments would lose their alarm, and nobody would write their outcome. The four are the ids that CERTEN reserves for Midnight:
+// mainnet, Preview, Preprod and the local network (SDK packages/verify src/midnight-leg.ts MIDNIGHT_CHAIN_IDS).
+var Writers = map[string][]uint64{MidnightWriter: {6436000, 6436001, 6436002, 6436099}}
+
+// CheckOthers says what is wrong with the chains that are served elsewhere. own are those of this worker.
+func CheckOthers(others []Other, own []uint64) error {
+	seen := map[uint64]bool{}
+	for _, o := range others {
+		ids, known := Writers[o.By]
+		switch {
+		case !known:
+			return fmt.Errorf("servedElsewhere: chain %d is served by %q, and there is no such writer", o.ChainID, o.By)
+		case !slices.Contains(ids, o.ChainID):
+			return fmt.Errorf("servedElsewhere: %s does not serve a chain %d", o.By, o.ChainID)
+		case slices.Contains(own, o.ChainID):
+			return fmt.Errorf("servedElsewhere: chain %d stands in chains as well, and one fact has one writer", o.ChainID)
+		case seen[o.ChainID]:
+			return fmt.Errorf("servedElsewhere: chain %d stands there twice", o.ChainID)
+		}
+		seen[o.ChainID] = true
+	}
+	return nil
+}
+
+// Others are the legs that another writer serves, as far as the payments have been read; nil until the store has been read. It may be called while
+// the feed runs.
+func (f *Feed) Others() []store.Elsewhere {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.other == nil {
+		return nil
+	}
+	out := []store.Elsewhere{}
+	for _, legs := range f.other {
+		out = append(out, legs...)
+	}
+	slices.SortFunc(out, func(a, b store.Elsewhere) int { return cmp.Or(strings.Compare(a.Tx, b.Tx), a.Leg-b.Leg) })
+	return out
 }
 
 // Run feeds until ctx ends.
@@ -192,8 +250,13 @@ func (f *Feed) take(ctx context.Context, tx string) error {
 	if ctx.Err() != nil {
 		return nil
 	}
+	if len(elsewhere) > 0 {
+		f.mu.Lock()
+		f.other[tx] = elsewhere
+		f.mu.Unlock()
+	}
 	for _, l := range elsewhere {
-		f.Log("payment %s: leg %d on chain %d: %s: evidence by the Midnight writer, module mn", tx, l.Index, l.ChainID, ServedElsewhere)
+		f.Log("payment %s: leg %d on chain %d: %s by %s", l.Tx, l.Leg, l.ChainID, ServedElsewhere, l.By)
 	}
 	for _, l := range legs {
 		if err := f.Store.AddLeg(ctx, l); err != nil {
@@ -214,14 +277,17 @@ func (f *Feed) take(ctx context.Context, tx string) error {
 		w.tried++
 		return f.trouble(ctx, "payment "+tx, "cannot_be_taken", unread, err.Error())
 	}
+	if err := f.Store.TroubleOver(ctx, "payment "+tx); err != nil {
+		return err // it is taken again, or its trouble would stay until the next start
+	}
 	f.done[tx] = true
 	delete(f.again, tx)
 	f.Log("payment %s: %d legs taken", tx, len(legs))
-	return f.Store.TroubleOver(ctx, "payment "+tx)
+	return nil
 }
 
 // legs are those of a transaction, read from Accumulate. With an error there may be some as well: a leg that nothing can be said of keeps no other out.
-func (f *Feed) legs(ctx context.Context, hash [32]byte) (legs, elsewhere []store.Leg, err error) {
+func (f *Feed) legs(ctx context.Context, hash [32]byte) (legs []store.Leg, elsewhere []store.Elsewhere, err error) {
 	defer func() {
 		if x := recover(); x != nil { // anybody can write a transaction; none may end the program
 			err = fmt.Errorf("its bytes are read wrongly by this program: %v", x)
@@ -241,20 +307,15 @@ func (f *Feed) legs(ctx context.Context, hash [32]byte) (legs, elsewhere []store
 	return f.served(in, operators, record)
 }
 
-// ServedElsewhere is the state of a leg on a Midnight network that the config does not have: its evidence is the Midnight writer's, an entry
-// certen-exec-result/1 with module mn (DESIGN_SPEC of the Midnight attestor, 9 W3 and 15.4), and this worker takes no leg of it, writes nothing of
-// it and has no trouble with it. It is told once for each time the payment is read.
+// ServedElsewhere is the state of a leg on a chain that the config gives to another writer. This worker takes no leg of it, judges and writes nothing
+// of it and has no trouble with it. It is told each time the payment is read, and stands in the report.
 const ServedElsewhere = "served_elsewhere"
 
-// midnight are the ids that CERTEN reserves for the Midnight networks: mainnet, Preview, Preprod and the local network (SDK packages/verify
-// src/midnight-leg.ts MIDNIGHT_CHAIN_IDS, as the validators and the gateway name them).
-var midnight = map[uint64]bool{6436000: true, 6436001: true, 6436002: true, 6436099: true}
-
 // served are the legs of an intent that this worker takes, and those that are served elsewhere. An error names the legs that are neither.
-func (f *Feed) served(in accumulate.Intent, operators int, record accumulate.Record) (out, elsewhere []store.Leg, err error) {
+func (f *Feed) served(in accumulate.Intent, operators int, record accumulate.Record) (out []store.Leg, elsewhere []store.Elsewhere, err error) {
 	for i, g := range in.Legs {
-		if g.ChainID.IsUint64() && !f.Serves[g.ChainID.Uint64()] && midnight[g.ChainID.Uint64()] {
-			elsewhere = append(elsewhere, store.Leg{Key: worker.Key(g, in.TxHash), Index: i, Operators: operators, Record: record})
+		if by := f.Elsewhere[g.ChainID.Uint64()]; by != "" && g.ChainID.IsUint64() && !f.Serves[g.ChainID.Uint64()] {
+			elsewhere = append(elsewhere, store.Elsewhere{Tx: hex.EncodeToString(in.TxHash[:]), Leg: i, ChainID: g.ChainID.Uint64(), By: by})
 			continue
 		}
 		if !g.ChainID.IsUint64() || !f.Serves[g.ChainID.Uint64()] {
@@ -270,7 +331,9 @@ func (f *Feed) served(in accumulate.Intent, operators int, record accumulate.Rec
 	return out, elsewhere, err
 }
 
-// remember finds the transactions whose legs are all in the store, so that a start does not read every payment again.
+// remember finds the transactions whose legs are all in the store, so that a start does not read every payment again. What was the matter with one of
+// them is over: the config of before may have lacked a chain that this one has, or gives to another writer. Any other payment that somebody was called
+// for is looked at as if it had been refused since the start, so its trouble ends when it is taken or when no list names it any more.
 func (f *Feed) remember(ctx context.Context) error {
 	all, err := f.Store.All(ctx)
 	if err != nil {
@@ -281,15 +344,37 @@ func (f *Feed) remember(ctx context.Context) error {
 		there[l.Key] = l.Operators >= f.Need // else the config wanted fewer when it was taken
 		one[strings.TrimPrefix(l.TxHash, "0x")] = l
 	}
-	f.done, f.again, f.absent = map[string]bool{}, map[string]*wait{}, map[string]bool{}
+	done, again, other := map[string]bool{}, map[string]*wait{}, map[string][]store.Elsewhere{}
 	for tx, l := range one {
 		in, err := accumulate.Open(l.Record.Transaction)
 		if err != nil {
 			continue // it is read again
 		}
-		legs, _, err := f.served(in, l.Operators, l.Record)
-		f.done[tx] = err == nil && !slices.ContainsFunc(legs, func(l store.Leg) bool { return !there[l.Key] })
+		legs, elsewhere, err := f.served(in, l.Operators, l.Record)
+		if len(elsewhere) > 0 {
+			other[tx] = elsewhere
+		}
+		if err != nil || slices.ContainsFunc(legs, func(l store.Leg) bool { return !there[l.Key] }) {
+			continue
+		}
+		if err := f.Store.TroubleOver(ctx, "payment "+tx); err != nil {
+			return err
+		}
+		done[tx] = true
 	}
+	alarms, err := f.Store.Alarms(ctx)
+	if err != nil {
+		return err
+	}
+	for _, a := range alarms {
+		if tx, ok := strings.CutPrefix(a.Subject, "payment "); ok && len(tx) == 64 { // a longer one is about a list
+			again[tx] = &wait{}
+		}
+	}
+	f.done, f.again, f.absent = done, again, map[string]bool{}
+	f.mu.Lock()
+	f.other = other
+	f.mu.Unlock()
 	return nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -324,6 +325,53 @@ func TestRunStartsAnyway(t *testing.T) {
 	}
 	if _, err := legOf(l.Record, 2, worker.Key(in.Legs[0], in.TxHash)); err == nil || !strings.Contains(err.Error(), "window") {
 		t.Errorf("a window beyond numbers: %v", err)
+	}
+}
+
+// The running program gives the config's list to the feed, and what the feed finds to the report: a leg on a chain of another writer is named there, no
+// leg is taken and nobody is called for it. Without the list the same payment is refused by its chain.
+func TestRunNamesWhatIsServedElsewhere(t *testing.T) {
+	dir := t.TempDir()
+	list, names := filepath.Join(dir, "list.json"), filepath.Join(dir, "payments.json")
+	const tx = "cfdc0555a22ea4f6c6615fd1d315ea8344cd26a9f81b562b322ae0b6c7d3bcfe"
+	if err := errors.Join(os.WriteFile(list, simchain.Releases, 0o600), os.WriteFile(names, []byte(`{"payments":[{"tx":"`+tx+`"}]}`), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	one, two := node(t, "127.0.0.1"), node(t, "127.0.0.2")
+	for _, others := range [][]feed.Other{{{ChainID: 84532, By: "another"}}, nil} {
+		c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: one + "/v3", Comet: []string{one}}, {Operator: "b", API: two + "/v3", Comet: []string{two}}},
+			Payments: []feed.List{{Name: "file", From: names}}, Report: filepath.Join(t.TempDir(), "report.json"), ServedElsewhere: others}
+		if err := json.Unmarshal([]byte(`[{"chainId":421614,"from":1,"pin":{"number":1,"hash":"0x`+strings.Repeat("11", 32)+`"},"providers":[{"operator":"x","url":"http://127.0.0.1:1"},{"operator":"y","url":"http://127.0.0.2:1"}]}]`), &c.Chains); err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+		m, out, done := store.NewMemory(), &lockedBuffer{}, make(chan error, 1)
+		// It was refused two days ago, so a refusal now calls somebody at once.
+		if _, err := m.Trouble(ctx, "payment "+tx, "cannot_be_taken", time.Now().Add(-48*time.Hour), 72*time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		go func() { done <- run(ctx, c, m, out, 10*time.Millisecond) }()
+		want, named := `"servedElsewhere":[{"tx":"`+tx+`","leg":0,"chainId":84532,"by":"another"}]`, "payment "+tx+": 0 legs taken"
+		if others == nil {
+			want, named = `"servedElsewhere":[]`, "ALARM payment "+tx+": cannot_be_taken: its leg 0 is on chain 84532, which the config does not have"
+		}
+		for ctx.Err() == nil && !(strings.Contains(read(c.Report), want) && strings.Contains(out.String(), named)) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if ctx.Err() != nil {
+			t.Errorf("%v: the report is %s\n%s", others, read(c.Report), out.String())
+		}
+		stop()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		legs, err := m.All(context.Background())
+		if err != nil || len(legs) != 0 {
+			t.Errorf("%d legs, %v", len(legs), err)
+		}
+		if refused := strings.Contains(out.String(), "ALARM payment"); refused != (others == nil) {
+			t.Errorf("%v: refused %v\n%s", others, refused, out.String())
+		}
 	}
 }
 
