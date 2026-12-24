@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -169,10 +170,16 @@ func line(l store.Leg, s store.State) []byte {
 	return raw
 }
 
-// keeping counts what is kept.
+// keeping counts what is kept, and knows every row that was written.
 type keeping struct {
 	store.Store
-	n int
+	n    int
+	rows []store.State
+}
+
+func (f *keeping) SetState(ctx context.Context, k store.Key, s store.State, pushes ...[]byte) error {
+	f.rows = append(f.rows, s)
+	return f.Store.SetState(ctx, k, s, pushes...)
 }
 
 func (f *keeping) PutFile(ctx context.Context, hash string, raw []byte) error {
@@ -186,9 +193,14 @@ func TestARowWithoutItsFirstOutcome(t *testing.T) {
 	x, l, first, now := told(t, func(s *store.State) { s.Tx = common.Hash{7}.Hex() })
 	gap := store.State{Phase: store.Held, Hold: "log_gap"}
 	set(t, x, l, gap)
+	f := &keeping{Store: x.Store}
+	x.Store = f
 	round(t, x)
+	if slices.ContainsFunc(f.rows, func(s store.State) bool { return s.Tx == now.Tx || s.Evidence == now.Evidence }) {
+		t.Error("the row had the second outcome for a moment, and would keep it if the worker were stopped then")
+	}
 	is, _ := x.Store.State(ctx, l.Key)
-	if is.Hold != rowLost || is.Evidence != "" || is.Status != "" || is.Tx != "" || strings.Contains(heard(t, x, l), now.Evidence[2:]) {
+	if is.Hold != rowLost || is.Evidence != "" || is.Status != "" || is.Tx != "" || strings.Contains(heard(t, x, l), now.Evidence[2:]) || strings.Contains(heard(t, x, l), now.Tx[2:]) {
 		t.Fatalf("%+v %s", is, heard(t, x, l))
 	}
 	says := func(s store.State) verifier {
