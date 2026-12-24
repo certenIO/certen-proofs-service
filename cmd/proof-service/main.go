@@ -12,13 +12,10 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -96,19 +93,6 @@ func main() {
 		repos = database.NewRepositories(dbClient)
 	}
 
-	// Create HTTP handlers
-	proofHandlers := server.NewProofHandlers(repos, cfg.ValidatorID, logger)
-	// CERTEN_PINNED_INCARNATION: the Accumulate incarnation (hex32) POST /verify/governance judges G1 evidence against.
-	// Unset: callers must pin one in the request. Set and unusable: refuse to start.
-	pinnedIncarnation := os.Getenv("CERTEN_PINNED_INCARNATION")
-	if err := server.ValidatePinnedIncarnation(pinnedIncarnation); err != nil {
-		log.Fatalf("CERTEN_PINNED_INCARNATION is not usable: %v", err)
-	}
-	bundleHandlers := server.NewBundleHandlers(repos, &server.BundleHandlersConfig{
-		ValidatorID:        cfg.ValidatorID,
-		RateLimitPerMinute: cfg.RateLimitRequests,
-		PinnedIncarnation:  pinnedIncarnation,
-	}, logger)
 	// Proof requests are ended here, without a validator, once PROOF_REQUESTS is on (pkg/proofrequests). While the validators' own fulfiller runs it stays off.
 	var kernelPayments *proofrequests.Kernel
 	if repos != nil {
@@ -118,9 +102,7 @@ func main() {
 		if err != nil {
 			logger.Fatalf("refusing to start: %v", err)
 		}
-		if kernelPayments = payments; kernelPayments != nil {
-			bundleHandlers.WithKernelPayments(kernelPayments)
-		}
+		kernelPayments = payments
 		if fulfiller != nil {
 			running, stop := context.WithCancel(context.Background())
 			defer stop()
@@ -135,9 +117,9 @@ func main() {
 	if err != nil {
 		logger.Fatalf("refusing to start: %v", err)
 	}
-	identityHandlers := server.NewIdentityHandlers(nil, logger)
+	var identityProofs server.IdentityProofs // nil when there are none: a nil *identity.Service in it would not be
 	if identities != nil {
-		identityHandlers = server.NewIdentityHandlers(identities, logger)
+		identityProofs = identities
 	}
 	var seen *server.Viewer
 	if kernelPayments != nil {
@@ -147,145 +129,21 @@ func main() {
 		}
 	}
 	// OUTCOME_EVIDENCE_URL: the inner address on which the outcome worker gives its files.
-	evidenceHandlers := server.NewEvidenceHandlers(nil, nil, logger)
+	var evidenceFile func(ctx context.Context, sha string) ([]byte, error)
 	if v := os.Getenv("OUTCOME_EVIDENCE_URL"); v != "" {
 		if seen == nil {
 			logger.Fatalf("refusing to start: OUTCOME_EVIDENCE_URL needs OUTCOME_DATABASE_URL, which says whose the evidence is")
 		}
-		file, err := server.EvidenceFrom(v)
-		if err != nil {
+		if evidenceFile, err = server.EvidenceFrom(v); err != nil {
 			logger.Fatalf("refusing to start: %v", err)
 		}
-		evidenceHandlers = server.NewEvidenceHandlers(seen, file, logger)
-	}
-	bulkHandlers := server.NewBulkHandlers(repos, &server.BulkHandlersConfig{
-		ValidatorID:        cfg.ValidatorID,
-		RateLimitPerMinute: cfg.RateLimitRequests,
-		MaxExportSize:      10000,
-	}, logger)
-	txCenterHandlers := server.NewTransactionCenterHandlers(repos, cfg.ValidatorID, logger)
-	if kernelPayments != nil {
-		txCenterHandlers.WithKernelPayments(seen)
-		bulkHandlers.WithKernelPayments(seen)
-	}
-	lifecycleHandlers := server.NewIntentLifecycleHandlers(repos, logger)
-	if kernelPayments != nil {
-		lifecycleHandlers.WithKernelPayments(seen)
 	}
 
 	// Set up HTTP router
 	mux := http.NewServeMux()
-
-	// Health check endpoint
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		status := "healthy"
-		if dbClient == nil {
-			status = "degraded"
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		fmt.Fprintf(w, `{"status":"%s","service":"proof-service","version":"1.0.0"}`, status)
-	})
-
-	// API v1 Proof Discovery endpoints
-	mux.HandleFunc("/api/v1/proofs/tx/", proofHandlers.HandleGetProofByTxHash)
-	mux.HandleFunc("/api/v1/proofs/account/", proofHandlers.HandleGetProofsByAccount)
-	mux.HandleFunc("/api/v1/proofs/batch/", proofHandlers.HandleGetProofsByBatch)
-	mux.HandleFunc("/api/v1/proofs/anchor/", proofHandlers.HandleGetProofsByAnchor)
-	mux.HandleFunc("/api/v1/proofs/query", proofHandlers.HandleQueryProofs)
-	mux.HandleFunc("/api/v1/proofs/chain-tx/", proofHandlers.HandleGetRelatedProofsByChainTx)
-
-	// API v1 Proof Request endpoints
-	mux.HandleFunc("/api/v1/proofs/request", bundleHandlers.HandleRequestProof)
-	mux.HandleFunc("/api/v1/proofs/request/", bundleHandlers.HandleGetRequestStatus)
-	// Requests that ended, and chain members recorded, since a cursor: the gateway's poller asks once per tick (see request_feed_handlers.go).
-	mux.HandleFunc("/api/v1/proofs/requests/completed", bundleHandlers.HandleTerminalRequests)
-
-	// API v1 Verification endpoints
-	mux.HandleFunc("/api/v1/proofs/verify/merkle", bundleHandlers.HandleVerifyMerkle)
-	mux.HandleFunc("/api/v1/proofs/verify/governance", bundleHandlers.HandleVerifyGovernance)
-
-	// API v1 Statistics and Health endpoints
-	mux.HandleFunc("/api/v1/proofs/stats", bulkHandlers.HandleGetProofStats)
-	mux.HandleFunc("/api/v1/system/health", bulkHandlers.HandleGetSystemHealth)
-
-	// API v1 Bulk Export endpoints
-	mux.HandleFunc("/api/v1/proofs/bulk/export", bulkHandlers.HandleBulkExport)
-	mux.HandleFunc("/api/v1/proofs/bulk/export/", bulkHandlers.HandleGetExportStatus)
-
-	// API v1 Intent Lifecycle endpoints (PostgreSQL source of truth)
-	mux.HandleFunc("/api/v1/intent/recent", lifecycleHandlers.HandleListRecent)
-	mux.HandleFunc("/api/v1/intent/status/", lifecycleHandlers.HandleListByStatus)
-	mux.HandleFunc("/api/v1/intent/user/", lifecycleHandlers.HandleListByUser)
-	mux.HandleFunc("/api/v1/intent/tx/", lifecycleHandlers.HandleGetByTxHash)
-	mux.HandleFunc("/api/v1/intent/", lifecycleHandlers.HandleGetByIntentID)
-
-	// API v1 Transaction Center endpoints (for web app integration)
-	mux.HandleFunc("/api/v1/intents/", txCenterHandlers.HandleIntentRouting)
-	mux.HandleFunc("/api/v1/user/", txCenterHandlers.HandleGetUserIntents)
-	mux.HandleFunc("/api/v1/audit/intents", txCenterHandlers.HandleSearchAuditTrail)
-	mux.HandleFunc("/api/v1/identities", identityHandlers.Handle)
-	mux.HandleFunc("/api/v1/identities/", identityHandlers.Handle)
-	mux.HandleFunc("/api/v1/kernel/evidence/", evidenceHandlers.Handle)
-
-	// Proof records the validators write beside each artifact: the Certen anchor proof, the proof's
-	// level record, its external results with their attestations, validator sets and proof requests.
-	recordHandlers := server.NewProofRecordHandlers(repos, logger)
-	mux.HandleFunc("/api/v1/certen-proofs/", recordHandlers.HandleGetCertenProof)
-	mux.HandleFunc("/api/v1/validator-sets/", recordHandlers.HandleGetValidatorSet)
-	mux.HandleFunc("/api/v1/proof-cycles/incomplete", recordHandlers.HandleGetIncompleteProofCycles)
-	mux.HandleFunc("/api/v1/proof-requests/", recordHandlers.HandleGetProofRequest)
-
-	// Anchor batches as the validators write them, with the counts of the proofs stored against each.
-	batchHandlers := server.NewBatchHandlers(repos, logger)
-	mux.HandleFunc("/api/v1/batches/", batchHandlers.HandleBatches)
-
-	// The portable proof v2 document: what a verifier needs to check the Accumulate side of a proof offline (RB7b-F30).
-	// Its `finality` member (staged finality addenda, V2_SPEC_S7 2.5) is composed at request time from the validators' rows
-	// (certen-validator migrations 00027 and 00028), and GET .../finality summarises what they recorded per level.
-	portableHandlers := server.NewPortableHandlers(repos.ProofArtifacts, logger).WithFinality(repos.ProofArtifacts).WithContractIdentity(repos.ProofArtifacts)
-	if v := os.Getenv("PROOF_V2_LARGE_SERVES_MAX"); v != "" {
-		// how many /v2 serves with more than server.LargeServeThresholdBytes of evidence run at once; a bad value stops the service at start
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			log.Fatalf("PROOF_V2_LARGE_SERVES_MAX must be a whole number of at least 1, got %q", v)
-		}
-		portableHandlers.WithLargeServeLimit(n)
+	for _, r := range routes(service{cfg: cfg, repos: repos, connected: dbClient != nil, seen: seen, identities: identityProofs, evidence: evidenceFile, logger: logger}) {
+		mux.HandleFunc(r.pattern, r.handle)
 	}
-	finalityHandlers := server.NewFinalityHandlers(repos.ProofArtifacts, logger)
-
-	// API v1 Proof Detail endpoints (with sub-paths)
-	mux.HandleFunc("/api/v1/proofs/", func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		switch {
-		case strings.HasSuffix(path, "/v2"):
-			portableHandlers.HandleGetProofV2(w, r)
-		case strings.HasSuffix(path, "/contract-identity"):
-			portableHandlers.HandleGetContractIdentity(w, r)
-		case strings.HasSuffix(path, "/finality"):
-			finalityHandlers.HandleGetProofFinality(w, r)
-		case strings.HasSuffix(path, "/bundle/verify"):
-			bundleHandlers.HandleVerifyBundle(w, r)
-		case strings.HasSuffix(path, "/bundle"):
-			bundleHandlers.HandleDownloadBundle(w, r)
-		case strings.HasSuffix(path, "/custody"):
-			bundleHandlers.HandleGetCustodyChain(w, r)
-		case strings.HasSuffix(path, "/layers"):
-			proofHandlers.HandleGetProofLayers(w, r)
-		case strings.HasSuffix(path, "/governance"):
-			proofHandlers.HandleGetProofGovernance(w, r)
-		case strings.HasSuffix(path, "/attestations"):
-			proofHandlers.HandleGetProofAttestations(w, r)
-		case strings.HasSuffix(path, "/certen"):
-			recordHandlers.HandleGetProofCertenProof(w, r)
-		case strings.HasSuffix(path, "/cycle"):
-			recordHandlers.HandleGetProofCycle(w, r)
-		case strings.HasSuffix(path, "/results"):
-			recordHandlers.HandleGetProofResults(w, r)
-		default:
-			proofHandlers.HandleGetProofByID(w, r)
-		}
-	})
 
 	// Middleware chain (outermost first):
 	//   recover -> auth -> rate-limit -> CORS -> preserve-raw-path -> mux

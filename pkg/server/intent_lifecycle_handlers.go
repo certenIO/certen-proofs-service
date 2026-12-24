@@ -51,6 +51,9 @@ func (h *IntentLifecycleHandlers) HandleGetByIntentID(w http.ResponseWriter, r *
 		return
 	}
 	lc, err := h.repos.IntentLifecycle.GetByIntentID(ctx, intentID)
+	if err == nil && noSharedRow(ctx, lc.IntentID) {
+		err = database.ErrIntentLifecycleNotFound
+	}
 	if err != nil {
 		if errors.Is(err, database.ErrIntentLifecycleNotFound) {
 			h.writeError(w, http.StatusNotFound, "NOT_FOUND", "No lifecycle found for intent: "+intentID)
@@ -64,7 +67,8 @@ func (h *IntentLifecycleHandlers) HandleGetByIntentID(w http.ResponseWriter, r *
 	h.writeJSON(w, http.StatusOK, lc)
 }
 
-// kernel answers with the kernel payment of a transaction, or says why it cannot be read. It gives false, and no answer, when the worker has none.
+// kernel answers with the kernel payment of a transaction, or says why it cannot be read. It gives false, and no answer, when the worker has none that the
+// caller may see; what the shared table has of it then goes through noSharedRow.
 func (h *IntentLifecycleHandlers) kernel(w http.ResponseWriter, r *http.Request, tx string) bool {
 	p, err := h.kernelPayments.Payment(r.Context(), tx)
 	switch {
@@ -100,6 +104,9 @@ func (h *IntentLifecycleHandlers) HandleGetByTxHash(w http.ResponseWriter, r *ht
 	legacy := err == nil && !strings.HasPrefix(lc.IntentID, lifecycle.IntentIDPrefix) || err != nil && !errors.Is(err, database.ErrIntentLifecycleNotFound)
 	if h.kernelPayments != nil && !legacy && h.kernel(w, r, txHash) {
 		return
+	}
+	if err == nil && noSharedRow(ctx, lc.IntentID) {
+		err = database.ErrIntentLifecycleNotFound
 	}
 	if err != nil {
 		if errors.Is(err, database.ErrIntentLifecycleNotFound) {

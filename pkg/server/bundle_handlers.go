@@ -46,12 +46,12 @@ type BundleHandlers struct {
 	governance        governanceStore
 	pinnedIncarnation string
 	// kernelPayments is nil when the service does not know the outcome worker's database.
-	kernelPayments proofrequests.Payments
+	kernelPayments *Viewer
 }
 
 // WithKernelPayments lets the status of a request name the evidence of a kernel payment, which has no proof artifact.
-func (h *BundleHandlers) WithKernelPayments(p proofrequests.Payments) *BundleHandlers {
-	h.kernelPayments = p
+func (h *BundleHandlers) WithKernelPayments(p KernelPayments) *BundleHandlers {
+	h.kernelPayments = viewer(p)
 	return h
 }
 
@@ -258,7 +258,16 @@ func (h *BundleHandlers) HandleGetRequestStatus(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	if request == nil {
+	hidden := false
+	if request != nil {
+		hidden, err = h.kernelPayments.hides(ctx, asked{stringOrEmpty(request.AccumTxHash), request.ProofID != nil, request.Status == "completed"})
+		if err != nil {
+			h.logger.Printf("Error reading the kernel payment of a request: %v", err)
+			unavailable(h.writeError, w)
+			return
+		}
+	}
+	if request == nil || hidden {
 		h.writeError(w, http.StatusNotFound, "REQUEST_NOT_FOUND", fmt.Sprintf("No request found with ID: %s", requestID))
 		return
 	}

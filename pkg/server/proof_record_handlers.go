@@ -26,6 +26,19 @@ type ProofRecordHandlers struct {
 	repos  *database.Repositories
 	logger *log.Logger
 	api    *ProofHandlers // for its JSON and error writers
+
+	kernelPayments *Viewer // nil: not known here
+}
+
+// WithKernelPayments lets the requests for kernel payments be given to those who may see the payment.
+func (h *ProofRecordHandlers) WithKernelPayments(p KernelPayments) *ProofRecordHandlers {
+	h.kernelPayments = viewer(p)
+	return h
+}
+
+// hides says whether the request is for a kernel payment that the caller may not see.
+func (h *ProofRecordHandlers) hides(ctx context.Context, r *database.ProofRequest) (bool, error) {
+	return h.kernelPayments.hides(ctx, asked{r.AccumTxHash.String, r.ProofID.Valid, r.Status == database.RequestStatusCompleted})
 }
 
 // NewProofRecordHandlers creates the proof record handlers.
@@ -284,6 +297,19 @@ func (h *ProofRecordHandlers) HandleGetProofRequest(w http.ResponseWriter, r *ht
 			h.fail(w, "proof requests", err)
 			return
 		}
+		shown := make([]*database.ProofRequest, 0, len(requests))
+		for _, x := range requests {
+			hidden, err := h.hides(ctx, x)
+			if err != nil {
+				h.logger.Printf("Error reading the kernel payment of a request: %v", err)
+				unavailable(h.api.writeError, w)
+				return
+			}
+			if !hidden {
+				shown = append(shown, x)
+			}
+		}
+		requests = shown
 		h.api.writeJSON(w, http.StatusOK, map[string]interface{}{"requester_id": requester, "requests": requests, "count": len(requests)})
 		return
 	}
@@ -292,6 +318,17 @@ func (h *ProofRecordHandlers) HandleGetProofRequest(w http.ResponseWriter, r *ht
 		return
 	}
 	request, err := h.repos.Requests.GetRequest(ctx, id)
+	if err == nil {
+		hidden, unknown := h.hides(ctx, request)
+		if unknown != nil {
+			h.logger.Printf("Error reading the kernel payment of a request: %v", unknown)
+			unavailable(h.api.writeError, w)
+			return
+		}
+		if hidden {
+			err = database.ErrRequestNotFound
+		}
+	}
 	if errors.Is(err, database.ErrRequestNotFound) {
 		h.api.writeError(w, http.StatusNotFound, "REQUEST_NOT_FOUND", fmt.Sprintf("No request found with ID: %s", id))
 		return

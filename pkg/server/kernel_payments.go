@@ -244,12 +244,15 @@ type errKernel struct{ error }
 // stands there once, as the outcome worker says it: the row may say `complete` of a payment whose outcome nobody wrote down (VX-006).
 func (h *IntentLifecycleHandlers) lifecycles(ctx context.Context, limit int, match func(*database.IntentLifecycleEnriched, lifecycle.Payment) bool,
 	shared func(limit int, except ...string) ([]*database.IntentLifecycleEnriched, error)) ([]*database.IntentLifecycleEnriched, error) {
-	if h.kernelPayments == nil {
+	if h.kernelPayments == nil && all(ctx) {
 		return shared(limit)
 	}
-	all, err := h.kernelPayments.All(ctx)
-	if err != nil {
-		return nil, errKernel{err}
+	var payments []lifecycle.Payment
+	var err error
+	if h.kernelPayments != nil {
+		if payments, err = h.kernelPayments.All(ctx); err != nil {
+			return nil, errKernel{err}
+		}
 	}
 	ids, err := h.repos.IntentLifecycle.KernelIDs(ctx)
 	if err != nil {
@@ -257,13 +260,14 @@ func (h *IntentLifecycleHandlers) lifecycles(ctx context.Context, limit int, mat
 	}
 	here := map[string]bool{}
 	var kernel []*database.IntentLifecycleEnriched
-	for _, p := range all {
+	for _, p := range payments {
 		here[p.IntentID()] = true
 		if row := kernelLifecycle(p); match(row, p) {
 			kernel = append(kernel, row)
 		}
 	}
-	list, err := shared(limit, slices.DeleteFunc(ids, func(id string) bool { return !here[id] })...)
+	list, err := shared(limit, slices.DeleteFunc(ids, func(id string) bool { return !here[id] && !noSharedRow(ctx, id) })...)
+	list = sharedRows(ctx, list) // one may have come between the two questions
 	if err != nil || len(kernel) == 0 {
 		return list, err
 	}

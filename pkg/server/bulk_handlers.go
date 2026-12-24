@@ -254,6 +254,18 @@ func (h *BulkHandlers) HandleBulkExport(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// job is an export for whom may have it. It holds what its caller may see of the kernel payments, and its count tells of them, so for any other user there is none.
+func (h *BulkHandlers) job(ctx context.Context, id uuid.UUID) (*ExportJob, bool) {
+	h.exportMu.RLock()
+	defer h.exportMu.RUnlock()
+	job, ok := h.exportJobs[id]
+	if ok && !all(ctx) {
+		p, _ := PrincipalFrom(ctx)
+		ok = job.caller != nil && *job.caller == p
+	}
+	return job, ok
+}
+
 // HandleGetExportStatus handles GET /api/v1/proofs/bulk/export/{job_id}
 func (h *BulkHandlers) HandleGetExportStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -271,9 +283,7 @@ func (h *BulkHandlers) HandleGetExportStatus(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	h.exportMu.RLock()
-	job, ok := h.exportJobs[jobID]
-	h.exportMu.RUnlock()
+	job, ok := h.job(r.Context(), jobID)
 
 	if !ok {
 		h.writeError(w, http.StatusNotFound, "JOB_NOT_FOUND", fmt.Sprintf("No export job found with ID: %s", jobID))
@@ -301,9 +311,7 @@ func (h *BulkHandlers) HandleDownloadExport(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	h.exportMu.RLock()
-	job, ok := h.exportJobs[jobID]
-	h.exportMu.RUnlock()
+	job, ok := h.job(r.Context(), jobID)
 
 	if !ok {
 		h.writeError(w, http.StatusNotFound, "JOB_NOT_FOUND", fmt.Sprintf("No export job found with ID: %s", jobID))
