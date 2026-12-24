@@ -194,7 +194,7 @@ func (w *Writer) Pass(ctx context.Context) (err error) {
 	if err := w.strangers(ctx, *v, rulings); err != nil {
 		return err
 	}
-	if err := w.settle(ctx, *v, claims, rulings); err != nil {
+	if err := w.settle(ctx, *v, claims, rulings, lines); err != nil {
 		return err
 	}
 	if err := w.settleFixes(ctx, *v, fixes, lines); err != nil {
@@ -224,10 +224,14 @@ func (w *Writer) Pass(ctx context.Context) (err error) {
 	if fixes, err = w.Store.Fixes(ctx); err != nil {
 		return err
 	}
+	if list, err = w.Store.Corrections(ctx); err != nil {
+		return err
+	}
+	lines = store.ByLeg(list)
 	if v, err = w.see(ctx, nil, claims); err != nil || v == nil {
 		return err
 	}
-	return errors.Join(w.settle(ctx, *v, claims, rulings), w.settleFixes(ctx, *v, fixes, lines))
+	return errors.Join(w.settle(ctx, *v, claims, rulings, lines), w.settleFixes(ctx, *v, fixes, lines))
 }
 
 // task is a leg that the writer is to look at.
@@ -247,7 +251,7 @@ func (w *Writer) due(ctx context.Context, legs []store.Leg, claims []store.Write
 		if err != nil {
 			return nil, err
 		}
-		now := w.Now()
+		now, is := w.Now(), store.Stand(s, lines[l.Key])
 		switch {
 		case s.Phase == store.Built || s.Phase == store.Verified || s.Phase == store.Writing:
 		case s.Phase != store.Held || s.Evidence == "":
@@ -262,7 +266,7 @@ func (w *Writer) due(ctx context.Context, legs []store.Leg, claims []store.Write
 				}
 				continue
 			}
-		case !store.OfWriter(s.Hold): // it is the gate's, or the worker's
+		case !store.OfWriter(s.Hold) && is.Now.Evidence == s.Evidence: // it is the gate's, or the worker's. What they hold is not what is written when another outcome holds
 			continue
 		}
 		if now.Sub(w.asked[l.Key]) < regate { // the gate was asked, and nothing came of it
@@ -270,7 +274,6 @@ func (w *Writer) due(ctx context.Context, legs []store.Leg, claims []store.Write
 		}
 		t := task{leg: l, state: s}
 		if len(lines[l.Key]) > 0 {
-			is := store.Stand(s, lines[l.Key])
 			if !is.Stands { // no entry for what is known to be wrong: the chain has replaced a block, and nobody knows yet what holds
 				continue
 			}
@@ -360,8 +363,22 @@ func ruled(rulings []store.Ruling, k store.Key, tx string) string {
 	return ""
 }
 
-// settle brings the open claims on: to `written` when the entry is there, to `not_sent` when it never can be, and else the stored bytes are sent again.
-func (w *Writer) settle(ctx context.Context, v view, claims []store.WriteBack, rulings []store.Ruling) error {
+// holds says whether the outcome with this evidence is what holds of a leg now, as far as anybody has seen.
+func (w *Writer) holds(ctx context.Context, k store.Key, evidence string, lines []store.Correction) (bool, error) {
+	if len(lines) == 0 {
+		return true, nil
+	}
+	own, err := w.Store.State(ctx, k)
+	if err != nil {
+		return false, err
+	}
+	now := store.Stand(own, lines)
+	return now.Stands && now.Now.Evidence == evidence, nil
+}
+
+// settle brings the open claims on: to `written` when the entry is there, to `not_sent` when it never can be, and else the stored bytes are sent again, as long as
+// what they say holds. A claim of which it is known that it does not is left to its end, and written down when it was sent before.
+func (w *Writer) settle(ctx context.Context, v view, claims []store.WriteBack, rulings []store.Ruling, lines map[store.Key][]store.Correction) error {
 	wrongs := slices.DeleteFunc(slices.Clone(rulings), func(r store.Ruling) bool { return r.Ruling != store.EntryWrong })
 	for _, c := range claims {
 		if c.Account != w.Account {
@@ -397,6 +414,15 @@ func (w *Writer) settle(ctx context.Context, v view, claims []store.WriteBack, r
 				return err
 			}
 		case v.at <= c.Expire && len(named(v.tail, c.Key)) == 0:
+			said, err := entry.Read(c.Entry)
+			if err != nil {
+				return fmt.Errorf("the claim %d of %s: %w", c.ID, subject(c.Key), err)
+			}
+			if holds, err := w.holds(ctx, c.Key, said.State.Evidence, lines[c.Key]); err != nil {
+				return err
+			} else if !holds {
+				continue
+			}
 			if err := w.submit(ctx, subject(c.Key), c.Envelope); err != nil {
 				return err
 			}

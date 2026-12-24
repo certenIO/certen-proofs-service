@@ -161,34 +161,17 @@ func (s *spoiled) Verify(ctx context.Context, file []byte) ([]byte, error) {
 	return s.r.Verify(ctx, file)
 }
 
-// Two builds for one block gave two outcomes. The rows that are made anew say what the worker's say: the outcome told first, however many files are kept; and a leg
-// that is held for the contradiction is not finished by its first message.
-func TestAContradictedLegIsRebuilt(t *testing.T) {
+// Two builds for one block gave two outcomes, or a leg is held for something else after its outcome was told. The rows that are made anew say what the worker's say: the
+// outcome told first, however many files are kept, and the hold. What was held without its evidence is not finished by the first message.
+func TestAHeldLegIsRebuilt(t *testing.T) {
 	w := newWorld(t)
-	written, held := w.leg(w.store, base, 1, ""), w.leg(w.store, 1, 2, "")
+	written := w.leg(w.store, base, 1, "")
 	w.passes(w.start(), 5)
 	w.written(written)
-	keep := func(l store.Leg) {
-		t.Helper()
-		core := `{"another":"` + l.TxHash + `"}`
-		file := []byte(`{"additions":[],"core":` + core + `,"format":"zkev-file/1","segments":[]}`)
-		if err := errors.Join(w.store.PutFile(ctx, evidence.Hash(file), file), w.store.PutFile(ctx, evidence.Hash([]byte(core)), []byte(core))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	keep(written)
-	keep(held)
-	first := w.state(held)
-	stopped := first
-	stopped.Phase, stopped.Hold, stopped.Evidence, stopped.File, stopped.Size, stopped.Final = store.Held, "contradiction", "", "", 0, false
-	for _, s := range []store.State{first, stopped} {
-		news, err := worker.News(ctx, w.store, held, s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := w.store.SetState(ctx, held.Key, s, news...); err != nil {
-			t.Fatal(err)
-		}
+	core := `{"another":"` + written.TxHash + `"}`
+	file := []byte(`{"additions":[],"core":` + core + `,"format":"zkev-file/1","segments":[]}`)
+	if err := errors.Join(w.store.PutFile(ctx, evidence.Hash(file), file), w.store.PutFile(ctx, evidence.Hash([]byte(core)), []byte(core))); err != nil {
+		t.Fatal(err)
 	}
 	was := w.state(written)
 	was.Final = true
@@ -197,15 +180,131 @@ func TestAContradictedLegIsRebuilt(t *testing.T) {
 	if err := w.store.PutStates(ctx, map[store.Key]store.State{written.Key: lost}); err != nil {
 		t.Fatal(err)
 	}
-	asked := 0
-	got, err := rebuild.Rebuild(ctx, w.store, reader{w, []store.Leg{written, held}, &asked})
-	if err != nil || got != (rebuild.Result{Finished: 1, Changed: 1, Open: 1}) {
-		t.Errorf("%+v %v", got, err)
+	legs, live, asked := []store.Leg{written}, map[store.Key]store.State{}, 0
+	run := func(want rebuild.Result) {
+		t.Helper()
+		if got, err := rebuild.Rebuild(ctx, w.store, reader{w, legs, &asked}); err != nil || got != want {
+			t.Errorf("%+v %v, want %+v", got, err, want)
+		}
 	}
+	run(rebuild.Result{Finished: 1, Changed: 1})
 	if is := w.state(written); is != was {
 		t.Errorf("not what was told first:\n%+v\n%+v", is, was)
 	}
-	if is := w.state(held); is != stopped {
-		t.Errorf("the contradiction is gone:\n%+v\n%+v", is, stopped)
+	holds := []string{"contradiction", "log_gap", "no_answer", "block_replaced", store.NoCredits}
+	tell := func(l store.Leg, s store.State) {
+		t.Helper()
+		news, err := worker.News(ctx, w.store, l, s)
+		if err := errors.Join(err, w.store.SetState(ctx, l.Key, s, news...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, hold := range holds { // each once with its evidence, and once without, as an older version left it
+		for j := range 2 {
+			l := w.leg(w.store, 1, byte(2+2*i+j), "")
+			legs = append(legs, l)
+			s := w.state(l)
+			s.Final = true
+			tell(l, s)
+			if s.Phase, s.Hold = store.Held, hold; j == 1 {
+				s = store.State{Phase: store.Held, Hold: hold}
+			}
+			tell(l, s)
+			live[l.Key] = s
+		}
+	}
+	run(rebuild.Result{Finished: 1 + len(holds), Open: len(holds)})
+	for k, s := range live {
+		if is, _ := w.store.State(ctx, k); is != s {
+			t.Errorf("an untouched row has changed:\n%+v\n%+v", is, s)
+		}
+	}
+	// The rows are spoiled: each is held again, with the evidence that was told.
+	spoiled := map[store.Key]store.State{}
+	for k := range live {
+		spoiled[k] = store.State{Phase: store.Verified, Status: "not_executed", Reason: "epoch_moved", Evidence: was.Evidence, File: was.File, Size: 1}
+	}
+	if err := w.store.PutStates(ctx, spoiled); err != nil {
+		t.Fatal(err)
+	}
+	run(rebuild.Result{Finished: 1 + 2*len(holds), Changed: 2 * len(holds)})
+	for k, s := range live {
+		is, _ := w.store.State(ctx, k)
+		if first := w.outcome[k]; is.Phase != store.Held || is.Hold != s.Hold || is.Evidence != first.Evidence || is.Status != first.Status || is.Tx != first.Tx || is.File != first.File {
+			t.Errorf("%s: %+v", s.Hold, is)
+		}
+	}
+}
+
+// A person has ruled, for the one or the other, on a leg with an entry and on one without: the rows come back as they were.
+func TestARuledLegIsRebuilt(t *testing.T) {
+	w := newWorld(t)
+	w.fix = true
+	var legs []store.Leg
+	for i, second := range []bool{true, false, true, false} {
+		l := w.leg(w.store, []uint64{base, base, 1, 1}[i], byte(i+1), "")
+		if legs = append(legs, l); i < 2 {
+			w.passes(w.start(), 5)
+		}
+		own := w.state(l)
+		holds := own
+		if second {
+			holds = own
+			core := []byte(`{"second":"` + l.TxHash + `"}`)
+			file := []byte(`{"additions":[],"core":` + string(core) + `,"format":"zkev-file/1","segments":[]}`)
+			holds.Evidence, holds.Size, holds.File, holds.Tx = evidence.Hash(core), len(core), evidence.Hash(file), hexOf(99)
+			w.now[holds.Evidence] = holds
+			if err := w.store.PutFile(ctx, holds.File, file); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w.ruling(l, own, holds)
+		w.passes(w.start(), 5)
+	}
+	before, spoiled := map[store.Key]store.State{}, map[store.Key]store.State{}
+	for _, l := range legs {
+		s := w.state(l)
+		if s.Final = true; s.Phase == store.Built { // nobody writes on that chain, and its gate has passed it
+			s.Phase = store.Verified
+		}
+		before[l.Key] = s
+		spoiled[l.Key] = store.State{Phase: store.Verified, Status: "not_executed", Reason: "epoch_moved", File: s.File, Evidence: s.Evidence, Size: 1}
+	}
+	asked := 0
+	for _, x := range []struct {
+		rows map[store.Key]store.State
+		want rebuild.Result
+	}{{before, rebuild.Result{Finished: 4}}, {spoiled, rebuild.Result{Finished: 4, Changed: 4}}} {
+		if err := w.store.PutStates(ctx, x.rows); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := rebuild.Rebuild(ctx, w.store, reader{w, legs, &asked}); err != nil || got != x.want {
+			t.Errorf("%+v %v, want %+v", got, err, x.want)
+		}
+		for _, l := range legs {
+			if is := w.state(l); is != before[l.Key] {
+				t.Errorf("not the row that was there:\n%+v\n%+v", is, before[l.Key])
+			}
+		}
+	}
+}
+
+// A leg with an open claim, which the writer holds: it stays as it is.
+func TestAHeldLegWithAClaimIsRebuilt(t *testing.T) {
+	w := newWorld(t)
+	l := w.leg(w.store, base, 1, "")
+	w.l.keep = true
+	w.passes(w.start(), 2)
+	s := w.state(l)
+	if s.Phase != store.Writing {
+		t.Fatalf("%+v", s)
+	}
+	s.Phase, s.Hold, s.Final = store.Held, store.SubmitUnknown, true
+	if err := w.store.SetState(ctx, l.Key, s); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	if got, err := rebuild.Rebuild(ctx, w.store, reader{w, []store.Leg{l}, &asked}); err != nil || got != (rebuild.Result{Finished: 1}) || w.state(l) != s {
+		t.Errorf("%+v %v %+v", got, err, w.state(l))
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/entry"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
@@ -139,8 +140,8 @@ func (k *kept) row(ctx context.Context, w *worker.Worker, v worker.Verifier, l s
 	if l.Index >= len(in.Legs) || worker.Key(in.Legs[l.Index], in.TxHash) != l.Key {
 		return is, false, absent("the signed transaction that is kept has no such leg")
 	}
-	core, by, stopped := "", "", false
-	for _, p := range pushes { // the last message about the leg's own outcome names its evidence
+	core, by, stopped := "", "", "" // stopped: the last message says that the leg is held, by this name
+	for _, p := range pushes {      // the last message about the leg's own outcome names its evidence
 		var m struct{ Phase, EvidenceSHA256, HoldReason string }
 		if err := json.Unmarshal(p.Body, &m); err != nil {
 			return is, false, absent(fmt.Sprintf("message %d cannot be read: %v", p.ID, err))
@@ -148,10 +149,12 @@ func (k *kept) row(ctx context.Context, w *worker.Worker, v worker.Verifier, l s
 		if slices.Contains(finished, m.Phase) && m.EvidenceSHA256 != "" {
 			core, by = "0x"+m.EvidenceSHA256, "a message to the gateway"
 		}
-		stopped = m.HoldReason == worker.Contradicted
+		if m.Phase != status.Corrected {
+			stopped = m.HoldReason
+		}
 	}
 	claim, claimed := k.claims[l.Key]
-	if stopped && !claimed { // two builds contradict each other, and a person decides: until then the first message does not finish it
+	if stopped != "" && !claimed && (core == "" || was.Phase == store.Held && was.Evidence != core) { // it is held without that evidence, which is for the worker: the first message does not finish it
 		return is, false, nil
 	}
 	var said entry.Said
@@ -196,6 +199,12 @@ func (k *kept) row(ctx context.Context, w *worker.Worker, v worker.Verifier, l s
 		return is, false, err
 	}
 	is.File, is.Final, is.Phase = name, true, store.Verified
+	if !claimed && stopped != "" { // its row was lost
+		if is.Phase, is.Hold, is.Detail = store.Held, stopped, "made anew from the messages to the gateway"; store.OfWriter(stopped) {
+			is.Retry = 1
+		}
+		return is, true, nil
+	}
 	if !claimed {
 		return is, true, nil
 	}

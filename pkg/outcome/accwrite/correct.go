@@ -247,6 +247,11 @@ func (w *Writer) settleFixes(ctx context.Context, v view, rows []store.WriteBack
 				return err
 			}
 		case v.at <= c.Expire && w.correcting(c.ChainID) && !overtaken(v, c) && !slices.ContainsFunc(v.tail, func(x one) bool { return x.tx == c.EnvelopeTx }):
+			if holds, err := w.holds(ctx, c.Key, c.Evidence, lines[c.Key]); err != nil {
+				return err
+			} else if !holds { // another outcome holds since it was claimed
+				continue
+			}
 			if err := w.submit(ctx, about, c.Envelope); err != nil {
 				return err
 			}
