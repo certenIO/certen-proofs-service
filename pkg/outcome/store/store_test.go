@@ -134,6 +134,13 @@ func TestPostgres(t *testing.T) {
 	corrections(t, p)
 	fixes(t, p)
 	rebuilt(t, p)
+	// The database itself keeps the chain of corrections whole, also when two programs pass the store's own look at the same time.
+	if _, err := one.ExecContext(ctx, `INSERT INTO kernel_correction_entries (chain_id, kernel, kind, tx_hash, evidence_sha256, corrects, state, account, worker, entry, entry_hash, envelope, envelope_tx, expire,
+			accumulate_tx, position, receipt)
+		SELECT chain_id, kernel, kind, tx_hash, evidence_sha256, corrects, 'written', account, worker, 'fork', '0x' || encode(sha256(sha256('fork')), 'hex'), 'e', '0x' || repeat('f', 64), 1, accumulate_tx, 99, '{}'
+		FROM kernel_correction_entries WHERE entry = 'one' AND state = 'written'`); err == nil || !strings.Contains(err.Error(), "one_correction") {
+		t.Fatalf("one entry was corrected twice from one database: %v", err)
+	}
 	// A row without a declaration is what it was before the worker could judge one, and a row that says something else is no state.
 	l := store.Leg{Key: store.Key{ChainID: 78, Kernel: "0x" + strings.Repeat("ab", 20), Kind: 1, TxHash: "0x" + strings.Repeat("dd", 32)}, Operators: 2}
 	if err := p.AddLeg(ctx, l); err != nil {

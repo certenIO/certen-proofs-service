@@ -13,6 +13,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/entry"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
 
 // replaced writes down that the chain has another block, and gives another outcome by it. from is the hash of the block that is gone.
@@ -156,10 +157,14 @@ func TestACorrectionOnTheAccount(t *testing.T) {
 	if w.l.submitted != 6 || w.alarms(usedUp) != 1 {
 		t.Fatal(w.l.submitted, w.heard)
 	}
-	// What the account says holds again, and that trouble is over.
+	// What the account says holds again, and that trouble is over. The alarm of the correction itself only a person ends.
+	if _, err := w.store.Trouble(ctx, worker.Outcome(l.Key), worker.Corrected, w.time(), 0); err != nil {
+		t.Fatal(err)
+	}
 	w.replaced(l, is.BlockHash, 11)
 	w.passes(x, 30)
-	if all, _ := w.store.Troubles(ctx); w.l.submitted != 6 || slices.ContainsFunc(all, func(x store.InTrouble) bool { return x.Kind == usedUp }) {
+	if all, _ := w.store.Troubles(ctx); w.l.submitted != 6 || slices.ContainsFunc(all, func(x store.InTrouble) bool { return x.Kind == usedUp }) ||
+		!slices.ContainsFunc(all, func(x store.InTrouble) bool { return x.Kind == worker.Corrected }) {
 		t.Fatal(w.l.submitted, all)
 	}
 	if w.alarms(store.Contradictory)+w.alarms(foreignEntry)+w.alarms(unreadable)+w.alarms(entryGone) != 0 {
@@ -287,6 +292,31 @@ func TestTwoCorrectionsOfOneEntry(t *testing.T) {
 				t.Errorf("%s tells of the entry that does not count", name)
 			}
 		}
+	}
+}
+
+// A claim that another worker has overtaken is not sent again: it would only cost.
+func TestAnOvertakenCorrectionIsNotSent(t *testing.T) {
+	w, l, first, _ := begun(t, true)
+	one := w.store
+	w.store = store.NewMemory()
+	w.leg(w.store, base, 1, "")
+	b := w.start()
+	w.passes(b, 3)
+	w.replaced(l, first.BlockHash, 11)
+	w.l.keep = true
+	w.passes(b, 1)
+	w.l.mu.Lock()
+	w.l.waiting, w.l.keep = nil, false // it never reached a block
+	w.l.mu.Unlock()
+	two := w.store
+	w.store = one
+	w.passes(w.start(), 3)
+	w.store = two
+	sent := w.l.submitted
+	w.passes(b, 3)
+	if rows, _ := two.Fixes(ctx); w.l.submitted != sent || len(rows) != 1 || rows[0].State != store.Claimed {
+		t.Fatalf("%d sent, %d rows", w.l.submitted-sent, len(rows))
 	}
 }
 
