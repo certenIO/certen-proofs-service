@@ -14,6 +14,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -22,7 +23,6 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/pkg/database"
-	"github.com/certen/proofs-service/pkg/proofrequests"
 )
 
 // TransactionCenterHandlers provides HTTP handlers for Transaction Center operations
@@ -30,7 +30,7 @@ type TransactionCenterHandlers struct {
 	repos       *database.Repositories
 	validatorID string
 	logger      *log.Logger
-	kernelPayments proofrequests.Payments // nil: not known here
+	kernelPayments KernelPayments // nil: not known here
 }
 
 // NewTransactionCenterHandlers creates new Transaction Center handlers
@@ -228,7 +228,12 @@ func (h *TransactionCenterHandlers) HandleGetUserIntents(w http.ResponseWriter, 
 	}
 
 	ctx := r.Context()
-	intents, err := h.repos.ProofArtifacts.GetIntentsByUserID(ctx, userID, limit, offset)
+	intents, err := h.userIntents(ctx, userID, limit, offset)
+	if errors.As(err, &errKernel{}) {
+		h.logger.Printf("Error reading the kernel payments: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
 	if err != nil {
 		h.logger.Printf("Error getting user intents: %v", err)
 		h.writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve intents")
@@ -315,7 +320,12 @@ func (h *TransactionCenterHandlers) HandleSearchAuditTrail(w http.ResponseWriter
 	filter.SortOrder = r.URL.Query().Get("sort_order")
 
 	ctx := r.Context()
-	result, err := h.repos.ProofArtifacts.SearchAuditTrail(ctx, filter)
+	result, err := h.auditTrail(ctx, filter)
+	if errors.As(err, &errKernel{}) {
+		h.logger.Printf("Error reading the kernel payments: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
 	if err != nil {
 		h.logger.Printf("Error searching audit trail: %v", err)
 		h.writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to search audit trail")
@@ -356,7 +366,7 @@ func (h *TransactionCenterHandlers) HandleIntentRouting(w http.ResponseWriter, r
 const kernelIntentPrefix = "kernel:"
 
 // WithKernelPayments lets the legs of a kernel payment be read, from the outcome worker's database.
-func (h *TransactionCenterHandlers) WithKernelPayments(p proofrequests.Payments) *TransactionCenterHandlers {
+func (h *TransactionCenterHandlers) WithKernelPayments(p KernelPayments) *TransactionCenterHandlers {
 	h.kernelPayments = p
 	return h
 }

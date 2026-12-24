@@ -19,6 +19,7 @@ import (
 
 	"github.com/certen/proofs-service/pkg/database"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
 	"github.com/certen/proofs-service/pkg/proofrequests"
@@ -79,7 +80,7 @@ func TestARequestForAKernelPaymentEndsAndTheFeedShowsIt(t *testing.T) {
 		VALUES ($1, $2, 1, $3, 0, $4, 2, 'seen')`, in.Legs[0].ChainID.String(), key.Kernel, "0x"+tx, raw); err != nil {
 		t.Fatal(err)
 	}
-	payments := proofrequests.Kernel{DB: outcomes}
+	payments := &proofrequests.Kernel{Reader: &lifecycle.Reader{DB: outcomes}}
 	h := NewBundleHandlers(repos, nil, log.New(io.Discard, "", 0)).WithKernelPayments(payments)
 	ask := func(hash string) uuid.UUID {
 		t.Helper()
@@ -153,20 +154,12 @@ func TestARequestForAKernelPaymentEndsAndTheFeedShowsIt(t *testing.T) {
 	}
 }
 
-type legsOf map[string][]proofrequests.Leg
-
-func (l legsOf) Legs(_ context.Context, tx string) ([]proofrequests.Leg, error) {
-	if tx == "broken" {
-		return nil, context.DeadlineExceeded
-	}
-	return l[tx], nil
-}
-
 // C07-A11: the readers of one intent never answer "none" for a kernel payment that has legs.
 func TestTheOldIntentReadersOnAKernelPayment(t *testing.T) {
 	quiet := log.New(io.Discard, "", 0)
 	tx := strings.Repeat("ab", 32)
-	with := NewTransactionCenterHandlers(&database.Repositories{}, "x", quiet).WithKernelPayments(legsOf{tx: {{LegIndex: 0, ChainID: "84532", Phase: "written", Status: "executed", EVMTx: "0xee"}}})
+	away := NewTransactionCenterHandlers(&database.Repositories{}, "x", quiet).WithKernelPayments(&payments{err: context.DeadlineExceeded})
+	with := NewTransactionCenterHandlers(&database.Repositories{}, "x", quiet).WithKernelPayments(&payments{list: []lifecycle.Payment{{TxHash: tx, Legs: []lifecycle.Leg{{LegIndex: 0, ChainID: "84532", Phase: "written", Status: "executed", EVMTx: "0xee"}}}}})
 	without := NewTransactionCenterHandlers(&database.Repositories{}, "x", quiet)
 	for name, x := range map[string]struct {
 		h    *TransactionCenterHandlers
@@ -176,7 +169,7 @@ func TestTheOldIntentReadersOnAKernelPayment(t *testing.T) {
 	}{
 		"its legs":                     {with, "kernel:" + tx + "/legs", 200, `"evm_tx":"0xee"`},
 		"an unknown one":               {with, "kernel:" + strings.Repeat("cd", 32) + "/legs", 404, "INTENT_NOT_FOUND"},
-		"the database cannot be asked": {with, "kernel:broken/legs", 503, "KERNEL_LEGS_UNAVAILABLE"},
+		"the database cannot be asked": {away, "kernel:" + tx + "/legs", 503, "KERNEL_LEGS_UNAVAILABLE"},
 		"its proof":                    {with, "kernel:" + tx + "/proof", 404, "KERNEL_INTENT"},
 		"its timeline":                 {with, "kernel:" + tx + "/timeline", 404, "KERNEL_INTENT"},
 		"its attestations":             {with, "kernel:" + tx + "/attestations", 404, "KERNEL_INTENT"},

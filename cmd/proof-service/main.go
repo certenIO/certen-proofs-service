@@ -109,7 +109,7 @@ func main() {
 		PinnedIncarnation:  pinnedIncarnation,
 	}, logger)
 	// Proof requests are ended here, without a validator, once PROOF_REQUESTS is on (pkg/proofrequests). While the validators' own fulfiller runs it stays off.
-	var kernelPayments proofrequests.Payments
+	var kernelPayments *proofrequests.Kernel
 	if repos != nil {
 		startCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		fulfiller, payments, err := proofrequests.FromEnv(startCtx, os.Getenv, repos, logger)
@@ -135,8 +135,12 @@ func main() {
 	txCenterHandlers := server.NewTransactionCenterHandlers(repos, cfg.ValidatorID, logger)
 	if kernelPayments != nil {
 		txCenterHandlers.WithKernelPayments(kernelPayments)
+		bulkHandlers.WithKernelPayments(kernelPayments)
 	}
 	lifecycleHandlers := server.NewIntentLifecycleHandlers(repos, logger)
+	if kernelPayments != nil {
+		lifecycleHandlers.WithKernelPayments(kernelPayments)
+	}
 
 	// Set up HTTP router
 	mux := http.NewServeMux()

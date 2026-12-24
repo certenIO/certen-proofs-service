@@ -10,86 +10,32 @@ package proofrequests
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"regexp"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/certen/proofs-service/pkg/database"
-	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
 )
 
-// Leg is a leg of a kernel payment, and what is known of its proof. CoreSHA256 and FileSHA256 are set once it is proven.
-type Leg struct {
-	LegIndex   int    `json:"leg_index"`
-	ChainID    string `json:"chain_id"`
-	Phase      string `json:"phase"`            // the worker's word, or `waiting` for a leg that it has and cannot say anything of yet; empty: it does not have the leg
-	Status     string `json:"status,omitempty"` // executed or not_executed, once its block is decided
-	Reason     string `json:"reason,omitempty"`
-	EVMTx      string `json:"evm_tx,omitempty"`
-	CoreSHA256 string `json:"core_sha256,omitempty"`
-	FileSHA256 string `json:"file_sha256,omitempty"`
-}
+// Leg is a leg of a kernel payment, and what is known of its proof.
+type Leg = lifecycle.Leg
 
-// Proven says that the leg's evidence exists and that the separate verifier has verified it.
-func (l Leg) Proven() bool {
-	return slices.Contains([]string{"verified", "writing", "written"}, l.Phase) && l.CoreSHA256 != "" && l.FileSHA256 != ""
-}
+// Kernel reads the kernel payments of the outcome worker's database.
+type Kernel struct{ *lifecycle.Reader }
 
-// Kernel reads the outcome worker's database, with a login that may read kernel_leg_outcomes and needs nothing else.
-type Kernel struct{ DB *sql.DB }
-
-var bareHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
-// Legs are all legs of a kernel payment in their order, or none when the worker has none of the transaction. How many there are is read from the
-// signed transaction, so one that the worker does not serve stands there as well.
+// Legs are all legs of a kernel payment. The transaction may be given by its hash or by its id.
 func (k Kernel) Legs(ctx context.Context, tx string) ([]Leg, error) {
-	hash := database.TransactionHashKey(tx)
-	if !bareHash.MatchString(hash) {
-		return nil, nil
-	}
-	rows, err := k.DB.QueryContext(ctx, `SELECT leg_index, chain_id::text, COALESCE(phase, 'waiting'), COALESCE(status, ''), COALESCE(reason, ''), COALESCE(evm_tx, ''), COALESCE(evidence_sha256, ''), COALESCE(file_sha256, ''), accumulate_record
-		FROM kernel_leg_outcomes WHERE tx_hash = $1 ORDER BY leg_index`, "0x"+hash)
-	if err != nil {
-		return nil, fmt.Errorf("the outcome worker's database: %w", err)
-	}
-	defer rows.Close()
-	var out []Leg
-	for rows.Next() {
-		var l Leg
-		var raw []byte
-		if err := rows.Scan(&l.LegIndex, &l.ChainID, &l.Phase, &l.Status, &l.Reason, &l.EVMTx, &l.CoreSHA256, &l.FileSHA256, &raw); err != nil {
-			return nil, fmt.Errorf("the outcome worker's database: %w", err)
-		}
-		if out == nil {
-			var r accumulate.Record
-			if err := json.Unmarshal(raw, &r); err != nil {
-				return nil, fmt.Errorf("the record of %s: %w", hash, err)
-			}
-			in, err := accumulate.Open(r.Transaction)
-			if err != nil {
-				return nil, fmt.Errorf("the record of %s: %w", hash, err)
-			}
-			for i, g := range in.Legs {
-				out = append(out, Leg{LegIndex: i, ChainID: g.ChainID.String()})
-			}
-		}
-		if l.LegIndex >= len(out) || out[l.LegIndex].ChainID != l.ChainID {
-			return nil, fmt.Errorf("leg %d of %s is not one of the signed transaction", l.LegIndex, hash)
-		}
-		if !l.Proven() {
-			l.CoreSHA256, l.FileSHA256 = "", ""
-		}
-		out[l.LegIndex] = l
-	}
-	return out, rows.Err()
+	return k.Reader.Legs(ctx, database.TransactionHashKey(tx))
+}
+
+// Payment is the kernel payment, or nil when the worker has none of that hash or id.
+func (k Kernel) Payment(ctx context.Context, tx string) (*lifecycle.Payment, error) {
+	return k.Reader.Payment(ctx, database.TransactionHashKey(tx))
 }
 
 // Requests is what is needed of database.RequestRepository, and Artifacts of database.ProofArtifactRepository.

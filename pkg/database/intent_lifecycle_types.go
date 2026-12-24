@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/lib/pq"
+
+	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
 )
 
 // IntentLifecycleStatus represents the lifecycle state of an intent
@@ -58,6 +60,9 @@ type IntentLifecycle struct {
 	// Members is each chain member's outcome (validator intent_member_outcomes), served for a single intent. A member
 	// chain with no outcome yet is listed with Recorded false, never left out (RB2-F7).
 	Members []IntentMemberOutcome `json:"members,omitempty"`
+
+	// KernelLegs are the legs of a kernel payment, from the outcome worker's records. It has no members (C07 DESIGN 3.2, Q3).
+	KernelLegs []lifecycle.Leg `json:"kernel_legs,omitempty"`
 }
 
 // IntentMemberOutcome is one chain member of an intent and what its chain shows (validator migration 00006).

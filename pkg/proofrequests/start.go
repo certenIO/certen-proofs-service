@@ -11,11 +11,12 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/certen/proofs-service/pkg/database"
+	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
 )
 
 // FromEnv reads the settings. PROOF_REQUESTS is `on` or empty (off); OUTCOME_DATABASE_URL is the outcome worker's database, with a login that
 // reads. The kernel payments are given whenever that is set, the fulfiller only when it is on. Neither is an error of a service without them.
-func FromEnv(ctx context.Context, env func(string) string, repos *database.Repositories, logger *log.Logger) (*Fulfiller, Payments, error) {
+func FromEnv(ctx context.Context, env func(string) string, repos *database.Repositories, logger *log.Logger) (*Fulfiller, *Kernel, error) {
 	on, address := env("PROOF_REQUESTS"), env("OUTCOME_DATABASE_URL")
 	if on != "" && on != "on" {
 		return nil, nil, fmt.Errorf("PROOF_REQUESTS is `on` or not set, and not %q", on)
@@ -32,7 +33,7 @@ func FromEnv(ctx context.Context, env func(string) string, repos *database.Repos
 	}
 	db.SetMaxOpenConns(4)
 	db.SetConnMaxLifetime(time.Minute)
-	payments := Kernel{db}
+	payments := &Kernel{&lifecycle.Reader{DB: db}}
 	if on == "" {
 		return nil, payments, nil
 	}
