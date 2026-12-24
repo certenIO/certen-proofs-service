@@ -238,6 +238,16 @@ func TestRunStartsAnyway(t *testing.T) {
 		}
 	}))
 	defer gateway.Close()
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	c.Evidence = taken.Addr().String()
+	if err := run(context.Background(), c, m, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "evidenceListen: ") {
+		t.Fatalf("an address in use: %v", err)
+	}
+	c.Evidence = "127.0.0.1:0"
 	c.Gateway, c.Payments, c.Report = gateway.URL, []feed.List{{Name: "a", Gateway: true}}, filepath.Join(t.TempDir(), "report.json")
 	t.Setenv("OUTCOME_SERVICE_TOKEN_SECRET", "")
 	if err := run(context.Background(), c, m, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "SECRET is empty") {
@@ -270,6 +280,17 @@ func TestRunStartsAnyway(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "payment "+tx[2:]+": 1 legs taken") {
 		t.Errorf("the list of the gateway is not read:\n%s", out.String())
+	}
+	_, at, _ := strings.Cut(out.String(), "evidence is served on ")
+	at, _, _ = strings.Cut(at, "\n")
+	is, err := m.State(ctx, l.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := http.Get("http://" + at + "/v1/evidence/" + is.File[2:]); err != nil || a.StatusCode != http.StatusOK {
+		t.Errorf("the evidence is not given on %q: %v", at, err)
+	} else {
+		a.Body.Close()
 	}
 	stop()
 	if err := <-done; err != nil {
