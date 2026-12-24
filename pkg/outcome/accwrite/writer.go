@@ -39,6 +39,7 @@ const (
 	entryGone    = "entry_gone"
 	entryAlone   = "entry_without_leg"
 	unreadable   = "unreadable_entry"
+	entryDiffers = "entry_differs"
 	accountRules = "account_rules"
 	noAnswer     = "accumulate_no_answer"
 )
@@ -809,11 +810,78 @@ func (w *Writer) reconcile(ctx context.Context, v view) error {
 			}
 		}
 	}
+	if err := w.differing(ctx, v, legs); err != nil {
+		return err
+	}
 	p, err := w.rules(ctx)
 	if err != nil {
 		return w.cannot(ctx, err)
 	}
 	return errors.Join(w.Store.TroubleOver(ctx, "the account "+w.Account), w.supply(ctx, p))
+}
+
+// differing calls a person for what our own book has written about a leg after its entry, and what is not what this store holds: another entry, or a correction to
+// an outcome that nobody here has found. Before the leg is written, such an entry holds it as store.Contradictory. The entry stays on the account for good, so
+// a person ends the alarm, and is not called for it again; it ends by itself when the store comes to hold the same.
+func (w *Writer) differing(ctx context.Context, v view, legs []store.Leg) error {
+	const of = "entry %d of %s, %s, beside what is written of "
+	list, err := w.Store.Corrections(ctx)
+	if err != nil {
+		return err
+	}
+	rulings, err := w.Store.Rulings(ctx)
+	if err != nil {
+		return err
+	}
+	lines, known, now := store.ByLeg(list), map[store.Key]bool{}, map[string]bool{}
+	for _, l := range legs {
+		known[l.Key] = true
+	}
+	for _, x := range v.list {
+		f := x.entry
+		if f == nil || f.whose != ours || f.said == nil && f.fix == nil || !known[f.key] {
+			continue
+		}
+		s, err := w.Store.State(ctx, f.key)
+		if err != nil {
+			return err
+		}
+		detail := ""
+		switch {
+		case s.Phase != store.Written || f.tx == s.EntryTx || ruled(rulings, f.key, f.tx) != "":
+		case f.fix != nil:
+			if e := f.fix.State.Evidence; e != s.Evidence && !slices.ContainsFunc(lines[f.key], func(c store.Correction) bool { return c.State != nil && c.State.Evidence == e }) {
+				detail = "our own book corrects the leg to an outcome that this worker has not found, with the evidence " + e
+			}
+		case entry.Hash(f.bytes) != s.EntryHash:
+			detail = contradiction(f) + " than the entry of the leg, " + s.EntryTx
+		}
+		if detail == "" {
+			continue
+		}
+		about := fmt.Sprintf(of, f.position, w.Account, f.tx) + subject(f.key)
+		if ended, err := w.Store.Ended(ctx, about); err != nil {
+			return err
+		} else if ended { // a person has looked at it
+			continue
+		}
+		now[about] = true
+		if err := w.trouble(ctx, about, entryDiffers, detail); err != nil {
+			return err
+		}
+	}
+	all, err := w.Store.Troubles(ctx)
+	if err != nil {
+		return err
+	}
+	for _, x := range all {
+		if x.Kind == entryDiffers && !now[x.Subject] && strings.Contains(x.Subject, " of "+w.Account+", ") {
+			if err := w.Store.TroubleOver(ctx, x.Subject); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (w *Writer) trouble(ctx context.Context, subject, kind, detail string) error {
