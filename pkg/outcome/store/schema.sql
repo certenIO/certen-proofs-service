@@ -286,3 +286,55 @@ BEGIN
 END $$;
 
 COMMIT;
+
+-- What is said of finished legs afterwards (C07 WP9). Everything from here on is run alone on a database that has the tables above already: Migrate does that,
+-- and changes no row.
+BEGIN;
+
+-- A line under a leg whose evidence is finished, when the chain has replaced a block that the evidence rests on, has it again, or gives another outcome now.
+-- The leg's own row, its evidence and its entry stay what they are.
+CREATE TABLE kernel_outcome_corrections (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    chain_id        numeric(20,0) NOT NULL,
+    kernel          text NOT NULL,
+    kind            smallint NOT NULL,
+    tx_hash         text NOT NULL,
+    about           text NOT NULL CHECK (about IN ('block_replaced', 'block_restored', 'outcome')),
+    block_number    numeric(20,0) NOT NULL,
+    block_hash      text NOT NULL CHECK (block_hash ~ '^0x[0-9a-f]{64}$'),
+    found_hash      text CHECK (found_hash ~ '^0x[0-9a-f]{64}$' AND found_hash <> block_hash),
+    outcome         jsonb,
+    blocks          jsonb NOT NULL CHECK (jsonb_typeof(blocks) = 'array'),
+    evidence_sha256 text CHECK (evidence_sha256 ~ '^0x[0-9a-f]{64}$'),
+    file_sha256     text REFERENCES kernel_evidence (sha256),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes,
+    CHECK ((about = 'block_replaced') = (found_hash IS NOT NULL)),
+    CHECK ((about = 'outcome') = (outcome IS NOT NULL) AND (outcome IS NULL) = (evidence_sha256 IS NULL) AND (outcome IS NULL) = (file_sha256 IS NULL))
+);
+CREATE INDEX ON kernel_outcome_corrections (tx_hash, id);
+CREATE INDEX ON kernel_outcome_corrections (file_sha256) WHERE file_sha256 IS NOT NULL;
+CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_outcome_corrections FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_outcome_corrections FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
+-- The evidence server looks for a leg by the hash of its file.
+CREATE INDEX IF NOT EXISTS leg_by_file ON kernel_leg_outcomes (file_sha256) WHERE file_sha256 IS NOT NULL;
+CREATE INDEX IF NOT EXISTS finality_by_file ON kernel_leg_finality (file_sha256) WHERE file_sha256 IS NOT NULL;
+
+-- The worker's login adds lines, and whoever reads the legs reads these too: an outcome is not to be told without its correction.
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_leg_outcomes') AND a.privilege_type = 'SELECT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT ON kernel_outcome_corrections TO %I', who);
+    END LOOP;
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT ON kernel_outcome_corrections TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;

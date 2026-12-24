@@ -200,6 +200,10 @@ type Store interface {
 	Addition(ctx context.Context, chainID uint64, block string, level uint8) ([]byte, error)
 	PutAddition(ctx context.Context, chainID, number uint64, block string, level uint8, raw []byte) error
 	Captures() finality.CaptureStore
+
+	// Of what is said of finished legs afterwards: see corrections.go. Lines are only ever added.
+	Correct(context.Context, Correction) error
+	Corrections(context.Context) ([]Correction, error)
 }
 
 // ErrMoved: another writer has moved the cursor.
@@ -230,6 +234,8 @@ type Memory struct {
 	finality map[string]Finality
 	proofs   map[string][]byte
 	captures *finality.MemCaptureStore
+
+	corrections []Correction
 }
 
 type trouble struct{ since, alarmed time.Time }

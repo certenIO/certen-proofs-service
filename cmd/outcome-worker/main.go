@@ -44,6 +44,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
 	final "github.com/certen/proofs-service/pkg/outcome/finality"
+	"github.com/certen/proofs-service/pkg/outcome/reconcile"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/serve"
 	"github.com/certen/proofs-service/pkg/outcome/status"
@@ -340,6 +341,13 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		go func() { defer close(gated); w.Gates(gating, v, every) }()
 		defer func() { stop(); <-gated }() // before the store is closed
 	}
+	{
+		looking, stop := context.WithCancel(ctx)
+		looked := make(chan struct{})
+		r := reconciler(c, w, v, s, say, every)
+		go func() { defer close(looked); r.Run(looking) }()
+		defer func() { stop(); <-looked }() // before the store is closed
+	}
 	if c.Finality == nil {
 		say("no finality in the config: every leg stays at finality level 1")
 	} else {
@@ -399,6 +407,48 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	return err
 }
 
+// reconciler holds the evidence of finished legs against the chains again, with the config's chains and verifier. Without a verifier (v is nil) it calls a person
+// and corrects nothing.
+func reconciler(c Config, w *worker.Worker, v worker.Verifier, s store.Store, say func(string, ...any), every time.Duration) *reconcile.Reconciler {
+	r := &reconcile.Reconciler{Store: s, Serves: map[uint64]bool{}, Replaced: w.Replaced, Trouble: w.Trouble, Log: say, Beat: func() { w.Beat("reconcile") },
+		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
+			return w.Chains[id].Header(ctx, number)
+		},
+		Again: func(ctx context.Context, l store.Leg) (store.State, []byte, error) {
+			ctx, stop := context.WithCancel(ctx) // ends the connections of open
+			defer stop()
+			empty := store.NewMemory() // nothing that was kept has a say
+			x, err := open(ctx, c, empty, l.ChainID, say)
+			if err != nil {
+				return store.State{}, nil, err
+			}
+			if err := empty.AddLeg(ctx, l); err != nil {
+				return store.State{}, nil, err
+			}
+			for {
+				is, err := x.Judge(ctx, l)
+				if err == nil && is.Phase == store.Built {
+					file, err := empty.File(ctx, is.File)
+					return is, file, err
+				}
+				select {
+				case <-ctx.Done():
+					return store.State{}, nil, errors.Join(fmt.Errorf("the chain gives no outcome: %q %s", is.Phase, is.Hold), err)
+				case <-time.After(every):
+				}
+			}
+		}}
+	for id := range w.Chains {
+		r.Serves[id] = true
+	}
+	if v != nil {
+		r.Rests = func(ctx context.Context, file []byte, l store.Leg, is store.State) ([]worker.Rests, error) {
+			return w.Rests(ctx, v, file, l, is)
+		}
+	}
+	return r
+}
+
 // finish starts what brings finished legs to their highest finality, and gives the function that ends it.
 func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, s store.Store, say func(string, ...any), every time.Duration) (stop func(), err error) {
 	nodes := map[uint64][]string{}
@@ -424,7 +474,7 @@ func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, 
 		return nil, err
 	}
 	w.Beat("pins")
-	keeper := &final.Keeper{Store: s, Maker: library, Build: w.Build, Builders: cmp.Or(c.Finality.Builders, 2), Log: say, Beat: func() { w.Beat("finality") },
+	keeper := &final.Keeper{Store: s, Maker: library, Build: w.Build, Builders: cmp.Or(c.Finality.Builders, 2), Log: say, Beat: func() { w.Beat("finality") }, Replaced: w.Replaced,
 		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
 			return w.Chains[id].Header(ctx, number)
 		},

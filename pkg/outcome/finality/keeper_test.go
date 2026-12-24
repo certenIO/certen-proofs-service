@@ -109,7 +109,8 @@ func begin(t *testing.T) *world {
 
 func (w *world) keeper(build string) *Keeper {
 	return &Keeper{Store: w.store, Maker: w, Rests: w.rests, Build: build, Builders: 2, Log: w.t.Logf, Now: func() time.Time { return w.now },
-		Header: func(_ context.Context, _, n uint64) (*types.Header, error) { return header(n), nil }}
+		Replaced: (&worker.Worker{Store: w.store, Log: w.t.Logf, Now: func() time.Time { return w.now }}).Replaced,
+		Header:   func(_ context.Context, _, n uint64) (*types.Header, error) { return header(n), nil }}
 }
 
 func (w *world) pass(k *Keeper) {

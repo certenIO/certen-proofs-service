@@ -15,7 +15,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 )
 
-// Reader reads the outcome worker's database, with a login that may read kernel_leg_outcomes and needs nothing else.
+// Reader reads the outcome worker's database, with a login that may read kernel_leg_outcomes and kernel_outcome_corrections and needs nothing else.
 type Reader struct {
 	DB *sql.DB
 
@@ -58,7 +58,7 @@ func (r *Reader) Payment(ctx context.Context, hash string) (*Payment, error) {
 func (r *Reader) All(ctx context.Context) ([]Payment, error) { return r.read(ctx, nil) }
 
 type row struct {
-	tx             string
+	tx, kind       string
 	operators      int
 	found, updated time.Time
 	leg            Leg
@@ -67,7 +67,7 @@ type row struct {
 // read takes the rows in one statement, so that a payment of several legs is read at one moment. only is nil for all.
 func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 	// entry_tx came with the writer. On a database that does not have the column yet, the name means that of none, and is NULL.
-	rows, err := r.DB.QueryContext(ctx, `SELECT tx_hash, leg_index, chain_id::text, kernel, COALESCE(phase, 'waiting'), COALESCE(hold_reason, ''), COALESCE(status, ''), COALESCE(reason, ''),
+	rows, err := r.DB.QueryContext(ctx, `SELECT tx_hash, kind::text, leg_index, chain_id::text, kernel, COALESCE(phase, 'waiting'), COALESCE(hold_reason, ''), COALESCE(status, ''), COALESCE(reason, ''),
 			COALESCE(evm_tx, ''), COALESCE((SELECT entry_tx FROM (SELECT o.*) i), ''), COALESCE(evidence_sha256, ''), COALESCE(file_sha256, ''), final, accumulate_operators, created_at, updated_at
 		FROM kernel_leg_outcomes o CROSS JOIN (SELECT NULL::text AS entry_tx) none WHERE $1::text[] IS NULL OR tx_hash = ANY($1::text[]) ORDER BY tx_hash, leg_index`, pq.Array(only))
 	if err != nil {
@@ -78,7 +78,7 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 	for rows.Next() {
 		var x row
 		l := &x.leg
-		if err := rows.Scan(&x.tx, &l.LegIndex, &l.ChainID, &l.Kernel, &l.Phase, &l.HoldReason, &l.Status, &l.Reason, &l.EVMTx, &l.WriteBackTx, &l.CoreSHA256, &l.FileSHA256, &l.Final,
+		if err := rows.Scan(&x.tx, &x.kind, &l.LegIndex, &l.ChainID, &l.Kernel, &l.Phase, &l.HoldReason, &l.Status, &l.Reason, &l.EVMTx, &l.WriteBackTx, &l.CoreSHA256, &l.FileSHA256, &l.Final,
 			&x.operators, &x.found, &x.updated); err != nil {
 			return nil, fmt.Errorf("the outcome worker's database: %w", err)
 		}
@@ -89,6 +89,13 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("the outcome worker's database: %w", err)
+	}
+	corrections, err := r.corrections(ctx, only)
+	if err != nil {
+		return nil, err
+	}
+	for i, x := range all {
+		all[i].leg.Corrections = corrections[[4]string{x.tx, x.kind, x.leg.ChainID, x.leg.Kernel}]
 	}
 	says, err := r.signed(ctx, all)
 	if err != nil {
@@ -118,6 +125,39 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
+	return out, nil
+}
+
+// corrections are the lines under the legs, by transaction, kind, chain and kernel. A database that does not have their table yet has none; one that does not let
+// this login read them is a fault, for an outcome is not to be told without its correction.
+func (r *Reader) corrections(ctx context.Context, only []string) (map[[4]string][]Correction, error) {
+	var there bool
+	if err := r.DB.QueryRowContext(ctx, `SELECT to_regclass('kernel_outcome_corrections') IS NOT NULL`).Scan(&there); err != nil {
+		return nil, fmt.Errorf("the outcome worker's database: %w", err)
+	}
+	if !there {
+		return nil, nil
+	}
+	rows, err := r.DB.QueryContext(ctx, `SELECT tx_hash, kind::text, chain_id::text, kernel, created_at, about, block_number::text, block_hash, COALESCE(found_hash, ''),
+			COALESCE(outcome->>'Status', ''), COALESCE(outcome->>'Reason', ''), COALESCE(outcome->>'Tx', ''), COALESCE(evidence_sha256, ''), COALESCE(file_sha256, '')
+		FROM kernel_outcome_corrections WHERE $1::text[] IS NULL OR tx_hash = ANY($1::text[]) ORDER BY id`, pq.Array(only))
+	if err != nil {
+		return nil, fmt.Errorf("the outcome worker's database: %w", err)
+	}
+	defer rows.Close()
+	out := map[[4]string][]Correction{}
+	for rows.Next() {
+		var k [4]string
+		var c Correction
+		if err := rows.Scan(&k[0], &k[1], &k[2], &k[3], &c.At, &c.About, &c.BlockNumber, &c.BlockHash, &c.FoundHash, &c.Status, &c.Reason, &c.EVMTx, &c.CoreSHA256, &c.FileSHA256); err != nil {
+			return nil, fmt.Errorf("the outcome worker's database: %w", err)
+		}
+		c.At = c.At.UTC()
+		out[k] = append(out[k], c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("the outcome worker's database: %w", err)
+	}
 	return out, nil
 }
 

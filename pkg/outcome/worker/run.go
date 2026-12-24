@@ -34,7 +34,7 @@ var patience = map[string]time.Duration{
 	"contradictory_entry": 3 * time.Hour,
 	// These are no holds, but standstills.
 	pinsUnread: 24 * time.Hour, outcomeLate: 10 * time.Minute, poolWaits: 5 * time.Minute, lockWaits: 5 * time.Minute,
-	noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
+	Unanswered: 3 * time.Hour, noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
 
 const (
@@ -70,6 +70,29 @@ func (w *Worker) trouble(ctx context.Context, subject, kind, detail string) erro
 		w.Log("ALARM %s: %s: %s", subject, kind, detail)
 	}
 	return err
+}
+
+// Unanswered: the blocks of finished legs could not be read again. blockReplaced: the chain has another block than the one on which finished evidence rests;
+// it has no patience.
+const (
+	Unanswered    = "recheck_unanswered"
+	blockReplaced = "block_replaced"
+)
+
+// Block is the name of a block in troubles. Its hash is in it, so that a second replacement in the same place is a trouble of its own.
+func Block(chain, number uint64, hash string) string {
+	return fmt.Sprintf("block %d (%s) on chain %d", number, hash, chain)
+}
+
+// Replaced calls a person at once: evidence that is finished, and may be written, rests on a block that the chain has replaced.
+func (w *Worker) Replaced(ctx context.Context, chain, number uint64, hash, found string) error {
+	return w.trouble(ctx, Block(chain, number, hash), fmt.Sprint(blockReplaced, ":", chain),
+		"finished evidence rests on it, and the chain has "+found+" there now. What was written stays; the table kernel_outcome_corrections says what holds")
+}
+
+// Trouble is for what works beside the rounds: see trouble.
+func (w *Worker) Trouble(ctx context.Context, subject, kind, detail string) error {
+	return w.trouble(ctx, subject, kind, detail)
 }
 
 // Subject is the name of a leg in troubles and in the log.

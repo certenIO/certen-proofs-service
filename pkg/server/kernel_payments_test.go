@@ -294,6 +294,22 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 	if _, body, _ := getJSON(t, h.HandleListByUser, "/api/v1/intent/user/"+adi); !slices.Equal(ids(body), []string{id}) {
 		t.Errorf("the list of %s: %v", adi, ids(body))
 	}
+	// The chain has replaced the block, and gives another outcome: that stands beside what was written, and changes nothing of it.
+	_, before, _ := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id)
+	if _, err := outcomes.Exec(`INSERT INTO kernel_outcome_corrections (chain_id, kernel, kind, tx_hash, about, block_number, block_hash, found_hash, outcome, blocks, evidence_sha256, file_sha256)
+		SELECT chain_id, kernel, kind, tx_hash, 'block_replaced', 9, '0x' || repeat('a1', 32), '0x' || repeat('b2', 32), NULL::jsonb, '[]'::jsonb, NULL, NULL FROM kernel_leg_outcomes
+		UNION ALL SELECT chain_id, kernel, kind, tx_hash, 'outcome', 11, '0x' || repeat('c3', 32), NULL, '{"Status":"executed","Tx":"0xf00d"}', '[]', '0x' || repeat('d4', 32), file_sha256 FROM kernel_leg_outcomes`); err != nil {
+		t.Fatal(err)
+	}
+	_, body, raw2 := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id)
+	for _, want := range []string{`"about":"block_replaced","block_number":"9"`, `"found_hash":"0xb2`, `"about":"outcome","block_number":"11"`, `"status":"executed","evm_tx":"0xf00d","core_sha256":"0xd4`} {
+		if !strings.Contains(raw2, want) {
+			t.Errorf("the correction is not shown, %s: %s", want, raw2)
+		}
+	}
+	if body["status"] != before["status"] || body["write_back_tx"] != before["write_back_tx"] {
+		t.Errorf("what was written has changed: %s", raw2)
+	}
 	// With the worker's database away a legacy intent is read as before, and a kernel payment is not answered from the validator's row.
 	h.WithKernelPayments(&payments{err: errors.New("away")})
 	if code, _, _ := getJSON(t, h.HandleGetByTxHash, "/api/v1/intent/tx/"+legacyTx); code != 200 {

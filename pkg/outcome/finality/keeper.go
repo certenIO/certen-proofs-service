@@ -30,7 +30,9 @@ type Keeper struct {
 	// Header gives the header that the chain's own two providers agree on.
 	Header func(ctx context.Context, chainID, number uint64) (*types.Header, error)
 	// Rests asks the separate verifier: see worker.Rests.
-	Rests    func(ctx context.Context, file []byte, leg store.Leg, s store.State) ([]worker.Rests, error)
+	Rests func(ctx context.Context, file []byte, leg store.Leg, s store.State) ([]worker.Rests, error)
+	// Replaced calls a person when the chain has another block than the one that a leg rests on: see worker.Replaced.
+	Replaced func(ctx context.Context, chainID, number uint64, hash, found string) error
 	Build    string // of this worker, with its verifier
 	Builders int    // proofs that are made at the same time
 	Log      func(string, ...any)
@@ -369,7 +371,7 @@ func (k *Keeper) one(ctx context.Context, j job) {
 			return err
 		}
 		if h.Hash() != common.HexToHash(j.block) {
-			return fmt.Errorf("the chain has another block %d than %s", j.number, j.block)
+			return errors.Join(fmt.Errorf("the chain has another block %d than %s", j.number, j.block), k.Replaced(ctx, j.chain, j.number, j.block, h.Hash().Hex()))
 		}
 		header, err := evidence.Header(h)
 		if err != nil {

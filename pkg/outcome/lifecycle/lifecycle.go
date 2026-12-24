@@ -47,6 +47,23 @@ type Leg struct {
 	CoreSHA256  string `json:"core_sha256,omitempty"`
 	FileSHA256  string `json:"file_sha256,omitempty"`
 	Final       bool   `json:"-"` // the block that decides is certain
+	// Corrections are what the worker found out after the evidence was finished, the last one at the end. The fields above stay what was written.
+	Corrections []Correction `json:"corrections,omitempty"`
+}
+
+// Correction is a line under a finished leg: the chain has replaced a block that its evidence rests on (block_replaced), has it again (block_restored), or gives
+// this outcome now, with evidence of its own (outcome).
+type Correction struct {
+	At          time.Time `json:"at"`
+	About       string    `json:"about"`
+	BlockNumber string    `json:"block_number"`
+	BlockHash   string    `json:"block_hash"`
+	FoundHash   string    `json:"found_hash,omitempty"`
+	Status      string    `json:"status,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	EVMTx       string    `json:"evm_tx,omitempty"`
+	CoreSHA256  string    `json:"core_sha256,omitempty"`
+	FileSHA256  string    `json:"file_sha256,omitempty"`
 }
 
 // MarshalJSON adds the state and whether the leg is proven, so that no reader has to know the phases.
