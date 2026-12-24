@@ -128,6 +128,8 @@ type provider struct {
 	foreign   bool          // what went wrong: it serves another genesis
 	oddAt     time.Time     // when it last answered differently from all the others, and about what
 	odd       string
+	splitAt   time.Time // when it and another one answered differently and nobody could say which of them is wrong, and about what
+	split     string
 	lastErr   string
 	errAt     time.Time
 }
@@ -493,7 +495,14 @@ func agreed[T any](c *chain, what string, rs []reply[T], fact func(T) string) (T
 				p.mu.Unlock()
 				return none, err
 			}
-			return none, fmt.Errorf("%w: chain %d %s: %s and %s answer differently", ethrpc.ErrProvidersDisagree, c.id, what, first.host, rs[i].host)
+			err := fmt.Errorf("%w: chain %d %s: %s and %s answer differently", ethrpc.ErrProvidersDisagree, c.id, what, first.host, rs[i].host)
+			for _, h := range []string{first.host, rs[i].host} {
+				p := c.provider(h)
+				p.mu.Lock()
+				p.splitAt, p.split = time.Now(), ethrpc.BoundRedacted(err.Error(), 200)
+				p.mu.Unlock()
+			}
+			return none, err
 		}
 	}
 	if n < ethrpc.MinAgreeingProviders {
@@ -936,6 +945,9 @@ type providerHealth struct {
 	LastGood     string `json:"lastGood,omitempty"`
 	LastError    string `json:"lastError,omitempty"` // stays after it recovered
 	LastErrorAt  string `json:"lastErrorAt,omitempty"`
+	// Disagrees is about what this provider and another one answered differently just now, while nobody could say which of them is wrong. It says nothing
+	// against this one, so its state stays what it is; but no read is answered meanwhile.
+	Disagrees string `json:"disagrees,omitempty"`
 }
 
 func stamp(t time.Time) string {
@@ -970,6 +982,9 @@ func (c *chain) health() []providerHealth {
 			v.State, v.Reason = "failing", p.odd
 		case p.behind > 0:
 			v.State = "behind"
+		}
+		if time.Since(p.splitAt) < c.oddFor {
+			v.Disagrees = p.split
 		}
 		p.mu.Unlock()
 		out[i] = v
