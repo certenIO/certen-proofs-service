@@ -10,8 +10,11 @@ import (
 	"github.com/lib/pq"
 )
 
-// additions is where the part of schema.sql begins that a database with the tables of before is given alone.
-const additions = "-- What the writer of the permanent entries keeps"
+// The lines of schema.sql at which the parts begin that a database with the tables of before is given alone.
+const (
+	additions = "-- What the writer of the permanent entries keeps"
+	finals    = "-- What the finality of finished legs needs"
+)
 
 // Migrate gives a database the worker's tables, or those that it does not have yet. It changes no row, and does nothing a second time. The owner of the
 // tables runs it, not the worker.
@@ -28,10 +31,11 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		_, _ = c.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(hashtext('outcome-worker schema'))`)
 	}()
 	before, after, ok := strings.Cut(Schema, additions)
-	if !ok {
-		return errors.New("schema.sql has lost the line at which its additions begin")
+	writer, final, more := strings.Cut(after, finals)
+	if !ok || !more {
+		return errors.New("schema.sql has lost a line at which its additions begin")
 	}
-	for _, x := range []struct{ table, sql string }{{"kernel_leg_outcomes", before}, {"kernel_write_backs", "--" + after}} {
+	for _, x := range []struct{ table, sql string }{{"kernel_leg_outcomes", before}, {"kernel_write_backs", "--" + writer}, {"kernel_leg_finality", "--" + final}} {
 		var there bool
 		if err := c.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, x.table).Scan(&there); err != nil {
 			return err

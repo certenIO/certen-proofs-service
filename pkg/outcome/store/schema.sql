@@ -228,3 +228,61 @@ BEGIN
 END $$;
 
 COMMIT;
+
+-- What the finality of finished legs needs (C07-FIN). Everything from here on is run alone on a database that has the tables above already: Migrate does that,
+-- and changes no row.
+BEGIN;
+
+-- The proofs that a block is final, each by its block and level. Nobody trusts a row: its bytes are hashed and judged when they are read, and a wrong one is
+-- made again. That is why it may be replaced.
+CREATE TABLE kernel_finality_additions (
+    chain_id   numeric(20,0) NOT NULL,
+    block_hash text NOT NULL CHECK (block_hash ~ '^0x[0-9a-f]{64}$'),
+    level      smallint NOT NULL CHECK (level IN (2, 3)),
+    number     numeric(20,0) NOT NULL,
+    evidence   bytea NOT NULL,
+    sha256     text NOT NULL CHECK (sha256 = '0x' || encode(sha256(evidence), 'hex')),
+    made_at    timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain_id, block_hash, level)
+);
+
+-- For each core: the blocks that it rests on, as the separate verifier named them; and the newest file that holds the core with its finality, the level
+-- that the separate verifier gave that file, and which build of the worker asked. Level 1: there is no such file, and the leg's own is the newest.
+CREATE TABLE kernel_leg_finality (
+    evidence_sha256 text PRIMARY KEY CHECK (evidence_sha256 ~ '^0x[0-9a-f]{64}$'),
+    blocks          jsonb NOT NULL CHECK (jsonb_typeof(blocks) = 'array'),
+    level           smallint NOT NULL DEFAULT 1 CHECK (level IN (1, 2, 3)),
+    file_sha256     text REFERENCES kernel_evidence (sha256),
+    checked_by      text,
+    waits           text,
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+    CHECK ((level > 1) = (file_sha256 IS NOT NULL) AND (level > 1) = (checked_by IS NOT NULL))
+);
+
+-- What was seen on Ethereum Sepolia while it could be seen: blobs, headers, proofs. The table and its two rules are those of the finality library
+-- (lift/db/migrations 00028 and 00030), which reads and writes it by this name.
+CREATE TABLE proof_finality_capture (
+    chain      bigint NOT NULL CHECK (chain > 0),
+    l1_block   bigint NOT NULL CHECK (l1_block >= 0),
+    l1_hash    bytea NOT NULL CHECK (length(l1_hash) = 32),
+    item       character varying(160) NOT NULL CHECK (item ~ '^[a-z0-9_-]+(/[a-z0-9_-]+)*$'),
+    bytes      bytea NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain, l1_block, l1_hash, item)
+);
+CREATE INDEX proof_finality_capture_item_idx ON proof_finality_capture (chain, item text_pattern_ops, l1_block);
+CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON proof_finality_capture FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON proof_finality_capture FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE ON kernel_finality_additions, kernel_leg_finality TO %I', who);
+        EXECUTE format('GRANT SELECT, INSERT ON proof_finality_capture TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;

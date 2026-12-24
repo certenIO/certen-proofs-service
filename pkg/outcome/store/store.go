@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/lights"
 )
@@ -182,6 +183,13 @@ type Store interface {
 	DropLogs(ctx context.Context, chainID uint64, address common.Address) error
 	PutTransaction(ctx context.Context, hash common.Hash, raw []byte) error
 	Transaction(ctx context.Context, hash common.Hash) ([]byte, error)
+
+	// Of the finality of finished legs: see finality.go.
+	Finality(ctx context.Context, core string) (Finality, error)
+	SetFinality(context.Context, Finality) error
+	Addition(ctx context.Context, chainID uint64, block string, level uint8) ([]byte, error)
+	PutAddition(ctx context.Context, chainID, number uint64, block string, level uint8, raw []byte) error
+	Captures() finality.CaptureStore
 }
 
 // ErrMoved: another writer has moved the cursor.
@@ -209,13 +217,17 @@ type Memory struct {
 	claims   []WriteBack
 	rulings  []Ruling
 	closed   map[string]bool // subjects that never have a trouble again
+	finality map[string]Finality
+	proofs   map[string][]byte
+	captures *finality.MemCaptureStore
 }
 
 type trouble struct{ since, alarmed time.Time }
 
 // NewMemory is an empty one.
 func NewMemory() *Memory {
-	return &Memory{states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{}}
+	return &Memory{states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
+		finality: map[string]Finality{}, proofs: map[string][]byte{}, captures: finality.NewMemCaptureStore()}
 }
 
 func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }

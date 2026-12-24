@@ -27,7 +27,10 @@ import (
 
 var ctx = context.Background()
 
-func TestMemory(t *testing.T) { conformance(t, store.NewMemory()) }
+func TestMemory(t *testing.T) {
+	conformance(t, store.NewMemory())
+	finals(t, store.NewMemory())
+}
 
 // TestPostgres makes a schema and a login of its own in the database of CERTEN_TEST_DB, and takes both away again. The login may write what the
 // worker writes, and owns nothing.
@@ -124,6 +127,7 @@ func TestPostgres(t *testing.T) {
 	}
 	defer p.Close()
 	conformance(t, p)
+	finals(t, p)
 	databaseRules(t, one)
 	waits(t, one, p)
 	if err := p.Alone(ctx); err != nil {
@@ -144,7 +148,8 @@ func TestPostgres(t *testing.T) {
 	}
 	for _, q := range []string{"DELETE FROM kernel_evidence", "UPDATE kernel_evidence SET size = 1", "TRUNCATE kernel_evidence CASCADE",
 		"DELETE FROM kernel_write_backs", "TRUNCATE kernel_write_backs", "DELETE FROM kernel_outcome_rulings", "UPDATE kernel_outcome_rulings SET reason = 'x'", "TRUNCATE kernel_outcome_rulings",
-		"DELETE FROM kernel_alarm_closings", "UPDATE kernel_alarm_closings SET reason = 'x'", "TRUNCATE kernel_alarm_closings"} {
+		"DELETE FROM kernel_alarm_closings", "UPDATE kernel_alarm_closings SET reason = 'x'", "TRUNCATE kernel_alarm_closings",
+		"DELETE FROM proof_finality_capture", "UPDATE proof_finality_capture SET bytes = 'x'", "TRUNCATE proof_finality_capture"} {
 		if _, err := one.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "append-only") {
 			t.Errorf("%s: %v", q, err)
 		}

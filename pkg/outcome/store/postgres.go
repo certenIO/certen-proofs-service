@@ -41,10 +41,11 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 	err = db.QueryRowContext(ctx, `SELECT coalesce((SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user), true)
 			OR coalesce(bool_or(pg_has_role(current_user, c.relowner, 'MEMBER')), false), count(*)
 		FROM unnest(ARRAY['kernel_leg_outcomes', 'kernel_evidence', 'kernel_step_hops', 'kernel_troubles', 'kernel_log_cursors', 'kernel_logs',
-			'kernel_transactions', 'kernel_status_pushes', 'kernel_write_backs', 'kernel_outcome_rulings', 'kernel_alarm_closings']) t JOIN pg_class c ON c.oid = to_regclass(t)`).Scan(&strong, &tables)
+			'kernel_transactions', 'kernel_status_pushes', 'kernel_write_backs', 'kernel_outcome_rulings', 'kernel_alarm_closings',
+			'kernel_finality_additions', 'kernel_leg_finality', 'proof_finality_capture']) t JOIN pg_class c ON c.oid = to_regclass(t)`).Scan(&strong, &tables)
 	switch {
 	case err != nil:
-	case tables != 11:
+	case tables != 14:
 		err = errors.New("the database does not have the worker's tables, or not all: run schemamigrate -outcome")
 	case strong:
 		err = errors.New("the worker's login is a superuser or owns the tables")
