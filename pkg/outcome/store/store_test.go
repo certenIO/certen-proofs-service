@@ -399,7 +399,17 @@ func conformance(t *testing.T, s store.Store) {
 	// What is verified stays so for everybody but the gate, which holds it with its own evidence. What is written stays for good.
 	verified := built
 	verified.Phase = store.Verified
+	whole := s.(interface {
+		Whole(context.Context, string) (string, error)
+	})
+	_, err = whole.Whole(ctx, verified.Evidence) // built, and not verified yet
+	absent(err)
 	ok(s.SetState(ctx, turn.Key, verified, tell("verified")))
+	file, err := whole.Whole(ctx, verified.Evidence)
+	ok(err)
+	same(file, verified.File)
+	_, err = whole.Whole(ctx, "0x"+strings.Repeat("98", 32))
+	absent(err)
 	other := refused
 	other.Evidence = "0x" + strings.Repeat("99", 32)
 	for _, x := range []store.State{{}, held, built, other} {

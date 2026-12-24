@@ -38,6 +38,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
 	"github.com/certen/proofs-service/pkg/outcome/release"
+	"github.com/certen/proofs-service/pkg/outcome/serve"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/verify"
@@ -77,6 +78,8 @@ type Config struct {
 	Gateway string `json:"gateway"`
 	// Report is the file that says, twice a minute, what a person must look at: for the watch that calls one.
 	Report string `json:"report"`
+	// Evidence is the address, such as ":8092", on which the verified evidence is given to the gateway (package serve). It belongs on an inner network. Missing: closed.
+	Evidence string `json:"evidenceListen"`
 }
 
 // every is the time between two looks.
@@ -323,6 +326,17 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		reported := make(chan struct{})
 		go func() { defer close(reported); report(reporting, w, c.Report, every) }()
 		defer func() { stop(); <-reported }() // before the store is closed
+	}
+	if c.Evidence != "" {
+		source, ok := s.(serve.Source)
+		if !ok {
+			return errors.New("evidenceListen: this store cannot give evidence")
+		}
+		stop, err := serve.Start(c.Evidence, source, say)
+		if err != nil {
+			return fmt.Errorf("evidenceListen: %w", err)
+		}
+		defer stop() // before the store is closed
 	}
 	if c.Gateway == "" {
 		say("no gateway in the config: the status messages wait in the store")
