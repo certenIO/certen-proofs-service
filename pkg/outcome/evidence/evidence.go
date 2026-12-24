@@ -156,6 +156,16 @@ type Hop struct {
 	To     string       `json:"to"`
 }
 
+// Final shows that a block is final, by a CFE1 container.
+type Final struct {
+	Block    string `json:"block"`
+	Core     string `json:"core"`
+	Evidence string `json:"evidence"`
+	Format   string `json:"format"`
+	Kind     string `json:"kind"`
+	Level    uint8  `json:"level"`
+}
+
 // Records shows what the light client holds for wrapped steps.
 type Records struct {
 	Block  string   `json:"block"`
@@ -182,6 +192,8 @@ func Bytes(v any) ([]byte, error) {
 		x.Format, x.Kind = additionFormat, "state"
 	case *Control:
 		x.Format, x.Kind = additionFormat, "control"
+	case *Final:
+		x.Format, x.Kind = additionFormat, "finality"
 	case *Hop:
 		x.Format, x.Kind = additionFormat, "hop"
 	case *Records:

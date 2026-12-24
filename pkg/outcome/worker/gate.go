@@ -69,6 +69,17 @@ type verdict struct {
 		Which       []int   `json:"which"`
 		Why         *string `json:"why"`
 	} `json:"effects"`
+	Blocks []Rests `json:"blocks"`
+}
+
+// Rests is a block that the evidence rests on, and by what the separate verifier takes it for final: "finality" is a proof in the file, and then Level is
+// that proof's.
+type Rests struct {
+	Role   string `json:"role"`
+	Number string `json:"number"`
+	Hash   string `json:"hash"`
+	Basis  string `json:"basis"`
+	Level  uint8  `json:"level"`
 }
 
 // folded is one letter for all that encoding/json takes for the same: the least of them.
@@ -172,6 +183,31 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 		return nil, err
 	}
 	return nil, h
+}
+
+// ErrOther: the separate verifier has answered, and did not call this file verified for this leg and outcome.
+var ErrOther = errors.New("the separate verifier does not confirm the file")
+
+// Rests asks the separate verifier about a file with this leg's evidence, whatever stands beside it, and gives the blocks that it rests on. It changes nothing.
+func (w *Worker) Rests(ctx context.Context, v Verifier, file []byte, leg store.Leg, s store.State) ([]Rests, error) {
+	w.gate.Lock() // one verifier at a time, whoever asks
+	defer w.gate.Unlock()
+	line, err := v.Verify(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+	var a verdict
+	if err := a.read(line); err != nil {
+		return nil, err
+	}
+	if a.Verdict != "verified" || !a.says(leg, s) || len(a.Blocks) == 0 {
+		why := ""
+		if a.Reason != nil {
+			why = *a.Reason
+		}
+		return nil, fmt.Errorf("%w: %.20q %.64q", ErrOther, a.Verdict, why)
+	}
+	return a.Blocks, nil
 }
 
 // Gates takes the legs with finished evidence through the gate, one after the other, until ctx ends. What crashed, or could not be judged, is asked

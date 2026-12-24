@@ -1,0 +1,546 @@
+package finality
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"runtime/debug"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/certen/proofs-service/lift/pkg/ethrpc"
+	lift "github.com/certen/proofs-service/lift/pkg/finality"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/worker"
+)
+
+// Keeper brings the evidence of every finished leg to the highest level that its chain has. What it knows beside the store it can lose: each look begins at
+// the legs in the store.
+type Keeper struct {
+	Store store.Store
+	Maker Maker
+	// Header gives the header that the chain's own two providers agree on.
+	Header func(ctx context.Context, chainID, number uint64) (*types.Header, error)
+	// Rests asks the separate verifier: see worker.Rests.
+	Rests    func(ctx context.Context, file []byte, leg store.Leg, s store.State) ([]worker.Rests, error)
+	Build    string // of this worker, with its verifier
+	Builders int    // proofs that are made at the same time
+	Log      func(string, ...any)
+	Now      func() time.Time
+	Beat     func()
+
+	mu    sync.Mutex
+	units map[unit]*progress
+	files map[string]*progress // by core: when the file was last looked at, and when to try again
+	done  map[store.Key]time.Time
+	until time.Time // no more questions of prepare begin in this pass after that
+}
+
+// unit is one proof that legs may share.
+type unit struct {
+	chain uint64
+	block string
+	level lift.Level
+}
+
+type progress struct {
+	have  bool
+	next  time.Time
+	wait  time.Duration
+	why   string
+	check time.Time
+}
+
+// How long is waited. A failure waits longer each time; a proof that is to come at a known time is asked for then, and not before.
+const (
+	first   = time.Minute
+	longest = time.Hour
+	later   = 5 * time.Minute // what waits, and nobody knows for how long
+	audit   = 24 * time.Hour  // between two looks at a file that is finished
+	asking  = time.Minute     // of one pass goes to questions about files, however many there are
+	atOnce  = 20              // proofs are tried in one pass, those first that wait the longest
+)
+
+// Run works until ctx ends.
+func (k *Keeper) Run(ctx context.Context, every time.Duration) {
+	for ctx.Err() == nil {
+		if err := k.Pass(ctx); err != nil && ctx.Err() == nil {
+			k.Log("finality: %v", err)
+		}
+		k.beat()
+		select {
+		case <-ctx.Done():
+		case <-time.After(every):
+		}
+	}
+}
+
+func (k *Keeper) beat() {
+	if k.Beat != nil {
+		k.Beat()
+	}
+}
+
+func (k *Keeper) now() time.Time {
+	if k.Now != nil {
+		return k.Now()
+	}
+	return time.Now()
+}
+
+// want is a leg whose file has not the highest level.
+type want struct {
+	leg store.Leg
+	is  store.State
+	row store.Finality
+	top uint8
+}
+
+// job is a unit that is due.
+type job struct {
+	unit
+	number uint64
+}
+
+// Pass looks once at every finished leg, makes the proofs that are due, and puts together the files that can rise.
+func (k *Keeper) Pass(ctx context.Context) error {
+	if k.units == nil {
+		k.units, k.files, k.done = map[unit]*progress{}, map[string]*progress{}, map[store.Key]time.Time{}
+	}
+	k.until = k.now().Add(asking)
+	legs, err := k.Store.All(ctx)
+	if err != nil {
+		return err
+	}
+	var wants []*want
+	var due []job
+	seen := map[unit]bool{}
+	for _, l := range legs {
+		levels := k.Maker.Levels(l.ChainID)
+		if at, ok := k.done[l.Key]; len(levels) == 0 || ok && k.now().Sub(at) < audit {
+			continue
+		}
+		s, err := k.Store.State(ctx, l.Key)
+		if err != nil {
+			return err
+		}
+		if s.Phase != store.Verified && s.Phase != store.Writing && s.Phase != store.Written {
+			continue
+		}
+		w := &want{leg: l, is: s, top: uint8(levels[len(levels)-1])}
+		if err := k.safely(func() error { return k.prepare(ctx, w) }); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			k.Log("finality of %s: %v", worker.Subject(l.Key), err)
+			continue
+		}
+		if w.row.Level >= w.top || len(w.row.Blocks) == 0 {
+			if w.row.Level >= w.top && k.now().Sub(k.file(s.Evidence).check) < audit {
+				k.done[l.Key] = k.now()
+			}
+			continue
+		}
+		wants = append(wants, w)
+		for _, b := range w.row.Blocks {
+			number, err := strconv.ParseUint(b.Number, 10, 64)
+			if err != nil {
+				continue // prepare has refused such a list
+			}
+			for _, u := range k.missing(l.ChainID, b.Hash, levels) {
+				if !seen[u] && !k.now().Before(k.of(u).next) {
+					seen[u] = true
+					due = append(due, job{u, number})
+				}
+			}
+		}
+	}
+	slices.SortStableFunc(due, func(a, b job) int { return k.of(a.unit).next.Compare(k.of(b.unit).next) })
+	k.make(ctx, due[:min(len(due), atOnce)])
+	for _, w := range wants {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := k.safely(func() error { return k.rise(ctx, w) }); err != nil && ctx.Err() == nil {
+			k.Log("finality of %s: %v", worker.Subject(w.leg.Key), err)
+		}
+	}
+	return ctx.Err()
+}
+
+func (k *Keeper) of(u unit) *progress {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	p := k.units[u]
+	if p == nil {
+		p = &progress{}
+		k.units[u] = p
+	}
+	return p
+}
+
+func (k *Keeper) file(core string) *progress {
+	p := k.files[core]
+	if p == nil {
+		p = &progress{}
+		k.files[core] = p
+	}
+	return p
+}
+
+// missing are the proofs that a block still needs: none below a level that it has.
+func (k *Keeper) missing(chain uint64, block string, levels []lift.Level) []unit {
+	var out []unit
+	for i := len(levels) - 1; i >= 0; i-- {
+		u := unit{chain, block, levels[i]}
+		if k.of(u).have {
+			break
+		}
+		out = append(out, u)
+	}
+	slices.Reverse(out)
+	return out
+}
+
+// prepare reads the leg's row and asks for what it lacks. The row is an index, and it is not believed: once after each start, and once a day, the file is
+// opened, and what another build has checked is given to the separate verifier again. A row that does not fit is made anew.
+func (k *Keeper) prepare(ctx context.Context, w *want) error {
+	core := w.is.Evidence
+	p := k.file(core)
+	row, err := k.Store.Finality(ctx, core)
+	if errors.Is(err, store.ErrAbsent) {
+		row = store.Finality{Core: core, Level: 1}
+	} else if err != nil {
+		return err
+	}
+	if row.File != "" && (row.By != k.Build || k.now().Sub(p.check) >= audit) {
+		if k.now().Before(p.next) || k.now().After(k.until) {
+			w.row = row
+			return nil
+		}
+		wrong, err := k.look(ctx, w, row)
+		if err != nil {
+			p.later(k.now())
+			return err
+		}
+		if wrong != nil {
+			k.Log("finality of %s: the kept file is not what the store says, and is made again: %v", worker.Subject(w.leg.Key), wrong)
+			row = store.Finality{Core: core, Level: 1}
+		} else {
+			row.By = k.Build
+		}
+		if err := k.Store.SetFinality(ctx, row); err != nil {
+			return err
+		}
+		p.check, p.wait = k.now(), 0
+	}
+	if len(row.Blocks) == 0 && !k.now().Before(p.next) && !k.now().After(k.until) {
+		file, err := k.Store.File(ctx, w.is.File)
+		if err != nil {
+			p.later(k.now())
+			return err
+		}
+		rests, err := k.Rests(ctx, file, w.leg, w.is)
+		k.beat()
+		if err != nil {
+			p.later(k.now())
+			return err
+		}
+		for _, r := range rests {
+			if _, err := strconv.ParseUint(r.Number, 10, 64); err != nil || !isHash(r.Hash) {
+				p.later(k.now())
+				return errors.New("the separate verifier names a block that is none")
+			}
+			row.Blocks = append(row.Blocks, store.Block{Hash: r.Hash, Number: r.Number, Role: r.Role})
+		}
+		if err := k.Store.SetFinality(ctx, row); err != nil {
+			return err
+		}
+		p.wait = 0
+	}
+	w.row = row
+	return nil
+}
+
+func isHash(s string) bool {
+	raw, err := hex.DecodeString(strings.TrimPrefix(s, "0x"))
+	return err == nil && len(raw) == 32 && "0x"+hex.EncodeToString(raw) == s
+}
+
+// look says what is wrong with a kept file, or nil. An error is no answer.
+func (k *Keeper) look(ctx context.Context, w *want, row store.Finality) (wrong, err error) {
+	file, err := k.Store.File(ctx, row.File)
+	if errors.Is(err, store.ErrAbsent) {
+		return err, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if evidence.Hash(file) != row.File {
+		return errors.New("the bytes have another hash"), nil
+	}
+	_, _, final, err := open(file, row.Core)
+	if err != nil {
+		return err, nil
+	}
+	if len(row.Blocks) == 0 {
+		return errors.New("the row has no blocks"), nil
+	}
+	best := map[string]uint8{}
+	for _, a := range final {
+		if a.Core != row.Core {
+			return errors.New("a proof beside another core"), nil
+		}
+		best[a.Block] = max(best[a.Block], a.Level)
+	}
+	for _, b := range row.Blocks {
+		if best[b.Hash] < row.Level {
+			return fmt.Errorf("block %s has level %d in it, and not %d", b.Number, best[b.Hash], row.Level), nil
+		}
+	}
+	if row.By == k.Build {
+		return nil, nil // the separate verifier has confirmed these very bytes
+	}
+	rests, err := k.Rests(ctx, file, w.leg, w.is)
+	k.beat()
+	if errors.Is(err, worker.ErrOther) {
+		return err, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return short(rests, row.Level), nil
+}
+
+// short names the first block to which the separate verifier does not give the level by a proof in the file.
+func short(rests []worker.Rests, level uint8) error {
+	for _, r := range rests {
+		if r.Basis != "finality" || r.Level < level {
+			return fmt.Errorf("the separate verifier gives block %s (%s) level %d by %q, and not %d", r.Number, r.Role, r.Level, r.Basis, level)
+		}
+	}
+	return nil
+}
+
+func (p *progress) later(now time.Time) {
+	p.wait = min(max(2*p.wait, first), longest)
+	p.next = now.Add(p.wait)
+}
+
+// make makes the proofs that are due, a few at a time.
+func (k *Keeper) make(ctx context.Context, due []job) {
+	work := make(chan job)
+	var all sync.WaitGroup
+	for range max(k.Builders, 1) {
+		all.Add(1)
+		go func() {
+			defer all.Done()
+			for j := range work {
+				k.one(ctx, j)
+				k.beat()
+			}
+		}()
+	}
+	for _, j := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		work <- j
+	}
+	close(work)
+	all.Wait()
+}
+
+// one takes a proof from the store, or makes it, and keeps it. What the store holds is judged before it counts.
+func (k *Keeper) one(ctx context.Context, j job) {
+	p := k.of(j.unit)
+	var waits *lift.PendingState
+	err := k.safely(func() error {
+		h, err := k.Header(ctx, j.chain, j.number)
+		if err != nil {
+			return err
+		}
+		if h.Hash() != common.HexToHash(j.block) {
+			return fmt.Errorf("the chain has another block %d than %s", j.number, j.block)
+		}
+		header, err := evidence.Header(h)
+		if err != nil {
+			return err
+		}
+		b := lift.BlockRef{Chain: j.chain, Number: j.number, Hash: h.Hash(), HeaderRLP: common.FromHex(header)}
+		raw, err := k.Store.Addition(ctx, j.chain, j.block, uint8(j.level))
+		if err == nil {
+			if err = k.Maker.Judge(b, j.level, raw); err == nil {
+				return nil
+			}
+			k.Log("finality: the kept proof of block %d on chain %d, level %d, does not hold, and is made again: %v", j.number, j.chain, j.level, ethrpc.RedactError(err))
+		} else if !errors.Is(err, store.ErrAbsent) {
+			return err
+		}
+		raw, waits, err = k.Maker.Make(ctx, h, b, j.level)
+		if err != nil || waits != nil {
+			return err
+		}
+		if err := k.Maker.Judge(b, j.level, raw); err != nil {
+			return fmt.Errorf("the new proof does not hold: %w", err)
+		}
+		return k.Store.PutAddition(ctx, j.chain, j.number, j.block, uint8(j.level), raw)
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	now, why := k.now(), ""
+	switch {
+	case err != nil:
+		why = ethrpc.RedactError(err).Error()
+		p.later(now)
+	case waits != nil:
+		why = ethrpc.RedactText(waits.Error())
+		p.wait, p.next = 0, now.Add(later)
+		if at := waits.ETA.Add(30 * time.Second); at.After(p.next) {
+			p.next = at
+			if last := now.Add(longest * 6); p.next.After(last) {
+				p.next = last
+			}
+		}
+	default:
+		p.have = true
+		k.Log("finality: block %d on chain %d has a proof of level %d", j.number, j.chain, j.level)
+	}
+	if reason, _, _ := strings.Cut(why, "eta"); why != "" && !strings.HasPrefix(p.why, reason) {
+		k.Log("finality: block %d on chain %d, level %d: %s", j.number, j.chain, j.level, why)
+	}
+	p.why = why
+}
+
+// rise makes the file of the highest level that every block of a leg has, has it checked by the separate verifier, and keeps it. The leg's own file stays what it is.
+func (k *Keeper) rise(ctx context.Context, w *want) error {
+	levels := k.Maker.Levels(w.leg.ChainID)
+	level, waits := w.top, ""
+	best := map[string]lift.Level{}
+	for _, b := range w.row.Blocks {
+		for _, l := range levels {
+			if k.of(unit{w.leg.ChainID, b.Hash, l}).have {
+				best[b.Hash] = l
+			}
+		}
+		if has := uint8(max(best[b.Hash], lift.LevelIncluded)); has < level {
+			level = has
+		}
+		if waits == "" && uint8(best[b.Hash]) < w.top {
+			for _, u := range k.missing(w.leg.ChainID, b.Hash, levels) {
+				waits = strings.ToValidUTF8(fmt.Sprintf("block %s (%s), level %d: %.500s", b.Number, b.Role, u.level, k.of(u).why), "")
+			}
+		}
+	}
+	p := k.file(w.is.Evidence)
+	if level <= w.row.Level || k.now().Before(p.next) {
+		if level <= w.row.Level && waits != w.row.Waits {
+			w.row.Waits = waits
+			return k.Store.SetFinality(ctx, w.row)
+		}
+		return nil
+	}
+	err := k.assemble(ctx, w, level, best, levels)
+	if err != nil {
+		p.later(k.now())
+		w.row.Waits = strings.ToValidUTF8(fmt.Sprintf("%.500s", err), "")
+		if errors.Is(err, worker.ErrOther) {
+			w.row.Blocks = nil // it may be the list that is wrong: it is asked for again
+		}
+		return errors.Join(err, k.Store.SetFinality(ctx, w.row))
+	}
+	p.wait, p.check, p.next = 0, k.now(), time.Time{}
+	w.row.Waits = waits
+	if err := k.Store.SetFinality(ctx, w.row); err != nil {
+		return err
+	}
+	k.Log("%s: evidence with finality level %d", worker.Subject(w.leg.Key), level)
+	return nil
+}
+
+func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[string]lift.Level, levels []lift.Level) error {
+	own, err := k.Store.File(ctx, w.is.File)
+	if err != nil {
+		return err
+	}
+	collect := func(all bool) ([]proof, error) {
+		var out []proof
+		done := map[string]bool{}
+		for _, b := range w.row.Blocks {
+			for _, l := range levels {
+				u := unit{w.leg.ChainID, b.Hash, l}
+				if done[b.Hash] || !k.of(u).have || !all && l != best[b.Hash] {
+					continue
+				}
+				raw, err := k.Store.Addition(ctx, u.chain, u.block, uint8(l))
+				if errors.Is(err, store.ErrAbsent) { // it was here: it is made again
+					*k.of(u) = progress{}
+				}
+				if err != nil {
+					return nil, fmt.Errorf("the proof of block %s, level %d: %w", b.Number, l, err)
+				}
+				out = append(out, proof{b.Hash, uint8(l), raw})
+			}
+			done[b.Hash] = true
+		}
+		return out, nil
+	}
+	proofs, err := collect(true)
+	if err != nil {
+		return err
+	}
+	file, err := with(own, w.is.Evidence, proofs)
+	if errors.Is(err, errLarge) {
+		k.Log("finality of %s: with every proof the file is too large, so each block has only its highest", worker.Subject(w.leg.Key))
+		if proofs, err = collect(false); err == nil {
+			file, err = with(own, w.is.Evidence, proofs)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	rests, err := k.Rests(ctx, file, w.leg, w.is)
+	k.beat()
+	if err != nil {
+		return err
+	}
+	if wrong := short(rests, level); wrong != nil {
+		return fmt.Errorf("%w: %w", worker.ErrOther, wrong)
+	}
+	hash := evidence.Hash(file)
+	if err := k.Store.PutFile(ctx, hash, file); err != nil {
+		return err
+	}
+	w.row.Level, w.row.File, w.row.By = level, hash, k.Build
+	return nil
+}
+
+// Level3 says whether the newest evidence of a leg has level 3, for the worker's alarm.
+func Level3(s store.Store) func(context.Context, store.Leg, store.State) (bool, error) {
+	return func(ctx context.Context, _ store.Leg, is store.State) (bool, error) {
+		row, err := s.Finality(ctx, is.Evidence)
+		if errors.Is(err, store.ErrAbsent) {
+			return false, nil
+		}
+		return row.Level >= 3 && row.File != "", err
+	}
+}
+
+func (k *Keeper) safely(do func() error) (err error) {
+	defer func() {
+		if x := recover(); x != nil {
+			k.Log("%v\n%s", x, debug.Stack())
+			err = fmt.Errorf("it panicked: %v", x)
+		}
+	}()
+	return do()
+}
