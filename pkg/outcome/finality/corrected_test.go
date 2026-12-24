@@ -1,7 +1,10 @@
 package finality
 
 import (
+	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -52,5 +55,29 @@ func TestACorrectedOutcomeRises(t *testing.T) {
 	w.pass(k)
 	if w.has(3); len(w.made) != 0 {
 		t.Fatal(w.made)
+	}
+}
+
+// The same outcome in a new file, for a block after the deciding one was replaced: the file with proofs that was kept rests on that block, and does not count any more.
+func TestANewFileOfTheSameOutcome(t *testing.T) {
+	w := begin(t)
+	w.open[2] = true
+	k := w.keeper("one")
+	w.pass(k)
+	old := w.has(2)
+	first := w.is
+	w.row = &first
+	w.own = []byte(strings.Replace(string(w.own), `"from":"1"`, `"from":"3"`, 1))
+	w.is.File, w.is.BlockHash, w.blocks = evidence.Hash(w.own), header(9).Hash().Hex(), []uint64{9, 6}
+	c := store.Correction{Key: w.leg.Key, About: store.Outcome, Number: 9, Hash: w.is.BlockHash, State: &w.is, Blocks: []store.Block{
+		{Hash: header(9).Hash().Hex(), Number: "9", Role: "a block"}, {Hash: header(6).Hash().Hex(), Number: "6", Role: "a block"}}}
+	if err := errors.Join(w.store.PutFile(ctx, w.is.File, w.own), w.store.Correct(ctx, store.Correction{Key: w.leg.Key, About: store.Replaced, Number: 5, Hash: header(5).Hash().Hex(), Found: c.Hash}),
+		w.store.Correct(ctx, c)); err != nil {
+		t.Fatal(err)
+	}
+	w.now = w.now.Add(time.Minute)
+	w.pass(k)
+	if now := w.has(2); now.File == old.File || now.Blocks[1].Number != "6" {
+		t.Fatalf("%+v", now)
 	}
 }
