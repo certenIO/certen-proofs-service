@@ -269,13 +269,13 @@ func (a *verdict) says(leg store.Leg, s store.State) bool {
 		}
 		return *p
 	}
+	same := func(p *string, s string) bool { return p == nil && s == "" || p != nil && s != "" && *p == s } // an empty text is not "none"
 	k, o, e := a.ActionKey, a.Outcome, a.Effects
 	return a.Reason == nil && o != nil && e != nil && a.EvidenceHash == s.Evidence &&
 		k.ChainID == strconv.FormatUint(leg.ChainID, 10) && k.Kernel == leg.Kernel && k.Kind == leg.Kind && k.LegIndex == leg.Index && k.TxHash == leg.TxHash &&
 		o.Status == s.Status && text(o.Reason) == s.Reason && o.Leaf == s.Leaf && o.Authorization == s.Authorization && text(o.Transaction) == s.Tx &&
 		o.Block.Hash == s.BlockHash && o.Block.Number == strconv.FormatUint(s.Block, 10) && o.Block.Timestamp == strconv.FormatUint(s.Time, 10) &&
-		// no release of this format names an asserter, so nothing is declared, and nothing is to be explained
-		e.Verdict == s.Effect && e.Declaration == nil && e.Why == nil && len(e.Which) == 0
+		e.Verdict == s.Effect && store.Numbers(e.Which) == s.Unmet && same(e.Declaration, s.Declaration) && same(e.Why, s.Why)
 }
 
 // note writes a state down together with what the gateway is to hear of it.

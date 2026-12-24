@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	_ "embed"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -127,17 +129,48 @@ func (p *Postgres) legs(ctx context.Context, which string) ([]Leg, error) {
 }
 
 func (p *Postgres) State(ctx context.Context, k Key) (s State, err error) {
+	var effect string
 	err = p.db.QueryRowContext(ctx, `SELECT coalesce(phase, ''), coalesce(hold_reason, ''), coalesce(hold_detail, ''), coalesce(status, ''), coalesce(reason, ''),
 			coalesce(authorization_status, ''), coalesce(effects, ''), coalesce(deciding_block, 0), coalesce(deciding_block_hash, ''), coalesce(evm_tx, ''),
 			coalesce(leaf, ''), coalesce(evidence_sha256, ''), coalesce(evidence_size, 0), coalesce(deciding_block_time, 0), coalesce(file_sha256, ''),
 			coalesce(refused_by, ''), final, coalesce(retry_at, 0), coalesce(entry_hash, ''), coalesce(entry_tx, ''), coalesce(entry_position, 0)
 		FROM kernel_leg_outcomes WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash).
-		Scan(&s.Phase, &s.Hold, &s.Detail, &s.Status, &s.Reason, &s.Authorization, &s.Effect, &s.Block, &s.BlockHash, &s.Tx, &s.Leaf, &s.Evidence, &s.Size, &s.Time, &s.File, &s.Refused, &s.Final, &s.Retry,
+		Scan(&s.Phase, &s.Hold, &s.Detail, &s.Status, &s.Reason, &s.Authorization, &effect, &s.Block, &s.BlockHash, &s.Tx, &s.Leaf, &s.Evidence, &s.Size, &s.Time, &s.File, &s.Refused, &s.Final, &s.Retry,
 			&s.EntryHash, &s.EntryTx, &s.EntryPosition)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrAbsent
 	}
+	if err == nil {
+		err = s.readEffects(effect)
+	}
 	return s, err
+}
+
+// The column effects holds the verdict. Where the batch has declared something, the declaration's hash, the unmet ones and the reason stand behind it, and
+// "-" for each that there is not. So a row without a declaration is as it always was, and a worker that does not know the others makes no entry of it.
+func (s State) effectsText() string {
+	if s.Declaration == "" && s.Unmet == "" && s.Why == "" {
+		return s.Effect
+	}
+	return strings.Join([]string{s.Effect, cmp.Or(s.Declaration, "-"), cmp.Or(s.Unmet, "-"), cmp.Or(s.Why, "-")}, " ")
+}
+
+func (s *State) readEffects(text string) error {
+	x := strings.Split(text, " ")
+	if len(x) == 1 {
+		s.Effect = text
+		return nil
+	}
+	if len(x) != 4 {
+		return fmt.Errorf("the effects of a leg cannot be read: %.100q", text)
+	}
+	for i := range x {
+		if x[i] == "-" {
+			x[i] = ""
+		}
+	}
+	s.Effect, s.Declaration, s.Unmet, s.Why = x[0], x[1], x[2], x[3]
+	return nil
 }
 
 func (p *Postgres) SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error {
@@ -199,7 +232,7 @@ func setState(ctx context.Context, tx *sql.Tx, k Key, s State, pushes [][]byte) 
 			updated_at = $18, deciding_block_time = $19, file_sha256 = nullif($20, ''), refused_by = nullif($21, ''), final = $22, retry_at = $23,
 			entry_hash = nullif($24, ''), entry_tx = nullif($25, ''), entry_position = $26
 		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, s.Phase, s.Hold, s.Detail, s.Status,
-		s.Reason, s.Authorization, s.Effect, block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused, s.Final, retry,
+		s.Reason, s.Authorization, s.effectsText(), block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused, s.Final, retry,
 		s.EntryHash, s.EntryTx, position)
 	if err != nil {
 		return err

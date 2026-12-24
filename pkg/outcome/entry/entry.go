@@ -15,6 +15,7 @@ import (
 
 	"github.com/certen/proofs-service/lift/pkg/canon"
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
+	dec "github.com/certen/proofs-service/pkg/outcome/effects"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -133,7 +134,8 @@ func Read(b []byte) (Said, error) {
 		Index: c.ActionKey.LegIndex, Hash: Hash(b), Bytes: bytes.Clone(b),
 		State: store.State{Status: c.Outcome.Status, Reason: or(c.Outcome.Reason), Authorization: c.Outcome.Authorization, Effect: c.Effects.Verdict,
 			Block: number(c.Outcome.Block.Number), Time: number(c.Outcome.Block.Timestamp), BlockHash: c.Outcome.Block.Hash, Tx: or(c.Outcome.Transaction),
-			Leaf: c.Outcome.Leaf, Evidence: c.Evidence.SHA256, Size: int(number(c.Evidence.Size))}}
+			Leaf: c.Outcome.Leaf, Evidence: c.Evidence.SHA256, Size: int(number(c.Evidence.Size)),
+			Declaration: or(c.Effects.Declaration), Unmet: store.Numbers(c.Effects.Which), Why: or(c.Effects.Why)}}
 	again, err := encode(o.Key, o.Index, o.State, effects{c.Effects.Declaration, c.Effects.Which, c.Effects.Why})
 	if err != nil {
 		return Said{}, err
@@ -144,7 +146,8 @@ func Read(b []byte) (Said, error) {
 	return o, nil
 }
 
-// effects are what an entry says of declared effects beside the verdict. This version makes none; a reader takes them.
+// effects are what an entry says of declared effects beside the verdict. A state has them only where the worker's config takes the draft
+// certen-effects/1 and the release names an asserter; a reader takes them always.
 type effects struct {
 	declaration *string
 	which       []uint32
@@ -152,7 +155,20 @@ type effects struct {
 }
 
 func ofState(k store.Key, index int, s store.State) (store.Key, int, store.State, effects) {
-	return k, index, s, effects{}
+	e := effects{}
+	if s.Declaration != "" {
+		e.declaration = &s.Declaration
+	}
+	if s.Why != "" {
+		e.why = &s.Why
+	}
+	if s.Unmet != "" {
+		for _, x := range strings.Split(s.Unmet, ",") {
+			n, _ := strconv.ParseUint(x, 10, 32) // encode compares
+			e.which = append(e.which, uint32(n))
+		}
+	}
+	return k, index, s, e
 }
 
 var (
@@ -164,6 +180,7 @@ var (
 func encode(k store.Key, index int, s store.State, e effects) ([]byte, error) {
 	ran := s.Status == rules.Executed
 	declared := s.Effect == "met" || s.Effect == "unmet" || s.Effect == "unprovable" || s.Effect == "only_slots_declared"
+	unread := e.why != nil && *e.why == dec.InvalidDeclaration // of these the entry names no declaration
 	for _, x := range []struct {
 		ok   bool
 		what string
@@ -176,9 +193,9 @@ func encode(k store.Key, index int, s store.State, e effects) ([]byte, error) {
 		{hash.MatchString(s.BlockHash) && hash.MatchString(s.Leaf), "its block or its leaf"},
 		{hash.MatchString(s.Evidence) && s.Size > 0, "its evidence"},
 		{ran && (declared || s.Effect == rules.NoEffectDeclared) || !ran && s.Effect == rules.EffectNotExecuted, "the verdict on its effects"},
-		{declared == (e.declaration != nil) && (e.declaration == nil || hash.MatchString(*e.declaration)), "the declaration of its effects"},
-		{(s.Effect == "unmet") == (len(e.which) > 0), "which effects are unmet"},
-		{(s.Effect == "unprovable") == (e.why != nil) && (e.why == nil || *e.why == "wrapped_execution"), "why its effects cannot be proven"},
+		{(declared && !unread) == (e.declaration != nil) && (e.declaration == nil || hash.MatchString(*e.declaration)), "the declaration of its effects"},
+		{(s.Effect == "unmet") == (len(e.which) > 0) && s.Unmet == store.Numbers(e.which), "which effects are unmet"},
+		{(s.Effect == "unprovable") == (e.why != nil) && (e.why == nil || unread || *e.why == dec.WrappedExecution), "why its effects cannot be proven"},
 	} {
 		if !x.ok {
 			return nil, fmt.Errorf("an entry cannot say this: %s", x.what)
@@ -248,5 +265,5 @@ func Broken(b []byte) (k store.Key, ok bool) {
 func (o Said) Same(index int, s store.State) bool {
 	x := o.State
 	return o.Index == index && x.Status == s.Status && x.Reason == s.Reason && x.Authorization == s.Authorization && x.Effect == s.Effect && x.Block == s.Block &&
-		x.Time == s.Time && x.BlockHash == s.BlockHash && x.Tx == s.Tx && x.Leaf == s.Leaf
+		x.Declaration == s.Declaration && x.Unmet == s.Unmet && x.Why == s.Why && x.Time == s.Time && x.BlockHash == s.BlockHash && x.Tx == s.Tx && x.Leaf == s.Leaf
 }

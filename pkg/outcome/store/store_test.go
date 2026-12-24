@@ -128,6 +128,24 @@ func TestPostgres(t *testing.T) {
 	defer p.Close()
 	conformance(t, p)
 	finals(t, p)
+	// A row without a declaration is what it was before the worker could judge one, and a row that says something else is no state.
+	l := store.Leg{Key: store.Key{ChainID: 78, Kernel: "0x" + strings.Repeat("ab", 20), Kind: 1, TxHash: "0x" + strings.Repeat("dd", 32)}, Operators: 2}
+	if err := p.AddLeg(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	for want, s := range map[string]store.State{"no_effect_declared": {Effect: "no_effect_declared"}, "unmet 0x06 0,3 -": {Effect: "unmet", Declaration: "0x06", Unmet: "0,3"},
+		"unprovable - - invalid_declaration": {Effect: "unprovable", Why: "invalid_declaration"}} {
+		s.Phase, s.Status = store.Observed, "executed"
+		var text string
+		if err := errors.Join(p.SetState(ctx, l.Key, s), one.QueryRowContext(ctx, "SELECT effects FROM kernel_leg_outcomes WHERE chain_id = 78").Scan(&text)); err != nil || text != want {
+			t.Fatalf("the column effects: %q %v, want %q", text, err, want)
+		}
+	}
+	do("UPDATE kernel_leg_outcomes SET effects = 'unmet 0x06' WHERE chain_id = 78")
+	if s, err := p.State(ctx, l.Key); err == nil {
+		t.Fatalf("a row that cannot be read: %+v", s)
+	}
+	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 78")
 	databaseRules(t, one)
 	waits(t, one, p)
 	if err := p.Alone(ctx); err != nil {
@@ -383,7 +401,11 @@ func conformance(t *testing.T, s store.Store) {
 	refused := built
 	refused.Phase, refused.Hold, refused.Refused, refused.Retry = store.Held, "evidence_refused:x", "v1", 1797000000
 	built.Final = true
-	for _, x := range []store.State{held, {}, held, refused, built} {
+	unmet, unreadable, wrapped := built, built, built
+	unmet.Effect, unmet.Declaration, unmet.Unmet = "unmet", "0x06", "0,11"
+	unreadable.Effect, unreadable.Why = "unprovable", "invalid_declaration"
+	wrapped.Effect, wrapped.Declaration, wrapped.Why = "unprovable", "0x06", "wrapped_execution"
+	for _, x := range []store.State{held, {}, held, refused, unmet, unreadable, wrapped, built} {
 		ok(s.SetState(ctx, a.Key, x))
 		st, err := s.State(ctx, a.Key)
 		ok(err)

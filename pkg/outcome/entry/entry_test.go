@@ -115,15 +115,21 @@ func TestReaderRefuses(t *testing.T) {
 	// what later versions may say of effects is read, though nothing here writes it
 	d := `"declaration":"` + h("6") + `"`
 	for x, good := range map[string]bool{
-		d + `,"verdict":"met","which":[],"why":null`:                       true,
-		d + `,"verdict":"only_slots_declared","which":[],"why":null`:       true,
-		d + `,"verdict":"unmet","which":[0,3],"why":null`:                  true,
-		d + `,"verdict":"unprovable","which":[],"why":"wrapped_execution"`: true,
-		d + `,"verdict":"unmet","which":[],"why":null`:                     false,
-		d + `,"verdict":"unmet","which":[3,0],"why":null`:                  false,
-		d + `,"verdict":"unmet","which":[3,3],"why":null`:                  false,
-		d + `,"verdict":"unprovable","which":[],"why":null`:                false,
-		d + `,"verdict":"unprovable","which":[],"why":"other"`:             false,
+		d + `,"verdict":"met","which":[],"why":null`:                                        true,
+		d + `,"verdict":"only_slots_declared","which":[],"why":null`:                        true,
+		d + `,"verdict":"unmet","which":[0,3],"why":null`:                                   true,
+		d + `,"verdict":"unprovable","which":[],"why":"wrapped_execution"`:                  true,
+		d + `,"verdict":"unmet","which":[],"why":null`:                                      false,
+		d + `,"verdict":"unmet","which":[3,0],"why":null`:                                   false,
+		d + `,"verdict":"unmet","which":[3,3],"why":null`:                                   false,
+		d + `,"verdict":"unprovable","which":[],"why":null`:                                 false,
+		d + `,"verdict":"unprovable","which":[],"why":"other"`:                              false,
+		`"declaration":null,"verdict":"unprovable","which":[],"why":"invalid_declaration"`:  true,
+		d + `,"verdict":"unprovable","which":[],"why":"invalid_declaration"`:                false, // it can be read, or it has no hash
+		`"declaration":null,"verdict":"unprovable","which":[],"why":"wrapped_execution"`:    false,
+		`"declaration":null,"verdict":"unprovable","which":[0],"why":"invalid_declaration"`: false,
+		`"declaration":null,"verdict":"unmet","which":[0],"why":"invalid_declaration"`:      false,
+		`"declaration":null,"verdict":"met","which":[],"why":"invalid_declaration"`:         false,
 	} {
 		if _, err := Read([]byte(strings.Replace(golden, `"declaration":null,"verdict":"no_effect_declared","which":[],"why":null`, x, 1))); (err == nil) != good {
 			t.Errorf("%s: %v", x, err)
@@ -134,6 +140,53 @@ func TestReaderRefuses(t *testing.T) {
 	}
 	if _, ok := Broken([]byte(`{"core":{}}`)); ok {
 		t.Error("a leg out of nothing")
+	}
+}
+
+// What a state says of declared effects is in the bytes, is read as the same, and is not the same as anything else.
+func TestEffectsOfAState(t *testing.T) {
+	with := func(effect, declaration, unmet, why string) store.State {
+		s := ran()
+		s.Effect, s.Declaration, s.Unmet, s.Why = effect, declaration, unmet, why
+		return s
+	}
+	good := map[string]store.State{
+		`{"declaration":null,"verdict":"no_effect_declared","which":[],"why":null}`:                    ran(),
+		`{"declaration":"` + h("6") + `","verdict":"met","which":[],"why":null}`:                       with("met", h("6"), "", ""),
+		`{"declaration":"` + h("7") + `","verdict":"met","which":[],"why":null}`:                       with("met", h("7"), "", ""),
+		`{"declaration":"` + h("6") + `","verdict":"unmet","which":[0,11],"why":null}`:                 with("unmet", h("6"), "0,11", ""),
+		`{"declaration":"` + h("6") + `","verdict":"unmet","which":[0],"why":null}`:                    with("unmet", h("6"), "0", ""),
+		`{"declaration":"` + h("6") + `","verdict":"unprovable","which":[],"why":"wrapped_execution"}`: with("unprovable", h("6"), "", "wrapped_execution"),
+		`{"declaration":null,"verdict":"unprovable","which":[],"why":"invalid_declaration"}`:           with("unprovable", "", "", "invalid_declaration"),
+		`{"declaration":"` + h("6") + `","verdict":"only_slots_declared","which":[],"why":null}`:       with("only_slots_declared", h("6"), "", ""),
+	}
+	for want, s := range good {
+		b, err := encode(ofState(key, 2, s))
+		if err != nil || !strings.Contains(string(b), `"effects":`+want+`,`) {
+			t.Fatalf("%v\n%s\n%s", err, b, want)
+		}
+		o, err := Read(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for other, x := range good {
+			if o.Same(2, x) != (other == want) {
+				t.Errorf("%s is the same as %s: %v", want, other, other != want)
+			}
+		}
+	}
+	for name, s := range map[string]store.State{
+		"met and unmet":              with("met", h("6"), "1", ""),
+		"numbers that are none":      with("unmet", h("6"), "a", ""),
+		"a number in another form":   with("unmet", h("6"), "00", ""),
+		"numbers out of order":       with("unmet", h("6"), "3,1", ""),
+		"unmet of nothing":           with("unmet", "", "0", ""),
+		"a declaration and no word":  with("no_effect_declared", h("6"), "", ""),
+		"a declaration without hash": with("met", "0x12", "", ""),
+	} {
+		if b, err := encode(ofState(key, 2, s)); err == nil {
+			t.Errorf("%s: %s", name, b)
+		}
 	}
 }
 

@@ -72,8 +72,18 @@ type State struct {
 	Final                 bool   // the deciding block is certain: on a chain with one operator the committee has signed for it
 	Refused               string // the versions of worker and verifier when the gate refused the file
 	Retry                 uint64 // when the gate may be asked again about a file that it could not judge, in seconds
-	EntryHash, EntryTx    string // of a written leg: its entry, the transaction that holds it, and its place on the account's main chain
-	EntryPosition         uint64
+	// What stands beside the verdict Effect when a batch has declared effects: the hash of the declaration, the numbers of the unmet ones ("0,3"), and why
+	// nothing can be said.
+	Declaration        string `json:",omitempty"`
+	Unmet              string `json:",omitempty"`
+	Why                string `json:",omitempty"`
+	EntryHash, EntryTx string // of a written leg: its entry, the transaction that holds it, and its place on the account's main chain
+	EntryPosition      uint64
+}
+
+// Numbers is a list of effects as State.Unmet has it.
+func Numbers[N int | uint32](list []N) string {
+	return strings.Trim(strings.ReplaceAll(fmt.Sprint(list), " ", ","), "[]")
 }
 
 // Push is a message for the gateway about a leg. ID gives the order in which they were made.
