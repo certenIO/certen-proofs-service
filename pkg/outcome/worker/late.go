@@ -18,6 +18,8 @@ const (
 	finalityOverdue = "finality_overdue"
 	twice           = ":twice"
 	contradiction   = "contradiction"
+	notPinned       = "finality_not_pinned"
+	pinsUnread      = "finality_pins_unread"
 	poolWaits       = "db_pool_waits"
 	lockWaits       = "db_lock_waits"
 )
@@ -144,6 +146,43 @@ func (w *Worker) finality(ctx context.Context, c *Chain) error {
 	}
 	return errors.Join(w.Store.TroubleOver(ctx, name, kind),
 		w.trouble(ctx, name, kind, fmt.Sprintf("%d legs without level 3; the oldest is %s, for %s", n, subject(about.Key), worst.Round(time.Minute))))
+}
+
+// Pins looks once an hour, until ctx ends, whether the live contracts on which the finality of the chains rests are pinned, and calls a person when one is
+// not: from then on no new proof of level 3 holds, and finality would say so days later only. unpinned names those contracts; its error is no answer.
+func (w *Worker) Pins(ctx context.Context, chains []uint64, unpinned func(ctx context.Context, chain uint64) ([]string, error)) {
+	for ctx.Err() == nil {
+		for _, id := range chains {
+			if err := w.safely(func() error { return w.pins(ctx, id, unpinned) }); err != nil && ctx.Err() == nil {
+				w.Log("the pins of chain %d: %v", id, err)
+			}
+			w.Beat("pins")
+		}
+		for i := 0; i < 60 && ctx.Err() == nil; i++ { // the report must not grow old meanwhile
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+				w.Beat("pins")
+			}
+		}
+	}
+}
+
+func (w *Worker) pins(ctx context.Context, id uint64, unpinned func(ctx context.Context, chain uint64) ([]string, error)) error {
+	name := fmt.Sprintf("the live contracts behind the finality of chain %d", id)
+	missing, err := unpinned(ctx, id)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err != nil { // what was known stays
+		return w.trouble(ctx, name, fmt.Sprint(pinsUnread, ":", id), err.Error())
+	}
+	if len(missing) == 0 {
+		return w.Store.TroubleOver(ctx, name)
+	}
+	kind := fmt.Sprint(notPinned, ":", id)
+	return errors.Join(w.Store.TroubleOver(ctx, name, kind),
+		w.trouble(ctx, name, kind, strings.Join(missing, "; ")+": no proof of level 3 that rests on it holds until the finality pins have a row for it, here and in the published verifier (certen-sdk, packages/verify/tools/finality-pins/README.md)"))
 }
 
 // sameEvidence holds two builds of a leg's evidence against each other: whoever builds it, and whenever, makes the same bytes. was is the state before is.

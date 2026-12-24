@@ -15,8 +15,9 @@ import (
 var pins []byte
 
 // pinsHash is that of the pins in the published verifier. The library's own pins know only the sync committee of period 1378, and a proof may lead over 64
-// periods: they end at 1442. These know those up to 1445, each derived from the one before.
-const pinsHash = "ffa70d97d383fb5833a6d4e16d8534bb2635720c1fd6230e4c7595e4d130e976"
+// periods: they end at 1442. These know those up to 1445, each derived from the one before,
+// and the implementations of Base's dispute games of 2026-11-04 and 2026-12-05 (T-145).
+const pinsHash = "c490f4703a65ada98b694ce42281ba374ac3bbed9207ea78e6539ea9cc8dc10f"
 
 // Pins gives the pins of a file, or those of this program when it is "".
 func Pins(file string) (*lift.Pins, error) {

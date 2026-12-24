@@ -103,6 +103,49 @@
       "0x35c04acf3bb541d90092bf3e328475377142f70760fa82f372ac0c4e4b3ff4f6": {
         "role": "syscfg_impl"
       },
+      "0x5b70dcfd6e9093ad1ad7fb642ca7304b7e6c0d6e35ca27626c2a7ac01cc307a2": {
+        "args_len": 776,
+        "asr": "0x2ff5cc82dbf333ea30d8ee462178ab1707315355",
+        "build": "solc 0.8.15 london runs 999999 bytecodeHash none",
+        "code_bytes": 20379,
+        "config_hash": "0x12e9c45f19f9817c6d4385fad29e7a70c355502cf0883e76a9a7e478a85d1360",
+        "cwia": "aggregate_v1",
+        "delayed_weth": "0xd6e2d9d4f1f8865ac983ee848983fb1979429914",
+        "dgf": "0xd6e6dbf4f7ea0ac412fd8b65ed297e64bb7a06e1",
+        "fast_blocks_per_second": 5,
+        "fast_finalization_delay": 86400,
+        "fast_upgrade_index": 13,
+        "first_game_created": 1796512116,
+        "first_game_dgf_index": 31886,
+        "game_type": 621,
+        "impl": "0xbd53275ae41202c3eca97cbb1bdb7c8db5b4ea19",
+        "interval_pairs": [
+          [
+            600,
+            30
+          ],
+          [
+            6000,
+            300
+          ]
+        ],
+        "l2_block_time_slow": 2,
+        "l2_chain_id": 84532,
+        "l2_genesis_block": 0,
+        "l2_genesis_timestamp": 1695768288,
+        "n_intermediate": 20,
+        "proof_threshold": 1,
+        "protocol_versions": "0x15b721b12cf3b0c4400c8a2935a0ae391c2ef65b",
+        "role": "game_impl",
+        "slow_finalization_delay": 432000,
+        "source": "base/contracts@8c21f6d0 v8.4.0 src/L1/proofs/AggregateVerifier.sol",
+        "tee_image_hash": "0x1d046f662cee9bcb549f0b2342cbea3c192c203ab1c16dfd15d110815a7e6c1c",
+        "tee_verifier": "0x92f6dd3501e51b8b20c77b959becaaebeb210e17",
+        "version": "0.3.0",
+        "zk_aggregate_hash": "0x003bf461ab9a4e62f8383ed7222d04278e95c1d8c0cf3efa8e02f4aa1d936aad",
+        "zk_range_hash": "0x3318e30561fcda4d052a4546491cd1e97a6ed3b44f5b657257b064391962013c",
+        "zk_verifier": "0xa738e13d97a3f10b307c2cd190edd3e227a72d68"
+      },
       "0x80e5c0bb48b8a222e8883e2f0729264857211cc906da8971fe8309466981ecaf": {
         "args_len": 776,
         "asr": "0x2ff5cc82dbf333ea30d8ee462178ab1707315355",
@@ -144,6 +187,49 @@
         "version": "0.3.0",
         "zk_aggregate_hash": "0x0046d94f58f278df6197b4f433b63085aa95999893811f6ba6dff7e001425ca7",
         "zk_range_hash": "0x6b1c20d0762f77b5278bd8aa5a0bb0ef3d6f3d9411bdad6d4f929a0701876e35",
+        "zk_verifier": "0xa738e13d97a3f10b307c2cd190edd3e227a72d68"
+      },
+      "0x8880d99d523fdfa74d48e83e7cd9f2ce05823964481c164b96d7b3be7b9357ad": {
+        "args_len": 776,
+        "asr": "0x2ff5cc82dbf333ea30d8ee462178ab1707315355",
+        "build": "solc 0.8.15 london runs 999999 bytecodeHash none",
+        "code_bytes": 20379,
+        "config_hash": "0x12e9c45f19f9817c6d4385fad29e7a70c355502cf0883e76a9a7e478a85d1360",
+        "cwia": "aggregate_v1",
+        "delayed_weth": "0xd6e2d9d4f1f8865ac983ee848983fb1979429914",
+        "dgf": "0xd6e6dbf4f7ea0ac412fd8b65ed297e64bb7a06e1",
+        "fast_blocks_per_second": 5,
+        "fast_finalization_delay": 86400,
+        "fast_upgrade_index": 13,
+        "first_game_created": 1793774832,
+        "first_game_dgf_index": 29599,
+        "game_type": 621,
+        "impl": "0x4234216f1648a8119c6e41e6c0c73956ecc850af",
+        "interval_pairs": [
+          [
+            600,
+            30
+          ],
+          [
+            6000,
+            300
+          ]
+        ],
+        "l2_block_time_slow": 2,
+        "l2_chain_id": 84532,
+        "l2_genesis_block": 0,
+        "l2_genesis_timestamp": 1695768288,
+        "n_intermediate": 20,
+        "proof_threshold": 1,
+        "protocol_versions": "0x15b721b12cf3b0c4400c8a2935a0ae391c2ef65b",
+        "role": "game_impl",
+        "slow_finalization_delay": 432000,
+        "source": "base/contracts@8c21f6d0 v8.4.0 src/L1/proofs/AggregateVerifier.sol",
+        "tee_image_hash": "0x73181275ec86503b629510176b5bedec00309060b3f4ff5d8e55d9e83dad5cbd",
+        "tee_verifier": "0x92f6dd3501e51b8b20c77b959becaaebeb210e17",
+        "version": "0.3.0",
+        "zk_aggregate_hash": "0x00d5a43068d7a9d1eac440a790b776c749ae6516c43f1a572226190cef6fd45a",
+        "zk_range_hash": "0x3d3713d31a8936563bc56791040067131bb3fa3c0ab8b5e65e9c4cc0755b5fdb",
         "zk_verifier": "0xa738e13d97a3f10b307c2cd190edd3e227a72d68"
       },
       "0x910d7bf9e11f1a95aab4e3fceb71f647c8db0431b4510e2155c54dca2b50e444": {

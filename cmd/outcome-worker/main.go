@@ -419,6 +419,11 @@ func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, 
 	if err != nil {
 		return nil, err
 	}
+	live, err := final.NewLive(*c.Finality)
+	if err != nil {
+		return nil, err
+	}
+	w.Beat("pins")
 	keeper := &final.Keeper{Store: s, Maker: library, Build: w.Build, Builders: cmp.Or(c.Finality.Builders, 2), Log: say, Beat: func() { w.Beat("finality") },
 		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
 			return w.Chains[id].Header(ctx, number)
@@ -430,7 +435,12 @@ func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, 
 	ctx, end := context.WithCancel(ctx)
 	watched, kept := library.Watch(ctx), make(chan struct{})
 	go func() { defer close(kept); keeper.Run(ctx, max(every, time.Minute)) }()
-	return func() { end(); <-kept; watched() }, nil
+	pinned := make(chan struct{})
+	go func() {
+		defer close(pinned)
+		w.Pins(ctx, slices.DeleteFunc(live.Chains(), func(id uint64) bool { return nodes[id] == nil }), live.Unpinned)
+	}()
+	return func() { end(); <-kept; <-pinned; watched() }, nil
 }
 
 // patience is how long the verifier may take for one answer. It needs three seconds, and with proofs of finality in the file up to a minute and a half for each
