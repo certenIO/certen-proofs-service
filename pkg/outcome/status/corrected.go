@@ -23,7 +23,7 @@ type version2 struct {
 		Number    uint64 `json:"number"`
 		Hash      string `json:"hash"`
 		FoundHash string `json:"foundHash"`
-	} `json:"replacedBlock"` // the block of the outcome before that the chain does not have any more, and what it has there
+	} `json:"replacedBlock"` // the block of the outcome before that the chain does not have any more, and what it has there. hash = foundHash: none was replaced, a person ruled
 }
 
 type facts struct {

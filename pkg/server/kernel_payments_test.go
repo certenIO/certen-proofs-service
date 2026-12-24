@@ -336,6 +336,18 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 	if _, body, raw := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id); leg(body)["unsettled"] != true || leg(body)["evm_tx"] != "0xf00d" {
 		t.Errorf("it is not told that the outcome is not settled: %s", raw)
 	}
+	// A login that may not read the corrections gets a fault, and never the first outcome as if it held.
+	for _, table := range []string{"kernel_outcome_corrections", "kernel_correction_entries"} {
+		if _, err := outcomes.Exec(`ALTER TABLE ` + table + ` RENAME COLUMN tx_hash TO tx_hidden`); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, raw := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id); code != 503 || !strings.Contains(raw, kernelUnavailable) {
+			t.Errorf("%s cannot be read: %d %s", table, code, raw)
+		}
+		if _, err := outcomes.Exec(`ALTER TABLE ` + table + ` RENAME COLUMN tx_hidden TO tx_hash`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// With the worker's database away a legacy intent is read as before, and a kernel payment is not answered from the validator's row.
 	h.WithKernelPayments(&payments{err: errors.New("away")})
 	if code, _, _ := getJSON(t, h.HandleGetByTxHash, "/api/v1/intent/tx/"+legacyTx); code != 200 {

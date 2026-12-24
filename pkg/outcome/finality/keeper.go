@@ -554,18 +554,11 @@ func Level3(s store.Store) func(context.Context, store.Leg, store.State) (bool, 
 		return row.Level >= 3 && row.File != "", err
 	}
 	return func(ctx context.Context, l store.Leg, is store.State) (bool, error) {
-		if ok, err := has(ctx, is.Evidence); ok || err != nil {
-			return ok, err
-		}
 		list, err := s.Corrections(ctx)
 		if err != nil {
 			return false, err
 		}
-		now := store.Stand(is, store.ByLeg(list)[l.Key]) // of a corrected leg it is that of the outcome that holds now
-		if now.Now.Evidence == is.Evidence {
-			return false, nil
-		}
-		return has(ctx, now.Now.Evidence)
+		return has(ctx, store.Stand(is, store.ByLeg(list)[l.Key]).Now.Evidence) // of a corrected leg it is that of the outcome that holds now
 	}
 }
 

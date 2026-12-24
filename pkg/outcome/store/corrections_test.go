@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
@@ -78,12 +79,36 @@ func corrections(t *testing.T, s store.Store) {
 			t.Errorf("%d was taken", i)
 		}
 	}
+	ruled, one, two, three := outcome, 1, 2, 3
+	ruled.Found, ruled.Operator, ruled.Reason, ruled.After = ruled.Hash, "eva", "a node lied", &three
+	nobody, silent, elsewhere, plain, late, lone := ruled, ruled, ruled, outcome, ruled, restored
+	nobody.Operator, silent.Reason, elsewhere.Found, plain.Operator, late.After = "", "", hash("other"), "eva", &two
+	lone.Operator, lone.Reason, lone.Found = "eva", "x", lone.Hash
+	for i, bad := range []store.Correction{nobody, silent, elsewhere, plain, late, lone} {
+		if err := s.Correct(ctx, bad, []byte("{}")); err == nil || errors.Is(err, store.ErrMoved) != (i == 4) {
+			t.Errorf("ruling %d: %v", i, err)
+		}
+	}
+	other := key
+	other.TxHash = hash("another leg")
+	ok(s.AddLeg(ctx, store.Leg{Key: other, Operators: 2}))
+	theirs := replaced
+	theirs.Key, theirs.After = other, new(int)
+	ok(s.Correct(ctx, theirs)) // the lines of other legs do not count
+	theirs.Hash, theirs.After = hash("b8"), &one
+	ok(s.Correct(ctx, theirs))
+	ok(s.Correct(ctx, ruled))
 	got, err := s.Corrections(ctx)
 	ok(err)
-	if len(got) != 3 {
+	if said, err := s.Pushes(ctx, key); err != nil || len(said) != 0 {
+		t.Fatal("a line that was refused has told something: ", said, err)
+	}
+	got = slices.DeleteFunc(got, func(c store.Correction) bool { return c.Key != key })
+	ruled.After = nil
+	if len(got) != 4 {
 		t.Fatalf("%+v", got)
 	}
-	for i, want := range []store.Correction{replaced, outcome, restored} {
+	for i, want := range []store.Correction{replaced, outcome, restored, ruled} {
 		x := got[i]
 		if i > 0 && x.ID <= got[i-1].ID || x.At.IsZero() {
 			t.Errorf("%+v", x)

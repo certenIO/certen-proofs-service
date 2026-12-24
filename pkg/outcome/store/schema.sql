@@ -291,7 +291,8 @@ COMMIT;
 -- and changes no row.
 BEGIN;
 
--- A line under a leg whose evidence is finished, when the chain has replaced a block that the evidence rests on, has it again, or gives another outcome now.
+-- A line under a leg whose evidence is finished, when the chain has replaced a block that the evidence rests on, has it again, or gives another outcome now, or when
+-- a person has ruled which one of two outcomes holds that contradict each other: then the found hash is that of the block itself, for no block was replaced.
 -- The leg's own row, its evidence and its entry stay what they are.
 CREATE TABLE kernel_outcome_corrections (
     id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -302,14 +303,19 @@ CREATE TABLE kernel_outcome_corrections (
     about           text NOT NULL CHECK (about IN ('block_replaced', 'block_restored', 'outcome')),
     block_number    numeric(20,0) NOT NULL,
     block_hash      text NOT NULL CHECK (block_hash ~ '^0x[0-9a-f]{64}$'),
-    found_hash      text CHECK (found_hash ~ '^0x[0-9a-f]{64}$' AND found_hash <> block_hash),
+    found_hash      text CHECK (found_hash ~ '^0x[0-9a-f]{64}$'),
     outcome         jsonb,
     blocks          jsonb NOT NULL CHECK (jsonb_typeof(blocks) = 'array'),
     evidence_sha256 text CHECK (evidence_sha256 ~ '^0x[0-9a-f]{64}$'),
     file_sha256     text REFERENCES kernel_evidence (sha256),
+    -- of a ruling
+    operator        text CHECK (operator <> ''),
+    reason          text CHECK (reason <> ''),
     created_at      timestamptz NOT NULL DEFAULT now(),
     FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes,
-    CHECK ((about = 'block_replaced') = (found_hash IS NOT NULL)),
+    CHECK ((about = 'block_replaced') = (found_hash IS DISTINCT FROM block_hash AND found_hash IS NOT NULL)),
+    CHECK (about <> 'block_restored' OR found_hash IS NULL),
+    CHECK ((about = 'outcome' AND found_hash IS NOT NULL) = (operator IS NOT NULL) AND (operator IS NULL) = (reason IS NULL)),
     CHECK ((about = 'outcome') = (outcome IS NOT NULL) AND (outcome IS NULL) = (evidence_sha256 IS NULL) AND (outcome IS NULL) = (file_sha256 IS NULL))
 );
 CREATE INDEX ON kernel_outcome_corrections (tx_hash, id);

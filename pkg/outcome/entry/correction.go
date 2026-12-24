@@ -12,7 +12,7 @@ import (
 )
 
 // correction is the format of an entry that corrects another one (C07 WP9). The chain has replaced a block on which the outcome of a leg rested, and gives
-// another outcome now. Nothing on the account goes away: the entry of the leg stays, and this one names it by its hash. It is a format of its own, so a reader that
+// another outcome now, or a person has ruled that another one holds. Nothing on the account goes away: the entry of the leg stays, and this one names it by its hash. It is a format of its own, so a reader that
 // knows certen-exec-result/1 only passes it over, as every entry that is not his, and reads the first entry as before.
 const correction = "certen-exec-correction/1"
 
@@ -21,7 +21,8 @@ type Correction struct {
 	Said
 	Corrects string      // the hash of the entry before: that of the leg, or its last correction
 	Was      store.State // what that entry says
-	// The block that Was rested on and that the chain does not have any more, and the one that it has there.
+	// The block that Was rested on and that the chain does not have any more, and the one that it has there. Both are the same when no block was replaced: then two
+	// judgements contradicted each other, and a person ruled.
 	Number      uint64
 	Gone, Found string
 }
@@ -47,8 +48,11 @@ func Correct(v *worker.Verified, before Said, gone store.Change) (*Entry, error)
 }
 
 func (c Correction) encode() ([]byte, error) {
-	if !hash.MatchString(c.Corrects) || !hash.MatchString(c.Gone) || !hash.MatchString(c.Found) || c.Gone == c.Found {
+	if !hash.MatchString(c.Corrects) || !hash.MatchString(c.Gone) || !hash.MatchString(c.Found) {
 		return nil, errors.New("a correction cannot say this: the entry before, or the block that was replaced")
+	}
+	if c.Gone == c.Found && (c.Gone != c.Was.BlockHash || c.Number != c.Was.Block) {
+		return nil, errors.New("a correction cannot say this: no block was replaced, and it names another one than the block that decided the outcome before")
 	}
 	if c.State.Evidence == c.Was.Evidence {
 		return nil, errors.New("a correction cannot say this: the same evidence as before")

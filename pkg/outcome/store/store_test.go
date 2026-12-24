@@ -68,6 +68,7 @@ func TestPostgres(t *testing.T) {
 	do("CREATE SCHEMA " + name)
 	defer func() {
 		do("DROP SCHEMA " + name + " CASCADE")
+		do("DROP ROLE IF EXISTS " + name + "_reader")
 		do("DROP ROLE " + name)
 	}()
 	do("SET search_path = " + name)
@@ -94,6 +95,8 @@ func TestPostgres(t *testing.T) {
 	before, _, _ := strings.Cut(store.Schema, "-- What the writer of the permanent entries keeps")
 	do(before)
 	do("GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA " + name + " TO " + name)
+	do("CREATE ROLE " + name + "_reader")
+	do("GRANT SELECT ON kernel_leg_outcomes TO " + name + "_reader")
 	do(`INSERT INTO kernel_leg_outcomes (chain_id, kernel, kind, tx_hash, leg_index, accumulate_operators, accumulate_record, phase, hold_reason)
 		VALUES (77, '0x' || repeat('cd', 20), 1, '0x' || repeat('ef', 32), 0, 2, '{}', 'held', 'old')`)
 	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
@@ -121,6 +124,13 @@ func TestPostgres(t *testing.T) {
 		t.Fatal("the old row is not what it was: ", phase, err)
 	}
 	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 77")
+	// Whoever could read the legs can read what is said of them afterwards, and write nothing of it.
+	for _, table := range []string{"kernel_outcome_corrections", "kernel_correction_entries"} {
+		var reads, writes bool
+		if err := one.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, 'SELECT'), has_table_privilege($1, $2, 'INSERT')", name+"_reader", name+"."+table).Scan(&reads, &writes); err != nil || !reads || writes {
+			t.Errorf("a login that reads the legs, on %s: reads %v, writes %v, %v", table, reads, writes, err)
+		}
+	}
 	if _, err := open(nil); err == nil || !strings.Contains(err.Error(), "superuser") {
 		t.Fatalf("the administrator's login: %v", err)
 	}

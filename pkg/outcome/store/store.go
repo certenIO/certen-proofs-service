@@ -217,8 +217,8 @@ type Store interface {
 	Fixes(context.Context) ([]WriteBack, error)
 }
 
-// ErrMoved: another writer has moved the cursor.
-var ErrMoved = errors.New("the cursor has moved")
+// ErrMoved: another writer has moved the cursor, or has added a line under the leg.
+var ErrMoved = errors.New("another writer was faster")
 
 type place struct {
 	chainID uint64

@@ -81,3 +81,32 @@ func TestANewFileOfTheSameOutcome(t *testing.T) {
 		t.Fatalf("%+v", now)
 	}
 }
+
+// While the chain has replaced a block of the outcome, and nobody knows yet what holds, no proof is made for it. And the first outcome's level is not that of the
+// one for which a person has ruled.
+func TestNoLevelForWhatDoesNotStand(t *testing.T) {
+	w := begin(t)
+	w.open[2], w.open[3] = true, true
+	at := header(9).Hash().Hex()
+	w.is.BlockHash = at
+	if err := errors.Join(w.store.SetState(ctx, w.leg.Key, w.is), w.store.Correct(ctx, store.Correction{Key: w.leg.Key, About: store.Replaced, Number: 9, Hash: at, Found: "0xff"})); err != nil {
+		t.Fatal(err)
+	}
+	w.pass(w.keeper("one"))
+	if len(w.made) != 0 || w.asked != 0 {
+		t.Fatalf("%v, the verifier %d times", w.made, w.asked)
+	}
+	if err := w.store.Correct(ctx, store.Correction{Key: w.leg.Key, About: store.Restored, Number: 9, Hash: at}); err != nil {
+		t.Fatal(err)
+	}
+	w.pass(w.keeper("one"))
+	w.has(3)
+	second := w.is
+	second.Evidence, second.Status = "0x02", "not_executed"
+	if err := w.store.Correct(ctx, store.Correction{Key: w.leg.Key, About: store.Outcome, Number: 9, Hash: at, Found: at, State: &second, Operator: "eva", Reason: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := Level3(w.store)(ctx, w.leg, w.is); ok || err != nil {
+		t.Fatal("what holds now has no evidence of level 3", err)
+	}
+}

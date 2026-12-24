@@ -159,6 +159,12 @@ func TestStand(t *testing.T) {
 		s := state(name)
 		return store.Correction{About: store.Outcome, Hash: name, State: &s, Blocks: []store.Block{{Hash: name}, {Hash: "w" + name}}}
 	}
+	ruled := func(name string) store.Correction { // a person says that it holds, with the block that decided the own one
+		c := now(name)
+		c.Hash, c.Found, c.Blocks = "a", "a", []store.Block{{Hash: "a"}, {Hash: "w" + name}}
+		c.State.BlockHash = "a"
+		return c
+	}
 	other := now("a") // the same core, with another later block in its file
 	other.Blocks, other.State.File = []store.Block{{Hash: "a"}, {Hash: "w2"}}, "file 2"
 	type want struct {
@@ -180,7 +186,13 @@ func TestStand(t *testing.T) {
 		"not while another block is gone": {[]store.Correction{gone("a", "b"), gone("wa", "x"), now("b"), back("a")}, want{"core b: wa>x; ", true, "file b"}},
 		"and the second again":            {[]store.Correction{gone("a", "b"), now("b"), back("a"), gone("b", "a"), gone("a", "b"), now("b")}, want{"core b: a>b; core a: b>a; core b: a>b; ", true, "file b"}},
 		"the same outcome, another file":  {[]store.Correction{gone("wa", "x"), other}, want{"", true, "file 2"}},
-		"and that file's block is gone":   {[]store.Correction{gone("wa", "x"), other, gone("w2", "y")}, want{"", false, "file 2"}},
+		"a person rules":                  {[]store.Correction{ruled("b")}, want{"core b: a>a; ", true, "file b"}},
+		"and for the own one":             {[]store.Correction{ruled("b"), ruled("a")}, want{"core b: a>a; core a: a>a; ", true, "file a"}},
+		"he rules, and the own one's later block comes back": {[]store.Correction{gone("wa", "x"), ruled("b"), back("wa")}, want{"core b: a>a; ", true, "file b"}},
+		"he rules, and the block is gone":                    {[]store.Correction{ruled("b"), gone("a", "c")}, want{"core b: a>a; ", false, "file b"}},
+		"and is there again":                                 {[]store.Correction{ruled("b"), gone("a", "c"), back("a")}, want{"core b: a>a; ", true, "file b"}},
+		"the own one stands, in spite of a later block":      {[]store.Correction{gone("wa", "x"), ruled("a")}, want{"", true, "file a"}},
+		"and that file's block is gone":                      {[]store.Correction{gone("wa", "x"), other, gone("w2", "y")}, want{"", false, "file 2"}},
 	} {
 		for i := range c.lines {
 			c.lines[i].ID = int64(i + 1)
@@ -193,5 +205,39 @@ func TestStand(t *testing.T) {
 		if got != c.list || is.Stands != c.stands || is.Now.File != c.file {
 			t.Errorf("%s: %q %+v, want %+v", name, got, is, c.want)
 		}
+	}
+}
+
+// The entry of a correction names the block that the outcome before has lost, and by a ruling the one that decided it.
+func TestReplacementByARuling(t *testing.T) {
+	state := func(name string, block uint64) *store.State {
+		return &store.State{Phase: store.Verified, Evidence: "core " + name, Block: block, BlockHash: "a", File: "file " + name}
+	}
+	own := *state("a", 5)
+	rule := func(name string) store.Correction {
+		return store.Correction{About: store.Outcome, Number: 5, Hash: "a", Found: "a", State: state(name, 5), Blocks: []store.Block{{Hash: "a"}}}
+	}
+	third := *state("c", 5)
+	third.BlockHash = "c"
+	lines := []store.Correction{{About: store.Replaced, Number: 7, Hash: "wa", Found: "x"}, rule("b"), {About: store.Replaced, Number: 5, Hash: "a", Found: "c"},
+		{About: store.Outcome, Number: 5, Hash: "c", State: &third, Blocks: []store.Block{{Hash: "c"}}}}
+	for i := range lines {
+		lines[i].ID = int64(i + 1)
+	}
+	for name, x := range map[string]struct {
+		n        int
+		evidence string
+		want     store.Change
+	}{
+		"ruled, though a later block was replaced before":   {2, "core a", store.Change{Number: 5, Hash: "a", Found: "a"}},
+		"the block is replaced, and the ruling was written": {4, "core b", store.Change{Number: 5, Hash: "a", Found: "c"}},
+		"the block is replaced, and it was not":             {4, "core a", store.Change{Number: 5, Hash: "a", Found: "c"}},
+	} {
+		if got := store.Replacement(own, lines[:x.n], x.evidence); got.Number != x.want.Number || got.Hash != x.want.Hash || got.Found != x.want.Found {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	if store.Overruled(own, lines[:1], "core a") || !store.Overruled(own, lines, "core a") || store.Overruled(own, append(lines[:2:2], rule("a")), "core a") || !store.Overruled(own, append(lines[:2:2], rule("a")), "core b") {
+		t.Error("what a person has ruled against is not known")
 	}
 }

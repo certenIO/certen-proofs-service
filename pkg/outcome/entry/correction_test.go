@@ -48,14 +48,14 @@ func TestGoldenCorrection(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, x := range map[string][2]string{
-		"a space":                    {`{"core":`, `{ "core":`},
-		"another key":                {`"outcomeProof":null`, `"outcomeProof":null,"x":1`},
-		"no entry before":            {`"corrects":"0x`, `"corrects":"`},
-		"the same block":             {`"found":"` + h("8"), `"found":"` + h("2")},
-		"a block number with a zero": {`"number":"5"},"was"`, `"number":"05"},"was"`},
-		"the same evidence":          {h("7")[2:], h("5")[2:]},
-		"was says two things":        {`"reason":null`, `"reason":"window_passed"`},
-		"was has another key":        {`"was":{`, `"was":{"a":1,`},
+		"a space":         {`{"core":`, `{ "core":`},
+		"another key":     {`"outcomeProof":null`, `"outcomeProof":null,"x":1`},
+		"no entry before": {`"corrects":"0x`, `"corrects":"`},
+		"the same block, and it did not decide the outcome before": {`"replacedBlock":{"found":"` + h("8") + `","hash":"` + h("2"), `"replacedBlock":{"found":"` + h("9") + `","hash":"` + h("9")},
+		"a block number with a zero":                               {`"number":"5"},"was"`, `"number":"05"},"was"`},
+		"the same evidence":                                        {h("7")[2:], h("5")[2:]},
+		"was says two things":                                      {`"reason":null`, `"reason":"window_passed"`},
+		"was has another key":                                      {`"was":{`, `"was":{"a":1,`},
 	} {
 		bad := strings.ReplaceAll(goldenCorrection, x[0], x[1])
 		if bad == goldenCorrection {
@@ -64,6 +64,25 @@ func TestGoldenCorrection(t *testing.T) {
 		if _, err := ReadCorrection([]byte(bad)); err == nil || errors.Is(err, ErrOther) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// A person has ruled, and no block was replaced: the correction names the block that decided the outcome before, twice.
+func TestACorrectionByARuling(t *testing.T) {
+	c := corrected()
+	c.Found = c.Gone
+	b, err := c.encode()
+	want := strings.Replace(goldenCorrection, `"found":"`+h("8"), `"found":"`+h("2"), 1)
+	if err != nil || string(b) != want {
+		t.Fatalf("%v\n%s\n%s", err, b, want)
+	}
+	first, _ := Read([]byte(golden))
+	if is, err := ReadCorrection(b); err != nil || is.Gone != is.Found || Newest(first, []Correction{is}).Hash != is.Hash {
+		t.Fatalf("%+v %v", is, err)
+	}
+	c.Number++
+	if _, err := c.encode(); err == nil {
+		t.Fatal("another block than that of the outcome before")
 	}
 }
 
