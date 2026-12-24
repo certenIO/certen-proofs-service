@@ -66,6 +66,9 @@ func (w *Worker) safely(do func() error) (err error) {
 // trouble calls an operator when the subject has had this trouble for too long: once, and once a day after that.
 func (w *Worker) trouble(ctx context.Context, subject, kind, detail string) error {
 	name, _, _ := strings.Cut(kind, ":")
+	if name == outcomeLate || name == finalityOverdue || name == contradiction {
+		w.details.Store([2]string{subject, kind}, detail)
+	}
 	now, err := w.Store.Trouble(ctx, subject, kind, w.now(), patience[name])
 	if now {
 		w.Log("ALARM %s: %s: %s", subject, kind, detail)
@@ -187,8 +190,10 @@ func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) (e
 	ctx, stop := context.WithTimeout(all, budget)
 	defer stop()
 	if c != nil {
-		if answers, err := w.follow(ctx, c); err != nil || !answers {
+		if answers, err := w.follow(ctx, c); err != nil {
 			return err
+		} else if !answers { // the writer may have gone on, and what is late stays so
+			return w.late(context.WithoutCancel(all), c)
 		}
 		defer func() { // after the legs have been looked at
 			if after := context.WithoutCancel(all); all.Err() == nil {

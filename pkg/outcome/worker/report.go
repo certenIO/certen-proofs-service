@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -27,7 +28,8 @@ func (w *Worker) Report(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	alarms := map[string][3]string{}
+	alarms, now, over := map[string][3]string{}, w.now(), map[any]bool{}
+	w.details.Range(func(k, _ any) bool { over[k] = true; return true })
 	for _, a := range list {
 		name, _, _ := strings.Cut(a.Kind, ":")
 		level := "urgent"
@@ -37,8 +39,20 @@ func (w *Worker) Report(ctx context.Context) ([]byte, error) {
 		if name == finalityOverdue && !strings.HasSuffix(a.Kind, twice) || name == notPinned { // there are days until a leg lacks it, and then it is overdue
 			level = "warn"
 		}
-		alarms[a.Subject+": "+name] = [3]string{level, a.Subject + ": " + a.Kind + ", since " + a.Since.UTC().Format("2006-01-02 15:04") + " UTC",
+		text := a.Subject + ": " + a.Kind + ", since " + a.Since.UTC().Format("2006-01-02 15:04") + " UTC"
+		if name == outcomeLate {
+			text += fmt.Sprintf(" (%d minutes)", now.Sub(a.Since)/time.Minute)
+		}
+		key := [2]string{a.Subject, a.Kind}
+		if x, ok := w.details.Load(key); ok {
+			text += ": " + x.(string)
+		}
+		delete(over, key)
+		alarms[a.Subject+": "+name] = [3]string{level, text,
 			"docker logs of the outcome worker, the lines with this name"}
+	}
+	for k := range over { // it has ended, or nobody was called yet: then the next look says it again
+		w.details.Delete(k)
 	}
 	var others *[]store.Elsewhere
 	if w.Others != nil {

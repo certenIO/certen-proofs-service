@@ -119,6 +119,8 @@ type Worker struct {
 	beats  sync.Map // *Chain: when its last round ended
 	gate   sync.Mutex
 	waited int64 // how many had to wait for a connection until now
+	// details are what the report adds to some troubles, by subject and kind. After a start they come with the next look.
+	details sync.Map
 }
 
 func (w *Worker) now() time.Time {

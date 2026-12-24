@@ -29,11 +29,15 @@ const (
 var waiting = []string{"state_pending", "awaiting_committee", "awaiting_next_epoch", "window_too_far", "kernel_not_deployed", "kernel_code_unknown",
 	"not_the_kernels_account", "payloads_do_not_match", "kernel_salt_unknown"}
 
-const outcomeOf = "the outcome of "
+// outcomeOf begins a name of its own: another trouble with the outcome, such as Corrected, must not end together with this one.
+const outcomeOf = "the wait for the outcome of "
 
 // late calls a person for every leg of the chain whose end stands in a final block since ten minutes, and that has not come as far as this worker brings
-// the legs of that chain (Ends).
+// the legs of that chain (Ends). It asks no node, so it can tell also while the chain is silent, by the last final block that was seen.
 func (w *Worker) late(ctx context.Context, c *Chain) error {
+	if c.final == 0 { // since the start the chain has said nothing: nobody knows what is final, and so nothing is over either
+		return nil
+	}
 	ends := w.Ends[c.ID]
 	if ends == "" {
 		ends = store.Built
@@ -75,7 +79,7 @@ func (w *Worker) late(ctx context.Context, c *Chain) error {
 			continue
 		}
 		due[about] = true
-		if err := w.trouble(ctx, about, outcomeLate, fmt.Sprintf("%s, the final block of chain %d is %d, and the leg is %q %s, not %s", why, c.ID, c.final, s.Phase, s.Hold, ends)); err != nil {
+		if err := w.trouble(ctx, about, outcomeLate, fmt.Sprintf("on chain %d %s, the final block is %d, and the leg is %q %s, not %s", c.ID, why, c.final, s.Phase, s.Hold, ends)); err != nil {
 			return err
 		}
 	}
@@ -105,8 +109,14 @@ func (w *Worker) finality(ctx context.Context, c *Chain) error {
 	if err != nil {
 		return err
 	}
+	list, err := w.Store.Corrections(ctx)
+	if err != nil {
+		return err
+	}
+	lines := store.ByLeg(list)
 	var worst time.Duration
 	var about store.Leg
+	var unknown error // of a leg; the others are looked at all the same
 	n := 0
 	for _, l := range legs {
 		if l.ChainID != c.ID {
@@ -119,14 +129,21 @@ func (w *Worker) finality(ctx context.Context, c *Chain) error {
 		if s.Phase != store.Verified && s.Phase != store.Writing && s.Phase != store.Written {
 			continue // late sees to it
 		}
-		old := w.now().Sub(time.Unix(int64(s.Time), 0))
+		began := time.Unix(int64(s.Time), 0)
+		for _, x := range store.Stand(s, lines[l.Key]).Changes { // what holds now has evidence of its own, and nobody could make any before it was found
+			if x.At.After(began) {
+				began = x.At
+			}
+		}
+		old := w.now().Sub(began)
 		if old <= c.FinalityWithin {
 			continue
 		}
 		if w.Level3 != nil {
 			has, err := w.Level3(ctx, l, s)
 			if err != nil {
-				return err
+				unknown = errors.Join(unknown, fmt.Errorf("%s: %w", subject(l.Key), err))
+				continue
 			}
 			if has {
 				continue
@@ -137,6 +154,9 @@ func (w *Worker) finality(ctx context.Context, c *Chain) error {
 		}
 	}
 	name := fmt.Sprintf("the finality of chain %d", c.ID)
+	if n == 0 && unknown != nil { // what was known stays
+		return unknown
+	}
 	if n == 0 {
 		return w.Store.TroubleOver(ctx, name)
 	}
@@ -144,8 +164,8 @@ func (w *Worker) finality(ctx context.Context, c *Chain) error {
 	if worst > 2*c.FinalityWithin {
 		kind += twice
 	}
-	return errors.Join(w.Store.TroubleOver(ctx, name, kind),
-		w.trouble(ctx, name, kind, fmt.Sprintf("%d legs without level 3; the oldest is %s, for %s", n, subject(about.Key), worst.Round(time.Minute))))
+	return errors.Join(unknown, w.Store.TroubleOver(ctx, name, kind),
+		w.trouble(ctx, name, kind, fmt.Sprintf("%d legs without level 3 after %s; the oldest is %s, for %s", n, c.FinalityWithin, subject(about.Key), worst.Round(time.Minute))))
 }
 
 // Pins looks once an hour, until ctx ends, whether the live contracts on which the finality of the chains rests are pinned, and calls a person when one is
@@ -186,11 +206,12 @@ func (w *Worker) pins(ctx context.Context, id uint64, unpinned func(ctx context.
 }
 
 // sameEvidence holds two builds of a leg's evidence against each other: whoever builds it, and whenever, makes the same bytes. was is the state before is.
-// The hash of a build is remembered while a leg is held in between. What the verifier has refused does not count: another version is to build it otherwise.
+// The hash of a build is remembered, with its deciding block, while a leg is held in between. A build for another block is another outcome and no contradiction:
+// the chain has replaced the block, or the second look has found the right one. What the verifier has refused does not count: another version is to build it otherwise.
 func (w *Worker) sameEvidence(ctx context.Context, l store.Leg, was, is store.State) error {
-	about := "the evidence of " + subject(l.Key)
+	about, kind := Contradiction(l.Key, is.Block)
 	if was.Evidence != "" && was.Refused == "" && was.Evidence != is.Evidence {
-		if _, err := w.Store.Trouble(ctx, about, was.Evidence, w.now(), 1<<62); err != nil { // a mark, and never an alarm
+		if _, err := w.Store.Trouble(ctx, about, was.Evidence+" "+was.BlockHash, w.now(), 1<<62); err != nil { // a mark, and never an alarm
 			return err
 		}
 	}
@@ -202,11 +223,21 @@ func (w *Worker) sameEvidence(ctx context.Context, l store.Leg, was, is store.St
 		return err
 	}
 	for _, x := range all {
-		if x.Subject == about && strings.HasPrefix(x.Kind, "0x") && x.Kind != is.Evidence {
-			return w.trouble(ctx, about, fmt.Sprintf("%s:%d:%d", contradiction, l.ChainID, is.Block), fmt.Sprintf("it was %s, and now it is %s", x.Kind, is.Evidence))
+		if core, block, ok := strings.Cut(x.Kind, " "); ok && x.Subject == about && block == is.BlockHash && core != is.Evidence {
+			return w.trouble(ctx, about, kind, Differ(core, is.Evidence))
 		}
 	}
 	return nil
+}
+
+// Contradiction names the trouble that two builds of a leg's evidence for one deciding block have different cores. It has no patience, and only a person ends it.
+func Contradiction(k store.Key, block uint64) (about, kind string) {
+	return "the evidence of " + subject(k), fmt.Sprintf("%s:%d:%d", contradiction, k.ChainID, block)
+}
+
+// Differ is what a person hears of it.
+func Differ(was, is string) string {
+	return fmt.Sprintf("the core of the evidence was %s, and now it is %s", was, is)
 }
 
 // database calls a person when connections to the database, or locks in it, are waited for all the time.
