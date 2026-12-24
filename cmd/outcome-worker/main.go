@@ -1,10 +1,13 @@
-// Command outcome-worker says of kernel legs, with evidence, whether they ran or can never run. It writes nothing to Accumulate.
+// Command outcome-worker says of kernel legs, with evidence, whether they ran or can never run. With "writer" in the config it also writes the permanent
+// entry of each leg to Accumulate; without, nothing.
 //
 //	outcome-worker leg --config FILE --chain ID --kernel ADDR --kind N --tx HASH [--out DIR]   one leg, without a database
 //	outcome-worker add --config FILE --chain ID --kernel ADDR --kind N --tx HASH               put a leg into the database
 //	outcome-worker run --config FILE                                                           all legs of the database, until stopped
+//	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --entry HASH --ruling same_outcome|entry_wrong --operator NAME --reason TEXT [--evidence FILE]
+//	                                                                                              what an operator says of an entry on the account that is not the worker's
 //
-// add and run take the database from OUTCOME_DATABASE_URL.
+// add, run and rule take the database from OUTCOME_DATABASE_URL.
 package main
 
 import (
@@ -29,12 +32,14 @@ import (
 
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/accwrite"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/verify"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
 	"github.com/certen/proofs-service/pkg/strictjson"
 )
@@ -63,6 +68,10 @@ type Config struct {
 	Payments []feed.List `json:"payments"`
 	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
 	Verifier string `json:"verifier"`
+	// VerifierNode is the program that runs it, such as /usr/bin/node. "": the file runs by itself.
+	VerifierNode string `json:"verifierNode"`
+	// Writer is who writes the entries, where, and for which chains. Missing: nobody, and the worker ends at the evidence.
+	Writer *accwrite.Config `json:"writer"`
 	// Gateway hears how far each leg is, when it is set (https://host), and may be asked for a list of payments. Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
 	Gateway string `json:"gateway"`
 	// Report is the file that says, twice a minute, what a person must look at: for the watch that calls one.
@@ -82,8 +91,8 @@ func main() {
 }
 
 func command(ctx context.Context, args []string, out io.Writer, every time.Duration) error {
-	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" {
-		return errors.New("say leg, add or run")
+	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "rule" {
+		return errors.New("say leg, add, run or rule")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	config := f.String("config", "", "the config file")
@@ -98,6 +107,15 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	}
 	if args[0] == "leg" {
 		f.StringVar(&dir, "out", "", "the folder for the files (default: outcome-<tx>)")
+	}
+	var r store.Ruling
+	var file string
+	if args[0] == "rule" {
+		f.StringVar(&r.EntryTx, "entry", "", "the hash of the transaction that holds the entry")
+		f.StringVar(&r.Ruling, "ruling", "", "same_outcome or entry_wrong")
+		f.StringVar(&r.Operator, "operator", "", "who says so")
+		f.StringVar(&r.Reason, "reason", "", "why")
+		f.StringVar(&file, "evidence", "", "the entry's evidence, a file of the form zkev-file/1")
 	}
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -137,6 +155,27 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	}
 	if by := elsewhere(c)[k.ChainID]; by != "" {
 		return fmt.Errorf("the legs of chain %d are served by %s, not by this worker", k.ChainID, by)
+	}
+	if c.Writer != nil && c.Verifier == "" {
+		return errors.New("the config: a writer needs the separate verifier, for nothing is written without its word")
+	}
+	if args[0] == "rule" {
+		if r.Key, r.EntryTx = k, "0x"+strings.TrimPrefix(strings.ToLower(r.EntryTx), "0x"); c.Writer == nil {
+			return errors.New("the config has no writer")
+		}
+		var evidence []byte
+		if file != "" {
+			if evidence, err = os.ReadFile(file); err != nil {
+				return err
+			}
+		}
+		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		say := func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }
+		return rule(ctx, c, p, r, evidence, say)
 	}
 	if args[0] == "run" {
 		if build() == "" {
@@ -232,6 +271,27 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		go func() { f.Run(feeding, every); close(fed) }()
 		defer func() { stop(); <-fed }() // before the store is closed
 	}
+	if c.Writer != nil {
+		v, err := program(c)
+		if err != nil {
+			return err
+		}
+		for _, id := range c.Writer.Chains {
+			if w.Chains[id] == nil {
+				return fmt.Errorf("the config opens chain %d for the writer, and has no such chain", id)
+			}
+		}
+		x, err := accwrite.New(ctx, accwrite.Writer{Config: *c.Writer, Nodes: c.Accumulate, Store: s, Log: say, Name: w.Build, Beat: func() { w.Beat("writer") },
+			Gate: func(ctx context.Context, l store.Leg) (*worker.Verified, error) { return w.Gate(ctx, v, l) }})
+		if err != nil {
+			return err
+		}
+		w.Beat("writer")
+		writing, stop := context.WithCancel(ctx)
+		wrote := make(chan struct{})
+		go func() { defer close(wrote); x.Run(writing, every) }()
+		defer func() { stop(); <-wrote }() // before the store is closed
+	}
 	if c.Report != "" {
 		reporting, stop := context.WithCancel(ctx)
 		reported := make(chan struct{})
@@ -251,6 +311,31 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	err = w.Run(ctx, every)
 	<-ended // before the store is closed
 	return err
+}
+
+// program is the separate verifier as the config names it.
+func program(c Config) (verify.Program, error) {
+	raw, err := os.ReadFile(c.Verifier)
+	if err != nil {
+		return verify.Program{}, fmt.Errorf("the verifier: %w", err)
+	}
+	return verify.Program{Node: c.VerifierNode, File: c.Verifier, Hash: evidence.Hash(raw), Releases: c.ReleaseList, Timeout: 2 * time.Minute}, nil
+}
+
+func rule(ctx context.Context, c Config, s store.Store, r store.Ruling, evidence []byte, say func(string, ...any)) error {
+	v, err := program(c)
+	if err != nil {
+		return err
+	}
+	w, err := accwrite.New(ctx, accwrite.Writer{Config: *c.Writer, Nodes: c.Accumulate, Store: s, Log: say})
+	if err != nil {
+		return err
+	}
+	if err := w.Rule(ctx, r, v, evidence); err != nil {
+		return err
+	}
+	say("%s: entry %s: %s, says %s", worker.Subject(r.Key), r.EntryTx, r.Ruling, r.Operator)
+	return nil
 }
 
 // before gives the legs that another writer serves, from the report of the last run: names only, for the feed reads each payment from Accumulate.
