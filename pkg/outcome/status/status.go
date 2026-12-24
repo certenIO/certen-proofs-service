@@ -44,6 +44,7 @@ type message struct {
 	BlockHash      string `json:"blockHash,omitempty"`
 	ExecuteTx      string `json:"executeTx,omitempty"`
 	EvidenceSHA256 string `json:"evidenceSha256,omitempty"`
+	EntryTx        string `json:"entryTx,omitempty"` // of phase 9. The gateway takes no hash and no position of the entry; both stand in the store
 }
 
 // MaxNumber is the greatest number that the gateway can read. Nothing can be told of a leg whose window ends later.
@@ -82,7 +83,8 @@ func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Pu
 	} else {
 		m.Reason = s.Reason
 	}
-	done := s.Phase == store.Built || s.Phase == store.Verified
+	way := []string{store.Built, store.Verified, store.Writing, store.Written}
+	done := slices.Contains(way, s.Phase)
 	if s.Status == rules.Executed && s.Tx != "" && !slices.ContainsFunc(said, store.Decided) {
 		seen := m
 		seen.Phase = "seen"
@@ -96,11 +98,17 @@ func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Pu
 		}
 	}
 	if done {
-		phases := []message{m, m, m}
-		phases[1].Phase, phases[1].EvidenceSHA256 = store.Built, strings.TrimPrefix(s.Evidence, "0x")
-		phases[2].Phase, phases[2].EvidenceSHA256 = store.Verified, phases[1].EvidenceSHA256
-		if s.Phase == store.Built {
-			phases = phases[:2]
+		phases := []message{m}
+		for _, name := range way[:slices.Index(way, s.Phase)+1] {
+			x := m
+			x.Phase, x.EvidenceSHA256 = name, strings.TrimPrefix(s.Evidence, "0x")
+			if name == store.Writing && s.Phase != name { // an entry that stood there already was not on its way
+				continue
+			}
+			if name == store.Written {
+				x.EntryTx = strings.TrimPrefix(s.EntryTx, "0x")
+			}
+			phases = append(phases, x)
 		}
 		for _, m := range phases { // a phase is news once
 			if raw := body(m); !has(raw) {

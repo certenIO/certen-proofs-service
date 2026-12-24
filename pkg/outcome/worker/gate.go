@@ -191,17 +191,35 @@ func (a *verdict) says(leg store.Leg, s store.State) bool {
 
 // note writes a state down together with what the gateway is to hear of it.
 func (w *Worker) note(ctx context.Context, leg store.Leg, s store.State) error {
-	in, err := accumulate.Open(leg.Record.Transaction)
-	if err != nil {
-		return err
-	}
-	before, err := w.Store.Pushes(ctx, leg.Key)
-	if err != nil {
-		return err
-	}
-	news, err := status.News(leg, in.Legs, s, before)
+	news, err := News(ctx, w.Store, leg, s)
 	if err != nil {
 		return err
 	}
 	return w.Store.SetState(ctx, leg.Key, s, news...)
+}
+
+// News is what the gateway is to hear of a state, to be written together with it.
+func News(ctx context.Context, from store.Store, leg store.Leg, s store.State) ([][]byte, error) {
+	in, err := accumulate.Open(leg.Record.Transaction)
+	if err != nil {
+		return nil, err
+	}
+	before, err := from.Pushes(ctx, leg.Key)
+	if err != nil {
+		return nil, err
+	}
+	return status.News(leg, in.Legs, s, before)
+}
+
+// SaysTheSame is whether the separate verifier has called a file with this evidence verified, for this leg and with this outcome. It is for an entry
+// whose evidence is not ours: s is our outcome, with the hash that the entry names (DESIGN 4).
+func SaysTheSame(line []byte, leg store.Leg, s store.State) error {
+	var a verdict
+	if err := a.read(line); err != nil {
+		return err
+	}
+	if a.Verdict != "verified" || !a.says(leg, s) {
+		return fmt.Errorf("the separate verifier says %.20q, and not our outcome of that evidence", a.Verdict)
+	}
+	return nil
 }

@@ -46,12 +46,14 @@ type Elsewhere struct {
 	By      string `json:"by"`
 }
 
-// Phases of DESIGN 2.1 that the worker sets before it writes to Accumulate. A leg without an answer has none.
+// Phases of DESIGN 2.1. A leg without an answer has none.
 const (
 	Open     = ""
 	Observed = "observed"
 	Built    = "evidence_built"
 	Verified = "verified" // set by the gate only
+	Writing  = "writing"  // claimed, and the transaction may be on its way
+	Written  = "written"  // the entry was read back from the account
 	Held     = "held"
 )
 
@@ -69,6 +71,8 @@ type State struct {
 	Final                 bool   // the deciding block is certain: on a chain with one operator the committee has signed for it
 	Refused               string // the versions of worker and verifier when the gate refused the file
 	Retry                 uint64 // when the gate may be asked again about a file that it could not judge, in seconds
+	EntryHash, EntryTx    string // of a written leg: its entry, the transaction that holds it, and its place on the account's main chain
+	EntryPosition         uint64
 }
 
 // Push is a message for the gateway about a leg. ID gives the order in which they were made.
@@ -88,7 +92,7 @@ const (
 // ErrAbsent: there is no such row.
 var ErrAbsent = errors.New("not in the store")
 
-// ErrDecided: the leg has gone further than this. What is verified is changed by the gate only, and what is written by nobody; and a message that a
+// ErrDecided: the leg has gone further than this. What is verified is changed by the gate and the writer only, and what is written by nobody; and a message that a
 // leg was seen is not told after its outcome. Somebody was late.
 var ErrDecided = errors.New("the leg has gone further")
 
@@ -106,8 +110,8 @@ func phase(body []byte) string {
 
 // goes is the rule of ErrDecided, for both stores. said are the messages made before.
 func goes(was, is State, said, pushes [][]byte) error {
-	last := []string{Verified, "writing", "written"}
-	gate := was.Phase == Verified && is.Phase == Held && is.Evidence != "" && is.Evidence == was.Evidence
+	last := []string{Verified, Writing, Written}
+	gate := (was.Phase == Verified || was.Phase == Writing) && is.Phase == Held && is.Evidence != "" && is.Evidence == was.Evidence
 	if slices.Index(last, is.Phase) < slices.Index(last, was.Phase) && !gate ||
 		slices.ContainsFunc(said, Decided) && slices.ContainsFunc(pushes, func(b []byte) bool { return phase(b) == "seen" }) {
 		return ErrDecided
@@ -141,6 +145,15 @@ type Store interface {
 	Pushes(context.Context, Key) ([]Push, error)                          // all ever made for a leg, in order
 	WaitingPushes(context.Context) ([]Push, error)                        // in order, without the legs that have a refused one
 	EndPush(ctx context.Context, id int64, end string) error
+
+	// Of the writer: see claims.go. Claim, GiveUp and Land change the leg's state in the same write, or do nothing.
+	Unwritten(context.Context) ([]Leg, error)
+	Claim(ctx context.Context, c WriteBack, s State, pushes ...[]byte) error
+	GiveUp(ctx context.Context, id int64, at uint64, s State, pushes ...[]byte) error
+	Land(ctx context.Context, c WriteBack, s State, pushes ...[]byte) error
+	WriteBacks(ctx context.Context, state string) ([]WriteBack, error)
+	Rule(context.Context, Ruling) error
+	Rulings(context.Context) ([]Ruling, error)
 
 	PutFile(ctx context.Context, hash string, raw []byte) error
 	File(ctx context.Context, hash string) ([]byte, error)
@@ -188,6 +201,8 @@ type Memory struct {
 	files    map[string][]byte // files, hops and transactions, by a name with their kind
 	progress map[place]progress
 	troubles map[[2]string]*trouble
+	claims   []WriteBack
+	rulings  []Ruling
 }
 
 type trouble struct{ since, alarmed time.Time }
@@ -241,9 +256,16 @@ func (m *Memory) State(_ context.Context, k Key) (State, error) {
 func (m *Memory) SetState(_ context.Context, k Key, s State, pushes ...[]byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.setState(k, s, pushes)
+}
+
+func (m *Memory) setState(k Key, s State, pushes [][]byte) error {
 	was, ok := m.states[k]
 	if !ok {
 		return ErrAbsent
+	}
+	if (s.Phase == Written) != (s.EntryTx != "") || (s.EntryTx == "") != (s.EntryHash == "") {
+		return errors.New("a leg is written when its entry is known, and only then")
 	}
 	var said [][]byte
 	for _, p := range m.pushes {

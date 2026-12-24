@@ -9,6 +9,9 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
+// Beat says that something which works beside the chains' rounds has done a round. From the first time on, the report grows old when it hangs.
+func (w *Worker) Beat(name string) { w.beats.Store(name, w.now()) }
+
 // Report says what a person must look at, in the form of the watch: {"at": unix seconds, "alarms": {name: [level, text, first step]}}. Its time is the
 // end of the chain's round that ended longest ago, so that the report of a worker of which one chain hangs grows old too. servedElsewhere are the
 // legs that another writer serves, by its name; without a feed, and until the feed has read the store, it is not there.

@@ -118,3 +118,97 @@ CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_evidence FOR EACH R
 CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_evidence FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
 
 COMMIT;
+
+-- What the writer of the permanent entries keeps (C07 DESIGN.md 3.1 and 4). Everything from here on is run alone on a database that has the tables
+-- above already: Migrate does that, and changes no row.
+BEGIN;
+
+ALTER TABLE kernel_leg_outcomes
+    ADD COLUMN entry_hash     text CHECK (entry_hash ~ '^0x[0-9a-f]{64}$'),
+    ADD COLUMN entry_tx       text CHECK (entry_tx ~ '^0x[0-9a-f]{64}$'),
+    ADD COLUMN entry_position numeric(20,0) CHECK (entry_position >= 0),
+    ADD CONSTRAINT written_has_its_entry CHECK ((phase IS NOT DISTINCT FROM 'written') = (entry_tx IS NOT NULL)
+        AND (entry_tx IS NULL) = (entry_hash IS NULL) AND (entry_tx IS NULL) = (entry_position IS NULL));
+
+-- A row is made, with the signed envelope in it, before anything is sent, and only its bytes are ever sent. `written`: the entry was read back from the
+-- account. `not_sent`: a block of the account's partition later than expire exists, and the whole account does not have the transaction, so it never will.
+CREATE TABLE kernel_write_backs (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    chain_id        numeric(20,0) NOT NULL,
+    kernel          text NOT NULL,
+    kind            smallint NOT NULL,
+    tx_hash         text NOT NULL,
+    state           text NOT NULL CHECK (state IN ('claimed', 'written', 'not_sent')),
+    account         text NOT NULL,
+    worker          text NOT NULL,
+    entry           bytea NOT NULL,
+    entry_hash      text NOT NULL CHECK (entry_hash = '0x' || encode(sha256(sha256(entry)), 'hex')),
+    -- NULL: the entry stood on the account before it was claimed
+    envelope        bytea,
+    envelope_tx     text UNIQUE CHECK (envelope_tx ~ '^0x[0-9a-f]{64}$'),
+    expire          numeric(20,0),
+    -- where the entry was read back
+    accumulate_tx   text CHECK (accumulate_tx ~ '^0x[0-9a-f]{64}$'),
+    position        numeric(20,0) CHECK (position >= 0),
+    receipt         jsonb,
+    -- the time of the partition when the claim was given up
+    given_up_at     numeric(20,0),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    ended_at        timestamptz,
+    FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes,
+    CHECK ((envelope IS NULL) = (envelope_tx IS NULL) AND (envelope IS NULL) = (expire IS NULL)),
+    CHECK (state = 'written' OR envelope IS NOT NULL),
+    CHECK ((state = 'written') = (accumulate_tx IS NOT NULL) AND (state = 'written') = (position IS NOT NULL) AND (state = 'written') = (receipt IS NOT NULL)),
+    CHECK ((state = 'not_sent') = (given_up_at IS NOT NULL) AND (given_up_at IS NULL OR given_up_at > expire))
+);
+-- One claim for each leg, for ever, but for those that can come to nothing any more.
+CREATE UNIQUE INDEX one_claim ON kernel_write_backs (chain_id, kernel, kind, tx_hash) WHERE state <> 'not_sent';
+CREATE INDEX ON kernel_write_backs (state, id);
+
+CREATE FUNCTION kernel_claim_rules() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.state <> 'claimed' THEN
+        RAISE EXCEPTION 'a claim that has ended does not change';
+    END IF;
+    IF (NEW.id, NEW.chain_id, NEW.kernel, NEW.kind, NEW.tx_hash, NEW.account, NEW.worker, NEW.entry, NEW.entry_hash, NEW.envelope, NEW.envelope_tx, NEW.expire, NEW.created_at)
+        IS DISTINCT FROM
+       (OLD.id, OLD.chain_id, OLD.kernel, OLD.kind, OLD.tx_hash, OLD.account, OLD.worker, OLD.entry, OLD.entry_hash, OLD.envelope, OLD.envelope_tx, OLD.expire, OLD.created_at) THEN
+        RAISE EXCEPTION 'what was claimed does not change';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER claim_rules BEFORE UPDATE ON kernel_write_backs FOR EACH ROW EXECUTE FUNCTION kernel_claim_rules();
+CREATE TRIGGER no_delete BEFORE DELETE ON kernel_write_backs FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_write_backs FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
+-- What an operator has said of an entry on the account that is not the one this worker would write (DESIGN 4).
+CREATE TABLE kernel_outcome_rulings (
+    id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    chain_id       numeric(20,0) NOT NULL,
+    kernel         text NOT NULL,
+    kind           smallint NOT NULL,
+    tx_hash        text NOT NULL,
+    entry_tx       text NOT NULL CHECK (entry_tx ~ '^0x[0-9a-f]{64}$'),
+    entry_position numeric(20,0) NOT NULL CHECK (entry_position >= 0),
+    ruling         text NOT NULL CHECK (ruling IN ('same_outcome', 'entry_wrong')),
+    operator       text NOT NULL CHECK (operator <> ''),
+    reason         text NOT NULL CHECK (reason <> ''),
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (chain_id, kernel, kind, tx_hash, entry_tx)
+);
+CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_outcome_rulings FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_outcome_rulings FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
+-- Who may write the worker's rows may write these: the login that has it for the messages gets it here, without a hand step.
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE ON kernel_write_backs TO %I', who);
+        EXECUTE format('GRANT SELECT, INSERT ON kernel_outcome_rulings TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;

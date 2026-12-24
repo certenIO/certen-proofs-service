@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -82,8 +83,37 @@ func TestPostgres(t *testing.T) {
 	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "tables") {
 		t.Fatalf("a database without the tables: %v", err)
 	}
-	do(store.Schema)
+	// A database of the worker before the writer: its tables, its grants and its rows. It takes the additions and loses nothing.
+	before, _, _ := strings.Cut(store.Schema, "-- What the writer of the permanent entries keeps")
+	do(before)
 	do("GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA " + name + " TO " + name)
+	do(`INSERT INTO kernel_leg_outcomes (chain_id, kernel, kind, tx_hash, leg_index, accumulate_operators, accumulate_record, phase, hold_reason)
+		VALUES (77, '0x' || repeat('cd', 20), 1, '0x' || repeat('ef', 32), 0, 2, '{}', 'held', 'old')`)
+	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
+		t.Fatalf("a database without the new tables: %v", err)
+	}
+	owner, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := owner.Query()
+	q.Set("search_path", name)
+	owner.RawQuery = q.Encode()
+	as, err := sql.Open("postgres", owner.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer as.Close()
+	for range 2 {
+		if err := store.Migrate(ctx, as); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var phase string
+	if err := one.QueryRowContext(ctx, "SELECT hold_reason FROM kernel_leg_outcomes WHERE chain_id = 77 AND entry_tx IS NULL").Scan(&phase); err != nil || phase != "old" {
+		t.Fatal("the old row is not what it was: ", phase, err)
+	}
+	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 77")
 	if _, err := open(nil); err == nil || !strings.Contains(err.Error(), "superuser") {
 		t.Fatalf("the administrator's login: %v", err)
 	}
@@ -93,6 +123,7 @@ func TestPostgres(t *testing.T) {
 	}
 	defer p.Close()
 	conformance(t, p)
+	databaseRules(t, one)
 	if err := p.Alone(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -109,10 +140,143 @@ func TestPostgres(t *testing.T) {
 	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "owns the tables") {
 		t.Fatalf("the owner of a table: %v", err)
 	}
-	for _, q := range []string{"DELETE FROM kernel_evidence", "UPDATE kernel_evidence SET size = 1", "TRUNCATE kernel_evidence CASCADE"} {
+	for _, q := range []string{"DELETE FROM kernel_evidence", "UPDATE kernel_evidence SET size = 1", "TRUNCATE kernel_evidence CASCADE",
+		"DELETE FROM kernel_write_backs", "TRUNCATE kernel_write_backs", "DELETE FROM kernel_outcome_rulings", "UPDATE kernel_outcome_rulings SET reason = 'x'", "TRUNCATE kernel_outcome_rulings"} {
 		if _, err := one.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "append-only") {
 			t.Errorf("%s: %v", q, err)
 		}
+	}
+}
+
+// claims is what the writer needs of a store: at most one claim that can still come to something, and nothing sent that changes.
+func claims(t *testing.T, s store.Store, verified store.State, a, b store.Leg) {
+	t.Helper()
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	bad := func(err, want error) {
+		t.Helper()
+		if err == nil || want != nil && !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+	}
+	phase := func(l store.Leg, want string) {
+		t.Helper()
+		st, err := s.State(ctx, l.Key)
+		ok(err)
+		if st.Phase != want {
+			t.Fatalf("%s, want %s", st.Phase, want)
+		}
+	}
+	ok(s.AddLeg(ctx, a))
+	ok(s.AddLeg(ctx, b))
+	ok(s.SetState(ctx, a.Key, verified))
+	entry := []byte("entry")
+	first := sha256.Sum256(entry)
+	twice := sha256.Sum256(first[:])
+	claim := func(l store.Leg, tx string) store.WriteBack {
+		return store.WriteBack{Key: l.Key, Account: "acc://a", Worker: "w", Entry: entry, EntryHash: "0x" + hex.EncodeToString(twice[:]), Envelope: []byte(`{"x":1}`),
+			EnvelopeTx: "0x" + strings.Repeat(tx, 32), Expire: 1000}
+	}
+	writing := verified
+	writing.Phase = store.Writing
+	naked := claim(a, "a0")
+	naked.Envelope = nil
+	bad(s.Claim(ctx, naked, writing), nil)
+	phase(a, store.Verified)
+	ok(s.Claim(ctx, claim(a, "a1"), writing, []byte("w")))
+	bad(s.Claim(ctx, claim(a, "a2"), writing), store.ErrClaimed) // a second one of the leg
+	ok(s.SetState(ctx, b.Key, verified))
+	bad(s.Claim(ctx, claim(b, "a1"), writing), store.ErrClaimed) // the same transaction for another leg
+	phase(b, store.Verified)                                     // all or nothing
+	open, err := s.WriteBacks(ctx, store.Claimed)
+	ok(err)
+	if len(open) != 1 || open[0].Key != a.Key || string(open[0].Envelope) != `{"x":1}` || open[0].Expire != 1000 || string(open[0].Entry) != "entry" || open[0].State != store.Claimed {
+		t.Fatalf("%+v", open)
+	}
+	held := verified
+	held.Phase, held.Hold, held.Retry = store.Held, store.SubmitUnknown, 1
+	bad(s.GiveUp(ctx, open[0].ID, 1000, held), nil) // not after its end
+	phase(a, store.Writing)
+	ok(s.GiveUp(ctx, open[0].ID, 1001, held))
+	bad(s.GiveUp(ctx, open[0].ID, 1002, held), store.ErrAbsent)
+	phase(a, store.Held)
+	ok(s.SetState(ctx, a.Key, verified))
+	ok(s.Claim(ctx, claim(a, "a3"), writing))
+	written := verified
+	written.Phase, written.EntryHash, written.EntryTx, written.EntryPosition = store.Written, claim(a, "a3").EntryHash, "0x"+strings.Repeat("a3", 32), 0
+	land := claim(a, "a3")
+	land.Tx, land.Position = written.EntryTx, 0
+	bad(s.Land(ctx, land, written), nil) // without a receipt
+	land.Receipt = []byte(`{"anchor": "0x01"}`)
+	ok(s.Land(ctx, land, written))
+	phase(a, store.Written)
+	bad(s.Claim(ctx, claim(a, "a4"), writing), store.ErrClaimed)
+	bad(s.Land(ctx, land, written), store.ErrClaimed)
+	// one that stood on the account already
+	there := land
+	there.Key, there.Tx, there.Position = b.Key, "0x"+strings.Repeat("b1", 32), 7
+	stood := written
+	stood.EntryTx, stood.EntryPosition = there.Tx, 7
+	ok(s.Land(ctx, there, stood))
+	rows, err := s.WriteBacks(ctx, store.Landed)
+	ok(err)
+	if len(rows) != 2 || rows[0].EnvelopeTx == "" || rows[0].Tx != land.Tx || rows[1].Envelope != nil || rows[1].Position != 7 || len(rows[1].Receipt) == 0 || rows[1].Since.IsZero() {
+		t.Fatalf("%+v", rows)
+	}
+	left, err := s.Unwritten(ctx)
+	ok(err)
+	for _, l := range left {
+		if l.Key == a.Key || l.Key == b.Key {
+			t.Fatal("a written leg is due")
+		}
+	}
+	r := store.Ruling{Key: a.Key, EntryTx: land.Tx, Position: 3, Ruling: store.SameOutcome, Operator: "o", Reason: "r"}
+	ok(s.Rule(ctx, r))
+	bad(s.Rule(ctx, r), store.ErrClaimed)
+	for _, edit := range []func(*store.Ruling){func(r *store.Ruling) { r.Ruling = "x" }, func(r *store.Ruling) { r.Operator = "" }, func(r *store.Ruling) { r.Reason = "" }} {
+		x := r
+		x.EntryTx = there.Tx
+		edit(&x)
+		bad(s.Rule(ctx, x), nil)
+	}
+	all, err := s.Rulings(ctx)
+	ok(err)
+	if !reflect.DeepEqual(all, []store.Ruling{r}) {
+		t.Fatalf("%+v", all)
+	}
+}
+
+// The rules stand in the database, not only in the code: whoever has the worker's login cannot break them.
+func databaseRules(t *testing.T, one *sql.Conn) {
+	t.Helper()
+	for q, want := range map[string]string{
+		"UPDATE kernel_write_backs SET worker = 'x' WHERE state = 'written'":                           "has ended",
+		"UPDATE kernel_write_backs SET state = 'claimed', given_up_at = NULL WHERE state = 'not_sent'": "has ended",
+		"UPDATE kernel_leg_outcomes SET phase = 'written' WHERE phase = 'evidence_built'":              "written_has_its_entry",
+	} {
+		if _, err := one.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+	insert := `INSERT INTO kernel_write_backs (chain_id, kernel, kind, tx_hash, state, account, worker, entry, entry_hash, envelope, envelope_tx, expire)
+		SELECT chain_id, kernel, kind, tx_hash, 'claimed', 'a', 'w', '\x01', '0x' || encode(sha256(sha256('\x01')), 'hex'), '\x02', '0x' || repeat($1, 64), 1000 FROM kernel_leg_outcomes WHERE phase = 'verified' OR phase IS NULL LIMIT 1`
+	if _, err := one.ExecContext(ctx, insert, "7"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := one.ExecContext(ctx, insert, "8"); err == nil || !strings.Contains(err.Error(), "one_claim") {
+		t.Errorf("a second claim: %v", err)
+	}
+	for _, q := range []string{"envelope = '\\x03'", "expire = 5000", "entry = '\\x05', entry_hash = '0x' || encode(sha256(sha256('\\x05')), 'hex')", "envelope_tx = '0x' || repeat('9', 64)"} {
+		if _, err := one.ExecContext(ctx, "UPDATE kernel_write_backs SET "+q+" WHERE state = 'claimed'"); err == nil || !strings.Contains(err.Error(), "does not change") {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+	if _, err := one.ExecContext(ctx, "UPDATE kernel_write_backs SET state = 'not_sent', given_up_at = 1000 WHERE state = 'claimed'"); err == nil {
+		t.Error("given up before its end")
 	}
 }
 
@@ -244,12 +408,17 @@ func conformance(t *testing.T, s store.Store) {
 	ok(s.SetState(ctx, turn.Key, refused))
 	ok(s.SetState(ctx, turn.Key, verified))
 	written := verified
-	written.Phase = "written"
+	written.Phase = store.Written
+	if err := s.SetState(ctx, turn.Key, written); err == nil {
+		t.Fatal("written, and nobody knows where")
+	}
+	written.EntryHash, written.EntryTx, written.EntryPosition = "0x"+strings.Repeat("11", 32), "0x"+strings.Repeat("22", 32), 0
 	ok(s.SetState(ctx, turn.Key, written))
 	for _, x := range []store.State{{}, held, built, refused, verified} {
 		decided(x)
 	}
 	same(len(said(s.Pushes(ctx, turn.Key))), told+1)
+	claims(t, s, verified, leg("e1", 1), leg("e2", 1))
 
 	late := a
 	late.Record.Time++

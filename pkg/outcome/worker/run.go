@@ -30,6 +30,8 @@ var patience = map[string]time.Duration{
 	"payloads_do_not_match": 24 * time.Hour, "kernel_salt_unknown": 24 * time.Hour,
 	// A certificate or another file beside the evidence may be what is missing.
 	"evidence_unverifiable": 3 * time.Hour,
+	// It lasts until the chain has been read once more.
+	"contradictory_entry": 3 * time.Hour,
 	// These are no holds, but standstills.
 	noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
@@ -68,6 +70,9 @@ func (w *Worker) trouble(ctx context.Context, subject, kind, detail string) erro
 	}
 	return err
 }
+
+// Subject is the name of a leg in troubles and in the log.
+func Subject(k store.Key) string { return subject(k) }
 
 func subject(k store.Key) string {
 	return fmt.Sprintf("leg %s of kernel %s on chain %d, kind %d", k.TxHash, k.Kernel, k.ChainID, k.Kind)
@@ -176,8 +181,23 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	if was.Refused != "" && was.Refused == w.Build || was.Hold == crashed {
 		return false, w.trouble(after, subject(l.Key), was.Hold, was.Detail)
 	}
+	if store.OfWriter(was.Hold) {
+		return false, nil // the evidence is good, and the writer goes on by itself
+	}
 	if l.Operators < w.Operators { // it was taken under another config; with more operators' word it goes on
 		return false, w.trouble(after, subject(l.Key), tooFew, fmt.Sprintf("the Accumulate nodes of %d operators gave it, and the config wants %d", l.Operators, w.Operators))
+	}
+	if c := w.Chains[l.ChainID]; c != nil && was.Hold == store.Checking {
+		// Another entry stands on the account. Before anybody is called, everything about the leg is read from the chain again.
+		all := []common.Address{common.HexToAddress(l.Kernel)}
+		for _, r := range w.Releases {
+			for _, row := range r.On(c.ID) {
+				all = append(all, common.HexToAddress(row.LightClient), common.HexToAddress(row.Anchor))
+			}
+		}
+		if err := w.doubt(after, c, l.Key, all...); err != nil {
+			return false, err
+		}
 	}
 	var is store.State
 	err = w.safely(func() (err error) { is, err = w.Judge(ctx, l); return err })
