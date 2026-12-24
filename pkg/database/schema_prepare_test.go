@@ -20,13 +20,16 @@ import (
 
 	"github.com/lib/pq"
 
+	"github.com/certen/proofs-service/pkg/identity"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
 // ownDatabases are the packages whose statements run against a database of their own, not the shared certen_proofs:
 // each is prepared against a throwaway database built from that package's schema (TestRepositorySQLPreparesAgainstSharedSchema).
 var ownDatabases = map[string]string{
-	"pkg/outcome/store/": store.Schema, // the outcome worker's database (OUTCOME_DATABASE_URL), C07 DESIGN 3.0
+	"pkg/outcome/store/":     store.Schema,    // the outcome worker's database (OUTCOME_DATABASE_URL), C07 DESIGN 3.0
+	"pkg/outcome/lifecycle/": store.Schema,    // reads the outcome worker's database (C07 WP8)
+	"pkg/identity/":          identity.Schema, // the proof service's own tables of proven identities (C10)
 }
 
 // openCondition is a statement fragment that ends where a run-time condition is appended.
