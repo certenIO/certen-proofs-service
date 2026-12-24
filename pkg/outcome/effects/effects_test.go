@@ -500,9 +500,15 @@ func TestASlotIsProvenFromTheState(t *testing.T) {
 	if again, err := ReadSlots(s, d); err != nil || !reflect.DeepEqual(again, want) {
 		t.Errorf("read again: %+v %v", again, err)
 	}
-	last := s.Nodes[len(s.Nodes)-1]
-	last[len(last)-1] ^= 1
-	if again, err := ReadSlots(s, d); err == nil && reflect.DeepEqual(again, want) {
-		t.Error("a changed proof reads as before")
+	_, used, err := s.Read(d.want()) // each once, and only what lies on a path: a node gives more, and a copy that is left would do
+	if s.Nodes = used; err != nil || len(used) == 0 {
+		t.Fatal(len(used), err)
+	}
+	for i, n := range s.Nodes {
+		n[len(n)-1] ^= 1
+		if again, err := ReadSlots(s, d); err == nil {
+			t.Errorf("node %d of %d is changed and the proof gives %+v", i, len(s.Nodes), again)
+		}
+		n[len(n)-1] ^= 1
 	}
 }
