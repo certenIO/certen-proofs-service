@@ -649,7 +649,7 @@ func TestStart(t *testing.T) {
 		"another authority":    {func(w *world) { w.l.authority = "acc://x.acme/book" }, "authority"},
 		"a key nobody named":   {func(w *world) { w.l.keys = append(w.l.keys, hashName(keyOf(7))) }, "does not name"},
 		"our key is not there": {func(w *world) { w.l.keys = w.l.keys[1:] }, "not on"},
-		"one operator":         {func(w *world) { w.nodes = w.nodes[:1] }, "two operators"},
+		"one operator":         {func(w *world) { w.nodes = w.nodes[:1] }, "whatever accumulateOperators"},
 		"one node is away":     {func(w *world) { w.nodes[1].set(func(string, map[string]any, map[string]any) error { return errDead }) }, "two operators"},
 		"no seed":              {func(w *world) { w.key += "x" }, "key file"},
 		"two signatures": {func(w *world) {
@@ -776,5 +776,29 @@ func TestRule(t *testing.T) {
 	}
 	if all, _ := w.store.Alarms(ctx); len(all) != 0 {
 		t.Fatal(all)
+	}
+}
+
+// C07-A6, offline: legs came for a day and nobody wrote. More than one batch, half of them written before by a worker whose store did not hear of it.
+func TestBacklog(t *testing.T) {
+	w := newWorld(t)
+	var legs []store.Leg
+	for i := range 25 {
+		legs = append(legs, w.leg(w.store, base, byte(i+1), ""))
+	}
+	w.passes(w.start(), 4)
+	w.store = store.NewMemory()
+	legs = nil
+	for i := range 50 {
+		legs = append(legs, w.leg(w.store, base, byte(i+1), ""))
+	}
+	w.l.block(24 * time.Hour)
+	x := w.start()
+	w.passes(x, 6)
+	for _, l := range legs {
+		w.written(l)
+	}
+	if w.l.submitted != 50 {
+		t.Error(w.l.submitted)
 	}
 }

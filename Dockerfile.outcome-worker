@@ -8,11 +8,14 @@ RUN echo "$COMMIT" | grep -Eqx '[0-9a-f]{40}' || { echo "say --build-arg COMMIT=
 WORKDIR /src
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X main.commit=$COMMIT" -o /outcome-worker ./cmd/outcome-worker \
- && grep -q "$COMMIT" /outcome-worker
+ && grep -q "$COMMIT" /outcome-worker \
+ && CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /schemamigrate ./cmd/schemamigrate
 
-FROM alpine:3.19
-RUN apk add --no-cache ca-certificates && adduser -D -H worker
-COPY --from=builder /outcome-worker /usr/local/bin/outcome-worker
+# node runs the separate verifier (certen-verify wants 22 or later), which is not in the image: the config names its file. schemamigrate is for the owner
+# of the database, before a new version starts: docker run --entrypoint schemamigrate -e DATABASE_URL <image> -outcome
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates nodejs && adduser -D -H worker && node -e 'process.exit(+process.versions.node.split(".")[0] < 22)'
+COPY --from=builder /outcome-worker /schemamigrate /usr/local/bin/
 USER worker
 ENTRYPOINT ["outcome-worker"]
 CMD ["run", "--config", "/etc/outcome-worker/config.json"]
