@@ -144,7 +144,7 @@ CREATE TABLE kernel_write_backs (
     entry           bytea NOT NULL,
     entry_hash      text NOT NULL CHECK (entry_hash = '0x' || encode(sha256(sha256(entry)), 'hex')),
     -- NULL: the entry stood on the account before it was claimed
-    envelope        bytea,
+    envelope        bytea CHECK (envelope <> ''),
     envelope_tx     text UNIQUE CHECK (envelope_tx ~ '^0x[0-9a-f]{64}$'),
     expire          numeric(20,0),
     -- where the entry was read back
