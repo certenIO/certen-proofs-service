@@ -39,7 +39,7 @@ Vectors: `TestGovernanceValidatorVectorsGiveTheValidatorsVerdicts` runs the vali
 validator's verdict for each.
 
 Operational cost of the choice: the binary now links the validator's dependency graph (tens of MB larger than the 10 MB it was),
-a cold `go mod download` takes minutes, and `go.mod` states Go 1.26.10 (the first toolchain with the standard-library fixes
+a cold `go mod download` takes minutes, and `go.mod` states Go 1.26.12 (the first toolchain with the standard-library fixes
 that `.github/workflows/govulncheck.yml` enforces).
 
 ## Request
