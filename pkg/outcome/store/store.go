@@ -153,8 +153,12 @@ type Store interface {
 	All(context.Context) ([]Leg, error)  // every leg, oldest first
 	State(context.Context, Key) (State, error)
 	SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error // all or nothing; never back, see ErrDecided
-	Pushes(context.Context, Key) ([]Push, error)                          // all ever made for a leg, in order
-	WaitingPushes(context.Context) ([]Push, error)                        // in order, without the legs that have a refused one
+	// PutStates puts rebuilt states into the rows of their legs, all or none, also back: see the package rebuild. No worker may run meanwhile.
+	PutStates(ctx context.Context, rows map[Key]State) error
+	// EachFile gives every file of evidence to do, one at a time, until an error.
+	EachFile(ctx context.Context, do func(hash string, raw []byte) error) error
+	Pushes(context.Context, Key) ([]Push, error)   // all ever made for a leg, in order
+	WaitingPushes(context.Context) ([]Push, error) // in order, without the legs that have a refused one
 	EndPush(ctx context.Context, id int64, end string) error
 
 	// Of the writer: see claims.go. Claim, GiveUp and Land change the leg's state in the same write, or do nothing.
@@ -373,6 +377,35 @@ func (m *Memory) PutFile(_ context.Context, hash string, raw []byte) error {
 	return m.put("file/"+hash, raw)
 }
 func (m *Memory) File(_ context.Context, hash string) ([]byte, error) { return m.get("file/" + hash) }
+func (m *Memory) EachFile(_ context.Context, do func(string, []byte) error) error {
+	m.mu.Lock()
+	files := maps.Clone(m.files)
+	m.mu.Unlock()
+	for name, raw := range files {
+		if hash, ok := strings.CutPrefix(name, "file/"); ok {
+			if err := do(hash, raw); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// PutStates is that of Postgres.
+func (m *Memory) PutStates(_ context.Context, rows map[Key]State) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, s := range rows {
+		if _, ok := m.states[k]; !ok {
+			return ErrAbsent
+		}
+		if _, ok := m.files["file/"+s.File]; !ok || (s.Phase == Written) != (s.EntryTx != "") {
+			return errors.New("a row without its file or its entry")
+		}
+	}
+	maps.Copy(m.states, rows)
+	return nil
+}
 func (m *Memory) PutHop(_ context.Context, chainID uint64, client string, from, to uint64, raw []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

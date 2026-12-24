@@ -192,19 +192,6 @@ func (p *Postgres) within(ctx context.Context, do func(*sql.Tx) error) error {
 }
 
 func setState(ctx context.Context, tx *sql.Tx, k Key, s State, pushes [][]byte) error {
-	var block, at, size, retry, position any
-	if s.BlockHash != "" {
-		block, at = n(s.Block), n(s.Time)
-	}
-	if s.Evidence != "" {
-		size = s.Size
-	}
-	if s.Retry != 0 {
-		retry = n(s.Retry)
-	}
-	if s.EntryTx != "" {
-		position = n(s.EntryPosition)
-	}
 	var was State // the row stays locked until the end
 	err := tx.QueryRowContext(ctx, `SELECT coalesce(phase, ''), coalesce(evidence_sha256, '') FROM kernel_leg_outcomes
 		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4 FOR UPDATE`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash).Scan(&was.Phase, &was.Evidence)
@@ -227,15 +214,7 @@ func setState(ctx context.Context, tx *sql.Tx, k Key, s State, pushes [][]byte) 
 	if err = goes(was, s, said, pushes); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
-			status = nullif($8, ''), reason = nullif($9, ''), authorization_status = nullif($10, ''), effects = nullif($11, ''), deciding_block = $12,
-			deciding_block_hash = nullif($13, ''), evm_tx = nullif($14, ''), leaf = nullif($15, ''), evidence_sha256 = nullif($16, ''), evidence_size = $17,
-			updated_at = $18, deciding_block_time = $19, file_sha256 = nullif($20, ''), refused_by = nullif($21, ''), final = $22, retry_at = $23,
-			entry_hash = nullif($24, ''), entry_tx = nullif($25, ''), entry_position = $26
-		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, s.Phase, s.Hold, s.Detail, s.Status,
-		s.Reason, s.Authorization, s.effectsText(), block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused, s.Final, retry,
-		s.EntryHash, s.EntryTx, position)
-	if err != nil {
+	if err = putState(ctx, tx, k, s); err != nil {
 		return err
 	}
 	for _, body := range pushes {
@@ -245,6 +224,70 @@ func setState(ctx context.Context, tx *sql.Tx, k Key, s State, pushes [][]byte) 
 		}
 	}
 	return nil
+}
+
+func putState(ctx context.Context, tx *sql.Tx, k Key, s State) error {
+	var block, at, size, retry, position any
+	if s.BlockHash != "" {
+		block, at = n(s.Block), n(s.Time)
+	}
+	if s.Evidence != "" {
+		size = s.Size
+	}
+	if s.Retry != 0 {
+		retry = n(s.Retry)
+	}
+	if s.EntryTx != "" {
+		position = n(s.EntryPosition)
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE kernel_leg_outcomes SET phase = nullif($5, ''), hold_reason = nullif($6, ''), hold_detail = nullif($7, ''),
+			status = nullif($8, ''), reason = nullif($9, ''), authorization_status = nullif($10, ''), effects = nullif($11, ''), deciding_block = $12,
+			deciding_block_hash = nullif($13, ''), evm_tx = nullif($14, ''), leaf = nullif($15, ''), evidence_sha256 = nullif($16, ''), evidence_size = $17,
+			updated_at = $18, deciding_block_time = $19, file_sha256 = nullif($20, ''), refused_by = nullif($21, ''), final = $22, retry_at = $23,
+			entry_hash = nullif($24, ''), entry_tx = nullif($25, ''), entry_position = $26
+		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, s.Phase, s.Hold, s.Detail, s.Status,
+		s.Reason, s.Authorization, s.effectsText(), block, s.BlockHash, s.Tx, s.Leaf, s.Evidence, size, now(), at, s.File, s.Refused, s.Final, retry,
+		s.EntryHash, s.EntryTx, position)
+	return err
+}
+
+// PutStates writes rebuilt rows in one transaction. It does not ask how far a row was: what was lost is what it is there for.
+func (p *Postgres) PutStates(ctx context.Context, rows map[Key]State) error {
+	return p.within(ctx, func(tx *sql.Tx) error {
+		for k, s := range rows {
+			var there bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM kernel_leg_outcomes WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4)`,
+				n(k.ChainID), k.Kernel, k.Kind, k.TxHash).Scan(&there); err != nil {
+				return err
+			}
+			if !there {
+				return ErrAbsent
+			}
+			if err := putState(ctx, tx, k, s); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (p *Postgres) EachFile(ctx context.Context, do func(string, []byte) error) error {
+	rows, err := p.db.QueryContext(ctx, `SELECT sha256, bytes FROM kernel_evidence ORDER BY sha256`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var hash string
+		var raw []byte
+		if err := rows.Scan(&hash, &raw); err != nil {
+			return err
+		}
+		if err := do(hash, raw); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 const ofLeg = `chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4`

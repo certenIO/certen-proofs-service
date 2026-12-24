@@ -44,6 +44,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
 	final "github.com/certen/proofs-service/pkg/outcome/finality"
+	"github.com/certen/proofs-service/pkg/outcome/rebuild"
 	"github.com/certen/proofs-service/pkg/outcome/reconcile"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/serve"
@@ -117,15 +118,15 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if len(args) > 0 && args[0] == "verifier" {
 		return serveVerifier(ctx, args[1:], out)
 	}
-	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "rule" && args[0] != "close" {
-		return errors.New("say leg, add, run, rule, close or verifier")
+	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "rule" && args[0] != "close" && args[0] != "rebuild" {
+		return errors.New("say leg, add, run, rule, close, rebuild or verifier")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	config := f.String("config", "", "the config file")
 	var k store.Key
 	var kind uint
 	var dir string
-	if args[0] != "run" && args[0] != "close" {
+	if args[0] != "run" && args[0] != "close" && args[0] != "rebuild" {
 		f.Uint64Var(&k.ChainID, "chain", 0, "the chain's id")
 		f.StringVar(&k.Kernel, "kernel", "", "the kernel's address")
 		f.UintVar(&kind, "kind", 1, "1 EXECUTE, 2 CONTROL")
@@ -142,6 +143,10 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		f.StringVar(&r.Operator, "operator", "", "who says so")
 		f.StringVar(&r.Reason, "reason", "", "why")
 		f.StringVar(&file, "evidence", "", "the entry's evidence, a file of the form zkev-file/1")
+	}
+	var genesis bool
+	if args[0] == "rebuild" {
+		f.BoolVar(&genesis, "from-genesis", false, "make the rows of all finished legs anew from what is kept beside them; it must be said")
 	}
 	var about string
 	if args[0] == "close" {
@@ -222,6 +227,20 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		}
 		defer p.Close()
 		return end(ctx, c, p, about, r.Operator, r.Reason, func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) })
+	}
+	if args[0] == "rebuild" {
+		if !genesis || c.Verifier == "" {
+			return errors.New("rebuild wants --from-genesis, and the separate verifier in the config, which reads the outcomes out of the evidence")
+		}
+		p, err := store.OpenPostgres(ctx, os.Getenv("OUTCOME_DATABASE_URL"))
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		if err := p.Alone(ctx); err != nil {
+			return err
+		}
+		return rows(ctx, c, p, func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) })
 	}
 	if args[0] == "run" {
 		if build() == "" {
@@ -569,6 +588,20 @@ var networks = func() string {
 		}
 	}
 	return ""
+}
+
+// rows makes the lifecycle rows anew: see the package rebuild.
+func rows(ctx context.Context, c Config, s store.Store, say func(string, ...any)) error {
+	v, err := program(c, say)
+	if err != nil {
+		return err
+	}
+	r, err := rebuild.Rebuild(ctx, s, v)
+	if err != nil {
+		return err
+	}
+	say("%d finished legs, %d of their rows were made anew; %d legs are not finished, and the rounds of the worker go on with them", r.Finished, r.Changed, r.Open)
+	return nil
 }
 
 func rule(ctx context.Context, c Config, s store.Store, r store.Ruling, evidence []byte, say func(string, ...any)) error {

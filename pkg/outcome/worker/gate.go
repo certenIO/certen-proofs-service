@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
@@ -196,6 +197,42 @@ func (w *Worker) Recheck(ctx context.Context, v Verifier, leg store.Leg, s store
 		return nil, err
 	}
 	return &Verified{leg, s, file}, nil
+}
+
+// Reread has the separate verifier read the outcome of a leg out of a file, for a row that was lost. The state has neither phase nor file name.
+func (w *Worker) Reread(ctx context.Context, v Verifier, leg store.Leg, file []byte) (s store.State, err error) {
+	var f struct{ Core json.RawMessage }
+	if err := json.Unmarshal(file, &f); err != nil {
+		return s, fmt.Errorf("%w: %v", ErrOther, err)
+	}
+	line, err := v.Verify(ctx, bytes.Clone(file))
+	if err != nil {
+		return s, err
+	}
+	var a verdict
+	if err := a.read(line); err != nil {
+		return s, err
+	}
+	if o, e := a.Outcome, a.Effects; a.Verdict == "verified" && o != nil && e != nil {
+		text := func(p *string) string {
+			if p == nil {
+				return ""
+			}
+			return *p
+		}
+		number := func(s string) uint64 { n, _ := strconv.ParseUint(s, 10, 64); return n } // says compares
+		s = store.State{Status: o.Status, Reason: text(o.Reason), Authorization: o.Authorization, Effect: e.Verdict, Block: number(o.Block.Number), Time: number(o.Block.Timestamp),
+			BlockHash: o.Block.Hash, Tx: text(o.Transaction), Leaf: o.Leaf, Evidence: evidence.Hash(f.Core), Size: len(f.Core),
+			Declaration: text(e.Declaration), Unmet: store.Numbers(e.Which), Why: text(e.Why)}
+		if a.says(leg, s) {
+			return s, nil
+		}
+	}
+	why := ""
+	if a.Reason != nil {
+		why = *a.Reason
+	}
+	return store.State{}, fmt.Errorf("%w: %.20q %.64q", ErrOther, a.Verdict, why)
 }
 
 // ErrOther: the separate verifier has answered, and did not call this file verified for this leg and outcome.

@@ -32,6 +32,7 @@ func TestMemory(t *testing.T) {
 	finals(t, store.NewMemory())
 	corrections(t, store.NewMemory())
 	fixes(t, store.NewMemory())
+	rebuilt(t, store.NewMemory())
 }
 
 // TestPostgres makes a schema and a login of its own in the database of CERTEN_TEST_DB, and takes both away again. The login may write what the
@@ -132,6 +133,7 @@ func TestPostgres(t *testing.T) {
 	finals(t, p)
 	corrections(t, p)
 	fixes(t, p)
+	rebuilt(t, p)
 	// A row without a declaration is what it was before the worker could judge one, and a row that says something else is no state.
 	l := store.Leg{Key: store.Key{ChainID: 78, Kernel: "0x" + strings.Repeat("ab", 20), Kind: 1, TxHash: "0x" + strings.Repeat("dd", 32)}, Operators: 2}
 	if err := p.AddLeg(ctx, l); err != nil {
