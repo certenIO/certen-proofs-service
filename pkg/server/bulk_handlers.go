@@ -753,7 +753,6 @@ func (h *BulkHandlers) processExportJob(job *ExportJob) {
 		return
 	}
 
-	// The newest of both, up to the limit.
 	kernel, err := h.kernelExports(ctx, job.Request)
 	if err != nil {
 		h.exportMu.Lock()
@@ -763,13 +762,7 @@ func (h *BulkHandlers) processExportJob(job *ExportJob) {
 		h.logger.Printf("Export job %s: %v", job.JobID, err)
 		return
 	}
-	for len(proofs)+len(kernel) > job.Request.Limit {
-		if len(kernel) == 0 || len(proofs) > 0 && proofs[len(proofs)-1].CreatedAt.Before(kernel[len(kernel)-1].payment.At) {
-			proofs = proofs[:len(proofs)-1]
-		} else {
-			kernel = kernel[:len(kernel)-1]
-		}
-	}
+	proofs, kernel = newest(proofs, kernel, job.Request.Limit)
 
 	// When attestations are requested, fetch them for ALL proofs in one query
 	// (keyed by proof_id) instead of issuing one query per proof (N+1).

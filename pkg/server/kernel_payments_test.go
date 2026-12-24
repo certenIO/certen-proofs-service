@@ -238,6 +238,7 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	const evidence = `, evidence_sha256 = '0x` + "c0" + `', file_sha256 = '0x' || encode(sha256('x'), 'hex')`
+	entry := hash64()
 	adi, _, _ := strings.Cut(strings.TrimPrefix(in.Principal, "acc://"), "/")
 	for _, x := range []struct {
 		set, status string
@@ -250,9 +251,18 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 		{"phase = 'held', hold_reason = 'awaiting_committee'", "executed_proof_pending", false},
 		{"phase = 'verified', hold_reason = NULL", "executed_proof_pending", true},
 		{"phase = 'writing'", "executed_proof_pending", true},
-		{"phase = 'written'", "complete", true},
+		{"phase = 'written', entry_position = 7, entry_hash = '0x" + entry + "', entry_tx = '0x" + entry + "'", "complete", true},
 		{"status = 'not_executed', reason = 'window_passed', evm_tx = NULL", "expired", true},
 	} {
+		if strings.Contains(x.set, "entry_tx") {
+			// The writer's migration adds the place of the entry. Before it there is none to show, and every step until here was read without it.
+			if _, body, _ := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id); body["write_back_tx"] != nil {
+				t.Errorf("a write-back out of nowhere: %v", body)
+			}
+			if _, err := outcomes.Exec(`ALTER TABLE kernel_leg_outcomes ADD COLUMN IF NOT EXISTS entry_tx text, ADD COLUMN IF NOT EXISTS entry_hash text, ADD COLUMN IF NOT EXISTS entry_position numeric`); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if x.set != "" {
 			if _, err := outcomes.Exec(`UPDATE kernel_leg_outcomes SET ` + x.set); err != nil {
 				t.Fatal(x.set, err)
@@ -274,14 +284,7 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 			t.Errorf("after %q the list of complete ones is %v", x.set, ids(done))
 		}
 	}
-	// The writer's migration adds the place of the entry; before it there is none to show.
-	if _, body, _ := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id); body["write_back_tx"] != nil {
-		t.Errorf("a write-back out of nowhere: %v", body)
-	}
-	if _, err := outcomes.Exec(`ALTER TABLE kernel_leg_outcomes ADD COLUMN IF NOT EXISTS entry_tx text; UPDATE kernel_leg_outcomes SET entry_tx = '0xe7'`); err != nil {
-		t.Fatal(err)
-	}
-	if _, body, _ := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id); body["write_back_tx"] != "0xe7" {
+	if _, body, _ := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id); body["write_back_tx"] != "0x"+entry {
 		t.Errorf("the write-back is not shown: %v", body)
 	}
 	_, body, _ := getJSON(t, h.HandleListRecent, "/api/v1/intent/recent?limit=1000")
@@ -351,6 +354,15 @@ func TestAnExportHoldsKernelPayments(t *testing.T) {
 	(&BulkHandlers{}).writeCSVExport(&b, old, nil, &ExportJob{Request: &BulkExportRequest{}}, nil)
 	if strings.Contains(b.String(), "kernel") {
 		t.Error(b.String())
+	}
+	// Of two kinds the newest stay: minutes 9 and 5 of the one, 7 and 1 of the other.
+	minute := func(m int) time.Time { return at.Add(time.Duration(m) * time.Minute) }
+	proofs := []database.ProofArtifact{{CreatedAt: minute(9)}, {CreatedAt: minute(5)}}
+	legs := []kernelExport{{payment: lifecycle.Payment{At: minute(7)}}, {payment: lifecycle.Payment{At: minute(1)}}}
+	for limit, want := range [][2]int{{0, 0}, {1, 0}, {1, 1}, {2, 1}, {2, 2}, {2, 2}} {
+		if p, k := newest(proofs, legs, limit); len(p) != want[0] || len(k) != want[1] {
+			t.Errorf("the newest %d: %d and %d, want %v", limit, len(p), len(k), want)
+		}
 	}
 	source.err = errors.New("away")
 	if _, err := h.kernelExports(context.Background(), &BulkExportRequest{}); !errors.As(err, &errKernel{}) {

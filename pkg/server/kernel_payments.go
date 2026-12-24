@@ -319,6 +319,18 @@ func (h *BulkHandlers) kernelExports(ctx context.Context, req *BulkExportRequest
 	return out, nil
 }
 
+// newest cuts two lists, each with its newest first, to the newest of both.
+func newest(proofs []database.ProofArtifact, kernel []kernelExport, limit int) ([]database.ProofArtifact, []kernelExport) {
+	for len(proofs)+len(kernel) > limit {
+		if len(kernel) == 0 || len(proofs) > 0 && proofs[len(proofs)-1].CreatedAt.Before(kernel[len(kernel)-1].payment.At) {
+			proofs = proofs[:len(proofs)-1]
+		} else {
+			kernel = kernel[:len(kernel)-1]
+		}
+	}
+	return proofs, kernel
+}
+
 // WithKernelPayments lets the lifecycle routes give kernel payments.
 func (h *IntentLifecycleHandlers) WithKernelPayments(p KernelPayments) *IntentLifecycleHandlers {
 	h.kernelPayments = p
