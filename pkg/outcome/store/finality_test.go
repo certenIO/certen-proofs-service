@@ -34,8 +34,20 @@ func finals(t *testing.T, s store.Store) {
 	}
 	f := store.Finality{Core: core, Blocks: []store.Block{{Hash: hash("b"), Number: "7", Role: "the deciding block"}}, Level: 1, Waits: "for the chain"}
 	ok(s.SetFinality(ctx, f))
+	accepted := func(raw []byte, want bool) {
+		t.Helper()
+		got, err := s.(interface {
+			Accepted(context.Context, string) ([]byte, error)
+		}).Accepted(ctx, evidence.Hash(raw))
+		if want && (err != nil || !bytes.Equal(got, raw)) || !want && !errors.Is(err, store.ErrAbsent) {
+			t.Fatalf("%s: %q %v", raw, got, err)
+		}
+	}
+	accepted([]byte("no file"), false)
 	serves := func(want []byte) {
 		t.Helper()
+		accepted(file, want != nil) // the leg's own, from the moment that it is verified
+		accepted(better, bytes.Equal(want, better))
 		got, err := s.(interface {
 			Whole(context.Context, string) (string, error)
 		}).Whole(ctx, core)

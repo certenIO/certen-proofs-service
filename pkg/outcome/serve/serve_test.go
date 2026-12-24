@@ -29,14 +29,14 @@ func (b *broken) Whole(c context.Context, h string) (string, error) {
 	return b.Source.Whole(c, h)
 }
 
-func (b *broken) File(c context.Context, h string) ([]byte, error) {
+func (b *broken) Accepted(c context.Context, h string) ([]byte, error) {
 	if b.err != nil {
 		return nil, b.err
 	}
 	if b.file != nil {
 		return b.file, nil
 	}
-	return b.Source.File(c, h)
+	return b.Source.Accepted(c, h)
 }
 
 func TestEvidenceIsGiven(t *testing.T) {
@@ -53,7 +53,7 @@ func TestEvidenceIsGiven(t *testing.T) {
 		return w.Code, w.Body.String()
 	}
 	list, get := "/v1/evidence/"+core[2:]+"/files", "/v1/evidence/"+file[2:]
-	// Only what the separate verifier has verified is named.
+	// Only what the separate verifier has verified is named, and only that is given.
 	for _, phase := range []string{store.Built, store.Held, store.Verified, "writing", "written"} {
 		m := store.NewMemory()
 		is := store.State{Phase: phase, Evidence: core, File: file}
@@ -70,6 +70,9 @@ func TestEvidenceIsGiven(t *testing.T) {
 		}
 		if code, body := ask("GET", list); code != want || want == http.StatusOK && body != `{"core":"`+core[2:]+`","file":"`+file[2:]+`","finalityLevel":1}` {
 			t.Errorf("%s: %d %s", phase, code, body)
+		}
+		if code, body := ask("GET", get); code != want || (body == string(raw)) != (want == http.StatusOK) {
+			t.Errorf("the file, %s: %d %s", phase, code, body)
 		}
 	}
 	if code, body := ask("GET", get); code != http.StatusOK || body != string(raw) {
@@ -120,6 +123,36 @@ func TestStart(t *testing.T) {
 	stop()
 	if _, err := http.Get("http://" + address); err == nil {
 		t.Error("it serves after the stop")
+	}
+}
+
+// A file that stands in the store and that no leg rests on, such as one that the separate verifier has refused or that finality has replaced, is not given.
+func TestOnlyAcceptedFilesAreGiven(t *testing.T) {
+	ctx, m := context.Background(), store.NewMemory()
+	hash := func(s string) string { return evidence.Hash([]byte(s)) }
+	put := func(name string) {
+		if err := m.PutFile(ctx, hash(name), []byte(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"own", "final2", "final3", "made", "refused", "early"} {
+		put(name)
+	}
+	good, bad := store.Key{ChainID: 84532, Kernel: "0x01", Kind: 1, TxHash: "0x02"}, store.Key{ChainID: 84532, Kernel: "0x01", Kind: 1, TxHash: "0x03"}
+	if err := errors.Join(m.AddLeg(ctx, store.Leg{Key: good}), m.AddLeg(ctx, store.Leg{Key: bad}),
+		m.SetState(ctx, good, store.State{Phase: store.Verified, Evidence: hash("core"), File: hash("own")}),
+		m.SetState(ctx, bad, store.State{Phase: store.Held, Hold: "evidence_rejected", Evidence: hash("core2"), File: hash("refused"), Refused: "x"}),
+		m.SetFinality(ctx, store.Finality{Core: hash("core"), Level: 2, File: hash("final2"), By: "x"}),
+		m.SetFinality(ctx, store.Finality{Core: hash("core"), Level: 3, File: hash("final3"), By: "x"}),
+		m.SetFinality(ctx, store.Finality{Core: hash("core2"), Level: 3, File: hash("early"), By: "x"})); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{"own": 200, "final3": 200, "final2": 404, "made": 404, "refused": 404, "early": 404} {
+		w := httptest.NewRecorder()
+		Handler(m, t.Logf).ServeHTTP(w, httptest.NewRequest("GET", "http://x/v1/evidence/"+hash(name)[2:], nil))
+		if w.Code != want || (w.Body.String() == name) != (want == 200) {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
 	}
 }
 

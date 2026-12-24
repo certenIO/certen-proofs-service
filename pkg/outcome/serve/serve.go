@@ -3,6 +3,9 @@
 //	GET /v1/evidence/{sha256 of the core}/files   {"core": "..", "file": "..", "finalityLevel": 3}
 //	GET /v1/evidence/{sha256 of the file}         the bytes
 //
+// Only files that the separate verifier has accepted are given, by either question; the store holds others too, that nobody has judged or that were refused. When
+// finality has replaced a file, it is not there any more: ask for the files again.
+//
 // The file is the newest one. finalityLevel is the level (1, 2 or 3) that the separate verifier gave to every block it rests on, by proofs in that file; 1: the file
 // proves no finality.
 //
@@ -26,7 +29,7 @@ import (
 // Source is the part of a store that is read. Hashes have 0x.
 type Source interface {
 	Whole(ctx context.Context, core string) (file string, err error)
-	File(ctx context.Context, hash string) ([]byte, error)
+	Accepted(ctx context.Context, file string) ([]byte, error)
 	Finality(ctx context.Context, core string) (store.Finality, error)
 }
 
@@ -83,7 +86,7 @@ func Handler(s Source, log func(string, ...any)) http.Handler {
 	})
 	mux.HandleFunc("GET /v1/evidence/{hash}", func(w http.ResponseWriter, r *http.Request) {
 		answer(w, r, func(ctx context.Context, hash string) ([]byte, string, error) {
-			raw, err := s.File(ctx, hash)
+			raw, err := s.Accepted(ctx, hash)
 			if err == nil && evidence.Hash(raw) != hash {
 				err = errors.New("the bytes in the store have another hash")
 			}

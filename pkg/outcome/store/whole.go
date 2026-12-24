@@ -36,3 +36,30 @@ func (p *Postgres) Whole(ctx context.Context, core string) (file string, err err
 	}
 	return file, err
 }
+
+// Accepted gives the bytes of a file that the separate verifier has accepted: the own one of a leg whose evidence is verified, or the newest with finality of
+// its core. ErrAbsent for every other, also when the store has it.
+func (m *Memory) Accepted(_ context.Context, file string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.states {
+		if slices.Contains(passed, s.Phase) && file != "" && (s.File == file || m.finality[s.Evidence].File == file) {
+			if raw, ok := m.files["file/"+file]; ok {
+				return raw, nil
+			}
+		}
+	}
+	return nil, ErrAbsent
+}
+
+// Accepted is that of Memory.
+func (p *Postgres) Accepted(ctx context.Context, file string) (raw []byte, err error) {
+	err = p.db.QueryRowContext(ctx, `SELECT e.bytes FROM kernel_evidence e WHERE e.sha256 = $1 AND (
+		EXISTS (SELECT 1 FROM kernel_leg_outcomes o WHERE o.file_sha256 = $1 AND o.phase IN ($2, $3, $4)) OR
+		EXISTS (SELECT 1 FROM kernel_leg_finality f JOIN kernel_leg_outcomes o ON o.evidence_sha256 = f.evidence_sha256 WHERE f.file_sha256 = $1 AND o.phase IN ($2, $3, $4)))`,
+		file, passed[0], passed[1], passed[2]).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrAbsent
+	}
+	return raw, err
+}
