@@ -13,9 +13,10 @@ import (
 	"github.com/lib/pq"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
-// Reader reads the outcome worker's database, with a login that may read kernel_leg_outcomes and kernel_outcome_corrections and needs nothing else.
+// Reader reads the outcome worker's database, with a login that may read kernel_leg_outcomes, kernel_outcome_corrections and kernel_correction_entries and needs nothing else.
 type Reader struct {
 	DB *sql.DB
 
@@ -62,6 +63,7 @@ type row struct {
 	operators      int
 	found, updated time.Time
 	leg            Leg
+	core           string // also of a leg that is not proven
 }
 
 // read takes the rows in one statement, so that a payment of several legs is read at one moment. only is nil for all.
@@ -82,6 +84,7 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 			&x.operators, &x.found, &x.updated); err != nil {
 			return nil, fmt.Errorf("the outcome worker's database: %w", err)
 		}
+		x.core = l.CoreSHA256
 		if !l.Proven() {
 			l.CoreSHA256, l.FileSHA256 = "", ""
 		}
@@ -95,7 +98,13 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 		return nil, err
 	}
 	for i, x := range all {
-		all[i].leg.Corrections = corrections[[4]string{x.tx, x.kind, x.leg.ChainID, x.leg.Kernel}]
+		if c := corrections[[4]string{x.tx, x.kind, x.leg.ChainID, x.leg.Kernel}]; c != nil {
+			all[i].leg.Corrections = c.told
+			all[i].leg.correct(c.lines, x.core, c.entries)
+			if at := c.told[len(c.told)-1].At; at.After(x.updated) {
+				all[i].updated = at
+			}
+		}
 	}
 	says, err := r.signed(ctx, all)
 	if err != nil {
@@ -128,9 +137,16 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 	return out, nil
 }
 
+// corrected is what there is under one leg.
+type corrected struct {
+	told    []Correction
+	lines   []store.Correction
+	entries map[string]string // of the account, by the evidence of the outcome that they say
+}
+
 // corrections are the lines under the legs, by transaction, kind, chain and kernel. A database that does not have their table yet has none; one that does not let
 // this login read them is a fault, for an outcome is not to be told without its correction.
-func (r *Reader) corrections(ctx context.Context, only []string) (map[[4]string][]Correction, error) {
+func (r *Reader) corrections(ctx context.Context, only []string) (map[[4]string]*corrected, error) {
 	var there bool
 	if err := r.DB.QueryRowContext(ctx, `SELECT to_regclass('kernel_outcome_corrections') IS NOT NULL`).Scan(&there); err != nil {
 		return nil, fmt.Errorf("the outcome worker's database: %w", err)
@@ -139,23 +155,61 @@ func (r *Reader) corrections(ctx context.Context, only []string) (map[[4]string]
 		return nil, nil
 	}
 	rows, err := r.DB.QueryContext(ctx, `SELECT tx_hash, kind::text, chain_id::text, kernel, created_at, about, block_number::text, block_hash, COALESCE(found_hash, ''),
-			COALESCE(outcome->>'Status', ''), COALESCE(outcome->>'Reason', ''), COALESCE(outcome->>'Tx', ''), COALESCE(evidence_sha256, ''), COALESCE(file_sha256, '')
+			COALESCE(outcome->>'Status', ''), COALESCE(outcome->>'Reason', ''), COALESCE(outcome->>'Tx', ''), COALESCE(evidence_sha256, ''), COALESCE(file_sha256, ''),
+			id, outcome, blocks
 		FROM kernel_outcome_corrections WHERE $1::text[] IS NULL OR tx_hash = ANY($1::text[]) ORDER BY id`, pq.Array(only))
 	if err != nil {
 		return nil, fmt.Errorf("the outcome worker's database: %w", err)
 	}
 	defer rows.Close()
-	out := map[[4]string][]Correction{}
+	out := map[[4]string]*corrected{}
 	for rows.Next() {
 		var k [4]string
 		var c Correction
-		if err := rows.Scan(&k[0], &k[1], &k[2], &k[3], &c.At, &c.About, &c.BlockNumber, &c.BlockHash, &c.FoundHash, &c.Status, &c.Reason, &c.EVMTx, &c.CoreSHA256, &c.FileSHA256); err != nil {
+		var line store.Correction
+		var state, blocks []byte
+		if err := rows.Scan(&k[0], &k[1], &k[2], &k[3], &c.At, &c.About, &c.BlockNumber, &c.BlockHash, &c.FoundHash, &c.Status, &c.Reason, &c.EVMTx, &c.CoreSHA256, &c.FileSHA256,
+			&line.ID, &state, &blocks); err != nil {
 			return nil, fmt.Errorf("the outcome worker's database: %w", err)
 		}
 		c.At = c.At.UTC()
-		out[k] = append(out[k], c)
+		line.About, line.Hash, line.Found, line.At = c.About, c.BlockHash, c.FoundHash, c.At
+		if err := json.Unmarshal(blocks, &line.Blocks); err != nil {
+			return nil, fmt.Errorf("the blocks of a correction of %s: %w", k[0], err)
+		}
+		if state != nil {
+			if err := json.Unmarshal(state, &line.State); err != nil {
+				return nil, fmt.Errorf("the outcome of a correction of %s: %w", k[0], err)
+			}
+		}
+		if out[k] == nil {
+			out[k] = &corrected{entries: map[string]string{}}
+		}
+		out[k].told, out[k].lines = append(out[k].told, c), append(out[k].lines, line)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("the outcome worker's database: %w", err)
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	entries, err := r.DB.QueryContext(ctx, `SELECT tx_hash, kind::text, chain_id::text, kernel, evidence_sha256, accumulate_tx FROM kernel_correction_entries
+		WHERE state = 'written' AND ($1::text[] IS NULL OR tx_hash = ANY($1::text[]))`, pq.Array(only))
+	if err != nil {
+		return nil, fmt.Errorf("the outcome worker's database: %w", err)
+	}
+	defer entries.Close()
+	for entries.Next() {
+		var k [4]string
+		var evidence, tx string
+		if err := entries.Scan(&k[0], &k[1], &k[2], &k[3], &evidence, &tx); err != nil {
+			return nil, fmt.Errorf("the outcome worker's database: %w", err)
+		}
+		if out[k] != nil {
+			out[k].entries[evidence] = tx
+		}
+	}
+	if err := entries.Err(); err != nil {
 		return nil, fmt.Errorf("the outcome worker's database: %w", err)
 	}
 	return out, nil

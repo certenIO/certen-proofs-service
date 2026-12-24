@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
 // States of a leg: those of kernel_intent_legs. A leg that this worker does not serve (Midnight) has none, because nobody here knows it.
@@ -47,8 +49,41 @@ type Leg struct {
 	CoreSHA256  string `json:"core_sha256,omitempty"`
 	FileSHA256  string `json:"file_sha256,omitempty"`
 	Final       bool   `json:"-"` // the block that decides is certain
-	// Corrections are what the worker found out after the evidence was finished, the last one at the end. The fields above stay what was written.
+	// Corrections are what the worker found out after the evidence was finished, the last one at the end. The fields above say what holds now: the newest outcome
+	// of the lines, with its own evidence, and write_back_tx is the entry that says it, or empty while there is none.
 	Corrections []Correction `json:"corrections,omitempty"`
+	// First is what the fields above said before the first correction. It stands only when another outcome holds now.
+	First *Outcome `json:"first_outcome,omitempty"`
+	// Unsettled: the chain has replaced a block that the outcome above rests on, and the worker does not know yet what holds.
+	Unsettled bool `json:"unsettled,omitempty"`
+}
+
+// Outcome is an outcome of a leg with its proof.
+type Outcome struct {
+	Status      string `json:"status"`
+	Reason      string `json:"reason,omitempty"`
+	EVMTx       string `json:"evm_tx,omitempty"`
+	WriteBackTx string `json:"write_back_tx,omitempty"`
+	CoreSHA256  string `json:"core_sha256,omitempty"`
+	FileSHA256  string `json:"file_sha256,omitempty"`
+}
+
+// correct puts what holds now in the place of the leg's first outcome. entries are those of the account that say a corrected outcome, by its evidence.
+func (l *Leg) correct(lines []store.Correction, core string, entries map[string]string) {
+	own := store.State{Evidence: core, Status: l.Status, Reason: l.Reason, Tx: l.EVMTx, File: l.FileSHA256}
+	is := store.Stand(own, lines)
+	l.Unsettled = !is.Stands
+	if is.Now.Evidence == own.Evidence {
+		if len(is.Changes) > 0 && entries[own.Evidence] != "" {
+			l.WriteBackTx = entries[own.Evidence] // the first outcome holds again, and the last entry says so
+		}
+		return
+	}
+	l.First = &Outcome{l.Status, l.Reason, l.EVMTx, l.WriteBackTx, l.CoreSHA256, l.FileSHA256}
+	l.Status, l.Reason, l.EVMTx, l.WriteBackTx = is.Now.Status, is.Now.Reason, is.Now.Tx, entries[is.Now.Evidence]
+	if l.CoreSHA256 != "" { // it is proven
+		l.CoreSHA256, l.FileSHA256 = is.Now.Evidence, is.Now.File
+	}
 }
 
 // Correction is a line under a finished leg: the chain has replaced a block that its evidence rests on (block_replaced), has it again (block_restored), or gives

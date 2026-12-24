@@ -83,6 +83,9 @@ func TestNewest(t *testing.T) {
 	}
 	liar := two
 	liar.Was = ran()
+	unnamed, twisted := two, two
+	unnamed.Corrects = first.Hash
+	twisted.Was.Block++
 	elsewhere := one
 	elsewhere.Key.ChainID++
 	for name, x := range map[string]struct {
@@ -96,6 +99,8 @@ func TestNewest(t *testing.T) {
 		"the second alone":                  {[]Correction{two}, first.Hash},
 		"the second before the first":       {[]Correction{two, one}, one.Hash},
 		"one that says another thing of it": {[]Correction{one, liar}, one.Hash},
+		"one that names another entry":      {[]Correction{one, unnamed}, one.Hash},
+		"one with another block of it":      {[]Correction{one, twisted}, one.Hash},
 		"one of another leg":                {[]Correction{elsewhere}, first.Hash},
 	} {
 		if got := Newest(first, x.list); got.Hash != x.want {

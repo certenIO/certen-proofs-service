@@ -294,11 +294,11 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 	if _, body, _ := getJSON(t, h.HandleListByUser, "/api/v1/intent/user/"+adi); !slices.Equal(ids(body), []string{id}) {
 		t.Errorf("the list of %s: %v", adi, ids(body))
 	}
-	// The chain has replaced the block, and gives another outcome: that stands beside what was written, and changes nothing of it.
+	// The chain has replaced the block, and gives another outcome: the payment says what holds now, with its own proof, and what was written first stands beside it.
 	_, before, _ := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id)
 	if _, err := outcomes.Exec(`INSERT INTO kernel_outcome_corrections (chain_id, kernel, kind, tx_hash, about, block_number, block_hash, found_hash, outcome, blocks, evidence_sha256, file_sha256)
 		SELECT chain_id, kernel, kind, tx_hash, 'block_replaced', 9, '0x' || repeat('a1', 32), '0x' || repeat('b2', 32), NULL::jsonb, '[]'::jsonb, NULL, NULL FROM kernel_leg_outcomes
-		UNION ALL SELECT chain_id, kernel, kind, tx_hash, 'outcome', 11, '0x' || repeat('c3', 32), NULL, '{"Status":"executed","Tx":"0xf00d"}', '[]', '0x' || repeat('d4', 32), file_sha256 FROM kernel_leg_outcomes`); err != nil {
+		UNION ALL SELECT chain_id, kernel, kind, tx_hash, 'outcome', 11, '0x' || repeat('c3', 32), NULL, jsonb_build_object('Status', 'executed', 'Tx', '0xf00d', 'Evidence', '0x' || repeat('d4', 32), 'File', file_sha256), '[]', '0x' || repeat('d4', 32), file_sha256 FROM kernel_leg_outcomes`); err != nil {
 		t.Fatal(err)
 	}
 	_, body, raw2 := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id)
@@ -307,8 +307,34 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 			t.Errorf("the correction is not shown, %s: %s", want, raw2)
 		}
 	}
-	if body["status"] != before["status"] || body["write_back_tx"] != before["write_back_tx"] {
-		t.Errorf("what was written has changed: %s", raw2)
+	leg := func(body map[string]any) map[string]any { return body["kernel_legs"].([]any)[0].(map[string]any) }
+	first := map[string]any{}
+	for _, name := range []string{"status", "reason", "evm_tx", "write_back_tx", "core_sha256", "file_sha256"} {
+		if v, ok := leg(before)[name]; ok {
+			first[name] = v
+		}
+	}
+	if now := leg(body); body["status"] != "complete" || now["evm_tx"] != "0xf00d" || now["core_sha256"] != "0x"+strings.Repeat("d4", 32) || now["unsettled"] != nil || !reflect.DeepEqual(now["first_outcome"], first) {
+		t.Errorf("what holds now is not told, or not what was written first: %s", raw2)
+	}
+	if body["write_back_tx"] != nil {
+		t.Errorf("the first entry stands as if it said the outcome of now: %s", raw2)
+	}
+	// Its correction stands on the account.
+	if _, err := outcomes.Exec(`INSERT INTO kernel_correction_entries (chain_id, kernel, kind, tx_hash, evidence_sha256, state, account, worker, entry, entry_hash, accumulate_tx, position, receipt)
+		SELECT chain_id, kernel, kind, tx_hash, '0x' || repeat('d4', 32), 'written', 'acc://w.acme/results', 'test', '{}', '0x' || encode(sha256(sha256('{}')), 'hex'), '0x' || repeat('e5', 32), 7, '{}' FROM kernel_leg_outcomes`); err != nil {
+		t.Fatal(err)
+	}
+	if _, body, raw := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id); body["write_back_tx"] != "0x"+strings.Repeat("e5", 32) {
+		t.Errorf("the entry of the correction is not shown: %s", raw)
+	}
+	// The block is replaced once more, and nobody knows yet by what.
+	if _, err := outcomes.Exec(`INSERT INTO kernel_outcome_corrections (chain_id, kernel, kind, tx_hash, about, block_number, block_hash, found_hash, blocks)
+		SELECT chain_id, kernel, kind, tx_hash, 'block_replaced', 11, '0x' || repeat('c3', 32), '0x' || repeat('b7', 32), '[]' FROM kernel_leg_outcomes`); err != nil {
+		t.Fatal(err)
+	}
+	if _, body, raw := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id); leg(body)["unsettled"] != true || leg(body)["evm_tx"] != "0xf00d" {
+		t.Errorf("it is not told that the outcome is not settled: %s", raw)
 	}
 	// With the worker's database away a legacy intent is read as before, and a kernel payment is not answered from the validator's row.
 	h.WithKernelPayments(&payments{err: errors.New("away")})

@@ -29,9 +29,9 @@ type amend struct {
 	number int // of the change that holds
 }
 
-// amends are the legs for which a correction is to be written, by the store alone. It costs nothing while there are no lines, or the switch is off.
+// amends are the legs of open chains whose outcome of now this store does not have on the account. It costs nothing while there are no lines.
 func (w *Writer) amends(ctx context.Context, lines map[store.Key][]store.Correction, rows []store.WriteBack) (out []amend, err error) {
-	if !w.Corrections || len(lines) == 0 {
+	if len(lines) == 0 {
 		return nil, nil
 	}
 	legs, err := w.Store.All(ctx)
@@ -39,7 +39,7 @@ func (w *Writer) amends(ctx context.Context, lines map[store.Key][]store.Correct
 		return nil, err
 	}
 	for _, l := range legs {
-		if len(lines[l.Key]) == 0 || !w.correcting(l.ChainID) || w.Now().Sub(w.checked[l.Key]) < regate {
+		if len(lines[l.Key]) == 0 || !w.open[l.ChainID] || w.Now().Sub(w.checked[l.Key]) < regate {
 			continue
 		}
 		own, err := w.Store.State(ctx, l.Key)
@@ -125,7 +125,15 @@ func (w *Writer) correct(ctx context.Context, v view, list []amend) (made bool, 
 			}
 			continue
 		}
-		if last.State.Evidence == target.Evidence || last.Same(a.leg.Index, target) { // the account says what holds
+		if i := slices.IndexFunc(v.list, func(x one) bool { return x.tx == a.own.EntryTx }); last.State.Evidence == target.Evidence || last.Hash == first.Hash && first.Same(a.leg.Index, target) {
+			// The leg's entry says what holds: it was written after the block was replaced. So it stands where a correction would.
+			f := v.list[i].entry
+			if err := w.landFix(ctx, v, store.WriteBack{Key: k, Account: w.Account, Worker: w.Name, Evidence: target.Evidence, Entry: f.bytes, EntryHash: first.Hash}, f, a.lines); err != nil {
+				return made, err
+			}
+			continue
+		}
+		if !w.correcting(k.ChainID) {
 			w.checked[k] = w.Now()
 			continue
 		}
@@ -247,7 +255,7 @@ func (w *Writer) landFix(ctx context.Context, v view, c store.WriteBack, f *foun
 		} else if err != nil {
 			return err
 		}
-		w.Log("%s: corrected, entry %d of %s in %s", subject(c.Key), c.Position, w.Account, c.Tx)
+		w.Log("%s: the outcome that holds now is entry %d of %s in %s", subject(c.Key), c.Position, w.Account, c.Tx)
 		return nil
 	})
 }

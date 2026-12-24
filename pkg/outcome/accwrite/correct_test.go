@@ -180,6 +180,12 @@ func TestACorrectionThatIsStopped(t *testing.T) {
 	w.l.mu.Lock()
 	w.l.waiting, w.l.keep = nil, false
 	w.l.mu.Unlock()
+	sent := w.l.submitted
+	w.fix = false // the owner takes it back: what was claimed is not sent any more
+	if w.passes(w.start(), 3); w.l.submitted != sent {
+		t.Fatal("sent with the switch off")
+	}
+	w.fix = true
 	x = w.start() // the same bytes are sent again
 	w.passes(x, 3)
 	w.says(l, append([]string{}, want...)...)
@@ -203,7 +209,7 @@ func TestACorrectionThatIsStopped(t *testing.T) {
 	w.store = store.NewMemory()
 	w.leg(w.store, base, 1, "")
 	w.replaced(l, first.BlockHash, 9)
-	sent := w.l.submitted
+	sent = w.l.submitted
 	w.passes(w.start(), 30)
 	if rows, _ := w.store.Fixes(ctx); len(rows) != 1 || rows[0].State != store.Landed || rows[0].Envelope != nil || w.l.submitted != sent {
 		t.Fatalf("%+v, %d sent", rows, w.l.submitted-sent)
@@ -286,8 +292,12 @@ func TestTheFirstEntrySaysWhatHolds(t *testing.T) {
 	is := w.replaced(l, own.BlockHash, 9)
 	w.passes(x, 5)
 	w.says(l, is.Evidence, "= "+is.Evidence)
-	if s := w.state(l); s.Phase != store.Written || s.Evidence != own.Evidence || s.EntryTx == "" || w.l.submitted != 1 {
+	s := w.state(l)
+	if s.Phase != store.Written || s.Evidence != own.Evidence || s.EntryTx == "" || w.l.submitted != 1 {
 		t.Fatalf("%+v", s)
+	}
+	if rows, _ := w.store.Fixes(ctx); len(rows) != 1 || rows[0].Tx != s.EntryTx || rows[0].Evidence != is.Evidence || !strings.HasSuffix(w.phases(l.Key), " written corrected") {
+		t.Fatalf("the store does not know that the entry says it: %+v, %s", rows, w.phases(l.Key))
 	}
 	w.fix = true
 	w.l.block(time.Minute)
