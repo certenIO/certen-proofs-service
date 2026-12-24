@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,11 +45,12 @@ func (n *noted) PutFile(c context.Context, hash string, raw []byte) error {
 	return n.Store.PutFile(c, hash, raw)
 }
 
-// alarms counts the alarms of a worker from now on, and tells which.
+// alarms counts the alarms of a worker from now on, and tells which. The kernel of the history has run more than the one leg that most tests give to the worker,
+// and it rightly calls for these runs: TestTheRoundTellsAnUnexplainedExecution counts them, and they are left out here.
 func alarms(x *Worker) *[]string {
 	var out []string
 	x.Log = func(f string, a ...any) {
-		if strings.HasPrefix(f, "ALARM") {
+		if strings.HasPrefix(f, "ALARM") && !slices.Contains(a, any(unexplained)) {
 			out = append(out, fmt.Sprintf(f, a...))
 		}
 	}

@@ -2,6 +2,8 @@ package worker
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -147,13 +149,25 @@ func TestTheRoundTellsAnUnexplainedExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := 0
-	for _, a := range all {
-		if a.Kind == unexplained && strings.Contains(a.Subject, fmt.Sprintf(" in block %d on chain %d, of kernel %s", block, base, l.Kernel)) {
-			n++
+	_, logs, err := x.Store.Logs(ctx, base, common.HexToAddress(l.Kernel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, got := map[string]bool{}, map[string]bool{} // every run of the kernel but the leg's own
+	for _, r := range logs {
+		if (r.Topics[0] == executed || r.Topics[0] == controlApplied) && r.Topics[1].Hex() != l.TxHash {
+			want[strangeSubject(l.Kernel, r.TxHash.Hex(), r.BlockNumber, base)] = true
 		}
 	}
-	if n != 1 {
-		t.Fatalf("%+v", all)
+	for _, a := range all {
+		if a.Kind == unexplained {
+			got[a.Subject] = true
+		}
+	}
+	mine := slices.ContainsFunc(slices.Collect(maps.Keys(got)), func(s string) bool {
+		return strings.Contains(s, fmt.Sprintf(" in block %d on chain %d, of kernel %s", block, base, l.Kernel))
+	})
+	if !mine || !maps.Equal(want, got) {
+		t.Fatalf("%v\nwant %v", got, want)
 	}
 }
