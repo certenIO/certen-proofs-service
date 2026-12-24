@@ -2909,6 +2909,7 @@ func (r *ProofArtifactRepository) SearchAuditTrail(ctx context.Context, filter *
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan audit result: %w", err)
 		}
+		s.SortStatus = s.Status
 		var govLevel *string
 		if s.GovernanceLevel != nil {
 			govLevel = s.GovernanceLevel

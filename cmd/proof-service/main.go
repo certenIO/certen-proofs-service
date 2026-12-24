@@ -24,6 +24,8 @@ import (
 
 	"github.com/certen/proofs-service/pkg/config"
 	"github.com/certen/proofs-service/pkg/database"
+	"github.com/certen/proofs-service/pkg/identity"
+	"github.com/certen/proofs-service/pkg/proofrequests"
 	"github.com/certen/proofs-service/pkg/server"
 )
 
@@ -107,13 +109,69 @@ func main() {
 		RateLimitPerMinute: cfg.RateLimitRequests,
 		PinnedIncarnation:  pinnedIncarnation,
 	}, logger)
+	// Proof requests are ended here, without a validator, once PROOF_REQUESTS is on (pkg/proofrequests). While the validators' own fulfiller runs it stays off.
+	var kernelPayments *proofrequests.Kernel
+	if repos != nil {
+		startCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		fulfiller, payments, err := proofrequests.FromEnv(startCtx, os.Getenv, repos, logger)
+		cancel()
+		if err != nil {
+			logger.Fatalf("refusing to start: %v", err)
+		}
+		if kernelPayments = payments; kernelPayments != nil {
+			bundleHandlers.WithKernelPayments(kernelPayments)
+		}
+		if fulfiller != nil {
+			running, stop := context.WithCancel(context.Background())
+			defer stop()
+			go fulfiller.Run(running, 15*time.Second)
+			logger.Printf("Proof requests are ended by this service (on-demand deadline %s, on-cadence %s)", fulfiller.OnDemand, fulfiller.OnCadence)
+		}
+	}
+	// What a signed-in user may see of the kernel payments: those of the identities it has proven (pkg/identity).
+	identityCtx, cancelIdentity := context.WithTimeout(context.Background(), 10*time.Second)
+	identities, err := identity.FromEnv(identityCtx, os.Getenv, logger)
+	cancelIdentity()
+	if err != nil {
+		logger.Fatalf("refusing to start: %v", err)
+	}
+	identityHandlers := server.NewIdentityHandlers(nil, logger)
+	if identities != nil {
+		identityHandlers = server.NewIdentityHandlers(identities, logger)
+	}
+	var seen *server.Viewer
+	if kernelPayments != nil {
+		seen = &server.Viewer{KernelPayments: kernelPayments}
+		if identities != nil {
+			seen.Identities = identities
+		}
+	}
+	// OUTCOME_EVIDENCE_URL: the inner address on which the outcome worker gives its files.
+	evidenceHandlers := server.NewEvidenceHandlers(nil, nil, logger)
+	if v := os.Getenv("OUTCOME_EVIDENCE_URL"); v != "" {
+		if seen == nil {
+			logger.Fatalf("refusing to start: OUTCOME_EVIDENCE_URL needs OUTCOME_DATABASE_URL, which says whose the evidence is")
+		}
+		file, err := server.EvidenceFrom(v)
+		if err != nil {
+			logger.Fatalf("refusing to start: %v", err)
+		}
+		evidenceHandlers = server.NewEvidenceHandlers(seen, file, logger)
+	}
 	bulkHandlers := server.NewBulkHandlers(repos, &server.BulkHandlersConfig{
 		ValidatorID:        cfg.ValidatorID,
 		RateLimitPerMinute: cfg.RateLimitRequests,
 		MaxExportSize:      10000,
 	}, logger)
 	txCenterHandlers := server.NewTransactionCenterHandlers(repos, cfg.ValidatorID, logger)
+	if kernelPayments != nil {
+		txCenterHandlers.WithKernelPayments(seen)
+		bulkHandlers.WithKernelPayments(seen)
+	}
 	lifecycleHandlers := server.NewIntentLifecycleHandlers(repos, logger)
+	if kernelPayments != nil {
+		lifecycleHandlers.WithKernelPayments(seen)
+	}
 
 	// Set up HTTP router
 	mux := http.NewServeMux()
@@ -166,6 +224,9 @@ func main() {
 	mux.HandleFunc("/api/v1/intents/", txCenterHandlers.HandleIntentRouting)
 	mux.HandleFunc("/api/v1/user/", txCenterHandlers.HandleGetUserIntents)
 	mux.HandleFunc("/api/v1/audit/intents", txCenterHandlers.HandleSearchAuditTrail)
+	mux.HandleFunc("/api/v1/identities", identityHandlers.Handle)
+	mux.HandleFunc("/api/v1/identities/", identityHandlers.Handle)
+	mux.HandleFunc("/api/v1/kernel/evidence/", evidenceHandlers.Handle)
 
 	// Proof records the validators write beside each artifact: the Certen anchor proof, the proof's
 	// level record, its external results with their attestations, validator sets and proof requests.

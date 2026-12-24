@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 // IntentLifecycleRepository handles read-only queries for intent lifecycle tracking
@@ -119,8 +121,26 @@ func (r *IntentLifecycleRepository) GetByTxHash(ctx context.Context, txHash stri
 	return r.getOne(ctx, lifecycleByTxHash, TransactionHashKey(txHash))
 }
 
+// KernelIDs are the intents here that are kernel payments. Only validators wrote such rows, so their number does not grow once those are off.
+func (r *IntentLifecycleRepository) KernelIDs(ctx context.Context) ([]string, error) {
+	rows, err := r.client.QueryContext(ctx, `SELECT intent_id FROM intent_lifecycle WHERE intent_id LIKE 'kernel:%'`)
+	if err != nil {
+		return nil, fmt.Errorf("query kernel intents: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan kernel intent: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // ListRecentEnriched returns recent lifecycle records joined with batch_transactions
-func (r *IntentLifecycleRepository) ListRecentEnriched(ctx context.Context, limit int) ([]*IntentLifecycleEnriched, error) {
+func (r *IntentLifecycleRepository) ListRecentEnriched(ctx context.Context, limit int, except ...string) ([]*IntentLifecycleEnriched, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -135,16 +155,17 @@ func (r *IntentLifecycleRepository) ListRecentEnriched(ctx context.Context, limi
 		       bt.amount, bt.token_symbol, bt.account_url
 		FROM intent_lifecycle il
 		LEFT JOIN batch_transactions bt ON bt.intent_id = il.intent_id
+		WHERE il.intent_id <> ALL($1)
 		ORDER BY il.intent_id, bt.id ASC NULLS LAST
 	`
 
 	// Wrap with outer query to apply limit and final ordering
-	wrappedQuery := fmt.Sprintf(`SELECT * FROM (%s) sub ORDER BY created_at DESC LIMIT $1`, query)
-	return r.scanEnrichedRows(ctx, wrappedQuery, limit)
+	wrappedQuery := fmt.Sprintf(`SELECT * FROM (%s) sub ORDER BY created_at DESC LIMIT $2`, query)
+	return r.scanEnrichedRows(ctx, wrappedQuery, pq.Array(append([]string{}, except...)), limit)
 }
 
 // ListByUserEnriched returns lifecycle records for a user joined with batch_transactions
-func (r *IntentLifecycleRepository) ListByUserEnriched(ctx context.Context, userID string, limit int) ([]*IntentLifecycleEnriched, error) {
+func (r *IntentLifecycleRepository) ListByUserEnriched(ctx context.Context, userID string, limit int, except ...string) ([]*IntentLifecycleEnriched, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -159,16 +180,16 @@ func (r *IntentLifecycleRepository) ListByUserEnriched(ctx context.Context, user
 		       bt.amount, bt.token_symbol, bt.account_url
 		FROM intent_lifecycle il
 		LEFT JOIN batch_transactions bt ON bt.intent_id = il.intent_id
-		WHERE il.user_id = $1
+		WHERE il.user_id = $1 AND il.intent_id <> ALL($2)
 		ORDER BY il.intent_id, bt.id ASC NULLS LAST
 	`
 
-	wrappedQuery := fmt.Sprintf(`SELECT * FROM (%s) sub ORDER BY created_at DESC LIMIT $2`, query)
-	return r.scanEnrichedRows(ctx, wrappedQuery, userID, limit)
+	wrappedQuery := fmt.Sprintf(`SELECT * FROM (%s) sub ORDER BY created_at DESC LIMIT $3`, query)
+	return r.scanEnrichedRows(ctx, wrappedQuery, userID, pq.Array(append([]string{}, except...)), limit)
 }
 
 // ListByStatus returns lifecycle records filtered by status
-func (r *IntentLifecycleRepository) ListByStatus(ctx context.Context, status IntentLifecycleStatus, limit int) ([]*IntentLifecycleEnriched, error) {
+func (r *IntentLifecycleRepository) ListByStatus(ctx context.Context, status IntentLifecycleStatus, limit int, except ...string) ([]*IntentLifecycleEnriched, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -183,12 +204,12 @@ func (r *IntentLifecycleRepository) ListByStatus(ctx context.Context, status Int
 		       bt.amount, bt.token_symbol, bt.account_url
 		FROM intent_lifecycle il
 		LEFT JOIN batch_transactions bt ON bt.intent_id = il.intent_id
-		WHERE il.status = $1
+		WHERE il.status = $1 AND il.intent_id <> ALL($2)
 		ORDER BY il.intent_id, bt.id ASC NULLS LAST
 	`
 
-	wrappedQuery := fmt.Sprintf(`SELECT * FROM (%s) sub ORDER BY created_at DESC LIMIT $2`, query)
-	return r.scanEnrichedRows(ctx, wrappedQuery, string(status), limit)
+	wrappedQuery := fmt.Sprintf(`SELECT * FROM (%s) sub ORDER BY created_at DESC LIMIT $3`, query)
+	return r.scanEnrichedRows(ctx, wrappedQuery, string(status), pq.Array(append([]string{}, except...)), limit)
 }
 
 // scanEnrichedRows scans rows from a joined lifecycle + batch_transactions query
