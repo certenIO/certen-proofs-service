@@ -10,6 +10,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/entry"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
 
 func TestOneEntry(t *testing.T) {
