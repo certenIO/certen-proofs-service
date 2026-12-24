@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -42,8 +43,87 @@ func (c Correction) check() error {
 	return nil
 }
 
-// Correct adds a line. The file of an outcome is in the store before.
-func (m *Memory) Correct(_ context.Context, c Correction) error {
+// Change is an outcome of a leg that came to count in the place of the one before.
+type Change struct {
+	Line   int64 // the correction by which it counts
+	State  State
+	Blocks []Block // those that its evidence rests on; none when it is the leg's own
+	// The block of the outcome before that the chain does not have any more, and what it has there.
+	Number      uint64
+	Hash, Found string
+	At          time.Time
+}
+
+// Standing is what the lines of a leg come to.
+type Standing struct {
+	Changes []Change // what came to count after the leg's own outcome, in order
+	Now     State    // the last one, or the own one when there is none. Its file may be another than that of the change: the same outcome was shown anew
+	Blocks  []Block  // those that Now rests on; none when it is the leg's own
+	Stands  bool     // the chain has these blocks, as far as anybody has seen
+}
+
+// Stand reads the lines of one leg, which are all of it. The own outcome counts again when the chain has all its blocks again.
+func Stand(own State, lines []Correction) (out Standing) {
+	of := map[string]int{} // the outcome that rests on a block, by the place of its line; what is not in here is of the own one
+	const mine = -1
+	owner := func(hash string) int {
+		if i, ok := of[hash]; ok {
+			return i
+		}
+		return mine
+	}
+	gone, now := map[string]Correction{}, mine
+	out.Now = own
+	newest := func(i int) (last Correction) { // the block of an outcome that was replaced last
+		for hash, c := range gone {
+			if owner(hash) == i && c.ID > last.ID {
+				last = c
+			}
+		}
+		return last
+	}
+	for i, c := range lines {
+		switch c.About {
+		case Replaced:
+			gone[c.Hash] = c
+		case Restored:
+			was := gone[c.Hash]
+			delete(gone, c.Hash)
+			if now != mine && owner(c.Hash) == mine && newest(mine).ID == 0 {
+				if out.Now.Evidence != own.Evidence {
+					out.Changes = append(out.Changes, Change{Line: c.ID, State: own, Number: c.Number, Hash: was.Found, Found: c.Hash, At: c.At})
+				}
+				now, out.Now, out.Blocks = mine, own, nil
+			}
+		case Outcome:
+			was := newest(now)
+			now = i
+			if of[c.Hash] = i; c.State.Evidence != out.Now.Evidence { // else it is the same outcome, with another file
+				out.Changes = append(out.Changes, Change{Line: c.ID, State: *c.State, Blocks: c.Blocks, Number: was.Number, Hash: was.Hash, Found: was.Found, At: c.At})
+			}
+			for _, b := range c.Blocks {
+				if _, ok := gone[b.Hash]; !ok {
+					of[b.Hash] = i
+				}
+			}
+			out.Now, out.Blocks = *c.State, c.Blocks
+		}
+	}
+	out.Stands = newest(now).ID == 0
+	return out
+}
+
+// ByLeg puts lines under their legs.
+func ByLeg(list []Correction) map[Key][]Correction {
+	out := map[Key][]Correction{}
+	for _, c := range list {
+		out[c.Key] = append(out[c.Key], c)
+	}
+	return out
+}
+
+// Correct adds a line, together with what the gateway is to hear of it. The file of an outcome is in the store before.
+func (m *Memory) Correct(_ context.Context, c Correction, pushes ...[]byte) error {
 	if err := c.check(); err != nil {
 		return err
 	}
@@ -61,7 +141,14 @@ func (m *Memory) Correct(_ context.Context, c Correction) error {
 	}
 	c.ID, c.Blocks, c.At = int64(len(m.corrections)+1), slices.Clone(c.Blocks), now()
 	m.corrections = append(m.corrections, c)
+	m.tell(c.Key, pushes)
 	return nil
+}
+
+func (m *Memory) tell(k Key, pushes [][]byte) {
+	for _, body := range pushes {
+		m.pushes = append(m.pushes, Push{Key: k, ID: int64(len(m.pushes) + 1), Body: body})
+	}
 }
 
 // Corrections are all lines, in the order in which they were added.
@@ -72,7 +159,7 @@ func (m *Memory) Corrections(context.Context) ([]Correction, error) {
 }
 
 // Correct is that of Memory.
-func (p *Postgres) Correct(ctx context.Context, c Correction) error {
+func (p *Postgres) Correct(ctx context.Context, c Correction, pushes ...[]byte) error {
 	if err := c.check(); err != nil {
 		return err
 	}
@@ -88,9 +175,23 @@ func (p *Postgres) Correct(ctx context.Context, c Correction) error {
 	if err != nil {
 		return err
 	}
-	return p.exec(ctx, `INSERT INTO kernel_outcome_corrections (chain_id, kernel, kind, tx_hash, about, block_number, block_hash, found_hash, outcome, blocks, evidence_sha256, file_sha256)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, nullif($8, ''), $9, $10, $11, $12)`, n(c.ChainID), c.Kernel, c.Kind, c.TxHash, c.About, n(c.Number), c.Hash, c.Found, state, string(blocks),
-		evidence, file)
+	return p.within(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO kernel_outcome_corrections (chain_id, kernel, kind, tx_hash, about, block_number, block_hash, found_hash, outcome, blocks, evidence_sha256, file_sha256)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, nullif($8, ''), $9, $10, $11, $12)`, n(c.ChainID), c.Kernel, c.Kind, c.TxHash, c.About, n(c.Number), c.Hash, c.Found, state, string(blocks),
+			evidence, file); err != nil {
+			return err
+		}
+		return tell(ctx, tx, c.Key, pushes)
+	})
+}
+
+func tell(ctx context.Context, tx *sql.Tx, k Key, pushes [][]byte) error {
+	for _, body := range pushes {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO kernel_status_pushes (chain_id, kernel, kind, tx_hash, body) VALUES ($1, $2, $3, $4, $5)`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, body); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Corrections is that of Memory.

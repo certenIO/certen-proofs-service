@@ -31,6 +31,7 @@ func TestMemory(t *testing.T) {
 	conformance(t, store.NewMemory())
 	finals(t, store.NewMemory())
 	corrections(t, store.NewMemory())
+	fixes(t, store.NewMemory())
 }
 
 // TestPostgres makes a schema and a login of its own in the database of CERTEN_TEST_DB, and takes both away again. The login may write what the
@@ -130,6 +131,7 @@ func TestPostgres(t *testing.T) {
 	conformance(t, p)
 	finals(t, p)
 	corrections(t, p)
+	fixes(t, p)
 	// A row without a declaration is what it was before the worker could judge one, and a row that says something else is no state.
 	l := store.Leg{Key: store.Key{ChainID: 78, Kernel: "0x" + strings.Repeat("ab", 20), Kind: 1, TxHash: "0x" + strings.Repeat("dd", 32)}, Operators: 2}
 	if err := p.AddLeg(ctx, l); err != nil {
@@ -170,6 +172,7 @@ func TestPostgres(t *testing.T) {
 		"DELETE FROM kernel_write_backs", "TRUNCATE kernel_write_backs", "DELETE FROM kernel_outcome_rulings", "UPDATE kernel_outcome_rulings SET reason = 'x'", "TRUNCATE kernel_outcome_rulings",
 		"DELETE FROM kernel_alarm_closings", "UPDATE kernel_alarm_closings SET reason = 'x'", "TRUNCATE kernel_alarm_closings",
 		"DELETE FROM kernel_outcome_corrections", "UPDATE kernel_outcome_corrections SET block_number = 1", "TRUNCATE kernel_outcome_corrections",
+		"DELETE FROM kernel_correction_entries", "TRUNCATE kernel_correction_entries",
 		"DELETE FROM proof_finality_capture", "UPDATE proof_finality_capture SET bytes = 'x'", "TRUNCATE proof_finality_capture"} {
 		if _, err := one.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "append-only") {
 			t.Errorf("%s: %v", q, err)

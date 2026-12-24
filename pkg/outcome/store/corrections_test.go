@@ -53,6 +53,21 @@ func corrections(t *testing.T, s store.Store) {
 	if file, err := serves.Whole(ctx, was.Evidence); err != nil || file != was.File {
 		t.Fatal(file, err)
 	}
+	// The file with finality is the newest one of a corrected outcome too.
+	final := []byte("the evidence of now, with finality")
+	ok(s.PutFile(ctx, evidence.Hash(final), final))
+	if _, err := serves.Accepted(ctx, evidence.Hash(final)); !errors.Is(err, store.ErrAbsent) {
+		t.Fatal(err)
+	}
+	ok(s.SetFinality(ctx, store.Finality{Core: is.Evidence, Level: 3, File: evidence.Hash(final), By: "x"}))
+	if file, err := serves.Whole(ctx, is.Evidence); err != nil || file != evidence.Hash(final) {
+		t.Fatal(file, err)
+	}
+	for _, file := range [][]byte{now, final} {
+		if raw, err := serves.Accepted(ctx, evidence.Hash(file)); err != nil || string(raw) != string(file) {
+			t.Fatalf("%s %v", raw, err)
+		}
+	}
 	unknown, same, half, unverified := replaced, replaced, outcome, outcome
 	unknown.TxHash, same.Found, half.State = hash("no leg"), same.Hash, nil
 	built := is

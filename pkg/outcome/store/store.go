@@ -202,8 +202,13 @@ type Store interface {
 	Captures() finality.CaptureStore
 
 	// Of what is said of finished legs afterwards: see corrections.go. Lines are only ever added.
-	Correct(context.Context, Correction) error
+	Correct(ctx context.Context, c Correction, pushes ...[]byte) error
 	Corrections(context.Context) ([]Correction, error)
+	// Of the entries that say it on the account: see fixes.go. None of these changes the leg.
+	ClaimFix(context.Context, WriteBack) error
+	GiveUpFix(ctx context.Context, id int64, at uint64) error
+	LandFix(ctx context.Context, c WriteBack, pushes ...[]byte) error
+	Fixes(context.Context) ([]WriteBack, error)
 }
 
 // ErrMoved: another writer has moved the cursor.
@@ -236,6 +241,7 @@ type Memory struct {
 	captures *finality.MemCaptureStore
 
 	corrections []Correction
+	fixes       []WriteBack // of corrections, on the account
 }
 
 type trouble struct{ since, alarmed time.Time }
@@ -311,9 +317,7 @@ func (m *Memory) setState(k Key, s State, pushes [][]byte) error {
 		return err
 	}
 	m.states[k] = s
-	for _, body := range pushes {
-		m.pushes = append(m.pushes, Push{Key: k, ID: int64(len(m.pushes) + 1), Body: body})
-	}
+	m.tell(k, pushes)
 	return nil
 }
 

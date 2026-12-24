@@ -37,6 +37,7 @@ type world struct {
 	leg    store.Leg
 	is     store.State
 	own    []byte
+	row    *store.State // of the leg, when is and own are those of a corrected outcome
 }
 
 func header(n uint64) *types.Header {
@@ -163,7 +164,11 @@ func (w *world) has(level uint8) store.Finality {
 	if err := short(rests, level); err != nil {
 		w.t.Fatal(err)
 	}
-	if is, _ := w.store.State(ctx, w.leg.Key); is != w.is {
+	want := w.is
+	if w.row != nil {
+		want = *w.row
+	}
+	if is, _ := w.store.State(ctx, w.leg.Key); is != want {
 		w.t.Fatal("the leg's state has changed")
 	}
 	return row

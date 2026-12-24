@@ -317,6 +317,51 @@ CREATE INDEX ON kernel_outcome_corrections (file_sha256) WHERE file_sha256 IS NO
 CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON kernel_outcome_corrections FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
 CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_outcome_corrections FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
 
+-- The entries on the account that correct the entry of a leg: claimed, sent and read back by the rules of kernel_write_backs, with rows of their own.
+CREATE TABLE kernel_correction_entries (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    chain_id        numeric(20,0) NOT NULL,
+    kernel          text NOT NULL,
+    kind            smallint NOT NULL,
+    tx_hash         text NOT NULL,
+    -- of the outcome that it tells
+    evidence_sha256 text NOT NULL CHECK (evidence_sha256 ~ '^0x[0-9a-f]{64}$'),
+    state           text NOT NULL CHECK (state IN ('claimed', 'written', 'not_sent')),
+    account         text NOT NULL,
+    worker          text NOT NULL,
+    entry           bytea NOT NULL,
+    entry_hash      text NOT NULL CHECK (entry_hash = '0x' || encode(sha256(sha256(entry)), 'hex')),
+    -- NULL: it stood on the account before it was claimed
+    envelope        bytea CHECK (envelope <> ''),
+    envelope_tx     text UNIQUE CHECK (envelope_tx ~ '^0x[0-9a-f]{64}$'),
+    expire          numeric(20,0),
+    accumulate_tx   text CHECK (accumulate_tx ~ '^0x[0-9a-f]{64}$'),
+    position        numeric(20,0) CHECK (position >= 0),
+    receipt         jsonb,
+    given_up_at     numeric(20,0),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    ended_at        timestamptz,
+    FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes,
+    CHECK ((envelope IS NULL) = (envelope_tx IS NULL) AND (envelope IS NULL) = (expire IS NULL)),
+    CHECK (state = 'written' OR envelope IS NOT NULL),
+    CHECK ((state = 'written') = (accumulate_tx IS NOT NULL) AND (state = 'written') = (position IS NOT NULL) AND (state = 'written') = (receipt IS NOT NULL)),
+    CHECK ((state = 'not_sent') = (given_up_at IS NOT NULL) AND (given_up_at IS NULL OR given_up_at > expire))
+);
+-- One for each leg and evidence, for ever, and one open claim of a leg at a time.
+CREATE UNIQUE INDEX one_correction ON kernel_correction_entries (chain_id, kernel, kind, tx_hash, evidence_sha256) WHERE state <> 'not_sent';
+CREATE UNIQUE INDEX one_open_correction ON kernel_correction_entries (chain_id, kernel, kind, tx_hash) WHERE state = 'claimed';
+CREATE FUNCTION kernel_correction_rules() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.evidence_sha256 IS DISTINCT FROM OLD.evidence_sha256 THEN
+        RAISE EXCEPTION 'what was claimed does not change';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER claim_rules BEFORE UPDATE ON kernel_correction_entries FOR EACH ROW EXECUTE FUNCTION kernel_claim_rules();
+CREATE TRIGGER correction_rules BEFORE UPDATE ON kernel_correction_entries FOR EACH ROW EXECUTE FUNCTION kernel_correction_rules();
+CREATE TRIGGER no_delete BEFORE DELETE ON kernel_correction_entries FOR EACH ROW EXECUTE FUNCTION kernel_append_only();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON kernel_correction_entries FOR EACH STATEMENT EXECUTE FUNCTION kernel_append_only();
+
 -- The evidence server looks for a leg by the hash of its file.
 CREATE INDEX IF NOT EXISTS leg_by_file ON kernel_leg_outcomes (file_sha256) WHERE file_sha256 IS NOT NULL;
 CREATE INDEX IF NOT EXISTS finality_by_file ON kernel_leg_finality (file_sha256) WHERE file_sha256 IS NOT NULL;
@@ -328,12 +373,13 @@ BEGIN
     FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
         WHERE c.oid = to_regclass('kernel_leg_outcomes') AND a.privilege_type = 'SELECT' AND a.grantee <> c.relowner
     LOOP
-        EXECUTE format('GRANT SELECT ON kernel_outcome_corrections TO %I', who);
+        EXECUTE format('GRANT SELECT ON kernel_outcome_corrections, kernel_correction_entries TO %I', who);
     END LOOP;
     FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
         WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
     LOOP
         EXECUTE format('GRANT SELECT, INSERT ON kernel_outcome_corrections TO %I', who);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE ON kernel_correction_entries TO %I', who);
     END LOOP;
 END $$;
 

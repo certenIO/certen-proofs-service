@@ -104,6 +104,8 @@ type want struct {
 	is  store.State
 	row store.Finality
 	top uint8
+	// blocks are those of a corrected outcome, by the separate verifier's word.
+	blocks []store.Block
 }
 
 // job is a unit that is due.
@@ -122,12 +124,17 @@ func (k *Keeper) Pass(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	list, err := k.Store.Corrections(ctx)
+	if err != nil {
+		return err
+	}
+	lines := store.ByLeg(list)
 	var wants []*want
 	var due []job
 	seen := map[unit]bool{}
 	for _, l := range legs {
 		levels := k.Maker.Levels(l.ChainID)
-		if at, ok := k.done[l.Key]; len(levels) == 0 || ok && k.now().Sub(at) < audit {
+		if at, ok := k.done[l.Key]; len(levels) == 0 || ok && k.now().Sub(at) < audit && len(lines[l.Key]) == 0 {
 			continue
 		}
 		s, err := k.Store.State(ctx, l.Key)
@@ -137,7 +144,12 @@ func (k *Keeper) Pass(ctx context.Context) error {
 		if s.Phase != store.Verified && s.Phase != store.Writing && s.Phase != store.Written {
 			continue
 		}
-		w := &want{leg: l, is: s, top: uint8(levels[len(levels)-1])}
+		now := store.Stand(s, lines[l.Key]) // of a corrected leg it is the outcome that holds now which is to rise
+		if !now.Stands {
+			continue // a person was called, and the leg is judged again
+		}
+		s = now.Now
+		w := &want{leg: l, is: s, blocks: now.Blocks, top: uint8(levels[len(levels)-1])}
 		if err := k.safely(func() error { return k.prepare(ctx, w) }); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -222,6 +234,12 @@ func (k *Keeper) prepare(ctx context.Context, w *want) error {
 		row = store.Finality{Core: core, Level: 1}
 	} else if err != nil {
 		return err
+	}
+	if len(w.blocks) > 0 && !slices.Equal(row.Blocks, w.blocks) { // the row is of a file that rests on a block that was replaced, or there is none yet
+		row = store.Finality{Core: core, Level: 1, Blocks: w.blocks}
+		if err := k.Store.SetFinality(ctx, row); err != nil {
+			return err
+		}
 	}
 	if row.File != "" && (row.By != k.Build || k.now().Sub(p.check) >= audit) {
 		if k.now().Before(p.next) || k.now().After(k.until) {
@@ -528,12 +546,26 @@ func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[st
 
 // Level3 says whether the newest evidence of a leg has level 3, for the worker's alarm.
 func Level3(s store.Store) func(context.Context, store.Leg, store.State) (bool, error) {
-	return func(ctx context.Context, _ store.Leg, is store.State) (bool, error) {
-		row, err := s.Finality(ctx, is.Evidence)
+	has := func(ctx context.Context, core string) (bool, error) {
+		row, err := s.Finality(ctx, core)
 		if errors.Is(err, store.ErrAbsent) {
 			return false, nil
 		}
 		return row.Level >= 3 && row.File != "", err
+	}
+	return func(ctx context.Context, l store.Leg, is store.State) (bool, error) {
+		if ok, err := has(ctx, is.Evidence); ok || err != nil {
+			return ok, err
+		}
+		list, err := s.Corrections(ctx)
+		if err != nil {
+			return false, err
+		}
+		now := store.Stand(is, store.ByLeg(list)[l.Key]) // of a corrected leg it is that of the outcome that holds now
+		if now.Now.Evidence == is.Evidence {
+			return false, nil
+		}
+		return has(ctx, now.Now.Evidence)
 	}
 }
 

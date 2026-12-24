@@ -34,6 +34,7 @@ type WriteBack struct {
 	Receipt    []byte
 	GivenUp    uint64 // the time of the partition when the claim was given up
 	Since      time.Time
+	Evidence   string // of a correction only: the hash of the core of the outcome that it tells
 }
 
 // Ruling is what an operator has said of an entry that is not the one this worker would write.
