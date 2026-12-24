@@ -5,8 +5,8 @@
 // `declare(bytes)` to the asserter carries a certen-effects/1 document, which the signers so signed, and it is checked here against the
 // receipt and the state.
 //
-// certen-effects/1 is a DRAFT until it is reviewed and frozen (C07 DESIGN C11). No verdict of this package may stand in an entry before that:
-// rules.EntryEffects keeps such a leg back as effects_format_unfrozen.
+// certen-effects/1 is a DRAFT until it is reviewed and frozen (C07 DESIGN C11). No verdict of this package may stand in an entry before that: the outcome
+// worker asks for one only when its config says so (draftEffects), and else rules.EntryEffects keeps such a leg back as effects_format_unfrozen.
 package effects
 
 import (
@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -42,8 +43,12 @@ const (
 	Slot  = "slot"  // the storage slot Slot of Contract holds Value after the deciding block
 )
 
-// WrappedExecution is the only reason of `unprovable` in version 1.
-const WrappedExecution = "wrapped_execution"
+// The reasons of `unprovable`. The second is that of every declaration which Find refuses. Such a verdict names no declaration, for there is none that
+// can be read in one way only.
+const (
+	WrappedExecution   = "wrapped_execution"
+	InvalidDeclaration = "invalid_declaration"
+)
 
 // ErrDeclaration is every batch whose declaration cannot be read in one way only.
 var ErrDeclaration = errors.New("no certen-effects/1 declaration")
@@ -282,6 +287,27 @@ func Judge(d *Declaration, raw []byte, logs []*types.Log, kernel common.Address,
 		v.Why = WrappedExecution
 	}
 	return v
+}
+
+// Of is the verdict of an executed leg. signed is the hash of the payload that its signers signed. The error says what is wrong with a declaration that
+// cannot be read, for the log; the verdict stands beside it.
+func Of(payload []byte, signed common.Hash, asserter common.Address, raw []byte, logs []*types.Log, kernel common.Address, txHash common.Hash) (Verdict, error) {
+	d, err := (*Declaration)(nil), error(nil)
+	if asserter != (common.Address{}) && crypto.Keccak256Hash(payload) != signed {
+		err = bad("the payload on Accumulate is not the one that ran")
+	} else {
+		d, err = Find(payload, asserter)
+	}
+	if err != nil {
+		return Verdict{EffectResult: rules.EffectResult{Verdict: rules.Unprovable, Which: []int{}}, Why: InvalidDeclaration}, err
+	}
+	return Judge(d, raw, logs, kernel, txHash), nil
+}
+
+// Targets says whether a call of the batch goes to the asserter. It says so too of a payload that cannot be read, of which nobody knows.
+func Targets(payload []byte, signed common.Hash, asserter common.Address) bool {
+	calls, err := Calls(payload)
+	return err != nil || crypto.Keccak256Hash(payload) != signed || slices.ContainsFunc(calls, func(c Call) bool { return c.Target == asserter })
 }
 
 // SlotProof is what the state after a block shows of one declared slot.

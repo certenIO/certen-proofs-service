@@ -38,6 +38,18 @@ func Open(raw []byte) (Intent, error) {
 	return in, nil
 }
 
+// Payload is the item of a leg: what its signers signed the hash of, if the transaction is what it should be.
+func Payload(raw []byte, leg int) ([]byte, error) {
+	in, items, err := open(raw)
+	if err != nil {
+		return nil, err
+	}
+	if leg < 0 || leg+1 >= len(items) {
+		return nil, fmt.Errorf("transaction %x has no payload of leg %d", in.TxHash, leg)
+	}
+	return items[leg+1], nil
+}
+
 // open reads the bytes of a transaction: 01 header, 02 body, each with its length. It gives the items of the entry.
 func open(raw []byte) (Intent, [][]byte, error) {
 	r := reader{b: raw}
