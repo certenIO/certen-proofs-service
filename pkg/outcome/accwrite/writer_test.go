@@ -446,13 +446,25 @@ func core(m map[string]any, name string) map[string]any {
 }
 
 func TestForeignEntry(t *testing.T) {
+	inReport := func(w *world) bool {
+		raw, err := (&worker.Worker{Store: w.store, Now: w.time, Log: w.log}).Report(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(string(raw), `: foreign_entry":["urgent"`)
+	}
 	w := newWorld(t)
 	l := w.leg(w.store, base, 1, "")
+	if w.passes(w.start(), 3); w.alarms(foreignEntry) != 0 || inReport(w) {
+		t.Error("an alarm for our own entry")
+	}
+	w = newWorld(t)
+	l = w.leg(w.store, base, 1, "")
 	equal := other(t, w, l, func(map[string]any) {})
 	tx := w.l.plant(t, keyOf(8), "acc://x.acme/book/1", equal) // our very bytes, by a stranger
 	x := w.start()
 	w.passes(x, 3)
-	if s := w.state(l); s.Phase != store.Written || s.EntryTx == tx || s.EntryPosition != 2 || w.alarms(foreignEntry) != 1 {
+	if s := w.state(l); s.Phase != store.Written || s.EntryTx == tx || s.EntryPosition != 2 || w.alarms(foreignEntry) != 1 || !inReport(w) {
 		t.Fatalf("%+v, %d alarms", s, w.alarms(foreignEntry))
 	}
 	// a person has looked, and it is silent

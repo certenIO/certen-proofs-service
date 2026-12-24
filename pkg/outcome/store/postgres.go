@@ -35,6 +35,7 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 	if err != nil {
 		return nil, errors.New("the database URL cannot be read") // the driver's own text may hold the password
 	}
+	db.SetMaxOpenConns(20) // a program that never waits for one would take all that the server has
 	var tables int
 	var strong bool
 	err = db.QueryRowContext(ctx, `SELECT coalesce((SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user), true)
@@ -323,6 +324,13 @@ func (p *Postgres) Alarms(ctx context.Context) ([]Alarm, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// Waits is that of the pool of this program, and of every session of this database. Of others' sessions a limited login sees that they wait, and no more.
+func (p *Postgres) Waits(ctx context.Context) (pool int64, locks int, err error) {
+	err = p.db.QueryRowContext(ctx, `SELECT count(DISTINCT l.pid) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+		WHERE NOT l.granted AND a.datname = current_database() AND l.waitstart < now() - interval '1 second'`).Scan(&locks)
+	return p.db.Stats().WaitCount, locks, err
 }
 
 func (p *Postgres) Troubles(ctx context.Context) ([]InTrouble, error) {

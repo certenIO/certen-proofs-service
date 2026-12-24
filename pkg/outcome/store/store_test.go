@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -124,6 +125,7 @@ func TestPostgres(t *testing.T) {
 	defer p.Close()
 	conformance(t, p)
 	databaseRules(t, one)
+	waits(t, one, p)
 	if err := p.Alone(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -252,6 +254,51 @@ func claims(t *testing.T, s store.Store, verified store.State, a, b store.Leg) {
 }
 
 // The rules stand in the database, not only in the code: whoever has the worker's login cannot break them.
+// waits: one session waits for a row that another one holds, and the worker's login sees it.
+func waits(t *testing.T, one *sql.Conn, p *store.Postgres) {
+	t.Helper()
+	look := func(want int) {
+		t.Helper()
+		var locks int
+		for range 40 { // it counts from the first second on
+			var err error
+			if _, locks, err = p.Waits(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if locks == want {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("%d sessions wait for a lock, not %d", locks, want)
+	}
+	look(0)
+	for _, q := range []string{"BEGIN", "LOCK TABLE kernel_troubles"} {
+		if _, err := one.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error)
+	go func() { done <- p.TroubleOver(ctx, "nothing") }()
+	look(1)
+	if _, err := one.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	look(0)
+	// more than the pool holds: somebody waits for a connection
+	var all sync.WaitGroup
+	for range 60 {
+		all.Go(func() { _, _, _ = p.Waits(ctx) })
+	}
+	all.Wait()
+	if pool, _, err := p.Waits(ctx); err != nil || pool == 0 {
+		t.Errorf("nobody waited for a connection: %d %v", pool, err)
+	}
+}
+
 func databaseRules(t *testing.T, one *sql.Conn) {
 	t.Helper()
 	for q, want := range map[string]string{

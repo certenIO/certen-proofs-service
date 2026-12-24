@@ -33,6 +33,7 @@ var patience = map[string]time.Duration{
 	// It lasts until the chain has been read once more.
 	"contradictory_entry": 3 * time.Hour,
 	// These are no holds, but standstills.
+	outcomeLate: 10 * time.Minute, poolWaits: 5 * time.Minute, lockWaits: 5 * time.Minute,
 	noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
 
@@ -118,6 +119,19 @@ func (w *Worker) Run(ctx context.Context, every time.Duration) error {
 			}
 		})
 	}
+	w.Beat("database")
+	wait.Go(func() {
+		for ctx.Err() == nil {
+			if err := w.database(ctx); err != nil && ctx.Err() == nil {
+				w.Log("the database's waits: %v", err)
+			}
+			w.Beat("database")
+			select {
+			case <-ctx.Done():
+			case <-time.After(every):
+			}
+		}
+	})
 	wait.Wait()
 	return nil
 }
@@ -135,7 +149,7 @@ func (w *Worker) round(all context.Context, c *Chain, budget time.Duration) erro
 	return err
 }
 
-func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) error {
+func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) (err error) {
 	legs, err := w.Store.Legs(all)
 	if err != nil {
 		return err
@@ -147,6 +161,11 @@ func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) er
 		if answers, err := w.follow(ctx, c); err != nil || !answers {
 			return err
 		}
+		defer func() { // after the legs have been looked at
+			if after := context.WithoutCancel(all); all.Err() == nil {
+				err = errors.Join(err, w.late(after, c), w.finality(after, c))
+			}
+		}()
 		i := slices.IndexFunc(legs, func(l store.Leg) bool { return l.Key == c.last }) + 1
 		legs = slices.Concat(legs[i:], legs[:i])
 	}
@@ -204,6 +223,11 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	if errors.Is(err, store.ErrDecided) { // the gate was faster, with the file that was there before
 		w.Log("%s: %v", subject(l.Key), err)
 		return false, nil
+	}
+	if err == nil {
+		if err := w.sameEvidence(after, l, was, is); err != nil {
+			return false, err
+		}
 	}
 	c := w.Chains[l.ChainID]
 	if err != nil {
@@ -315,7 +339,7 @@ func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error)
 			return false, err
 		}
 	}
-	c.final = at
+	c.final, c.finalTime = at, final.Time
 	if err := w.trouble(after, still, fmt.Sprint(stillFinal, ":", at), "it is the same since long"); err != nil {
 		return false, err
 	}

@@ -167,6 +167,8 @@ type Store interface {
 	TroubleOver(ctx context.Context, subject string, but ...string) error
 	// Alarms are the troubles that last and of which an alarm was raised, the oldest first.
 	Alarms(ctx context.Context) ([]Alarm, error)
+	// Waits is how many have waited for a free connection since the start, and how many sessions wait for a lock now, for longer than a second.
+	Waits(ctx context.Context) (pool int64, locks int, err error)
 	// Troubles are all that are not over, by subject and kind.
 	Troubles(ctx context.Context) ([]InTrouble, error)
 
@@ -392,6 +394,9 @@ func (m *Memory) Alarms(context.Context) ([]Alarm, error) {
 	})
 	return out, nil
 }
+
+// Waits: nobody waits for memory.
+func (m *Memory) Waits(context.Context) (int64, int, error) { return 0, 0, nil }
 
 func (m *Memory) Troubles(context.Context) ([]InTrouble, error) {
 	m.mu.Lock()

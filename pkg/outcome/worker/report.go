@@ -34,6 +34,9 @@ func (w *Worker) Report(ctx context.Context) ([]byte, error) {
 		if patience[name] >= 24*time.Hour && name != stillHeld { // what a stranger can cause
 			level = "warn"
 		}
+		if name == finalityOverdue && !strings.HasSuffix(a.Kind, twice) {
+			level = "warn"
+		}
 		alarms[a.Subject+": "+name] = [3]string{level, a.Subject + ": " + a.Kind + ", since " + a.Since.UTC().Format("2006-01-02 15:04") + " UTC",
 			"docker logs of the outcome worker, the lines with this name"}
 	}

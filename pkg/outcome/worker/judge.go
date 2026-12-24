@@ -57,6 +57,11 @@ type Chain struct {
 	said       map[string]said           // the troubles of the chain, its legs and light clients that are in the log
 	last       store.Key                 // the leg that was looked at last
 	final      uint64
+	finalTime  uint64
+	watched    time.Time // when finality was looked at last
+
+	// FinalityWithin is how long after its block a leg may be without evidence of finality level 3. 0: nobody watches that.
+	FinalityWithin time.Duration
 }
 
 // said is a line in the log about a trouble that lasts, and when it was written.
@@ -95,13 +100,18 @@ type Worker struct {
 	Build string
 	// Now is the clock; nil is the real one.
 	Now func() time.Time
+	// Ends is how far this worker brings the legs of a chain: store.Built, which is what it is without an entry here, Verified or Written.
+	Ends map[uint64]string
+	// Level3 is whether there is evidence of finality level 3 for a leg. nil: nobody here makes any, so no leg has it.
+	Level3 func(ctx context.Context, l store.Leg, s store.State) (bool, error)
 	// OneOperatorNetwork is the test network on which one operator's word is taken for two, for the report; "": none.
 	OneOperatorNetwork string
 	// Others gives the legs that another writer serves, for the report; nil: nobody knows them.
 	Others func() []store.Elsewhere
 
-	beats sync.Map // *Chain: when its last round ended
-	gate  sync.Mutex
+	beats  sync.Map // *Chain: when its last round ended
+	gate   sync.Mutex
+	waited int64 // how many had to wait for a connection until now
 }
 
 func (w *Worker) now() time.Time {

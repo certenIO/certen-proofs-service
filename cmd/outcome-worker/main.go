@@ -64,6 +64,9 @@ type Config struct {
 		Providers []chain.Provider `json:"providers"`
 		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
 		Salts map[common.Address]common.Hash `json:"salts"`
+		// FinalityHours after its block a written leg must have evidence of finality level 3, or a person is called. 0: nobody watches that. No part of this
+		// program makes such evidence yet, so a number here calls for every leg that is older.
+		FinalityHours uint32 `json:"finalityHours"`
 	} `json:"chains"`
 	// ServedElsewhere are the chains whose legs another writer serves: {"chainId": 6436001, "by": "midnight-attestor-writer"}. A leg on one of them is
 	// named in the report and otherwise left alone. A chain that stands neither here nor in chains is refused, with an alarm.
@@ -274,7 +277,18 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		return err
 	}
 	say("this is outcome-worker %s", w.Build)
-	w.Operators = operators(c)
+	w.Operators, w.Ends = operators(c), map[uint64]string{}
+	for _, x := range c.Chains {
+		if c.Verifier != "" {
+			w.Ends[x.ID] = store.Verified
+		}
+		if c.Writer != nil && slices.Contains(c.Writer.Chains, x.ID) {
+			w.Ends[x.ID] = store.Written
+		}
+		if x.FinalityHours == 0 {
+			say("chain %d: nobody watches when its legs get evidence of finality level 3 (finalityHours)", x.ID)
+		}
+	}
 	if len(c.Payments) == 0 {
 		say("no list of payments in the config: legs come in by `outcome-worker add` only")
 	} else {
@@ -573,7 +587,7 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 				return nil, err
 			}
 		}
-		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From, Salts: x.Salts}
+		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From, Salts: x.Salts, FinalityWithin: time.Duration(x.FinalityHours) * time.Hour}
 		if x.ID == chain.Adiri {
 			pins, err := finality.EmbeddedPins()
 			if err != nil {
