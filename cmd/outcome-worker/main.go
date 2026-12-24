@@ -364,7 +364,10 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 			}
 		}
 		x, err := accwrite.New(ctx, accwrite.Writer{Config: *c.Writer, Nodes: c.Accumulate, Store: s, Log: say, Name: w.Build, Beat: func() { w.Beat("writer") },
-			Gate: func(ctx context.Context, l store.Leg) (*worker.Verified, error) { return w.Gate(ctx, v, l) }})
+			Gate: func(ctx context.Context, l store.Leg) (*worker.Verified, error) { return w.Gate(ctx, v, l) },
+			Recheck: func(ctx context.Context, l store.Leg, s store.State) (*worker.Verified, error) {
+				return w.Recheck(ctx, v, l, s)
+			}})
 		if err != nil {
 			return err
 		}

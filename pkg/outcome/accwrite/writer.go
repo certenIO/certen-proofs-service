@@ -51,7 +51,8 @@ type Writer struct {
 	Nodes    []accumulate.Node
 	Store    store.Store
 	Gate     func(context.Context, store.Leg) (*worker.Verified, error)
-	Name     string // of this worker, for people
+	Recheck  func(context.Context, store.Leg, store.State) (*worker.Verified, error) // for an outcome that holds in the place of the leg's own: worker.Recheck
+	Name     string                                                                  // of this worker, for people
 	Log      func(format string, args ...any)
 	Now      func() time.Time
 	Read     func(ctx context.Context, n accumulate.Node, txHash [32]byte) (accumulate.Record, error) // a transaction from one node; nil: accumulate.Read
@@ -65,8 +66,9 @@ type Writer struct {
 	blind    time.Time            // since when the nodes do not show one account
 	split    map[string]time.Time // since when an entry stands on some nodes only
 	asked    map[store.Key]time.Time
-	compared time.Time // the last reconcile
-	stamp    uint64    // of the last signature
+	checked  map[store.Key]time.Time // the same for a correction
+	compared time.Time               // the last reconcile
+	stamp    uint64                  // of the last signature
 	said     map[string]string
 	turn     int
 }
@@ -102,6 +104,7 @@ func New(ctx context.Context, w Writer) (*Writer, error) {
 		w.open[id] = true
 	}
 	w.mirrors, w.split, w.asked, w.said = make([]mirror, len(w.Nodes)), map[string]time.Time{}, map[store.Key]time.Time{}, map[string]string{}
+	w.checked = map[store.Key]time.Time{}
 	if w.Now == nil {
 		w.Now = time.Now
 	}
@@ -158,15 +161,29 @@ func (w *Writer) Pass(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	due, err := w.due(ctx, legs, claims, rulings)
+	list, err := w.Store.Corrections(ctx)
 	if err != nil {
 		return err
 	}
+	fixes, err := w.Store.Fixes(ctx)
+	if err != nil {
+		return err
+	}
+	lines := store.ByLeg(list)
+	due, err := w.due(ctx, legs, claims, rulings, lines)
+	if err != nil {
+		return err
+	}
+	amends, err := w.amends(ctx, lines, fixes)
+	if err != nil {
+		return err
+	}
+	fixing := slices.ContainsFunc(fixes, func(c store.WriteBack) bool { return c.State == store.Claimed })
 	whole := w.compared.IsZero() || w.Now().Sub(w.compared) >= reconcile
 	if whole {
 		w.forget()
 	}
-	if len(due) == 0 && len(claims) == 0 && !whole {
+	if len(due) == 0 && len(claims) == 0 && len(amends) == 0 && !fixing && !whole {
 		return nil
 	}
 	v, err := w.see(ctx, due, claims)
@@ -179,37 +196,48 @@ func (w *Writer) Pass(ctx context.Context) (err error) {
 	if err := w.settle(ctx, *v, claims, rulings); err != nil {
 		return err
 	}
+	if err := w.settleFixes(ctx, *v, fixes, lines); err != nil {
+		return err
+	}
 	made, err := w.claim(ctx, *v, due, rulings)
 	if err != nil {
 		return err
 	}
+	corrected, err := w.correct(ctx, *v, amends)
+	if err != nil {
+		return err
+	}
 	if whole {
-		if err := w.reconcile(ctx, *v); err != nil {
+		if err := errors.Join(w.reconcile(ctx, *v), w.comparedFixes(ctx, *v, fixes)); err != nil {
 			return err
 		}
 		w.compared = w.Now()
 	}
-	if !made {
+	if !made && !corrected {
 		return nil
 	}
 	// What was claimed now is sent only after the account was read to its end once more.
 	if claims, err = w.Store.WriteBacks(ctx, store.Claimed); err != nil {
 		return err
 	}
+	if fixes, err = w.Store.Fixes(ctx); err != nil {
+		return err
+	}
 	if v, err = w.see(ctx, nil, claims); err != nil || v == nil {
 		return err
 	}
-	return w.settle(ctx, *v, claims, rulings)
+	return errors.Join(w.settle(ctx, *v, claims, rulings), w.settleFixes(ctx, *v, fixes, lines))
 }
 
 // task is a leg that the writer is to look at.
 type task struct {
 	leg   store.Leg
 	state store.State
+	now   *store.State // the outcome that holds in the place of the leg's own, which nobody has written yet: then the first entry says that one
 }
 
 // due are the legs that can go on: with evidence, without an open claim, and not waiting for a person or for the hour of the gate.
-func (w *Writer) due(ctx context.Context, legs []store.Leg, claims []store.WriteBack, rulings []store.Ruling) (out []task, err error) {
+func (w *Writer) due(ctx context.Context, legs []store.Leg, claims []store.WriteBack, rulings []store.Ruling, lines map[store.Key][]store.Correction) (out []task, err error) {
 	for _, l := range legs {
 		if slices.ContainsFunc(claims, func(c store.WriteBack) bool { return c.Key == l.Key }) {
 			continue
@@ -239,7 +267,17 @@ func (w *Writer) due(ctx context.Context, legs []store.Leg, claims []store.Write
 		if now.Sub(w.asked[l.Key]) < regate { // the gate was asked, and nothing came of it
 			continue
 		}
-		out = append(out, task{l, s})
+		t := task{leg: l, state: s}
+		if len(lines[l.Key]) > 0 {
+			is := store.Stand(s, lines[l.Key])
+			if !is.Stands { // no entry for what is known to be wrong: the chain has replaced a block, and nobody knows yet what holds
+				continue
+			}
+			if is.Now.File != s.File {
+				t.now = &is.Now
+			}
+		}
+		out = append(out, t)
 	}
 	return out, nil
 }
@@ -358,25 +396,30 @@ func (w *Writer) settle(ctx context.Context, v view, claims []store.WriteBack, r
 				return err
 			}
 		case v.at <= c.Expire && len(named(v.tail, c.Key)) == 0:
-			var errs []error
-			w.turn++ // a node that takes it and does nothing is not asked first again
-			for i := range w.Nodes {
-				n := w.Nodes[(w.turn+i)%len(w.Nodes)]
-				err := n.Submit(ctx, c.Envelope)
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if err == nil {
-					errs = nil
-					break
-				}
-				errs = append(errs, fmt.Errorf("%s: %w", n.Operator, err))
-			}
-			if err := errors.Join(errs...); err != nil {
-				w.once(subject(c.Key), err.Error())
+			if err := w.submit(ctx, subject(c.Key), c.Envelope); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
+}
+
+// submit gives the stored bytes to the first node that takes them. An error is the end of ctx.
+func (w *Writer) submit(ctx context.Context, about string, envelope []byte) error {
+	var errs []error
+	w.turn++ // a node that takes it and does nothing is not asked first again
+	for i := range w.Nodes {
+		n := w.Nodes[(w.turn+i)%len(w.Nodes)]
+		err := n.Submit(ctx, envelope)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", n.Operator, err))
+	}
+	w.once(about, errors.Join(errs...).Error())
 	return nil
 }
 
@@ -556,7 +599,16 @@ func (w *Writer) claim(ctx context.Context, v view, due []task, rulings []store.
 			}
 		}
 		w.asked[k] = w.Now()
-		ok, err := w.Gate(ctx, t.leg)
+		// When the leg's own outcome stands on the account already, it is that entry which is taken, and the outcome of now is told by a correction.
+		if t.now != nil && !none && !slices.ContainsFunc(named(v.list, k), func(f *found) bool { return f.said != nil && f.said.State.Evidence == t.now.Evidence }) {
+			t.now = nil
+		}
+		var ok *worker.Verified
+		if t.now != nil {
+			ok, err = w.Recheck(ctx, t.leg, *t.now)
+		} else {
+			ok, err = w.Gate(ctx, t.leg)
+		}
 		if ctx.Err() != nil {
 			return made, ctx.Err()
 		}
@@ -575,6 +627,10 @@ func (w *Writer) claim(ctx context.Context, v view, due []task, rulings []store.
 		_, s, _, err := ok.Open()
 		if err != nil {
 			return made, err
+		}
+		if t.now != nil { // the leg's own row stays what it is
+			s = t.state
+			s.Hold, s.Detail, s.Refused, s.Retry = "", "", "", 0
 		}
 		switch st := w.standing(v.list, k, e.Bytes(), "", rulings); {
 		case st.unsure != nil:
@@ -617,17 +673,13 @@ func (w *Writer) cannot(ctx context.Context, err error) error {
 
 // sign makes the claim of a leg: the signed envelope with its end, in the store before anybody can send it.
 func (w *Writer) sign(ctx context.Context, v view, leg store.Leg, s store.State, e *entry.Entry, p *page) (bool, error) {
-	w.stamp = max(uint64(w.Now().UnixMicro()), p.last+1, w.stamp+1)
-	c := store.WriteBack{Key: leg.Key, Account: w.Account, Worker: w.Name, Entry: e.Bytes(), EntryHash: entry.Hash(e.Bytes()), Expire: v.at + uint64(lasts/time.Second)}
-	envelope, hash, err := accumulate.Sign(accumulate.Write{Account: w.Account, Page: w.Page, Version: p.version, Timestamp: w.stamp, Expire: c.Expire, Data: c.Entry}, w.key)
+	c, enough, err := w.envelope(v, leg.Key, e, *p)
 	if err != nil {
 		return false, err
 	}
-	fee := cost(len(c.Entry))
-	if p.credits < fee {
+	if !enough {
 		return false, w.hold(ctx, leg, s, store.NoCredits, "the key page "+w.Page+" cannot pay for an entry")
 	}
-	c.Envelope, c.EnvelopeTx = envelope, fmt.Sprintf("0x%x", hash)
 	s.Phase = store.Writing
 	news, err := worker.News(ctx, w.Store, leg, s)
 	if err != nil {
@@ -638,8 +690,20 @@ func (w *Writer) sign(ctx context.Context, v view, leg store.Leg, s store.State,
 	} else if err != nil {
 		return false, err
 	}
-	p.credits -= fee
+	p.credits -= cost(len(c.Entry))
 	return true, nil
+}
+
+// envelope signs an entry, with its end. enough: the key page can pay for it.
+func (w *Writer) envelope(v view, k store.Key, e *entry.Entry, p page) (c store.WriteBack, enough bool, err error) {
+	w.stamp = max(uint64(w.Now().UnixMicro()), p.last+1, w.stamp+1)
+	c = store.WriteBack{Key: k, Account: w.Account, Worker: w.Name, Entry: e.Bytes(), EntryHash: entry.Hash(e.Bytes()), Expire: v.at + uint64(lasts/time.Second)}
+	envelope, hash, err := accumulate.Sign(accumulate.Write{Account: w.Account, Page: w.Page, Version: p.version, Timestamp: w.stamp, Expire: c.Expire, Data: c.Entry}, w.key)
+	if err != nil {
+		return c, false, err
+	}
+	c.Envelope, c.EnvelopeTx = envelope, fmt.Sprintf("0x%x", hash)
+	return c, p.credits >= cost(len(c.Entry)), nil
 }
 
 // cost is never less than what Accumulate takes for an entry of so many bytes, in hundredths of a credit: 10 for each 256 bytes of the transaction,
@@ -674,7 +738,7 @@ func (w *Writer) strangers(ctx context.Context, v view, rulings []store.Ruling) 
 		switch {
 		case f.whose == foreign:
 			kind = foreignEntry
-		case f.said == nil:
+		case f.said == nil && f.fix == nil:
 			kind = unreadable
 		}
 		if kind == "" {
@@ -733,7 +797,7 @@ func (w *Writer) reconcile(ctx context.Context, v view) error {
 		return err
 	}
 	for _, x := range v.list {
-		if f := x.entry; f != nil && f.whose == ours && f.said != nil {
+		if f := x.entry; f != nil && f.whose == ours && (f.said != nil || f.fix != nil) {
 			about := fmt.Sprintf("entry %d of %s, for %s", f.position, w.Account, subject(f.key))
 			if slices.ContainsFunc(legs, func(l store.Leg) bool { return l.Key == f.key }) {
 				err = w.Store.TroubleOver(ctx, about)

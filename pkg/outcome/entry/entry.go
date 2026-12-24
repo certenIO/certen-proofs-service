@@ -49,23 +49,9 @@ func Hash(b []byte) string {
 
 // Of makes the entry of a leg that has been through the gate.
 func Of(v *worker.Verified) (*Entry, error) {
-	leg, s, file, err := v.Open()
+	leg, s, err := shown(v)
 	if err != nil {
 		return nil, err
-	}
-	var f struct {
-		Core      json.RawMessage
-		Additions []struct{ Kind, Core string }
-	}
-	if err := json.Unmarshal(file, &f); err != nil {
-		return nil, err
-	}
-	if s.Evidence != evidence.Hash(f.Core) || s.Size != len(f.Core) {
-		return nil, errors.New("the file that was judged holds another core than the state names")
-	}
-	// Only the state of the kernel at a later block shows that no run was left out (DESIGN 4).
-	if s.Status == rules.NotExecuted && !slices.ContainsFunc(f.Additions, func(a struct{ Kind, Core string }) bool { return a.Kind == "state" && a.Core == s.Evidence }) {
-		return nil, errors.New("a leg that did not run, and no later state of its kernel was judged with it")
 	}
 	b, err := encode(ofState(leg.Key, leg.Index, s))
 	if err != nil {
@@ -75,6 +61,29 @@ func Of(v *worker.Verified) (*Entry, error) {
 		return nil, fmt.Errorf("an entry that its own reader refuses: %w", err)
 	}
 	return &Entry{leg.Key, b}, nil
+}
+
+// shown gives the leg and the outcome that the judged file shows.
+func shown(v *worker.Verified) (leg store.Leg, s store.State, err error) {
+	leg, s, file, err := v.Open()
+	if err != nil {
+		return leg, s, err
+	}
+	var f struct {
+		Core      json.RawMessage
+		Additions []struct{ Kind, Core string }
+	}
+	if err := json.Unmarshal(file, &f); err != nil {
+		return leg, s, err
+	}
+	if s.Evidence != evidence.Hash(f.Core) || s.Size != len(f.Core) {
+		return leg, s, errors.New("the file that was judged holds another core than the state names")
+	}
+	// Only the state of the kernel at a later block shows that no run was left out (DESIGN 4).
+	if s.Status == rules.NotExecuted && !slices.ContainsFunc(f.Additions, func(a struct{ Kind, Core string }) bool { return a.Kind == "state" && a.Core == s.Evidence }) {
+		return leg, s, errors.New("a leg that did not run, and no later state of its kernel was judged with it")
+	}
+	return leg, s, nil
 }
 
 // Said is an entry that was read.
@@ -92,23 +101,49 @@ var ErrOther = errors.New("not an entry of this module")
 // text is the form of the entry for encoding/json. It only takes the values out: encode makes the bytes, and Read compares.
 type text struct {
 	Core struct {
-		ActionKey struct {
-			ChainID, Kernel, TxHash string
-			Kind                    uint8
-			LegIndex                int
-		}
-		Effects struct {
-			Declaration, Why *string
-			Verdict          string
-			Which            []uint32
-		}
-		Evidence struct{ Format, Location, SHA256, Size string }
-		Outcome  struct {
-			Authorization, Leaf, Status string
-			Block                       struct{ Hash, Number, Timestamp string }
-			Reason, Transaction         *string
-		}
+		ActionKey textKey
+		textOutcome
 	}
+}
+
+type textKey struct {
+	ChainID, Kernel, TxHash string
+	Kind                    uint8
+	LegIndex                int
+}
+
+type textOutcome struct {
+	Effects struct {
+		Declaration, Why *string
+		Verdict          string
+		Which            []uint32
+	}
+	Evidence struct{ Format, Location, SHA256, Size string }
+	Outcome  struct {
+		Authorization, Leaf, Status string
+		Block                       struct{ Hash, Number, Timestamp string }
+		Reason, Transaction         *string
+	}
+}
+
+// number reads a decimal number. Another form of it gives other bytes when it is encoded again, and every reader here compares.
+func number(s string) uint64 { n, _ := strconv.ParseUint(s, 10, 64); return n }
+
+func (k textKey) key() store.Key {
+	return store.Key{ChainID: number(k.ChainID), Kernel: k.Kernel, Kind: k.Kind, TxHash: k.TxHash}
+}
+
+func (c textOutcome) state() (store.State, effects) {
+	or := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	return store.State{Status: c.Outcome.Status, Reason: or(c.Outcome.Reason), Authorization: c.Outcome.Authorization, Effect: c.Effects.Verdict,
+		Block: number(c.Outcome.Block.Number), Time: number(c.Outcome.Block.Timestamp), BlockHash: c.Outcome.Block.Hash, Tx: or(c.Outcome.Transaction),
+		Leaf: c.Outcome.Leaf, Evidence: c.Evidence.SHA256, Size: int(number(c.Evidence.Size)),
+		Declaration: or(c.Effects.Declaration), Unmet: store.Numbers(c.Effects.Which), Why: or(c.Effects.Why)}, effects{c.Effects.Declaration, c.Effects.Which, c.Effects.Why}
 }
 
 // Read takes the bytes of an entry, and only those that this package could have written: every key there and no other, every value in its form, no value
@@ -122,21 +157,9 @@ func Read(b []byte) (Said, error) {
 	if err := json.Unmarshal(b, &t); err != nil {
 		return Said{}, err
 	}
-	c := t.Core
-	number := func(s string) uint64 { n, _ := strconv.ParseUint(s, 10, 64); return n } // another form of it gives other bytes below
-	or := func(p *string) string {
-		if p == nil {
-			return ""
-		}
-		return *p
-	}
-	o := Said{Key: store.Key{ChainID: number(c.ActionKey.ChainID), Kernel: c.ActionKey.Kernel, Kind: c.ActionKey.Kind, TxHash: c.ActionKey.TxHash},
-		Index: c.ActionKey.LegIndex, Hash: Hash(b), Bytes: bytes.Clone(b),
-		State: store.State{Status: c.Outcome.Status, Reason: or(c.Outcome.Reason), Authorization: c.Outcome.Authorization, Effect: c.Effects.Verdict,
-			Block: number(c.Outcome.Block.Number), Time: number(c.Outcome.Block.Timestamp), BlockHash: c.Outcome.Block.Hash, Tx: or(c.Outcome.Transaction),
-			Leaf: c.Outcome.Leaf, Evidence: c.Evidence.SHA256, Size: int(number(c.Evidence.Size)),
-			Declaration: or(c.Effects.Declaration), Unmet: store.Numbers(c.Effects.Which), Why: or(c.Effects.Why)}}
-	again, err := encode(o.Key, o.Index, o.State, effects{c.Effects.Declaration, c.Effects.Which, c.Effects.Why})
+	is, e := t.Core.state()
+	o := Said{Key: t.Core.ActionKey.key(), Index: t.Core.ActionKey.LegIndex, Hash: Hash(b), Bytes: bytes.Clone(b), State: is}
+	again, err := encode(o.Key, o.Index, o.State, e)
 	if err != nil {
 		return Said{}, err
 	}
@@ -178,6 +201,44 @@ var (
 
 // encode checks the values against DESIGN 1.1 and gives the one form of them.
 func encode(k store.Key, index int, s store.State, e effects) ([]byte, error) {
+	core, err := outcome(k, index, s, e)
+	if err != nil {
+		return nil, err
+	}
+	core["actionKey"], core["outcomeProof"] = actionKey(k, index), canon.Null()
+	return whole(format, core)
+}
+
+func whole(format string, core map[string]canon.Value) ([]byte, error) {
+	return canon.Encode(obj("core", canon.Obj(core), "format", format, "module", module, "signatures", canon.Arr()))
+}
+
+func actionKey(k store.Key, index int) canon.Value {
+	return obj("chainId", k.ChainID, "kernel", k.Kernel, "kind", canon.Num(uint32(k.Kind)), "legIndex", canon.Num(uint32(index)), "txHash", k.TxHash)
+}
+
+// obj is an object of names and values.
+func obj(kv ...any) canon.Value {
+	m := map[string]canon.Value{}
+	for i := 0; i < len(kv); i += 2 {
+		switch v := kv[i+1].(type) {
+		case canon.Value:
+			m[kv[i].(string)] = v
+		case string:
+			m[kv[i].(string)] = canon.Str(v)
+		case uint64:
+			m[kv[i].(string)] = canon.Dec(v)
+		case *string:
+			if m[kv[i].(string)] = canon.Null(); v != nil {
+				m[kv[i].(string)] = canon.Str(*v)
+			}
+		}
+	}
+	return canon.Obj(m)
+}
+
+// outcome is what an entry says of an outcome: its effects, evidence and outcome.
+func outcome(k store.Key, index int, s store.State, e effects) (map[string]canon.Value, error) {
 	ran := s.Status == rules.Executed
 	declared := s.Effect == "met" || s.Effect == "unmet" || s.Effect == "unprovable" || s.Effect == "only_slots_declared"
 	unread := e.why != nil && *e.why == dec.InvalidDeclaration // of these the entry names no declaration
@@ -208,39 +269,18 @@ func encode(k store.Key, index int, s store.State, e effects) ([]byte, error) {
 		}
 		which = append(which, canon.Num(n))
 	}
-	obj := func(kv ...any) canon.Value {
-		m := map[string]canon.Value{}
-		for i := 0; i < len(kv); i += 2 {
-			switch v := kv[i+1].(type) {
-			case canon.Value:
-				m[kv[i].(string)] = v
-			case string:
-				m[kv[i].(string)] = canon.Str(v)
-			case uint64:
-				m[kv[i].(string)] = canon.Dec(v)
-			case *string:
-				if m[kv[i].(string)] = canon.Null(); v != nil {
-					m[kv[i].(string)] = canon.Str(*v)
-				}
-			}
-		}
-		return canon.Obj(m)
-	}
 	some := func(s string) *string {
 		if s == "" {
 			return nil
 		}
 		return &s
 	}
-	return canon.Encode(obj(
-		"core", obj(
-			"actionKey", obj("chainId", k.ChainID, "kernel", k.Kernel, "kind", canon.Num(uint32(k.Kind)), "legIndex", canon.Num(uint32(index)), "txHash", k.TxHash),
-			"effects", obj("declaration", e.declaration, "verdict", s.Effect, "which", canon.Arr(which...), "why", e.why),
-			"evidence", obj("format", source, "location", source+"/"+strings.TrimPrefix(s.Evidence, "0x"), "sha256", s.Evidence, "size", uint64(s.Size)),
-			"outcome", obj("authorization", s.Authorization, "block", obj("hash", s.BlockHash, "number", s.Block, "timestamp", s.Time), "leaf", s.Leaf,
-				"reason", some(s.Reason), "status", s.Status, "transaction", some(s.Tx)),
-			"outcomeProof", canon.Null()),
-		"format", format, "module", module, "signatures", canon.Arr()))
+	return map[string]canon.Value{
+		"effects":  obj("declaration", e.declaration, "verdict", s.Effect, "which", canon.Arr(which...), "why", e.why),
+		"evidence": obj("format", source, "location", source+"/"+strings.TrimPrefix(s.Evidence, "0x"), "sha256", s.Evidence, "size", uint64(s.Size)),
+		"outcome": obj("authorization", s.Authorization, "block", obj("hash", s.BlockHash, "number", s.Block, "timestamp", s.Time), "leaf", s.Leaf,
+			"reason", some(s.Reason), "status", s.Status, "transaction", some(s.Tx)),
+	}, nil
 }
 
 // Broken gives the leg that bytes speak of which claim to be an entry of this module, and which Read refuses. ok is false when they name none.

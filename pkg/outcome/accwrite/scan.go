@@ -22,6 +22,8 @@ type found struct {
 	key      store.Key
 	keyed    bool // it names a leg
 	said     *entry.Said
+	other    bool              // it is, or claims to be, a correction: no entry of a leg, whatever is in it
+	fix      *entry.Correction // what it says
 	bytes    []byte
 	whose    whose
 }
@@ -43,7 +45,7 @@ type view struct {
 // named are the entries of a leg.
 func named(list []one, k store.Key) (out []*found) {
 	for _, x := range list {
-		if x.entry != nil && x.entry.keyed && x.entry.key == k {
+		if x.entry != nil && x.entry.keyed && !x.entry.other && x.entry.key == k {
 			out = append(out, x.entry)
 		}
 	}
@@ -121,7 +123,14 @@ func (w *Writer) look(x accumulate.Written, position uint64) one {
 	for _, b := range x.Data {
 		said, err := entry.Read(b)
 		if errors.Is(err, entry.ErrOther) {
-			continue
+			c, err := entry.ReadCorrection(b)
+			if errors.Is(err, entry.ErrOther) {
+				continue
+			}
+			if out.entry = (&found{position: position, tx: out.tx, bytes: b, whose: w.whose(x), other: true}); err == nil && len(x.Data) == 1 {
+				out.entry.fix, out.entry.key, out.entry.keyed = &c, c.Key, true
+			}
+			break
 		}
 		f := &found{position: position, tx: out.tx, bytes: b, whose: w.whose(x)}
 		if out.entry = f; err == nil && len(x.Data) == 1 {

@@ -133,6 +133,7 @@ func TestStand(t *testing.T) {
 		"a third one":                     {[]store.Correction{gone("a", "b"), now("b"), gone("wb", "c"), now("c")}, want{"core b: a>b; core c: wb>c; ", true, "file c"}},
 		"the own one again":               {[]store.Correction{gone("a", "b"), now("b"), back("a")}, want{"core b: a>b; core a: b>a; ", true, "file a"}},
 		"not while another block is gone": {[]store.Correction{gone("a", "b"), gone("wa", "x"), now("b"), back("a")}, want{"core b: wa>x; ", true, "file b"}},
+		"and the second again":            {[]store.Correction{gone("a", "b"), now("b"), back("a"), gone("b", "a"), gone("a", "b"), now("b")}, want{"core b: a>b; core a: b>a; core b: a>b; ", true, "file b"}},
 		"the same outcome, another file":  {[]store.Correction{gone("wa", "x"), other}, want{"", true, "file 2"}},
 		"and that file's block is gone":   {[]store.Correction{gone("wa", "x"), other, gone("w2", "y")}, want{"", false, "file 2"}},
 	} {

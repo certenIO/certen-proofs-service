@@ -23,7 +23,7 @@ type Verifier interface {
 	Verify(ctx context.Context, file []byte) ([]byte, error)
 }
 
-// Verified is a leg whose file the separate verifier has called verified. Only Gate makes one, and the writer takes nothing else, so no entry can
+// Verified is a leg whose file the separate verifier has called verified. Only Gate and Recheck make one, and the writer takes nothing else, so no entry can
 // come from evidence that a stranger would refuse.
 type Verified struct {
 	leg   store.Leg
@@ -183,6 +183,19 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 		return nil, err
 	}
 	return nil, h
+}
+
+// Recheck asks the separate verifier about a corrected outcome of a leg, by its own file. It changes nothing of the leg: what it was held for or written with stays.
+// An error of ErrOther is an answer.
+func (w *Worker) Recheck(ctx context.Context, v Verifier, leg store.Leg, s store.State) (*Verified, error) {
+	file, err := w.Store.File(ctx, s.File)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.Rests(ctx, v, bytes.Clone(file), leg, s); err != nil {
+		return nil, err
+	}
+	return &Verified{leg, s, file}, nil
 }
 
 // ErrOther: the separate verifier has answered, and did not call this file verified for this leg and outcome.

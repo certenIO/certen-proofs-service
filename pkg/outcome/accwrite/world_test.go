@@ -216,6 +216,8 @@ type world struct {
 	heard   []string
 	verify  func(file []byte, k store.Key) error // may spoil the verifier
 	outcome map[store.Key]store.State
+	now     map[string]store.State // outcomes that hold in the place of the own ones, by the hash of their core
+	fix     bool                   // the switch for corrections
 	chains  []uint64
 	one     string // oneOperatorNetwork: then both nodes are of one operator
 	read    func(n accumulate.Node) (accumulate.Record, error)
@@ -223,7 +225,7 @@ type world struct {
 
 func newWorld(t *testing.T) *world {
 	t.Helper()
-	w := &world{t: t, store: store.NewMemory(), outcome: map[store.Key]store.State{}, chains: []uint64{base},
+	w := &world{t: t, store: store.NewMemory(), outcome: map[store.Key]store.State{}, now: map[string]store.State{}, chains: []uint64{base},
 		l: &ledger{now: time.Unix(1798000000, 0).UTC(), credits: 1e6, fee: 100, authority: bookURL, keys: []string{hashName(keyOf(2)), hashName(keyOf(3))}}}
 	w.l.plant(t, keyOf(9), "acc://x.acme/book/1", []byte("something that is no entry"))
 	for range 2 {
@@ -241,7 +243,7 @@ func newWorld(t *testing.T) *world {
 }
 
 func (w *world) config() Config {
-	return Config{OneOperatorNetwork: w.one, Account: account, Page: pageURL, KeyFile: w.key, OtherKeys: []string{hashName(keyOf(1)), hashName(keyOf(3))}, Chains: w.chains}
+	return Config{OneOperatorNetwork: w.one, Account: account, Page: pageURL, KeyFile: w.key, Corrections: w.fix, OtherKeys: []string{hashName(keyOf(1)), hashName(keyOf(3))}, Chains: w.chains}
 }
 
 func (w *world) time() time.Time { w.l.mu.Lock(); defer w.l.mu.Unlock(); return w.l.now }
@@ -274,6 +276,9 @@ func (w *world) writer(s store.Store) (*Writer, error) {
 		Read: func(_ context.Context, n accumulate.Node, _ [32]byte) (accumulate.Record, error) { return w.read(n) },
 		Gate: func(ctx context.Context, l store.Leg) (*worker.Verified, error) {
 			return gate.Gate(ctx, honest{w, l}, l)
+		},
+		Recheck: func(ctx context.Context, l store.Leg, s store.State) (*worker.Verified, error) {
+			return gate.Recheck(ctx, honest{w, l}, l, s)
 		}})
 }
 
@@ -308,11 +313,15 @@ func (h honest) Verify(_ context.Context, file []byte) ([]byte, error) {
 		return s
 	}
 	s, k := h.w.outcome[h.l.Key], h.l.Key
+	if now, ok := h.w.now[evidence.Hash(f.Core)]; ok {
+		s = now
+	}
 	return json.Marshal(map[string]any{"verdict": "verified", "reason": nil, "evidenceHash": evidence.Hash(f.Core),
 		"actionKey": map[string]any{"chainId": fmt.Sprint(k.ChainID), "kernel": k.Kernel, "kind": k.Kind, "legIndex": h.l.Index, "txHash": k.TxHash},
 		"outcome": map[string]any{"status": s.Status, "reason": some(s.Reason), "leaf": s.Leaf, "authorization": s.Authorization, "transaction": some(s.Tx),
 			"block": map[string]any{"hash": s.BlockHash, "number": fmt.Sprint(s.Block), "timestamp": fmt.Sprint(s.Time)}},
-		"effects": map[string]any{"declaration": nil, "verdict": s.Effect, "which": []int{}, "why": nil}})
+		"effects": map[string]any{"declaration": nil, "verdict": s.Effect, "which": []int{}, "why": nil},
+		"blocks": []any{map[string]any{"role": "the deciding block", "number": fmt.Sprint(s.Block), "hash": s.BlockHash, "basis": "caller", "level": 1}}})
 }
 
 func hexOf(b byte) string { return "0x" + strings.Repeat(fmt.Sprintf("%02x", b), 32) }

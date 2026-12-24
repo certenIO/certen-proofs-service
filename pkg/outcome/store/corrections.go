@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -101,16 +102,44 @@ func Stand(own State, lines []Correction) (out Standing) {
 			if of[c.Hash] = i; c.State.Evidence != out.Now.Evidence { // else it is the same outcome, with another file
 				out.Changes = append(out.Changes, Change{Line: c.ID, State: *c.State, Blocks: c.Blocks, Number: was.Number, Hash: was.Hash, Found: was.Found, At: c.At})
 			}
+			delete(gone, c.Hash) // what an outcome rests on is on the chain when it is found
 			for _, b := range c.Blocks {
-				if _, ok := gone[b.Hash]; !ok {
-					of[b.Hash] = i
-				}
+				of[b.Hash] = i
+				delete(gone, b.Hash)
 			}
 			out.Now, out.Blocks = *c.State, c.Blocks
 		}
 	}
 	out.Stands = newest(now).ID == 0
 	return out
+}
+
+// Replacement gives the block of the outcome with this evidence that the chain does not have any more. Where no line names one, because the first outcome holds
+// again, it is that of the last change. Evidence that no line has is taken for the leg's own.
+func Replacement(own State, lines []Correction, evidence string) Change {
+	of, mine := map[string]string{}, own.Evidence
+	for _, c := range lines {
+		if c.State != nil {
+			of[c.Hash] = c.State.Evidence
+			for _, b := range c.Blocks {
+				if of[b.Hash] == "" {
+					of[b.Hash] = c.State.Evidence
+				}
+			}
+		}
+	}
+	if !slices.ContainsFunc(lines, func(c Correction) bool { return c.State != nil && c.State.Evidence == evidence }) {
+		evidence = mine
+	}
+	for _, c := range slices.Backward(lines) {
+		if c.About == Replaced && cmp.Or(of[c.Hash], mine) == evidence {
+			return Change{Number: c.Number, Hash: c.Hash, Found: c.Found}
+		}
+	}
+	if all := Stand(own, lines).Changes; len(all) > 0 {
+		return all[len(all)-1]
+	}
+	return Change{}
 }
 
 // ByLeg puts lines under their legs.

@@ -36,6 +36,10 @@ type Config struct {
 	// nodes of that operator do for what elsewhere needs two operators; and one does when the config names one only, for Kermit shows no second one to
 	// the public. A config with two nodes needs both. "": nowhere. It is never taken for the main network.
 	OneOperatorNetwork string `json:"oneOperatorNetwork"`
+	// Corrections allows entries of the format certen-exec-correction/1, which say that another outcome of a written leg holds now. Entries are for ever, and
+	// readers must know the format, so it is the owner who switches it on. Missing: off. Then the alarm corrected_outcome calls a person all the same, and the
+	// store and the gateway know the outcome that holds.
+	Corrections bool `json:"corrections"`
 }
 
 // check looks at the form only.
