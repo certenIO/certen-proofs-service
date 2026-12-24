@@ -124,7 +124,8 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 	if total != len(statements) {
 		t.Errorf("%d of %d statements were prepared", total, len(statements))
 	}
-	if fragments == 0 || counts["fragments completed with TRUE"] != fragments {
+	// The outcome store's reads are whole statements since T-36, so there may be no open fragment; the rule must still know one.
+	if !openCondition.MatchString("SELECT id FROM kernel_status_pushes p WHERE ") || counts["fragments completed with TRUE"] != fragments {
 		t.Errorf("%d open fragments found, %d prepared", fragments, counts["fragments completed with TRUE"])
 	}
 	for prefix := range ownDatabases {
