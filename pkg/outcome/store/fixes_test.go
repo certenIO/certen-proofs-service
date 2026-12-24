@@ -165,6 +165,8 @@ func TestStand(t *testing.T) {
 		c.State.BlockHash = "a"
 		return c
 	}
+	shown := ruled("a") // with another file than the leg's own
+	shown.State.File = "file 2"
 	other := now("a") // the same core, with another later block in its file
 	other.Blocks, other.State.File = []store.Block{{Hash: "a"}, {Hash: "w2"}}, "file 2"
 	type want struct {
@@ -192,6 +194,7 @@ func TestStand(t *testing.T) {
 		"he rules, and the block is gone":                    {[]store.Correction{ruled("b"), gone("a", "c")}, want{"core b: a>a; ", false, "file b"}},
 		"and is there again":                                 {[]store.Correction{ruled("b"), gone("a", "c"), back("a")}, want{"core b: a>a; ", true, "file b"}},
 		"the own one stands, in spite of a later block":      {[]store.Correction{gone("wa", "x"), ruled("a")}, want{"", true, "file a"}},
+		"a later block of that file comes back":              {[]store.Correction{shown, gone("wa", "x"), back("wa")}, want{"", true, "file 2"}},
 		"and that file's block is gone":                      {[]store.Correction{gone("wa", "x"), other, gone("w2", "y")}, want{"", false, "file 2"}},
 	} {
 		for i := range c.lines {

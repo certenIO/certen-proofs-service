@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/core/types"
+
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
@@ -348,6 +350,42 @@ func TestAnUnknownBlockIsNotDue(t *testing.T) {
 	w.away = errors.New("away")
 	w.pass(w.reconciler(), 0)
 	w.lines("block_replaced 9")
+
+	// One block is replaced for sure, and another one cannot be read: nobody knows yet on what the leg rests, so it is not judged.
+	w = begin(t)
+	w.branch[9] = "b"
+	r = w.reconciler()
+	header := r.Header
+	r.Header = func(ctx context.Context, chain, n uint64) (*types.Header, error) {
+		if n == 5 {
+			return nil, errors.New("away")
+		}
+		return header(ctx, chain, n)
+	}
+	w.pass(r, 0)
+	w.lines("block_replaced 9")
+	r.Header = header
+	w.pass(r, 1)
+}
+
+// He has ruled for the second one, and a later block of it is replaced. The first evidence comes again from the same block: he has ruled against it, and nobody is called.
+func TestTheFirstComesAgainAfterTheRuling(t *testing.T) {
+	w, r, due := later(t)
+	is := w.gives("x", another)
+	w.more = []uint64{21}
+	if err := errors.Join(r.Judge(ctx, due), w.say(r, is.Evidence)); err != nil {
+		t.Fatal(err)
+	}
+	w.branch[21] = "b"
+	r = w.reconciler()
+	due = w.pass(r, 1)[0]
+	w.gives("the first", func(*store.State) {})
+	if err := r.Judge(ctx, due); err != nil {
+		t.Fatal(err)
+	}
+	if l := w.lines("block_replaced 20", "outcome 9", "block_replaced 21", "outcome 9"); l[3].State.Evidence != is.Evidence || w.contradictions() != 0 || w.called() != 1 || len(w.news) != 1 {
+		t.Fatalf("%+v, %d calls, %q", l[3], w.called(), w.news)
+	}
 }
 
 // While it was judged another one has written what holds: nothing is added and nothing told.
