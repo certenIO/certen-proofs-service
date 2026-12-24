@@ -151,6 +151,10 @@ PostgreSQL major (`lift/db/schema.fingerprint` for 15, `lift/db/schema.pg16.fing
 deploy and run schemamigrate, then copy the file to the validator. At startup the API service checks `certen_schema_history` for every migration in
 `database.RequiredSchema`, by version and SHA-256, and exits if any is missing or different.
 
+Messages to the gateway. `tools/gateway-replay/run.sh`, with `CERTEN_GATEWAY_DIR` (a checkout of the gateway, only read) and `GATEWAY_DATABASE_URL`
+(a PostgreSQL for a throwaway database), sends the outcome worker's real messages to the gateway's own route, twice. Without them it says
+`NOT RUN` and ends with 2.
+
 Roles. `schemamigrate -setup-roles`, run once as a superuser after the first apply, with `CERTEN_MIGRATOR_PASSWORD`
 and `CERTEN_RUNTIME_PASSWORD` set (sent to the server as SCRAM verifiers, never as text), creates `certen_migrator`
 (owns every relation, routine and type of schema `public`) and `certen_runtime` (rows of every table and its sequences,

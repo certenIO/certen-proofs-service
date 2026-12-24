@@ -13,3 +13,5 @@ pkg/outcome/simchain/testdata/* -text
 pkg/outcome/accumulate/testdata/* -text
 pkg/outcome/finality/finality-pins.json -text
 pkg/outcome/finality/testdata/* -text
+# A shell reads it, also from a checkout on Windows.
+tools/gateway-replay/run.sh text eol=lf
