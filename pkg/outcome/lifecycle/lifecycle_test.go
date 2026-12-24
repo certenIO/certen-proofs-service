@@ -89,4 +89,7 @@ func TestWhoseAPaymentIs(t *testing.T) {
 			t.Errorf("%q: %v", name, !is)
 		}
 	}
+	if (Payment{}).Of("") {
+		t.Error("no name is somebody")
+	}
 }
