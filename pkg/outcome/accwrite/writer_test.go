@@ -275,6 +275,67 @@ func TestShortChainAfterAStart(t *testing.T) {
 	}
 }
 
+// Two main chains of one length: nobody knows which is true.
+func TestAnotherChain(t *testing.T) {
+	w := newWorld(t)
+	l := w.leg(w.store, base, 1, "")
+	fork := newWorld(t)
+	fork.l.records = nil
+	fork.l.plant(t, keyOf(9), "acc://x.acme/book/1", []byte("another first entry"))
+	x := w.start()
+	good := w.nodes[1].l
+	w.nodes[1].l = fork.l
+	w.passes(x, 30)
+	if s := w.state(l); w.l.submitted != 0 || fork.l.submitted != 0 || s.Hold != store.Unsure || !strings.Contains(s.Detail, "another main chain") {
+		t.Fatal(s, w.l.submitted)
+	}
+	w.nodes[1].l = good
+	w.passes(w.start(), 3)
+	w.written(l)
+}
+
+// A node says that it took the envelope, and throws it away. The other one is asked too, before the claim ends.
+func TestNodeThatThrowsAway(t *testing.T) {
+	for i := range 2 {
+		w := newWorld(t)
+		l := w.leg(w.store, base, 1, "")
+		w.nodes[i].set(func(method string, _ map[string]any, _ map[string]any) error {
+			if method == "submit" {
+				w.l.waiting = nil
+			}
+			return nil
+		})
+		w.passes(w.start(), 4)
+		w.written(l)
+		if given, _ := w.store.WriteBacks(ctx, store.NotSent); len(given) != 0 {
+			t.Error("a claim was lost for it")
+		}
+	}
+}
+
+// The key was used with a time that is ahead of this clock: the next signature must be later still, or it is refused for good.
+func TestTimestampAhead(t *testing.T) {
+	w := newWorld(t)
+	w.l.last = uint64(w.l.now.Add(24 * time.Hour).UnixMicro())
+	l, m := w.leg(w.store, base, 1, ""), w.leg(w.store, base, 2, "")
+	w.passes(w.start(), 2)
+	w.written(l)
+	w.written(m)
+}
+
+// The envelope's hash holds who signed it. So its own transaction counts even where no node shows signatures any more.
+func TestOwnTransactionNeedsNoSignature(t *testing.T) {
+	w := newWorld(t)
+	l := w.leg(w.store, base, 1, "")
+	x := w.start()
+	w.pass(x)
+	for _, n := range w.nodes {
+		n.set(hide)
+	}
+	w.pass(x)
+	w.written(l)
+}
+
 // C07-A5, the writer's side: without `verified` for just this leg nothing is claimed, and nothing is sent.
 func TestNothingWithoutTheGate(t *testing.T) {
 	for name, x := range map[string]struct {
@@ -402,17 +463,18 @@ func TestForeignEntry(t *testing.T) {
 	}
 }
 
+func hide(method string, q map[string]any, a map[string]any) error {
+	if method == "chain" && a["records"] != nil {
+		for _, r := range a["records"].([]any) {
+			v := r.(map[string]any)["value"].(map[string]any)
+			r.(map[string]any)["value"] = map[string]any{"message": v["message"]}
+		}
+	}
+	return nil
+}
+
 // One node hides who wrote an entry. The other one's word is enough, since a signature proves itself; if both do, nothing is written.
 func TestSignerNotShown(t *testing.T) {
-	hide := func(method string, q map[string]any, a map[string]any) error {
-		if method == "chain" && a["records"] != nil {
-			for _, r := range a["records"].([]any) {
-				v := r.(map[string]any)["value"].(map[string]any)
-				r.(map[string]any)["value"] = map[string]any{"message": v["message"]}
-			}
-		}
-		return nil
-	}
 	for _, both := range []bool{false, true} {
 		w := newWorld(t)
 		l := w.leg(w.store, base, 1, "")
@@ -566,6 +628,18 @@ func TestCredits(t *testing.T) {
 	w.written(l)
 }
 
+// onPage changes what the second node says of the writer's key page.
+func onPage(edit func(x map[string]any)) func(*world) {
+	return func(w *world) {
+		w.nodes[1].set(func(_ string, _ map[string]any, a map[string]any) error {
+			if x, ok := a["account"].(map[string]any); ok && x["url"] == pageURL {
+				edit(x)
+			}
+			return nil
+		})
+	}
+}
+
 func TestStart(t *testing.T) {
 	for name, x := range map[string]struct {
 		edit func(w *world)
@@ -586,6 +660,21 @@ func TestStart(t *testing.T) {
 				return nil
 			})
 		}, "not enough"},
+		"a delegate": {onPage(func(x map[string]any) {
+			x["keys"] = append(x["keys"].([]any), map[string]any{"delegate": "acc://x.acme/book"})
+		}), "delegate"},
+		"entries are not allowed":   {onPage(func(x map[string]any) { x["transactionBlacklist"] = []string{"writeData"} }), "not enough"},
+		"a wait of blocks":          {onPage(func(x map[string]any) { x["blockThreshold"] = 3 }), "not enough"},
+		"two answers are asked for": {onPage(func(x map[string]any) { x["responseThreshold"] = 2 }), "not enough"},
+		"another version":           {onPage(func(x map[string]any) { x["version"] = 2 }), "two versions"},
+		"a book of somebody else": {func(w *world) {
+			w.nodes[1].set(func(_ string, _ map[string]any, a map[string]any) error {
+				if x, ok := a["account"].(map[string]any); ok && x["url"] == bookURL {
+					x["authorities"] = []any{map[string]any{"url": bookURL}, map[string]any{"url": "acc://x.acme/book"}}
+				}
+				return nil
+			})
+		}, "only itself"},
 		"a second authority": {func(w *world) {
 			w.nodes[1].set(func(_ string, _ map[string]any, a map[string]any) error {
 				if x, ok := a["account"].(map[string]any); ok && x["url"] == account {
