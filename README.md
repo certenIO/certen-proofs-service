@@ -64,10 +64,10 @@ docker-compose up -d
 ### Manual Setup
 
 ```bash
-# Start PostgreSQL and apply the shared schema. It is owned by certen-validator
-# (db/migrations); this service never runs DDL and refuses to start without it.
+# Start PostgreSQL and apply the shared schema. It is owned by this repository
+# (lift/db/migrations); the service itself never runs DDL and refuses to start without it.
 psql -U postgres -c "CREATE DATABASE certen_proofs;"
-(cd ../certen-validator &&   DATABASE_URL="postgres://postgres@localhost:5432/certen_proofs?sslmode=disable"   go run ./cmd/schemamigrate)
+DATABASE_URL="postgres://postgres@localhost:5432/certen_proofs?sslmode=disable" go run ./cmd/schemamigrate
 
 # Build and run the API service
 go build -o proof-service ./cmd/proof-service
@@ -141,10 +141,32 @@ npm run dev
 
 ### Database Schema
 
-This service owns no schema. `certen_proofs` is shared with the validators, and its one migration stream
-lives in `certen-validator` (`db/migrations`, applied by `schemamigrate` or `validator migrate up` during
-the validator deploy). At startup the service checks `certen_schema_history` for every migration in
+This repository owns the shared schema of `certen_proofs` (VR C14 WP3). Its one migration stream is
+`lift/db/migrations`, applied by `cmd/schemamigrate` (the `schema-migrate` one-shot in `docker-compose.yml`) before
+the API and before the validators roll. `certen-validator` keeps a byte-identical copy in `db/migrations` and only
+verifies it; `cmd/schemamigrate/owner_test.go` (with `CERTEN_VALIDATOR_DIR`) fails when the copy differs.
+`lift/db/OWNERS.tsv` names, for every table, its owner after the validators retire or the label `archive`.
+A new migration: add the file and its `owned` row in `lift/PROVENANCE.tsv`, update the approved fingerprint of each reviewed
+PostgreSQL major (`lift/db/schema.fingerprint` for 15, `lift/db/schema.pg16.fingerprint` for 16; any other major is refused by name),
+deploy and run schemamigrate, then copy the file to the validator. At startup the API service checks `certen_schema_history` for every migration in
 `database.RequiredSchema`, by version and SHA-256, and exits if any is missing or different.
+
+Roles. `schemamigrate -setup-roles`, run once as a superuser after the first apply, with `CERTEN_MIGRATOR_PASSWORD`
+and `CERTEN_RUNTIME_PASSWORD` set (sent to the server as SCRAM verifiers, never as text), creates `certen_migrator`
+(owns every relation, routine and type of schema `public`) and `certen_runtime` (rows of every table and its sequences,
+`certen_schema_history` read-only; no CREATE, ALTER, DROP, TRUNCATE, grant option, role or database attribute; for the
+validators and the API). Each step holds one object's lock, under `-lock-timeout` (0.5 s), and is tried again until
+`-lock-deadline`; views move after their tables. An apply refuses, before writing, the runtime login by name and any
+login that does not own the schema; a superuser is admitted and, once the migrator role exists, acts as it.
+`-remove-roles` is the way back. The runtime role's rights are declared state: rights are changed by a migration,
+never by hand; every apply as the migrator restores the declared grants ("certen_runtime's rights set on every relation
+of public (declared grants restored)"), with or without a pending migration. Roles belong to the server, ownership and
+grants to each database: in a database the migrator owns nothing in (a new one, or a restore taken without the roles)
+a superuser applies as itself and is told to run `-setup-roles` there (passwords may be left out); a database where
+setup stopped half way refuses every apply until `-setup-roles` completes.
+A hand-made membership of either role, or CREATE on schema public for the runtime role, makes every apply refuse by name; `-setup-roles` clears it. `cmd/schemamigrate/roles_pg_test.go` proves all of it on PostgreSQL 15 and 16 and plans
+every SQL statement of this service and of the validators under the runtime login. Until the owner switches the logins,
+the migrator is today's superuser.
 
 `TestRepositorySQLPreparesAgainstSharedSchema` prepares every SQL statement in this service against a
 database migrated to that point (`CERTEN_TEST_DB`). Raise `RequiredSchema` only together with a green run

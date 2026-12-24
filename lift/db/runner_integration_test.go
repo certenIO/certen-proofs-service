@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -36,7 +37,7 @@ func TestRunnerDatabaseGates(t *testing.T) {
 			if err := runner.Verify(context.Background(), ""); err != nil {
 				t.Fatalf("verify fresh schema: %v", err)
 			}
-			want, err := ApprovedFingerprint()
+			want, err := runner.ApprovedFingerprint(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -48,6 +49,48 @@ func TestRunnerDatabaseGates(t *testing.T) {
 				t.Fatalf("fresh fingerprint = %s, want %s", got, want)
 			}
 			assertHistoryRows(t, db, migrationCount(t))
+		})
+	})
+
+	// T-44. The major is the server's, read by two routes; the approved fingerprint and the adoption baseline are chosen by it,
+	// and a major nobody reviewed is refused by name.
+	t.Run("server major", func(t *testing.T) {
+		withThrowawayDatabase(t, conn, func(db *sql.DB) {
+			runner := Runner{DB: db}
+			major, err := runner.ServerMajor(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var version string
+			if err := db.QueryRow("SHOW server_version").Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			if leading, _, _ := strings.Cut(version, "."); leading != fmt.Sprint(major) {
+				t.Fatalf("server major %d, but the server says version %q", major, version)
+			}
+			approved, err := runner.ApprovedFingerprint(context.Background())
+			switch major {
+			case 15, 16:
+				if want, werr := ApprovedFingerprint(major); err != nil || werr != nil || approved != want {
+					t.Fatalf("PostgreSQL %d: approved %q, %v; want %q, %v", major, approved, err, want, werr)
+				}
+			default:
+				if !errors.Is(err, ErrUnknownServerMajor) || approved != "" || !strings.Contains(err.Error(), fmt.Sprintf("PostgreSQL major %d", major)) {
+					t.Fatalf("PostgreSQL %d: approved %q, %v; want ErrUnknownServerMajor naming the major", major, approved, err)
+				}
+				t.Logf("PostgreSQL %d refused by name: %v", major, err)
+			}
+			baseline, err := runner.BaselineFingerprint(context.Background())
+			if major == 15 {
+				if want, werr := BaselineFingerprint(15); err != nil || werr != nil || baseline != want {
+					t.Fatalf("PostgreSQL 15: baseline %q, %v; want %q, %v", baseline, err, want, werr)
+				}
+			} else {
+				if !errors.Is(err, ErrBaselineMajor) || baseline != "" || !strings.Contains(err.Error(), fmt.Sprintf("PostgreSQL major %d", major)) {
+					t.Fatalf("PostgreSQL %d: baseline %q, %v; want ErrBaselineMajor naming the major", major, baseline, err)
+				}
+				t.Logf("adoption baseline on PostgreSQL %d refused by name: %v", major, err)
+			}
 		})
 	})
 

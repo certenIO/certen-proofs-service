@@ -2,17 +2,63 @@ package database
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/lib/pq"
+
+	"github.com/certen/proofs-service/pkg/outcome/store"
 )
+
+// ownDatabases are the packages whose statements run against a database of their own, not the shared certen_proofs:
+// each is prepared against a throwaway database built from that package's schema (TestRepositorySQLPreparesAgainstSharedSchema).
+var ownDatabases = map[string]string{
+	"pkg/outcome/store/": store.Schema, // the outcome worker's database (OUTCOME_DATABASE_URL), C07 DESIGN 3.0
+}
+
+// openCondition is a statement fragment that ends where a run-time condition is appended.
+var openCondition = regexp.MustCompile(`(?i)\b(WHERE|AND|OR)\s*$`)
+
+// ownDatabase creates a throwaway database next to CERTEN_TEST_DB, applies schemaSQL and drops it at the end.
+func ownDatabase(t *testing.T, schemaSQL string) *sql.DB {
+	t.Helper()
+	b := make([]byte, 5)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	name := "prep_own_" + hex.EncodeToString(b)
+	if _, err := testDB.Exec("CREATE DATABASE " + pq.QuoteIdentifier(name)); err != nil {
+		t.Fatalf("a throwaway database for a package's own schema: %v", err)
+	}
+	t.Cleanup(func() { _, _ = testDB.Exec("DROP DATABASE IF EXISTS " + pq.QuoteIdentifier(name) + " WITH (FORCE)") })
+	u, err := url.Parse(os.Getenv("CERTEN_TEST_DB"))
+	if err != nil {
+		t.Fatal("CERTEN_TEST_DB is not a URL")
+	}
+	u.Path = "/" + name
+	db, err := sql.Open("postgres", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(schemaSQL); err != nil {
+		t.Fatalf("applying the package's schema: %v", err)
+	}
+	return db
+}
 
 // TestRepositorySQLPreparesAgainstSharedSchema is the schema/code compatibility gate. Every complete SQL
 // literal in the service's non-test code is prepared against the shared schema (see TestMain), so a table
@@ -30,96 +76,67 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 		t.Fatal("no SQL statements discovered")
 	}
 	t.Logf("preparing %d distinct statements", len(statements))
-	own := map[string][]serviceSQL{}
+	targets := map[string]*sql.DB{}
+	counts := map[string]int{} // statements prepared without error, per database, and completed fragments
+	fragments := 0
 	for _, statement := range statements {
-		if prefix := ownSchemaOf(statement.Source); prefix != "" {
-			own[prefix] = append(own[prefix], statement)
-			continue
+		if openCondition.MatchString(statement.SQL) {
+			fragments++
 		}
-		prepared, err := testDB.PrepareContext(ctx, statement.SQL)
+	}
+	for _, statement := range statements {
+		target, where := testDB, "certen_proofs"
+		for prefix, schemaSQL := range ownDatabases {
+			if strings.HasPrefix(statement.Source, prefix) {
+				if targets[prefix] == nil {
+					targets[prefix] = ownDatabase(t, schemaSQL)
+				}
+				target, where = targets[prefix], prefix
+			}
+		}
+		text := statement.SQL
+		fragment := openCondition.MatchString(text)
+		if fragment {
+			// A fragment whose condition is concatenated at run time ("... WHERE " + where): its tables and columns are
+			// still checked, with the condition held open by TRUE.
+			text += " TRUE"
+		}
+		prepared, err := target.PrepareContext(ctx, text)
 		if err != nil {
-			t.Errorf("prepare %s: %v", statement.Source, err)
+			t.Errorf("prepare %s (against %s): %v", statement.Source, where, err)
 			continue
 		}
 		prepared.Close()
-	}
-	for prefix := range ownSchemas {
-		if len(own[prefix]) == 0 {
-			t.Errorf("no statement of %s was collected: its own-schema check would pass without checking anything", prefix)
-			continue
-		}
-		prepareAgainstOwnSchema(t, ctx, prefix, own[prefix])
-	}
-}
-
-// ownSchemas: packages whose SQL runs against a database of their own, not the shared schema, with the file that
-// makes it. Their statements are prepared against that schema instead (T-36): every statement is still checked,
-// against the tables it really meets. The outcome worker's store is in its own database (C07 DESIGN 3.0).
-var ownSchemas = map[string]string{
-	"pkg/outcome/store/": "pkg/outcome/store/schema.sql",
-	"pkg/identity/": "pkg/identity/schema.sql", // the proof service's own tables of proven identities (C10)
-	"pkg/outcome/lifecycle/": "pkg/outcome/store/schema.sql", // reads the outcome worker's database (C07 WP8)
-}
-
-func ownSchemaOf(source string) string {
-	for prefix := range ownSchemas {
-		if strings.HasPrefix(source, prefix) {
-			return prefix
+		counts[where]++
+		if fragment {
+			counts["fragments completed with TRUE"]++
 		}
 	}
-	return ""
-}
-
-// prepareAgainstOwnSchema applies the package's schema file in a throwaway namespace inside one transaction, prepares
-// each statement there and rolls everything back, so the shared test database is left as it was.
-func prepareAgainstOwnSchema(t *testing.T, ctx context.Context, prefix string, list []serviceSQL) {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(ownSchemas[prefix])))
-	if err != nil {
-		t.Fatalf("read the schema of %s: %v", prefix, err)
-	}
-	var body []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		if trimmed := strings.TrimSpace(line); trimmed == "BEGIN;" || trimmed == "COMMIT;" {
-			continue // the file is its own transaction; here it runs inside ours
+	t.Logf("prepared per database: %v", counts)
+	// Every statement was prepared somewhere, every open fragment among them, and each package with its own database
+	// had every statement of its own (scanned on its own, not a fixed number) prepared against that database.
+	total := 0
+	for k, n := range counts {
+		if k != "fragments completed with TRUE" {
+			total += n
 		}
-		body = append(body, line)
 	}
-	tx, err := testDB.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
+	if total != len(statements) {
+		t.Errorf("%d of %d statements were prepared", total, len(statements))
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, "CREATE SCHEMA t36_own; SET LOCAL search_path = t36_own, pg_catalog"); err != nil {
-		t.Fatal(err)
+	// The outcome store's reads are whole statements since T-36, so there may be no open fragment; the rule must still know one.
+	if !openCondition.MatchString("SELECT id FROM kernel_status_pushes p WHERE ") || counts["fragments completed with TRUE"] != fragments {
+		t.Errorf("%d open fragments found, %d prepared", fragments, counts["fragments completed with TRUE"])
 	}
-	// Only the throwaway namespace may resolve a table name: a shared table of the same name must not satisfy a statement.
-	var schemas string
-	if err := tx.QueryRowContext(ctx, "SELECT array_to_string(current_schemas(false), ',')").Scan(&schemas); err != nil {
-		t.Fatal(err)
-	}
-	if schemas != "t36_own,pg_catalog" {
-		t.Fatalf("own-schema search path is %q, want only t36_own and pg_catalog", schemas)
-	}
-	if _, err := tx.ExecContext(ctx, strings.Join(body, "\n")); err != nil {
-		t.Fatalf("apply %s: %v", ownSchemas[prefix], err)
-	}
-	for _, statement := range list {
-		// One savepoint each, so a statement that fails does not abort the transaction for the rest.
-		if _, err := tx.ExecContext(ctx, "SAVEPOINT t36_each"); err != nil {
+	for prefix := range ownDatabases {
+		own, err := serviceSQLStatements(filepath.Join("..", "..", filepath.FromSlash(prefix)))
+		if err != nil {
 			t.Fatal(err)
 		}
-		prepared, err := tx.PrepareContext(ctx, statement.SQL)
-		if err != nil {
-			t.Errorf("prepare %s against %s: %v", statement.Source, ownSchemas[prefix], err)
-			if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT t36_each"); err != nil {
-				t.Fatal(err)
-			}
-			continue
+		if len(own) == 0 || counts[prefix] != len(own) {
+			t.Errorf("%s has %d statements of its own; %d were prepared against its database", prefix, len(own), counts[prefix])
 		}
-		prepared.Close()
 	}
-	t.Logf("prepared %d statements of %s against %s", len(list), prefix, ownSchemas[prefix])
 }
 
 type serviceSQL struct {
