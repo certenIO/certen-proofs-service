@@ -234,6 +234,11 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	if was.Refused != "" && was.Refused == w.Build || was.Hold == crashed {
 		return false, w.trouble(after, subject(l.Key), was.Hold, was.Detail)
 	}
+	if was.Hold == Contradicted {
+		if open, err := w.contradicted(after, l); err != nil || open {
+			return false, err // a person was called, and he decides
+		}
+	}
 	if store.OfWriter(was.Hold) {
 		return false, nil // the evidence is good, and the writer goes on by itself
 	}
@@ -257,11 +262,6 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	if errors.Is(err, store.ErrDecided) { // the gate was faster, with the file that was there before
 		w.Log("%s: %v", subject(l.Key), err)
 		return false, nil
-	}
-	if err == nil {
-		if err := w.sameEvidence(after, l, was, is); err != nil {
-			return false, err
-		}
 	}
 	c := w.Chains[l.ChainID]
 	if err != nil {
@@ -287,6 +287,9 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	switch is.Phase {
 	case store.Held:
 		kind := is.Hold
+		if kind == Contradicted { // its alarm is there, under its own name
+			return false, w.Store.TroubleOver(after, subject(l.Key))
+		}
 		if kind == reset {
 			kind = legReset
 			if err := w.trouble(after, fmt.Sprintf("the legs of chain %d", l.ChainID), reset, is.Detail); err != nil {

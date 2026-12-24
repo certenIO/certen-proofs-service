@@ -205,34 +205,62 @@ func (w *Worker) pins(ctx context.Context, id uint64, unpinned func(ctx context.
 		w.trouble(ctx, name, kind, strings.Join(missing, "; ")+": no proof of level 3 that rests on it holds until the finality pins have a row for it, here and in the published verifier (certen-sdk, packages/verify/tools/finality-pins/README.md)"))
 }
 
-// sameEvidence holds two builds of a leg's evidence against each other: whoever builds it, and whenever, makes the same bytes. was is the state before is.
+// contradicts holds two builds of a leg's evidence against each other: whoever builds it, and whenever, makes the same bytes. was is the state before is.
 // The hash of a build is remembered, with its deciding block, while a leg is held in between. A build for another block is another outcome and no contradiction:
 // the chain has replaced the block, or the second look has found the right one. What the verifier has refused does not count: another version is to build it otherwise.
-func (w *Worker) sameEvidence(ctx context.Context, l store.Leg, was, is store.State) error {
-	about, kind := Contradiction(l.Key, is.Block)
+// It says whether they contradict each other, and then a person was called.
+func (w *Worker) contradicts(ctx context.Context, l store.Leg, was, is store.State) (bool, error) {
 	if was.Evidence != "" && was.Refused == "" && was.Evidence != is.Evidence {
+		about, _ := Contradiction(l.Key, was.Block)
 		if _, err := w.Store.Trouble(ctx, about, was.Evidence+" "+was.BlockHash, w.now(), 1<<62); err != nil { // a mark, and never an alarm
-			return err
+			return false, err
 		}
 	}
 	if is.Evidence == "" {
-		return nil
+		return false, nil
 	}
 	all, err := w.Store.Troubles(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
+	about, kind := Contradiction(l.Key, is.Block)
 	for _, x := range all {
 		if core, block, ok := strings.Cut(x.Kind, " "); ok && x.Subject == about && block == is.BlockHash && core != is.Evidence {
-			return w.trouble(ctx, about, kind, Differ(core, is.Evidence))
+			return true, w.trouble(ctx, about, kind, Differ(core, is.Evidence))
 		}
 	}
-	return nil
+	return false, nil
 }
 
-// Contradiction names the trouble that two builds of a leg's evidence for one deciding block have different cores. It has no patience, and only a person ends it.
+// firstStands gives what the leg says when a new build contradicts the outcome told before (is). One of the two is wrong, and nobody knows which, so the first one
+// stands. When the row does not have it any more, the leg is held until a person ends the alarm; then it goes on with what the chain says. Both builds are kept:
+// the core of each is a file by its hash.
+func firstStands(was, is store.State) store.State {
+	if was.Evidence != "" && was.Refused == "" {
+		was.Phase, was.Hold, was.Detail, was.Retry = store.Built, "", "", 0
+		return was
+	}
+	was.Phase, was.Hold, was.Detail = store.Held, Contradicted, fmt.Sprintf("another build for block %d gave another core than %s", is.Block, is.Evidence)
+	return was
+}
+
+// contradicted says whether nobody has ended the contradiction for which the leg is held.
+func (w *Worker) contradicted(ctx context.Context, l store.Leg) (bool, error) {
+	all, err := w.Store.Troubles(ctx)
+	return slices.ContainsFunc(all, func(x store.InTrouble) bool {
+		return strings.HasPrefix(x.Kind, contradiction+":") && strings.HasPrefix(x.Subject, evidenceOf+subject(l.Key))
+	}), err
+}
+
+const evidenceOf = "the evidence of "
+
+// Contradicted is the hold of a leg of which two builds contradict each other, and whose row does not have the first one any more.
+const Contradicted = contradiction
+
+// Contradiction names the trouble that a leg's outcome, told as decided by this block, is contradicted by another build. It has no patience, and only a person ends
+// it. The block is in the name, so that what a person has ended is this one and no later one.
 func Contradiction(k store.Key, block uint64) (about, kind string) {
-	return "the evidence of " + subject(k), fmt.Sprintf("%s:%d:%d", contradiction, k.ChainID, block)
+	return fmt.Sprintf("%s%s, by block %d", evidenceOf, subject(k), block), fmt.Sprintf("%s:%d:%d", contradiction, k.ChainID, block)
 }
 
 // Differ is what a person hears of it.

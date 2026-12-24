@@ -215,6 +215,15 @@ func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) 
 	default:
 		p.out.Phase, p.out.Hold, p.out.Detail = store.Held, h.name, h.detail
 	}
+	was, err := w.Store.State(ctx, leg.Key)
+	if err != nil {
+		return store.State{}, err
+	}
+	if other, err := w.contradicts(ctx, leg, was, p.out); err != nil {
+		return store.State{}, err
+	} else if other {
+		p.out = firstStands(was, p.out)
+	}
 	return p.out, w.note(ctx, leg, p.out)
 }
 

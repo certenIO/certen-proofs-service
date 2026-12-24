@@ -267,7 +267,7 @@ func TestAReplacedBlockIsNoContradiction(t *testing.T) {
 	}
 	step := func(was, is store.State, want string) {
 		t.Helper()
-		if err := w.sameEvidence(ctx, l, was, is); err != nil {
+		if _, err := w.contradicts(ctx, l, was, is); err != nil {
 			t.Fatal(err)
 		}
 		if got := level(t, w, contradiction); got != want {
