@@ -139,17 +139,21 @@ func (k *kept) row(ctx context.Context, w *worker.Worker, v worker.Verifier, l s
 	if l.Index >= len(in.Legs) || worker.Key(in.Legs[l.Index], in.TxHash) != l.Key {
 		return is, false, absent("the signed transaction that is kept has no such leg")
 	}
-	core, by := "", ""
+	core, by, stopped := "", "", false
 	for _, p := range pushes { // the last message about the leg's own outcome names its evidence
-		var m struct{ Phase, EvidenceSHA256 string }
+		var m struct{ Phase, EvidenceSHA256, HoldReason string }
 		if err := json.Unmarshal(p.Body, &m); err != nil {
 			return is, false, absent(fmt.Sprintf("message %d cannot be read: %v", p.ID, err))
 		}
 		if slices.Contains(finished, m.Phase) && m.EvidenceSHA256 != "" {
 			core, by = "0x"+m.EvidenceSHA256, "a message to the gateway"
 		}
+		stopped = m.HoldReason == worker.Contradicted
 	}
 	claim, claimed := k.claims[l.Key]
+	if stopped && !claimed { // two builds contradict each other, and a person decides: until then the first message does not finish it
+		return is, false, nil
+	}
 	var said entry.Said
 	if claimed {
 		if said, err = entry.Read(claim.Entry); err != nil || said.Key != l.Key {

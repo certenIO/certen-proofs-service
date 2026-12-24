@@ -10,6 +10,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/rebuild"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
 
 // reader is the separate verifier for the files of all legs. asked counts.
@@ -158,4 +159,53 @@ func (s *spoiled) Verify(ctx context.Context, file []byte) ([]byte, error) {
 		return []byte(`{"verdict":"refused","reason":"state"}`), nil
 	}
 	return s.r.Verify(ctx, file)
+}
+
+// Two builds for one block gave two outcomes. The rows that are made anew say what the worker's say: the outcome told first, however many files are kept; and a leg
+// that is held for the contradiction is not finished by its first message.
+func TestAContradictedLegIsRebuilt(t *testing.T) {
+	w := newWorld(t)
+	written, held := w.leg(w.store, base, 1, ""), w.leg(w.store, 1, 2, "")
+	w.passes(w.start(), 5)
+	w.written(written)
+	keep := func(l store.Leg) {
+		t.Helper()
+		core := `{"another":"` + l.TxHash + `"}`
+		file := []byte(`{"additions":[],"core":` + core + `,"format":"zkev-file/1","segments":[]}`)
+		if err := errors.Join(w.store.PutFile(ctx, evidence.Hash(file), file), w.store.PutFile(ctx, evidence.Hash([]byte(core)), []byte(core))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep(written)
+	keep(held)
+	first := w.state(held)
+	stopped := first
+	stopped.Phase, stopped.Hold, stopped.Evidence, stopped.File, stopped.Size, stopped.Final = store.Held, "contradiction", "", "", 0, false
+	for _, s := range []store.State{first, stopped} {
+		news, err := worker.News(ctx, w.store, held, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.store.SetState(ctx, held.Key, s, news...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	was := w.state(written)
+	was.Final = true
+	lost := was
+	lost.Tx, lost.Block = hexOf(77), 1
+	if err := w.store.PutStates(ctx, map[store.Key]store.State{written.Key: lost}); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	got, err := rebuild.Rebuild(ctx, w.store, reader{w, []store.Leg{written, held}, &asked})
+	if err != nil || got != (rebuild.Result{Finished: 1, Changed: 1, Open: 1}) {
+		t.Errorf("%+v %v", got, err)
+	}
+	if is := w.state(written); is != was {
+		t.Errorf("not what was told first:\n%+v\n%+v", is, was)
+	}
+	if is := w.state(held); is != stopped {
+		t.Errorf("the contradiction is gone:\n%+v\n%+v", is, stopped)
+	}
 }
