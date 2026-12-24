@@ -1,7 +1,10 @@
 // Package serve gives the evidence of the outcome worker to CERTEN's gateway, in the form in which the Midnight writer gives its own:
 //
-//	GET /v1/evidence/{sha256 of the core}/files   {"core": "..", "file": ".."}
+//	GET /v1/evidence/{sha256 of the core}/files   {"core": "..", "file": "..", "finalityLevel": 3}
 //	GET /v1/evidence/{sha256 of the file}         the bytes
+//
+// The file is the newest one. finalityLevel is the level (1, 2 or 3) that the separate verifier gave to every block it rests on, by proofs in that file; 1: the file
+// proves no finality.
 //
 // It reads only, and it names no payment: who may see what is decided by the gateway. It belongs on an inner network. 404 is said only when the store has
 // answered; anything else is 503, so that a fault never reads as "there is none".
@@ -24,6 +27,7 @@ import (
 type Source interface {
 	Whole(ctx context.Context, core string) (file string, err error)
 	File(ctx context.Context, hash string) ([]byte, error)
+	Finality(ctx context.Context, core string) (store.Finality, error)
 }
 
 const slow = 10 * time.Second
@@ -63,10 +67,17 @@ func Handler(s Source, log func(string, ...any)) http.Handler {
 			if err != nil {
 				return nil, "", err
 			}
+			level := uint8(1)
+			if f, err := s.Finality(ctx, core); err == nil && f.File == file { // else the file rose between the two questions
+				level = f.Level
+			} else if err != nil && !errors.Is(err, store.ErrAbsent) {
+				return nil, "", err
+			}
 			raw, err := json.Marshal(struct {
-				Core string `json:"core"`
-				File string `json:"file"`
-			}{core[2:], file[2:]})
+				Core  string `json:"core"`
+				File  string `json:"file"`
+				Level uint8  `json:"finalityLevel"`
+			}{core[2:], file[2:], level})
 			return raw, "application/json", err
 		})
 	})

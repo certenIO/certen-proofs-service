@@ -56,7 +56,11 @@ func TestEvidenceIsGiven(t *testing.T) {
 	// Only what the separate verifier has verified is named.
 	for _, phase := range []string{store.Built, store.Held, store.Verified, "writing", "written"} {
 		m := store.NewMemory()
-		if err := errors.Join(m.PutFile(ctx, file, raw), m.AddLeg(ctx, store.Leg{Key: key, Operators: 2}), m.SetState(ctx, key, store.State{Phase: phase, Evidence: core, File: file})); err != nil {
+		is := store.State{Phase: phase, Evidence: core, File: file}
+		if phase == store.Written {
+			is.EntryTx, is.EntryHash = "0x01", "0x02"
+		}
+		if err := errors.Join(m.PutFile(ctx, file, raw), m.AddLeg(ctx, store.Leg{Key: key, Operators: 2}), m.SetState(ctx, key, is)); err != nil {
 			t.Fatal(err)
 		}
 		b.Source = m
@@ -64,7 +68,7 @@ func TestEvidenceIsGiven(t *testing.T) {
 		if phase == store.Built || phase == store.Held {
 			want = http.StatusNotFound
 		}
-		if code, body := ask("GET", list); code != want || want == http.StatusOK && body != `{"core":"`+core[2:]+`","file":"`+file[2:]+`"}` {
+		if code, body := ask("GET", list); code != want || want == http.StatusOK && body != `{"core":"`+core[2:]+`","file":"`+file[2:]+`","finalityLevel":1}` {
 			t.Errorf("%s: %d %s", phase, code, body)
 		}
 	}
@@ -116,5 +120,21 @@ func TestStart(t *testing.T) {
 	stop()
 	if _, err := http.Get("http://" + address); err == nil {
 		t.Error("it serves after the stop")
+	}
+}
+
+// The newest file is named, with the level that the separate verifier gave it.
+func TestTheNewestFileAndItsLevel(t *testing.T) {
+	ctx, m := context.Background(), store.NewMemory()
+	core, old, final := evidence.Hash([]byte("core")), evidence.Hash([]byte("old")), evidence.Hash([]byte("new"))
+	key := store.Key{ChainID: 84532, Kernel: "0x01", Kind: 1, TxHash: "0x02"}
+	if err := errors.Join(m.AddLeg(ctx, store.Leg{Key: key}), m.SetState(ctx, key, store.State{Phase: store.Verified, Evidence: core, File: old}),
+		m.SetFinality(ctx, store.Finality{Core: core, Level: 3, File: final, By: "x"})); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	Handler(m, t.Logf).ServeHTTP(w, httptest.NewRequest("GET", "http://x/v1/evidence/"+core[2:]+"/files", nil))
+	if want := `{"core":"` + core[2:] + `","file":"` + final[2:] + `","finalityLevel":3}`; w.Body.String() != want {
+		t.Fatal(w.Body.String())
 	}
 }

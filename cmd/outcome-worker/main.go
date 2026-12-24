@@ -13,6 +13,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -32,13 +33,16 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/certen/proofs-service/lift/pkg/ethproof"
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/accwrite"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
+	final "github.com/certen/proofs-service/pkg/outcome/finality"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/serve"
 	"github.com/certen/proofs-service/pkg/outcome/status"
@@ -64,9 +68,9 @@ type Config struct {
 		Providers []chain.Provider `json:"providers"`
 		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
 		Salts map[common.Address]common.Hash `json:"salts"`
-		// FinalityHours after its block a written leg must have evidence of finality level 3, or a person is called. 0: nobody watches that. No part of this
-		// program makes such evidence yet, so a number here calls for every leg that is older.
-		FinalityHours uint32 `json:"finalityHours"`
+		// FinalityHours after its block a verified leg must have evidence of finality level 3, or a person is called. Missing: the measured bound of the
+		// chain (package finality, Bounds). 0: nobody watches that.
+		FinalityHours *uint32 `json:"finalityHours"`
 	} `json:"chains"`
 	// ServedElsewhere are the chains whose legs another writer serves: {"chainId": 6436001, "by": "midnight-attestor-writer"}. A leg on one of them is
 	// named in the report and otherwise left alone. A chain that stands neither here nor in chains is refused, with an alarm.
@@ -81,6 +85,8 @@ type Config struct {
 	VerifierSocket string `json:"verifierSocket"`
 	// Writer is who writes the entries, where, and for which chains. Missing: nobody, and the worker ends at the evidence.
 	Writer *accwrite.Config `json:"writer"`
+	// Finality adds the proofs that the blocks of finished legs are final. Missing: nobody makes them, and each leg stays at finality level 1.
+	Finality *final.Config `json:"finality"`
 	// Gateway hears how far each leg is, when it is set (https://host), and may be asked for a list of payments. Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
 	Gateway string `json:"gateway"`
 	// Report is the file that says, twice a minute, what a person must look at: for the watch that calls one.
@@ -181,6 +187,9 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	}
 	if c.Writer != nil && c.Verifier == "" {
 		return errors.New("the config: a writer needs the separate verifier, for nothing is written without its word")
+	}
+	if c.Finality != nil && c.Verifier == "" {
+		return errors.New("the config: finality needs the separate verifier, for no file is kept without its word")
 	}
 	if args[0] == "rule" {
 		if r.Key, r.EntryTx = k, "0x"+strings.TrimPrefix(strings.ToLower(r.EntryTx), "0x"); c.Writer == nil {
@@ -285,10 +294,11 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		if c.Writer != nil && slices.Contains(c.Writer.Chains, x.ID) {
 			w.Ends[x.ID] = store.Written
 		}
-		if x.FinalityHours == 0 {
+		if w.Chains[x.ID].FinalityWithin == 0 {
 			say("chain %d: nobody watches when its legs get evidence of finality level 3 (finalityHours)", x.ID)
 		}
 	}
+	w.Level3 = final.Level3(s)
 	if len(c.Payments) == 0 {
 		say("no list of payments in the config: legs come in by `outcome-worker add` only")
 	} else {
@@ -324,6 +334,15 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		gated := make(chan struct{})
 		go func() { defer close(gated); w.Gates(gating, v, every) }()
 		defer func() { stop(); <-gated }() // before the store is closed
+	}
+	if c.Finality == nil {
+		say("no finality in the config: every leg stays at finality level 1")
+	} else {
+		stop, err := finish(ctx, c, w, v, s, say, every)
+		if err != nil {
+			return err
+		}
+		defer stop() // before the store is closed
 	}
 	if c.Writer != nil {
 		for _, id := range c.Writer.Chains {
@@ -375,8 +394,43 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	return err
 }
 
-// patience is how long the verifier may take for one answer. It needs three seconds.
-var patience = 2 * time.Minute
+// finish starts what brings finished legs to their highest finality, and gives the function that ends it.
+func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, s store.Store, say func(string, ...any), every time.Duration) (stop func(), err error) {
+	nodes := map[uint64][]string{}
+	for _, x := range c.Chains {
+		if final.Bounds[x.ID] == 0 {
+			say("chain %d has no rule of finality: its legs stay at level 1", x.ID)
+			continue
+		}
+		for _, p := range x.Providers {
+			if strings.HasPrefix(p.URL, "http") {
+				nodes[x.ID] = append(nodes[x.ID], p.URL)
+			}
+		}
+	}
+	library, err := final.NewLibrary(*c.Finality, nodes, s.Captures(), func(ctx context.Context, id uint64, h *types.Header) (*ethproof.Block, error) {
+		return w.Chains[id].Block(ctx, h)
+	}, say)
+	if err != nil {
+		return nil, err
+	}
+	keeper := &final.Keeper{Store: s, Maker: library, Build: w.Build, Builders: cmp.Or(c.Finality.Builders, 2), Log: say, Beat: func() { w.Beat("finality") },
+		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
+			return w.Chains[id].Header(ctx, number)
+		},
+		Rests: func(ctx context.Context, file []byte, l store.Leg, is store.State) ([]worker.Rests, error) {
+			return w.Rests(ctx, v, file, l, is)
+		}}
+	w.Beat("finality")
+	ctx, end := context.WithCancel(ctx)
+	watched, kept := library.Watch(ctx), make(chan struct{})
+	go func() { defer close(kept); keeper.Run(ctx, max(every, time.Minute)) }()
+	return func() { end(); <-kept; watched() }, nil
+}
+
+// patience is how long the verifier may take for one answer. It needs three seconds, and with proofs of finality in the file up to a minute and a half for each
+// epoch of Adiri (V2_SPEC_S7 8.1).
+var patience = 5 * time.Minute
 
 // program is the separate verifier as the config names it.
 func program(c Config, say func(string, ...any)) (worker.Verifier, error) {
@@ -587,7 +641,10 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 				return nil, err
 			}
 		}
-		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From, Salts: x.Salts, FinalityWithin: time.Duration(x.FinalityHours) * time.Hour}
+		w.Chains[x.ID] = &worker.Chain{Chain: to, From: x.From, Salts: x.Salts, FinalityWithin: final.Bounds[x.ID]}
+		if x.FinalityHours != nil {
+			w.Chains[x.ID].FinalityWithin = time.Duration(*x.FinalityHours) * time.Hour
+		}
 		if x.ID == chain.Adiri {
 			pins, err := finality.EmbeddedPins()
 			if err != nil {

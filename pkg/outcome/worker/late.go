@@ -114,7 +114,7 @@ func (w *Worker) finality(ctx context.Context, c *Chain) error {
 		if err != nil {
 			return err
 		}
-		if s.Phase != store.Written {
+		if s.Phase != store.Verified && s.Phase != store.Writing && s.Phase != store.Written {
 			continue // late sees to it
 		}
 		old := w.now().Sub(time.Unix(int64(s.Time), 0))
