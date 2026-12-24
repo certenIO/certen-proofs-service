@@ -37,7 +37,8 @@ type Leg struct {
 	Record    accumulate.Record
 }
 
-// Elsewhere is a leg that another writer serves, named By. It is never a row of the store: it is read from Accumulate and the config after each start.
+// Elsewhere is a leg that another writer serves, named By. It is never a row of the store: it is read from Accumulate
+// and the config again after each start, and the report of the last run says which payments to read.
 type Elsewhere struct {
 	Tx      string `json:"tx"`
 	Leg     int    `json:"leg"`
@@ -123,6 +124,12 @@ type Alarm struct {
 	Since         time.Time
 }
 
+// InTrouble is a trouble that is not over. Raised: somebody was called for it.
+type InTrouble struct {
+	Subject, Kind string
+	Raised        bool
+}
+
 // Store is the worker's own database. A file's name is the hash of its bytes, so what a wrong answer once put there is never found under the name
 // of a right one.
 type Store interface {
@@ -147,6 +154,8 @@ type Store interface {
 	TroubleOver(ctx context.Context, subject string, but ...string) error
 	// Alarms are the troubles that last and of which an alarm was raised, the oldest first.
 	Alarms(ctx context.Context) ([]Alarm, error)
+	// Troubles are all that are not over, by subject and kind.
+	Troubles(ctx context.Context) ([]InTrouble, error)
 
 	// Logs are all logs of an address up to the cursor. AddLogs adds those of the blocks after `from` up to `to` for several addresses that
 	// stand at `from`, and moves them there, or does nothing.
@@ -351,6 +360,19 @@ func (m *Memory) Alarms(context.Context) ([]Alarm, error) {
 	}
 	slices.SortFunc(out, func(a, b Alarm) int {
 		return cmp.Or(a.Since.Compare(b.Since), strings.Compare(a.Subject, b.Subject), strings.Compare(a.Kind, b.Kind))
+	})
+	return out, nil
+}
+
+func (m *Memory) Troubles(context.Context) ([]InTrouble, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []InTrouble{}
+	for k, t := range m.troubles {
+		out = append(out, InTrouble{k[0], k[1], !t.alarmed.IsZero()})
+	}
+	slices.SortFunc(out, func(a, b InTrouble) int {
+		return cmp.Or(strings.Compare(a.Subject, b.Subject), strings.Compare(a.Kind, b.Kind))
 	})
 	return out, nil
 }

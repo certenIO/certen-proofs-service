@@ -335,7 +335,7 @@ func TestALegThatIsNotServed(t *testing.T) {
 	r.rounds(t, 1, time.Hour)
 	r.Serves[1] = true
 	r.rounds(t, 1, time.Hour)
-	if r.legs(t) != 2 || r.asked[b] != 3 {
+	if r.legs(t) != 3 || r.asked[b] != 3 || !r.done[a] { // and the first payment, which no list names any more but for which somebody was called
 		t.Fatalf("%d legs, asked %v", r.legs(t), r.asked)
 	}
 	in, err := accumulate.Open(r.p[a].Transaction)

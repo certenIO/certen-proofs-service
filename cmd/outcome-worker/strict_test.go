@@ -53,9 +53,12 @@ func TestTheChainsServedElsewhere(t *testing.T) {
 		`[` + night + `]`:                                                    "", // this one is let in, and gets as far as the commit or the database
 		`[]`:                                                                 "",
 	} {
-		err := try(list, "run")
-		if refused := err != nil && strings.HasPrefix(err.Error(), "the config: "); err == nil || refused != (want != "") || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: %v", list, err)
+		for _, args := range [][]string{{"run"}, {"add", "--chain", "84532", "--kernel", "0x" + strings.Repeat("11", 20), "--tx", strings.Repeat("ab", 32)},
+			{"leg", "--chain", "84532", "--kernel", "0x" + strings.Repeat("11", 20), "--tx", strings.Repeat("ab", 32)}} {
+			err := try(list, args...)
+			if refused := err != nil && strings.HasPrefix(err.Error(), "the config: "); err == nil || refused != (want != "") || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s %s: %v", args[0], list, err)
+			}
 		}
 	}
 	for _, x := range []struct{ list, chain, want string }{

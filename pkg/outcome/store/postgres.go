@@ -310,6 +310,23 @@ func (p *Postgres) Alarms(ctx context.Context) ([]Alarm, error) {
 	return out, rows.Err()
 }
 
+func (p *Postgres) Troubles(ctx context.Context) ([]InTrouble, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT subject, kind, alarmed_at IS NOT NULL FROM kernel_troubles ORDER BY subject COLLATE "C", kind COLLATE "C"`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []InTrouble{}
+	for rows.Next() {
+		var x InTrouble
+		if err := rows.Scan(&x.Subject, &x.Kind, &x.Raised); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
 func (p *Postgres) PutTransaction(ctx context.Context, hash common.Hash, raw []byte) error {
 	return p.exec(ctx, `INSERT INTO kernel_transactions (tx_hash, bytes) VALUES ($1, $2) ON CONFLICT DO NOTHING`, hash.Hex(), raw)
 }

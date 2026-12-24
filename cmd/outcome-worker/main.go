@@ -223,6 +223,9 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		for id := range w.Chains {
 			f.Serves[id] = true
 		}
+		if f.Before, err = before(c.Report); err != nil {
+			say("the report of the last run cannot be read, so a leg that another writer serves is named again only when a list names its payment: %v", err)
+		}
 		w.Others = f.Others
 		feeding, stop := context.WithCancel(ctx)
 		fed := make(chan struct{})
@@ -248,6 +251,29 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	err = w.Run(ctx, every)
 	<-ended // before the store is closed
 	return err
+}
+
+// before gives the legs that another writer serves, from the report of the last run: names only, for the feed reads each payment from Accumulate.
+func before(path string) ([]store.Elsewhere, error) {
+	raw, err := os.ReadFile(path)
+	if path == "" || errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var last struct {
+		Others []store.Elsewhere `json:"servedElsewhere"`
+	}
+	if err := json.Unmarshal(raw, &last); err != nil {
+		return nil, err
+	}
+	for _, e := range last.Others {
+		if b, err := hex.DecodeString(e.Tx); err != nil || len(b) != 32 || hex.EncodeToString(b) != e.Tx {
+			return nil, errors.New("one of its legs has no transaction hash")
+		}
+	}
+	return last.Others, nil
 }
 
 // report writes the worker's report, now and again. When it cannot, the file grows old, and that calls a person as well.

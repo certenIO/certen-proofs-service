@@ -83,7 +83,8 @@ func TestPaymentsWithAMidnightLeg(t *testing.T) {
 }
 
 // A payment was refused, and somebody called, because the config had no word of Midnight. With the word in it, and nothing done by hand, the next
-// start takes it and the alarm is over: where the EVM leg had been taken already, where there is none, and where no list names the payment any more.
+// start takes it and the alarm is over: where the EVM leg had been taken already, where there is none, and where no list names the payment any more. Until
+// then a start ends no alarm, whatever the lists name.
 func TestRefusedEarlier(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "l.json")
 	r := newRig(List{Name: "file", From: file})
@@ -109,16 +110,15 @@ func TestRefusedEarlier(t *testing.T) {
 		t.Fatalf("%d legs, %v", r.legs(t), alarmed())
 	}
 	write(t, file, only, both, nobody)
-	r.Feed = r.feed(r.Lists...) // a start with the old config changes nothing for those that are named
+	r.Feed = r.feed(r.Lists...) // a start with the old config changes nothing
 	r.rounds(t, 1, time.Minute)
-	want = []string{only, both, nobody}
-	if slices.Sort(want); !slices.Equal(alarmed(), want) {
+	if !slices.Equal(alarmed(), want) {
 		t.Fatalf("the old config: %v", alarmed())
 	}
 	r.elsewhere = served
 	r.Feed = r.feed(r.Lists...)
 	r.rounds(t, 1, time.Minute)
-	if got := alarmed(); !slices.Equal(got, []string{nobody}) || r.legs(t) != 2 || !r.done[only] || !r.done[both] || r.done[nobody] || len(r.Others()) != 2 {
+	if got := alarmed(); !slices.Equal(got, []string{nobody}) || r.legs(t) != 2 || !r.done[only] || !r.done[both] || r.done[nobody] || !r.done[ended] || len(r.Others()) != 3 {
 		t.Fatalf("%d legs, %v, elsewhere %v", r.legs(t), got, r.Others())
 	}
 }
@@ -175,7 +175,7 @@ func TestKilledAtAnyWrite(t *testing.T) {
 			r.Feed.Store = k
 			err := r.round(context.Background())
 			if k.left > 0 {
-				if err != nil || n != 8 { // seven writes
+				if err != nil || n != 8 { // seven writes: three legs, and what each payment ends or begins
 					t.Fatalf("%d writes, %v", n-1, err)
 				}
 				break

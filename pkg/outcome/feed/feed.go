@@ -56,12 +56,14 @@ type Feed struct {
 	Gateway func(context.Context) (*http.Response, error)
 	Read    func(ctx context.Context, txHash [32]byte) (accumulate.Record, int, error)
 	Log     func(string, ...any)
+	// Before are the legs that another writer served, as the report of the last run named them. Their payments are read again, named by a list or not.
+	Before []store.Elsewhere
 	Now     func() time.Time
 
 	done  map[string]bool // transactions whose legs are all in the store
 	again map[string]*wait
 
-	absent map[string]bool // whether a complete list leaves a payment out; nothing: not looked at since the start
+	wrong map[string]bool // the lists that do not answer, and the payments that a complete list leaves out: what has a trouble in the store
 
 	mu    sync.Mutex
 	other map[string][]store.Elsewhere // by transaction, the legs that another writer serves; nil: the store has not been read yet
@@ -72,7 +74,11 @@ type wait struct {
 	tried int
 	// pending: Accumulate has it, and it waits for signatures. So it is no payment yet, and nothing is wrong.
 	pending bool
+	// read: it is a payment, whatever the lists say now. alarmed: somebody was called for it. Either way it is asked about until it is taken.
+	read, alarmed bool
 }
+
+func (w *wait) stays() bool { return w.read || w.alarmed }
 
 // Check says what is wrong with the lists. gateway: the config has one.
 func Check(lists []List, gateway bool) error {
@@ -126,13 +132,13 @@ func CheckOthers(others []Other, own []uint64) error {
 	return nil
 }
 
-// Others are the legs that another writer serves, as far as the payments have been read; nil until the store has been read. It may be called while
-// the feed runs.
+// Others are the legs that another writer serves, as far as the payments have been read. Until the store has been read they are those of Before, and nil
+// when there are none. It may be called while the feed runs.
 func (f *Feed) Others() []store.Elsewhere {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.other == nil {
-		return nil
+		return f.Before
 	}
 	out := []store.Elsewhere{}
 	for _, legs := range f.other {
@@ -155,8 +161,13 @@ func (f *Feed) Run(ctx context.Context, every time.Duration) {
 	}
 }
 
-// round reads the lists and takes in what is new. The error is of the store.
-func (f *Feed) round(ctx context.Context) error {
+// round reads the lists and takes in what is new. The error is of the store, the first one: a write that fails keeps no other payment waiting.
+func (f *Feed) round(ctx context.Context) (bad error) {
+	note := func(err error) {
+		if bad == nil {
+			bad = err
+		}
+	}
 	if f.done == nil {
 		if err := f.remember(ctx); err != nil {
 			return err
@@ -170,14 +181,12 @@ func (f *Feed) round(ctx context.Context) error {
 			return nil
 		}
 		if err != nil {
-			if err := f.trouble(ctx, "the list "+l.Name, "no_answer", silent, err.Error()); err != nil {
-				return err
-			}
+			f.wrong["the list "+l.Name] = true
+			_, err = f.trouble(ctx, "the list "+l.Name, "no_answer", silent, err.Error())
+			note(err)
 			continue
 		}
-		if err := f.Store.TroubleOver(ctx, "the list "+l.Name); err != nil {
-			return err
-		}
+		note(f.over(ctx, "the list "+l.Name))
 		answered[l.Name] = true
 		for _, tx := range txs {
 			if named[tx] == nil {
@@ -188,15 +197,26 @@ func (f *Feed) round(ctx context.Context) error {
 			}
 		}
 	}
+	due := slices.Clone(order)
+	for tx := range f.again { // what no list names, or no list that answers
+		if named[tx] == nil {
+			due = append(due, tx)
+		}
+	}
+	slices.Sort(due[len(order):])
 	// New ones come first and then who has waited longest, so that many that cannot be read keep no other out.
-	due := slices.DeleteFunc(slices.Clone(order), func(tx string) bool {
+	due = slices.DeleteFunc(due, func(tx string) bool {
 		w := f.again[tx]
 		return f.done[tx] || w != nil && f.Now().Before(w.until)
 	})
 	slices.SortStableFunc(due, func(a, b string) int { return f.since(a).Compare(f.since(b)) })
 	for _, tx := range due[:min(len(due), perRound)] {
 		if err := f.take(ctx, tx); err != nil {
-			return err
+			note(err)
+			if f.again[tx] == nil {
+				f.again[tx] = &wait{}
+			}
+			f.again[tx].until = f.Now().Add(first) // it is no fault of the payment, so the wait does not grow
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -210,28 +230,38 @@ func (f *Feed) round(ctx context.Context) error {
 				continue
 			}
 			if slices.Contains(named[tx], l.Name) || w != nil && w.pending {
-				if out, known := f.absent[subject]; out || !known { // the trouble may be from before the start
-					f.absent[subject] = false
-					if err := f.Store.TroubleOver(ctx, subject); err != nil {
-						return err
-					}
-				}
+				note(f.over(ctx, subject))
 				continue
 			}
-			f.absent[subject] = true
-			if err := f.trouble(ctx, subject, "not_named", missing, "only named by "+strings.Join(named[tx], ", ")); err != nil {
-				return err
-			}
+			f.wrong[subject] = true
+			_, err := f.trouble(ctx, subject, "not_named", missing, "only named by "+strings.Join(named[tx], ", "))
+			note(err)
 		}
 	}
-	for tx := range f.again { // a name that all lists have dropped
-		if named[tx] == nil && len(answered) == len(f.Lists) {
-			delete(f.again, tx)
-			if err := f.Store.TroubleOver(ctx, "payment "+tx); err != nil {
-				return err
-			}
+	// A name that all lists have dropped is forgotten when it was asked about, was never seen to be a payment, and nobody was called for it. Any other
+	// one stays: a list that is shorter than it should be would else end an alarm that nobody has answered.
+	for tx, w := range f.again {
+		if named[tx] != nil || len(answered) < len(f.Lists) || w.stays() || w.tried == 0 && !w.pending {
+			continue
 		}
+		if err := f.Store.TroubleOver(ctx, "payment "+tx); err != nil {
+			note(err)
+			continue
+		}
+		delete(f.again, tx)
 	}
+	return bad
+}
+
+// over ends the trouble of a list, when it has one.
+func (f *Feed) over(ctx context.Context, subject string) error {
+	if !f.wrong[subject] {
+		return nil
+	}
+	if err := f.Store.TroubleOver(ctx, subject); err != nil {
+		return err
+	}
+	delete(f.wrong, subject)
 	return nil
 }
 
@@ -243,16 +273,18 @@ func (f *Feed) since(tx string) time.Time {
 	return time.Time{}
 }
 
-// take reads one transaction and puts its legs into the store.
+// take reads one transaction and puts its legs into the store. An alarm of a payment ends here and nowhere else.
 func (f *Feed) take(ctx context.Context, tx string) error {
 	hash, _ := hex.DecodeString(tx)
-	legs, elsewhere, err := f.legs(ctx, [32]byte(hash))
+	legs, elsewhere, read, err := f.legs(ctx, [32]byte(hash))
 	if ctx.Err() != nil {
 		return nil
 	}
-	if len(elsewhere) > 0 {
+	if read {
 		f.mu.Lock()
-		f.other[tx] = elsewhere
+		if delete(f.other, tx); len(elsewhere) > 0 {
+			f.other[tx] = elsewhere
+		}
 		f.mu.Unlock()
 	}
 	for _, l := range elsewhere {
@@ -269,13 +301,19 @@ func (f *Feed) take(ctx context.Context, tx string) error {
 			w = &wait{}
 			f.again[tx] = w
 		}
+		w.read = w.read || read
 		if w.pending = errors.Is(err, accumulate.ErrPending); w.pending {
 			w.until, w.tried = f.Now().Add(signing), 0
+			if w.stays() { // it was executed before, or somebody waits for an answer: a node that is behind ends no alarm
+				return nil
+			}
 			return f.Store.TroubleOver(ctx, "payment "+tx)
 		}
 		w.until = f.Now().Add(min(first<<min(w.tried, 10), longest))
 		w.tried++
-		return f.trouble(ctx, "payment "+tx, "cannot_be_taken", unread, err.Error())
+		raised, err := f.trouble(ctx, "payment "+tx, refused, unread, err.Error())
+		w.alarmed = w.alarmed || raised
+		return err
 	}
 	if err := f.Store.TroubleOver(ctx, "payment "+tx); err != nil {
 		return err // it is taken again, or its trouble would stay until the next start
@@ -286,8 +324,8 @@ func (f *Feed) take(ctx context.Context, tx string) error {
 	return nil
 }
 
-// legs are those of a transaction, read from Accumulate. With an error there may be some as well: a leg that nothing can be said of keeps no other out.
-func (f *Feed) legs(ctx context.Context, hash [32]byte) (legs []store.Leg, elsewhere []store.Elsewhere, err error) {
+// legs are those of a transaction, read from Accumulate. read: enough operators gave it, and it is an intent. With an error there may be some as well: a leg that nothing can be said of keeps no other out.
+func (f *Feed) legs(ctx context.Context, hash [32]byte) (legs []store.Leg, elsewhere []store.Elsewhere, read bool, err error) {
 	defer func() {
 		if x := recover(); x != nil { // anybody can write a transaction; none may end the program
 			err = fmt.Errorf("its bytes are read wrongly by this program: %v", x)
@@ -295,21 +333,25 @@ func (f *Feed) legs(ctx context.Context, hash [32]byte) (legs []store.Leg, elsew
 	}()
 	record, operators, err := f.Read(ctx, hash)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if operators < f.Need {
-		return nil, nil, fmt.Errorf("the Accumulate nodes of %d operators gave it, and the config wants %d", operators, f.Need)
+		return nil, nil, false, fmt.Errorf("the Accumulate nodes of %d operators gave it, and the config wants %d", operators, f.Need)
 	}
 	in, err := accumulate.Open(record.Transaction)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	return f.served(in, operators, record)
+	legs, elsewhere, err = f.served(in, operators, record)
+	return legs, elsewhere, true, err
 }
 
 // ServedElsewhere is the state of a leg on a chain that the config gives to another writer. This worker takes no leg of it, judges and writes nothing
 // of it and has no trouble with it. It is told each time the payment is read, and stands in the report.
 const ServedElsewhere = "served_elsewhere"
+
+// refused is the trouble of a payment that cannot be read, or not taken whole.
+const refused = "cannot_be_taken"
 
 // served are the legs of an intent that this worker takes, and those that are served elsewhere. An error names the legs that are neither.
 func (f *Feed) served(in accumulate.Intent, operators int, record accumulate.Record) (out []store.Leg, elsewhere []store.Elsewhere, err error) {
@@ -331,9 +373,9 @@ func (f *Feed) served(in accumulate.Intent, operators int, record accumulate.Rec
 	return out, elsewhere, err
 }
 
-// remember finds the transactions whose legs are all in the store, so that a start does not read every payment again. What was the matter with one of
-// them is over: the config of before may have lacked a chain that this one has, or gives to another writer. Any other payment that somebody was called
-// for is looked at as if it had been refused since the start, so its trouble ends when it is taken or when no list names it any more.
+// remember finds the transactions whose legs are all in the store, so that a start does not read every payment again. A payment that is in
+// trouble is read again all the same, named by a list or not, and so is one that the config of now refuses, and one of Before without a row. It writes
+// nothing: a trouble ends when its payment is taken.
 func (f *Feed) remember(ctx context.Context) error {
 	all, err := f.Store.All(ctx)
 	if err != nil {
@@ -344,7 +386,7 @@ func (f *Feed) remember(ctx context.Context) error {
 		there[l.Key] = l.Operators >= f.Need // else the config wanted fewer when it was taken
 		one[strings.TrimPrefix(l.TxHash, "0x")] = l
 	}
-	done, again, other := map[string]bool{}, map[string]*wait{}, map[string][]store.Elsewhere{}
+	done, wrong, again, other := map[string]bool{}, map[string]bool{}, map[string]*wait{}, map[string][]store.Elsewhere{}
 	for tx, l := range one {
 		in, err := accumulate.Open(l.Record.Transaction)
 		if err != nil {
@@ -354,37 +396,43 @@ func (f *Feed) remember(ctx context.Context) error {
 		if len(elsewhere) > 0 {
 			other[tx] = elsewhere
 		}
-		if err != nil || slices.ContainsFunc(legs, func(l store.Leg) bool { return !there[l.Key] }) {
-			continue
+		if err != nil {
+			again[tx] = &wait{read: true}
 		}
-		if err := f.Store.TroubleOver(ctx, "payment "+tx); err != nil {
-			return err
-		}
-		done[tx] = true
+		done[tx] = err == nil && !slices.ContainsFunc(legs, func(l store.Leg) bool { return !there[l.Key] })
 	}
-	alarms, err := f.Store.Alarms(ctx)
+	for _, e := range f.Before {
+		if _, row := one[e.Tx]; !row {
+			other[e.Tx], again[e.Tx] = append(other[e.Tx], e), &wait{read: true}
+		}
+	}
+	troubles, err := f.Store.Troubles(ctx)
 	if err != nil {
 		return err
 	}
-	for _, a := range alarms {
-		if tx, ok := strings.CutPrefix(a.Subject, "payment "); ok && len(tx) == 64 { // a longer one is about a list
-			again[tx] = &wait{}
+	for _, x := range troubles {
+		if x.Kind != refused { // of a list, or of the worker, whose subjects are none of these
+			wrong[x.Subject] = true
+			continue
 		}
+		tx := strings.TrimPrefix(x.Subject, "payment ")
+		if again[tx] == nil {
+			again[tx] = &wait{read: done[tx]}
+		}
+		again[tx].alarmed, done[tx] = x.Raised, false
 	}
-	f.done, f.again, f.absent = done, again, map[string]bool{}
+	f.done, f.again, f.wrong = done, again, wrong
 	f.mu.Lock()
 	f.other = other
 	f.mu.Unlock()
 	return nil
 }
 
-func (f *Feed) trouble(ctx context.Context, subject, kind string, limit time.Duration, detail string) error {
-	if raise, err := f.Store.Trouble(ctx, subject, kind, f.Now(), limit); err != nil {
-		return err
-	} else if raise {
+func (f *Feed) trouble(ctx context.Context, subject, kind string, limit time.Duration, detail string) (raised bool, err error) {
+	if raised, err = f.Store.Trouble(ctx, subject, kind, f.Now(), limit); raised && err == nil {
 		f.Log("ALARM %s: %s: %s", subject, kind, detail)
 	}
-	return nil
+	return raised, err
 }
 
 // get reads a list. One entry that is no transaction hash makes it no list: a list that is half understood would look like one that names less.

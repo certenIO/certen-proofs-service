@@ -313,6 +313,11 @@ func conformance(t *testing.T, s store.Store) {
 	}
 	same(alarms, []store.Alarm{{Subject: "c", Kind: "x", Since: now.UTC()}, {Subject: "d", Kind: "y", Since: now.UTC()}, {Subject: "b", Kind: "x", Since: now.Add(25 * time.Hour).UTC()}})
 
+	troubles, err := s.Troubles(ctx) // those that nobody was called for as well
+	ok(err)
+	same(troubles, []store.InTrouble{{Subject: "a", Kind: "x"}, {Subject: "b", Kind: "x", Raised: true}, {Subject: "c", Kind: "x", Raised: true},
+		{Subject: "d", Kind: "x"}, {Subject: "d", Kind: "y", Raised: true}})
+
 	ok(s.PutHop(ctx, 1, "0xl", 3, 5, []byte("h")))
 	got, err = s.Hop(ctx, 1, "0xl", 3, 5)
 	ok(err)
