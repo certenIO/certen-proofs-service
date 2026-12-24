@@ -39,7 +39,7 @@ const (
 type TerminalRequest struct {
 	RequestID   uuid.UUID `json:"request_id"`
 	AccumTxHash *string   `json:"accum_tx_hash"` // as the requester sent it; null for an account-only request
-	ProofID     *string   `json:"proof_id"`      // null unless completed
+	ProofID     *string   `json:"proof_id"`      // null unless completed, and for a kernel payment, whose proof is the evidence of its legs (GET /api/v1/proofs/request/{id})
 	Status      string    `json:"status"`
 	CompletedAt time.Time `json:"completed_at"`
 }

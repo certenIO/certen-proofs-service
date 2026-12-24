@@ -24,6 +24,7 @@ import (
 
 	"github.com/certen/proofs-service/pkg/config"
 	"github.com/certen/proofs-service/pkg/database"
+	"github.com/certen/proofs-service/pkg/proofrequests"
 	"github.com/certen/proofs-service/pkg/server"
 )
 
@@ -107,12 +108,34 @@ func main() {
 		RateLimitPerMinute: cfg.RateLimitRequests,
 		PinnedIncarnation:  pinnedIncarnation,
 	}, logger)
+	// Proof requests are ended here, without a validator, once PROOF_REQUESTS is on (pkg/proofrequests). While the validators' own fulfiller runs it stays off.
+	var kernelPayments proofrequests.Payments
+	if repos != nil {
+		startCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		fulfiller, payments, err := proofrequests.FromEnv(startCtx, os.Getenv, repos, logger)
+		cancel()
+		if err != nil {
+			logger.Fatalf("refusing to start: %v", err)
+		}
+		if kernelPayments = payments; kernelPayments != nil {
+			bundleHandlers.WithKernelPayments(kernelPayments)
+		}
+		if fulfiller != nil {
+			running, stop := context.WithCancel(context.Background())
+			defer stop()
+			go fulfiller.Run(running, 15*time.Second)
+			logger.Printf("Proof requests are ended by this service (on-demand deadline %s, on-cadence %s)", fulfiller.OnDemand, fulfiller.OnCadence)
+		}
+	}
 	bulkHandlers := server.NewBulkHandlers(repos, &server.BulkHandlersConfig{
 		ValidatorID:        cfg.ValidatorID,
 		RateLimitPerMinute: cfg.RateLimitRequests,
 		MaxExportSize:      10000,
 	}, logger)
 	txCenterHandlers := server.NewTransactionCenterHandlers(repos, cfg.ValidatorID, logger)
+	if kernelPayments != nil {
+		txCenterHandlers.WithKernelPayments(kernelPayments)
+	}
 	lifecycleHandlers := server.NewIntentLifecycleHandlers(repos, logger)
 
 	// Set up HTTP router

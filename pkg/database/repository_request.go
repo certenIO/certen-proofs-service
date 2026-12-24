@@ -266,6 +266,30 @@ func (r *RequestRepository) MarkFailed(ctx context.Context, requestID uuid.UUID,
 		WHERE request_id = $1 AND status IN ('pending', 'processing', 'batched')`, errorMsg)
 }
 
+// GetOpenRequestsAfter pages every request that has not ended, in (created_at, request_id) order. after nil: from the first one.
+func (r *RequestRepository) GetOpenRequestsAfter(ctx context.Context, after *ProofRequest, limit int) ([]*ProofRequest, error) {
+	if after == nil {
+		return r.getMany(ctx, "open requests", `WHERE status IN ('pending', 'processing', 'batched') ORDER BY created_at ASC, request_id ASC LIMIT $1`, limit)
+	}
+	return r.getMany(ctx, "open requests", `WHERE status IN ('pending', 'processing', 'batched') AND (created_at, request_id) > ($2::timestamptz, $3::uuid)
+		ORDER BY created_at ASC, request_id ASC LIMIT $1`, limit, after.RequestedAt, after.RequestID)
+}
+
+// MarkKernelCompleted ends a request for a kernel payment, every leg of which is proven. There is no proof artifact of such a payment, so proof_id
+// stays null.
+func (r *RequestRepository) MarkKernelCompleted(ctx context.Context, requestID uuid.UUID) error {
+	return r.execOne(ctx, "mark request completed", requestID, `
+		UPDATE proof_requests SET status = 'completed', completed_at = NOW(), error_message = NULL
+		WHERE request_id = $1 AND status IN ('pending', 'processing', 'batched')`)
+}
+
+// MarkEndedFailed ends a request for good, and says when: a failed one without completed_at is not on the feed of ended requests.
+func (r *RequestRepository) MarkEndedFailed(ctx context.Context, requestID uuid.UUID, errorMsg string) error {
+	return r.execOne(ctx, "mark request failed", requestID, `
+		UPDATE proof_requests SET status = 'failed', error_message = $2, retry_count = retry_count + 1, completed_at = NOW()
+		WHERE request_id = $1 AND status IN ('pending', 'processing', 'batched')`, errorMsg)
+}
+
 // ResetToRetry returns a failed request to the queue
 func (r *RequestRepository) ResetToRetry(ctx context.Context, requestID uuid.UUID) error {
 	return r.execOne(ctx, "reset request", requestID, `
