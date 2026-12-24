@@ -77,7 +77,7 @@ func kernelSummary(p lifecycle.Payment) database.IntentSummary {
 	return out
 }
 
-// kernelMatches says whether a payment belongs in an audit list. A token or a governance level is not known of it, so it is in no list that asks for one.
+// kernelMatches says whether a payment belongs in an audit list, but not whose it is. A token or a governance level is not known of it, so it is in no list that asks for one.
 func kernelMatches(p lifecycle.Payment, f *database.IntentFilter) bool {
 	word, _ := p.Status()
 	is := func(want *string, have ...string) bool { return want == nil || slices.Contains(have, *want) }
@@ -85,7 +85,7 @@ func kernelMatches(p lifecycle.Payment, f *database.IntentFilter) bool {
 	for _, c := range p.Chains() {
 		chains = append(chains, chainName(c))
 	}
-	return f.TokenSymbol == nil && f.GovernanceLevel == nil && (f.UserID == nil || p.Of(*f.UserID)) && (f.AdiURL == nil || p.Of(*f.AdiURL)) &&
+	return f.TokenSymbol == nil && f.GovernanceLevel == nil && (f.AdiURL == nil || p.Of(*f.AdiURL)) &&
 		is(f.IntentID, p.IntentID()) && is(f.FromChain, "accumulate") && is(f.ToChain, chains...) && is(f.TargetChain, append(chains, "accumulate")...) &&
 		is(f.Status, word, kernelSummary(p).Status) &&
 		(f.CreatedAfter == nil || !p.At.Before(*f.CreatedAfter)) && (f.CreatedBefore == nil || !p.At.After(*f.CreatedBefore))
@@ -178,9 +178,15 @@ func (h *TransactionCenterHandlers) auditTrail(ctx context.Context, f *database.
 		f.Limit = 50
 	}
 	f.Limit = min(f.Limit, readAtOnce)
+	theirs := func(lifecycle.Payment) bool { return true }
+	if f.UserID != nil {
+		if theirs, err = h.kernelPayments.owned(ctx, *f.UserID); err != nil {
+			return nil, errKernel{err}
+		}
+	}
 	var kernel []database.IntentSummary
 	for _, p := range all {
-		if kernelMatches(p, f) {
+		if theirs(p) && kernelMatches(p, f) {
 			kernel = append(kernel, kernelSummary(p))
 		}
 	}
@@ -203,7 +209,7 @@ func (h *TransactionCenterHandlers) auditTrail(ctx context.Context, f *database.
 	return &database.IntentAuditResult{Intents: list, TotalCount: total, Limit: f.Limit, Offset: f.Offset, HasMore: f.Offset+len(list) < total}, nil
 }
 
-// userIntents is the list of a user, who is for a kernel payment its identity or its account.
+// userIntents is the list of a user, who is for a kernel payment its identity, its account, or the user id that proved the identity.
 func (h *TransactionCenterHandlers) userIntents(ctx context.Context, user string, limit, offset int) ([]database.IntentSummary, error) {
 	shared := func(offset, limit int) ([]database.IntentSummary, error) {
 		return h.repos.ProofArtifacts.GetIntentsByUserID(ctx, user, limit, offset)
@@ -215,9 +221,13 @@ func (h *TransactionCenterHandlers) userIntents(ctx context.Context, user string
 	if err != nil {
 		return nil, errKernel{err}
 	}
+	theirs, err := h.kernelPayments.owned(ctx, user)
+	if err != nil {
+		return nil, errKernel{err}
+	}
 	var kernel []database.IntentSummary
 	for _, p := range all {
-		if p.Of(user) {
+		if theirs(p) {
 			kernel = append(kernel, kernelSummary(p))
 		}
 	}
@@ -333,12 +343,12 @@ func newest(proofs []database.ProofArtifact, kernel []kernelExport, limit int) (
 
 // WithKernelPayments lets the lifecycle routes give kernel payments.
 func (h *IntentLifecycleHandlers) WithKernelPayments(p KernelPayments) *IntentLifecycleHandlers {
-	h.kernelPayments = p
+	h.kernelPayments = viewer(p)
 	return h
 }
 
 // WithKernelPayments lets an export hold kernel payments.
 func (h *BulkHandlers) WithKernelPayments(p KernelPayments) *BulkHandlers {
-	h.kernelPayments = p
+	h.kernelPayments = viewer(p)
 	return h
 }

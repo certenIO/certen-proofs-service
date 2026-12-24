@@ -57,6 +57,7 @@ func TestRepositorySQLPreparesAgainstSharedSchema(t *testing.T) {
 // against the tables it really meets. The outcome worker's store is in its own database (C07 DESIGN 3.0).
 var ownSchemas = map[string]string{
 	"pkg/outcome/store/": "pkg/outcome/store/schema.sql",
+	"pkg/identity/": "pkg/identity/schema.sql", // the proof service's own tables of proven identities (C10)
 	"pkg/outcome/lifecycle/": "pkg/outcome/store/schema.sql", // reads the outcome worker's database (C07 WP8)
 }
 

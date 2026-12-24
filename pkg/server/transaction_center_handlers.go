@@ -30,7 +30,7 @@ type TransactionCenterHandlers struct {
 	repos       *database.Repositories
 	validatorID string
 	logger      *log.Logger
-	kernelPayments KernelPayments // nil: not known here
+	kernelPayments *Viewer // nil: not known here
 }
 
 // NewTransactionCenterHandlers creates new Transaction Center handlers
@@ -367,7 +367,7 @@ const kernelIntentPrefix = "kernel:"
 
 // WithKernelPayments lets the legs of a kernel payment be read, from the outcome worker's database.
 func (h *TransactionCenterHandlers) WithKernelPayments(p KernelPayments) *TransactionCenterHandlers {
-	h.kernelPayments = p
+	h.kernelPayments = viewer(p)
 	return h
 }
 

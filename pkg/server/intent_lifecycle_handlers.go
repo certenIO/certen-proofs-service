@@ -17,7 +17,7 @@ type IntentLifecycleHandlers struct {
 	repos  *database.Repositories
 	logger *log.Logger
 	// kernelPayments is nil when the service does not know the outcome worker's database.
-	kernelPayments KernelPayments
+	kernelPayments *Viewer
 }
 
 // NewIntentLifecycleHandlers creates new intent lifecycle handlers
@@ -137,7 +137,16 @@ func (h *IntentLifecycleHandlers) HandleListByUser(w http.ResponseWriter, r *htt
 	limit := h.parseIntParam(r, "limit", 50)
 
 	ctx := r.Context()
-	items, err := h.lifecycles(ctx, limit, func(_ *database.IntentLifecycleEnriched, p lifecycle.Payment) bool { return p.Of(userID) },
+	theirs := func(lifecycle.Payment) bool { return false }
+	if h.kernelPayments != nil {
+		var err error
+		if theirs, err = h.kernelPayments.owned(ctx, userID); err != nil {
+			h.logger.Printf("Error reading the user's identities: %v", err)
+			unavailable(h.writeError, w)
+			return
+		}
+	}
+	items, err := h.lifecycles(ctx, limit, func(_ *database.IntentLifecycleEnriched, p lifecycle.Payment) bool { return theirs(p) },
 		func(limit int, except ...string) ([]*database.IntentLifecycleEnriched, error) {
 			return h.repos.IntentLifecycle.ListByUserEnriched(ctx, userID, limit, except...)
 		})

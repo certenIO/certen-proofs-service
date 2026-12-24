@@ -44,7 +44,7 @@ type BulkHandlers struct {
 	exportMu        sync.RWMutex
 	maxExportSize   int
 	startTime       time.Time
-	kernelPayments  KernelPayments // nil: not known here
+	kernelPayments  *Viewer // nil: not known here
 }
 
 // BulkHandlersConfig contains configuration for bulk handlers
@@ -127,6 +127,8 @@ type ExportJob struct {
 	CreatedAt      time.Time              `json:"created_at"`
 	CompletedAt    *time.Time             `json:"completed_at,omitempty"`
 	ExpiresAt      time.Time              `json:"expires_at"`
+
+	caller *Principal // who asked, and so what the job may read of the kernel payments; nil: not known
 }
 
 // BulkExportRequest represents a bulk export request
@@ -231,6 +233,10 @@ func (h *BulkHandlers) HandleBulkExport(w http.ResponseWriter, r *http.Request) 
 		TotalCount: estimatedCount,
 		CreatedAt:  time.Now(),
 		ExpiresAt:  time.Now().Add(24 * time.Hour), // Expire after 24 hours
+	}
+
+	if p, ok := PrincipalFrom(ctx); ok {
+		job.caller = &p
 	}
 
 	h.exportMu.Lock()
@@ -734,6 +740,9 @@ func (h *BulkHandlers) processExportJob(job *ExportJob) {
 	// with a timeout so a runaway export query can't hang the goroutine forever.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	if job.caller != nil {
+		ctx = WithPrincipal(ctx, *job.caller)
+	}
 
 	// Update status to processing
 	h.exportMu.Lock()
