@@ -9,6 +9,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -36,9 +37,19 @@ func (h *ProofRecordHandlers) WithKernelPayments(p KernelPayments) *ProofRecordH
 	return h
 }
 
-// hides says whether the request is for a kernel payment that the caller may not see.
-func (h *ProofRecordHandlers) hides(ctx context.Context, r *database.ProofRequest) (bool, error) {
-	return h.kernelPayments.hides(ctx, asked{r.AccumTxHash.String, r.ProofID.Valid, r.Status == database.RequestStatusCompleted})
+// shown is the request as the caller may know it (Viewer.tells).
+func (h *ProofRecordHandlers) shown(ctx context.Context, r *database.ProofRequest) (*database.ProofRequest, error) {
+	x, err := h.kernelPayments.tells(ctx, asked{r.AccumTxHash.String, string(r.RequestType), r.RequestedAt, r.ProofID.Valid, string(r.Status), r.ErrorMessage.String})
+	if err != nil || x == nil {
+		return r, err
+	}
+	y := *r
+	y.Status, y.ErrorMessage, y.RetryCount = database.RequestStatus(x.status), sql.NullString{String: x.why, Valid: x.why != ""}, 0
+	y.BatchID, y.ProcessedAt, y.CompletedAt = uuid.NullUUID{}, sql.NullTime{}, sql.NullTime{Time: x.at, Valid: !x.at.IsZero()}
+	if x.why != "" {
+		y.RetryCount = 1 // a failure is counted
+	}
+	return &y, nil
 }
 
 // NewProofRecordHandlers creates the proof record handlers.
@@ -297,19 +308,13 @@ func (h *ProofRecordHandlers) HandleGetProofRequest(w http.ResponseWriter, r *ht
 			h.fail(w, "proof requests", err)
 			return
 		}
-		shown := make([]*database.ProofRequest, 0, len(requests))
-		for _, x := range requests {
-			hidden, err := h.hides(ctx, x)
-			if err != nil {
+		for i, x := range requests {
+			if requests[i], err = h.shown(ctx, x); err != nil {
 				h.logger.Printf("Error reading the kernel payment of a request: %v", err)
 				unavailable(h.api.writeError, w)
 				return
 			}
-			if !hidden {
-				shown = append(shown, x)
-			}
 		}
-		requests = shown
 		h.api.writeJSON(w, http.StatusOK, map[string]interface{}{"requester_id": requester, "requests": requests, "count": len(requests)})
 		return
 	}
@@ -319,14 +324,11 @@ func (h *ProofRecordHandlers) HandleGetProofRequest(w http.ResponseWriter, r *ht
 	}
 	request, err := h.repos.Requests.GetRequest(ctx, id)
 	if err == nil {
-		hidden, unknown := h.hides(ctx, request)
-		if unknown != nil {
+		var unknown error
+		if request, unknown = h.shown(ctx, request); unknown != nil {
 			h.logger.Printf("Error reading the kernel payment of a request: %v", unknown)
 			unavailable(h.api.writeError, w)
 			return
-		}
-		if hidden {
-			err = database.ErrRequestNotFound
 		}
 	}
 	if errors.Is(err, database.ErrRequestNotFound) {

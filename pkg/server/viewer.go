@@ -4,9 +4,11 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/certen/proofs-service/pkg/database"
 	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
+	"github.com/certen/proofs-service/pkg/proofrequests"
 )
 
 // Identities knows which identities a user has proven to be theirs (identity.Service).
@@ -22,6 +24,8 @@ type Identities interface {
 type Viewer struct {
 	KernelPayments
 	Identities Identities // nil: not known here
+	// Fails says when a request for a transaction that nobody knows fails, and with what words (proofrequests.Fulfiller). nil: this service ends no requests.
+	Fails func(class database.RequestType, asked time.Time) (at time.Time, why string)
 }
 
 // viewer puts a source that is none behind one.
@@ -68,32 +72,47 @@ func sharedRows(ctx context.Context, list []*database.IntentLifecycleEnriched) [
 
 // asked is a proof request, as far as it says something of a payment.
 type asked struct {
-	tx        string // empty: it is for an account
-	proof     bool   // it ended with a proof artifact, so it is for a legacy intent
-	completed bool
+	tx     string // empty: it is for an account
+	class  string
+	at     time.Time
+	proof  bool // it ended with a proof artifact, so it is for a legacy intent
+	status string
+	why    string
 }
 
-// hides says whether a proof request is for a kernel payment that the caller may not see. One that is completed without a proof artifact is for a kernel
-// payment, also when the worker does not have that now. v may be nil: the payments are not known here.
-func (v *Viewer) hides(ctx context.Context, r asked) (bool, error) {
+// told is what is said of a request in the place of what the row says. why is empty and at zero while it is pending.
+type told struct {
+	status string
+	why    string
+	at     time.Time
+}
+
+// tells gives what the caller hears of a request for a transaction of which it sees no kernel payment and no proof, whether there is none or it is another's.
+// Where this service ends the requests, both are answered from the time of the request alone, and not from the row: the row of another's payment waits for
+// its proof, or is completed. nil: the row itself. v may be nil: the payments are not known here.
+func (v *Viewer) tells(ctx context.Context, r asked) (*told, error) {
 	if all(ctx) || r.tx == "" || r.proof {
-		return false, nil
+		return nil, nil
 	}
-	if v == nil {
-		return r.completed, nil
+	if v != nil {
+		if p, err := v.Payment(ctx, r.tx); err != nil || p != nil {
+			return nil, err
+		}
+		if v.Fails != nil {
+			if at, why := v.Fails(database.RequestType(r.class), r.at); time.Now().After(at) {
+				return &told{string(database.RequestStatusFailed), why, at}, nil
+			}
+			return &told{status: string(database.RequestStatusPending)}, nil
+		}
 	}
-	may, err := v.may(ctx)
-	if err != nil {
-		return false, err
+	// Who ends the requests here knows no kernel payment, so its rows say nothing of one. Those that an earlier program has ended may.
+	if r.status == string(database.RequestStatusCompleted) {
+		return &told{status: string(database.RequestStatusPending)}, nil
 	}
-	p, err := v.KernelPayments.Payment(ctx, r.tx)
-	if err != nil {
-		return false, err
+	if why := proofrequests.AsUnknown(r.why); why != r.why {
+		return &told{r.status, why, time.Time{}}, nil
 	}
-	if p == nil {
-		return r.completed, nil
-	}
-	return !may(*p), nil
+	return nil, nil
 }
 
 // may says which payments the caller may see.

@@ -1,8 +1,8 @@
 package server
 
 import (
-	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,6 +13,7 @@ import (
 	"github.com/certen/proofs-service/pkg/database"
 	"github.com/certen/proofs-service/pkg/identity"
 	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
+	"github.com/certen/proofs-service/pkg/proofrequests"
 )
 
 // sharedRow is what a validator wrote of a kernel payment into the shared table.
@@ -38,7 +39,7 @@ func TestAHiddenPaymentIsAnsweredForAsNone(t *testing.T) {
 	ids := &proven{of: map[string][]string{uid: {"acc://alice" + tag + ".acme"}}}
 	source := &payments{list: []lifecycle.Payment{theirs}}
 	user := &Principal{Type: PrincipalUser, UID: uid}
-	for name, seen := range map[string]*Viewer{"with identities": {source, ids}, "without identities": {source, nil}, "without the worker": nil} {
+	for name, seen := range map[string]*Viewer{"with identities": {source, ids, nil}, "without identities": {source, nil, nil}, "without the worker": nil} {
 		lc := NewIntentLifecycleHandlers(repos, quietLog())
 		tc := NewTransactionCenterHandlers(repos, "", quietLog())
 		if seen != nil {
@@ -85,7 +86,7 @@ func TestAHiddenPaymentIsAnsweredForAsNone(t *testing.T) {
 
 	// While the identities are not known, that a payment exists is not told either.
 	ids.err = identity.ErrUnchecked
-	lc := NewIntentLifecycleHandlers(repos, quietLog()).WithKernelPayments(&Viewer{source, ids})
+	lc := NewIntentLifecycleHandlers(repos, quietLog()).WithKernelPayments(&Viewer{source, ids, nil})
 	for _, tx := range []string{theirs.TxHash, unread, none} {
 		if code, body, _ := call(lc.HandleGetByIntentID, user, http.MethodGet, "/api/v1/intent/kernel:"+tx+"/lifecycle", ""); code != 503 || codeOf(body) != kernelUnavailable {
 			t.Errorf("while the identities are not known: %d %s", code, body)
@@ -93,46 +94,77 @@ func TestAHiddenPaymentIsAnsweredForAsNone(t *testing.T) {
 	}
 }
 
-// A request for a payment that the caller may not see tells nothing of it, whoever has the id of the request.
+// A request for a payment that the caller may not see is answered for as one for a transaction that nobody knows: waiting until its deadline, then failed,
+// with the same words and at the same time after it was made. Whatever became of it in truth.
 func TestTheStatusOfARequestIsForThoseWhoSeeThePayment(t *testing.T) {
 	db, repos := recordsDB(t)
 	tag := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	bob := "acc://bob" + tag + ".acme"
 	theirs := lifecycle.Payment{TxHash: hash64(), Principal: bob + "/kernel", At: time.Now(),
 		Legs: []lifecycle.Leg{{ChainID: "84532", Phase: "verified", Status: "executed", CoreSHA256: "0xcc", FileSHA256: "0xff"}}}
-	seen := &Viewer{&payments{list: []lifecycle.Payment{theirs}}, &proven{of: map[string][]string{"bob": {bob}, "alice": {"acc://alice.acme"}}}}
-	h := NewBundleHandlers(repos, nil, quietLog()).WithKernelPayments(seen)
-	ask := func(tx, status string) uuid.UUID {
+	none := hash64()
+	f := &proofrequests.Fulfiller{OnDemand: 30 * time.Minute, OnCadence: 24 * time.Hour}
+	source, ids := &payments{list: []lifecycle.Payment{theirs}}, &proven{of: map[string][]string{"bob": {bob}, "alice": {"acc://alice.acme"}}}
+	ask := func(tx, class, status string, ago time.Duration, why any) uuid.UUID {
 		t.Helper()
-		r, err := repos.ProofArtifacts.CreateProofRequest(context.Background(), &database.NewBundleProofRequest{AccumTxHash: &tx, ProofClass: "on_demand", Status: status})
-		if err != nil {
+		id := uuid.New()
+		if _, err := db.Exec(`INSERT INTO proof_requests (request_id, accum_tx_hash, proof_class, status, requester_id, error_message, created_at, completed_at)
+			VALUES ($1, $2, $3, $4::text, $5, $6, date_trunc('hour', now()) - make_interval(secs => $7), CASE WHEN $4::text IN ('completed', 'failed') THEN now() END)`, id, tx, class, status, "for-"+tag, why, ago.Seconds()); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM proof_requests WHERE request_id = $1`, r.RequestID) })
-		return r.RequestID
+		t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM proof_requests WHERE request_id = $1`, id) })
+		return id
 	}
-	get := func(h *BundleHandlers, who Principal, id uuid.UUID) (int, string) {
-		t.Helper()
-		code, body, _ := call(h.HandleGetRequestStatus, &who, http.MethodGet, "/api/v1/proofs/request/"+id.String(), "")
-		return code, strings.ReplaceAll(body, id.String(), "ID")
-	}
-	alice := Principal{Type: PrincipalUser, UID: "alice"}
-	_, none := get(h, alice, uuid.New())
-	done, open, unknown, lost := ask(theirs.TxHash, "completed"), ask(theirs.TxHash, "pending"), ask(hash64(), "pending"), ask(hash64(), "completed")
-	for name, id := range map[string]uuid.UUID{"completed": done, "pending": open, "completed, of a payment that the worker does not have now": lost} {
-		if code, body := get(h, alice, id); code != 404 || body != none {
-			t.Errorf("%s: %d %s, want %s", name, code, body, none)
+	alice, service := Principal{Type: PrincipalUser, UID: "alice"}, Principal{Type: PrincipalService}
+	for name, seen := range map[string]*Viewer{"the requests end here": {source, ids, f.Fails}, "they end elsewhere": {source, ids, nil}, "the payments are not known here": nil} {
+		h, records := NewBundleHandlers(repos, nil, quietLog()), NewProofRecordHandlers(repos, quietLog())
+		if seen != nil {
+			h.WithKernelPayments(seen)
+			records.WithKernelPayments(seen)
 		}
-	}
-	if code, body := get(h, alice, unknown); code != 200 || !strings.Contains(body, `"pending"`) {
-		t.Errorf("a request for a transaction that nobody knows: %d %s", code, body)
-	}
-	for _, who := range []Principal{{Type: PrincipalUser, UID: "bob"}, {Type: PrincipalService}} {
-		if code, body := get(h, who, done); code != 200 || !strings.Contains(body, `"core_sha256":"0xcc"`) {
-			t.Errorf("%+v: %d %s", who, code, body)
+		get := func(who Principal, id uuid.UUID) string {
+			t.Helper()
+			a, one, _ := call(h.HandleGetRequestStatus, &who, http.MethodGet, "/api/v1/proofs/request/"+id.String(), "")
+			b, two, _ := call(records.HandleGetProofRequest, &who, http.MethodGet, "/api/v1/proof-requests/"+id.String(), "")
+			return strings.NewReplacer(id.String(), "ID", theirs.TxHash, "TX", none, "TX").Replace(fmt.Sprint(a, one, b, two))
 		}
-	}
-	if code, body := get(NewBundleHandlers(repos, nil, quietLog()), alice, done); code != 404 || body != none {
-		t.Errorf("a service that does not know the payments: %d %s", code, body)
+		here := seen != nil && seen.Fails != nil
+		for _, c := range []struct {
+			class string
+			ago   time.Duration
+			ended bool
+		}{{"on_demand", -time.Hour, false}, {"on_demand", 2 * time.Hour, true}, {"on_cadence", 2 * time.Hour, false}, {"on_cadence", 30 * time.Hour, true}} {
+			nobody, why := "pending", any(nil) // what stands of a request for an unknown transaction
+			if c.ended && here {
+				_, why = f.Fails(database.RequestType(c.class), time.Now())
+				nobody = "failed"
+			}
+			want := get(alice, ask(none, c.class, nobody, c.ago, why))
+			if !strings.Contains(want, `"`+nobody+`"`) || strings.Contains(want, "404") || strings.Contains(want, `"completed_at":"`) != (nobody == "failed") {
+				t.Fatalf("%s, of an unknown one: %s", name, want)
+			}
+			for _, status := range []string{"completed", "pending"} {
+				id := ask(theirs.TxHash, c.class, status, c.ago, nil)
+				if got := get(alice, id); got != want {
+					t.Errorf("%s, %s %s ago, %s:\n%s\nand of an unknown one\n%s", name, c.class, c.ago, status, got, want)
+				}
+				if status == "completed" {
+					if got := get(service, id); !strings.Contains(got, `"completed"`) || strings.Contains(got, `"core_sha256":"0xcc"`) != (seen != nil) {
+						t.Errorf("%s, the gateway: %s", name, got)
+					}
+					if got := get(Principal{Type: PrincipalUser, UID: "bob"}, id); seen != nil && !strings.Contains(got, `"core_sha256":"0xcc"`) {
+						t.Errorf("%s, bob: %s", name, got)
+					}
+				}
+			}
+			// the words of a failure
+			id := ask(theirs.TxHash, c.class, "failed", c.ago, "a kernel payment, and nothing is known here of the proof of its leg 0 on chain 84532 within 30m0s of the request")
+			if got := get(alice, id); strings.Contains(got, "84532") || strings.Contains(got, "a kernel payment, and") {
+				t.Errorf("%s: %s", name, got)
+			}
+		}
+		if _, body, _ := call(records.HandleGetProofRequest, &alice, http.MethodGet, "/api/v1/proof-requests/requester/for-"+tag, ""); strings.Contains(body, `"completed"`) || strings.Contains(body, "84532") {
+			t.Errorf("%s, the list: %s", name, body)
+		}
 	}
 }

@@ -68,7 +68,7 @@ func TestASignedInUserSeesThePaymentsOfItsProvenIdentities(t *testing.T) {
 	}
 	mine, theirs := pay(alice), pay(bob)
 	ids := &proven{of: map[string][]string{uid: {alice}}}
-	seen := &Viewer{&payments{list: []lifecycle.Payment{mine, theirs}}, ids}
+	seen := &Viewer{&payments{list: []lifecycle.Payment{mine, theirs}}, ids, nil}
 	tc, lc := NewTransactionCenterHandlers(repos, "", quietLog()).WithKernelPayments(seen), NewIntentLifecycleHandlers(repos, quietLog()).WithKernelPayments(seen)
 	user, service := &Principal{Type: PrincipalUser, UID: uid}, &Principal{Type: PrincipalService}
 	other := &Principal{Type: PrincipalUser, UID: "other" + tag}
@@ -140,7 +140,7 @@ func TestAnExportHoldsWhatItsCallerMaySee(t *testing.T) {
 	_, repos := recordsDB(t)
 	name := "acc://export" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12] + ".acme"
 	p := lifecycle.Payment{TxHash: hash64(), Principal: name + "/kernel", At: time.Now(), Legs: []lifecycle.Leg{{ChainID: "84532", Phase: "seen"}}}
-	h := NewBulkHandlers(repos, nil, quietLog()).WithKernelPayments(&Viewer{&payments{list: []lifecycle.Payment{p}}, &proven{of: map[string][]string{"uid1": {name}}}})
+	h := NewBulkHandlers(repos, nil, quietLog()).WithKernelPayments(&Viewer{&payments{list: []lifecycle.Payment{p}}, &proven{of: map[string][]string{"uid1": {name}}}, nil})
 	for who, want := range map[Principal]int{{Type: PrincipalService}: 1, {Type: PrincipalUser, UID: "uid1"}: 1, {Type: PrincipalUser, UID: "uid2"}: 0} {
 		job := &ExportJob{JobID: uuid.New(), Format: "csv", caller: &who, Request: &BulkExportRequest{AccountURLs: []string{name}, Limit: 10}}
 		h.processExportJob(job)
@@ -174,7 +174,7 @@ func TestTheEvidenceOfALegIsForThoseWhoMaySeeIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids := &proven{of: map[string][]string{"uid1": {"acc://alice.acme"}}}
-	h := NewEvidenceHandlers(&Viewer{&payments{list: []lifecycle.Payment{p}}, ids}, from, quietLog())
+	h := NewEvidenceHandlers(&Viewer{&payments{list: []lifecycle.Payment{p}}, ids, nil}, from, quietLog())
 	at := "/api/v1/kernel/evidence/" + p.TxHash
 	user := &Principal{Type: PrincipalUser, UID: "uid1"}
 	code, body, header := call(h.Handle, user, http.MethodGet, at+"/0", "")

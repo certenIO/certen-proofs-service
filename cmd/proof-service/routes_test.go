@@ -140,7 +140,8 @@ func TestNoRouteTellsOfAnothersPayment(t *testing.T) {
 		do(`INSERT INTO intent_lifecycle (intent_id, accum_tx_hash, status, target_chains, leg_count, legs_completed, legs_failed, execution_mode, user_id) VALUES ('kernel:' || $1::text, $1, 'complete', '{84532}', 1, 1, 0, 'kernel_v1', $2)`, tx, bob["UID"])
 		do(`INSERT INTO intent_member_outcomes (intent_id, chain_id, settlement, proof_cycle, legs, recorded_at) VALUES ('kernel:' || $1::text, 84532, 'settled', 'written', 1, now() - interval '1 hour')`, tx)
 	}
-	do(`INSERT INTO proof_requests (request_id, accum_tx_hash, proof_class, status, requester_id, completed_at) VALUES ($1, $2, 'on_demand', 'completed', $3, now() - interval '1 hour')`, bob["REQUEST"], bob["TX"], bob["REQUESTER"])
+	do(`INSERT INTO proof_requests (request_id, accum_tx_hash, proof_class, status, requester_id, completed_at, created_at) VALUES ($1, $2, 'on_demand', 'completed', $3, now() - interval '1 hour', date_trunc('day', now()))`, bob["REQUEST"], bob["TX"], bob["REQUESTER"])
+	do(`INSERT INTO proof_requests (request_id, accum_tx_hash, proof_class, status, requester_id, created_at) VALUES ($1, $2, 'on_demand', 'pending', $3, date_trunc('day', now()))`, none["REQUEST"], none["TX"], none["REQUESTER"])
 	secret := bare()
 	hash := sha256.Sum256([]byte(secret))
 	key, err := repos.ProofArtifacts.CreateAPIKey(ctx, &database.NewAPIKey{KeyHash: hash[:], ClientName: "routes-test", ClientType: "service", IsActive: true, CanReadProofs: true, CanRequestProofs: true, CanBulkDownload: true, RateLimitPerMin: 1000})

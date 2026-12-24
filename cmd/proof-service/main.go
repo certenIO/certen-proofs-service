@@ -95,6 +95,7 @@ func main() {
 
 	// Proof requests are ended here, without a validator, once PROOF_REQUESTS is on (pkg/proofrequests). While the validators' own fulfiller runs it stays off.
 	var kernelPayments *proofrequests.Kernel
+	var fails func(database.RequestType, time.Time) (time.Time, string) // when a request for an unknown transaction fails; nil: not by this service
 	if repos != nil {
 		startCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		fulfiller, payments, err := proofrequests.FromEnv(startCtx, os.Getenv, repos, logger)
@@ -106,6 +107,7 @@ func main() {
 		if fulfiller != nil {
 			running, stop := context.WithCancel(context.Background())
 			defer stop()
+			fails = fulfiller.Fails
 			go fulfiller.Run(running, 15*time.Second)
 			logger.Printf("Proof requests are ended by this service (on-demand deadline %s, on-cadence %s)", fulfiller.OnDemand, fulfiller.OnCadence)
 		}
@@ -123,7 +125,7 @@ func main() {
 	}
 	var seen *server.Viewer
 	if kernelPayments != nil {
-		seen = &server.Viewer{KernelPayments: kernelPayments}
+		seen = &server.Viewer{KernelPayments: kernelPayments, Fails: fails}
 		if identities != nil {
 			seen.Identities = identities
 		}

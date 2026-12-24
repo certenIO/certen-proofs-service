@@ -258,17 +258,25 @@ func (h *BundleHandlers) HandleGetRequestStatus(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	hidden := false
-	if request != nil {
-		hidden, err = h.kernelPayments.hides(ctx, asked{stringOrEmpty(request.AccumTxHash), request.ProofID != nil, request.Status == "completed"})
-		if err != nil {
-			h.logger.Printf("Error reading the kernel payment of a request: %v", err)
-			unavailable(h.writeError, w)
-			return
-		}
-	}
-	if request == nil || hidden {
+	if request == nil {
 		h.writeError(w, http.StatusNotFound, "REQUEST_NOT_FOUND", fmt.Sprintf("No request found with ID: %s", requestID))
+		return
+	}
+	instead, err := h.kernelPayments.tells(ctx, asked{stringOrEmpty(request.AccumTxHash), request.ProofClass, request.CreatedAt, request.ProofID != nil, request.Status, stringOrEmpty(request.ErrorMessage)})
+	if err != nil {
+		h.logger.Printf("Error reading the kernel payment of a request: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
+	if instead != nil {
+		request.Status, request.ErrorMessage, request.RetryCount, request.ProcessedAt, request.CompletedAt = instead.status, nilIfEmpty(instead.why), 0, nil, nil
+		if instead.why != "" {
+			request.RetryCount = 1 // a failure is counted
+		}
+		if !instead.at.IsZero() {
+			request.CompletedAt = &instead.at
+		}
+		h.writeJSON(w, http.StatusOK, request)
 		return
 	}
 

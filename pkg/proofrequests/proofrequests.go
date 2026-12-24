@@ -69,6 +69,37 @@ type Fulfiller struct {
 
 const page = 100
 
+// Why a request for a transaction fails. The second is for those only who may see the payment: see AsUnknown.
+const (
+	unknown  = "no proof of the transaction was made, and it is no kernel payment that the outcome worker knows"
+	unproven = "a kernel payment, and nothing is known here of the proof of its "
+)
+
+// Fails says when a request for a transaction that nobody knows fails, and with what words. It is what `end` does.
+func (f *Fulfiller) Fails(class database.RequestType, asked time.Time) (at time.Time, why string) {
+	wait := f.wait(class)
+	return asked.Add(wait), within(unknown, wait)
+}
+
+// AsUnknown gives the words of a failure as if the transaction were unknown.
+func AsUnknown(why string) string {
+	if i := strings.LastIndex(why, " within "); i >= 0 && strings.HasPrefix(why, unproven) {
+		return unknown + why[i:]
+	}
+	return why
+}
+
+func (f *Fulfiller) wait(class database.RequestType) time.Duration {
+	if class == database.RequestTypeOnCadence {
+		return f.OnCadence
+	}
+	return f.OnDemand
+}
+
+func within(why string, wait time.Duration) string {
+	return fmt.Sprintf("%s within %s of the request", why, wait)
+}
+
 // Run ends requests until ctx is done.
 func (f *Fulfiller) Run(ctx context.Context, every time.Duration) {
 	for ctx.Err() == nil {
@@ -141,10 +172,10 @@ func (f *Fulfiller) end(ctx context.Context, r *database.ProofRequest) error {
 			if len(unseen) == 0 || open {
 				return nil
 			}
-			why = "a kernel payment, and nothing is known here of the proof of its " + strings.Join(unseen, ", ")
+			why = unproven + strings.Join(unseen, ", ")
 			break
 		}
-		why = "no proof of the transaction was made, and it is no kernel payment that the outcome worker knows"
+		why = unknown
 	case r.AccountURL.Valid && r.AccountURL.String != "":
 		proofs, err := f.Artifacts.GetProofsByAccount(ctx, r.AccountURL.String, 1, 0)
 		if err != nil {
@@ -154,12 +185,9 @@ func (f *Fulfiller) end(ctx context.Context, r *database.ProofRequest) error {
 			return f.Requests.MarkCompleted(ctx, r.RequestID, proofs[0].ProofID)
 		}
 	}
-	wait := f.OnDemand
-	if r.RequestType == database.RequestTypeOnCadence {
-		wait = f.OnCadence
-	}
+	wait := f.wait(r.RequestType)
 	if f.Now().Sub(r.RequestedAt) <= wait {
 		return nil
 	}
-	return f.Requests.MarkEndedFailed(ctx, r.RequestID, fmt.Sprintf("%s within %s of the request", why, wait))
+	return f.Requests.MarkEndedFailed(ctx, r.RequestID, within(why, wait))
 }
