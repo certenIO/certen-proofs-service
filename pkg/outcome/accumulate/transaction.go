@@ -105,21 +105,66 @@ func (r *reader) bytes() []byte {
 	return out
 }
 
+// header is the header of a transaction as an API shows it.
+type header struct {
+	Principal   string                       `json:"principal"`
+	Initiator   string                       `json:"initiator"`
+	Memo        string                       `json:"memo"`
+	Metadata    string                       `json:"metadata"`
+	Expire      *struct{ AtTime *time.Time } `json:"expire"`
+	HoldUntil   *struct{ MinorBlock uint64 } `json:"holdUntil"`
+	Authorities []string                     `json:"authorities"`
+	HashLock    json.RawMessage              `json:"hashLock"`
+}
+
+// field adds bytes with their number and length.
+func field(to []byte, n byte, b []byte) []byte {
+	return append(binary.AppendUvarint(append(to, n), uint64(len(b))), b...)
+}
+
+func (h header) bytes() ([]byte, error) {
+	var bad error
+	unhex := func(s string) []byte {
+		b, err := hex.DecodeString(s)
+		bad = errors.Join(bad, err)
+		return b
+	}
+	head := field(nil, 1, []byte(h.Principal))
+	if i := unhex(h.Initiator); len(i) == 32 {
+		head = append(append(head, 2), i...)
+	}
+	if h.Memo != "" {
+		head = field(head, 3, []byte(h.Memo))
+	}
+	if h.Metadata != "" {
+		head = field(head, 4, unhex(h.Metadata))
+	}
+	if x := h.Expire; x != nil {
+		var b []byte
+		if x.AtTime != nil {
+			b = binary.AppendVarint([]byte{1}, x.AtTime.Unix())
+		}
+		head = field(head, 5, b)
+	}
+	if x := h.HoldUntil; x != nil {
+		var b []byte
+		if x.MinorBlock != 0 {
+			b = binary.AppendUvarint([]byte{1}, x.MinorBlock)
+		}
+		head = field(head, 6, b)
+	}
+	for _, a := range h.Authorities {
+		head = field(head, 7, []byte(a))
+	}
+	return head, bad
+}
+
 // encode gives the bytes of a transaction that an API shows as JSON. A node cannot be believed about them: the caller opens the result and
 // compares its hash with the one he asked for. A field that this does not know makes another hash, never another transaction.
 func encode(raw json.RawMessage) ([]byte, error) {
 	var t struct {
-		Header struct {
-			Principal   string                       `json:"principal"`
-			Initiator   string                       `json:"initiator"`
-			Memo        string                       `json:"memo"`
-			Metadata    string                       `json:"metadata"`
-			Expire      *struct{ AtTime *time.Time } `json:"expire"`
-			HoldUntil   *struct{ MinorBlock uint64 } `json:"holdUntil"`
-			Authorities []string                     `json:"authorities"`
-			HashLock    json.RawMessage              `json:"hashLock"`
-		} `json:"header"`
-		Body struct {
+		Header header `json:"header"`
+		Body   struct {
 			Type  string `json:"type"`
 			Entry struct {
 				Type string   `json:"type"`
@@ -134,41 +179,11 @@ func encode(raw json.RawMessage) ([]byte, error) {
 	if t.Body.Type != "writeData" || t.Body.Entry.Type != "doubleHash" || t.Header.HashLock != nil {
 		return nil, errForm
 	}
-	var bad error
+	head, bad := t.Header.bytes()
 	unhex := func(s string) []byte {
 		b, err := hex.DecodeString(s)
 		bad = errors.Join(bad, err)
 		return b
-	}
-	field := func(to []byte, n byte, b []byte) []byte {
-		return append(binary.AppendUvarint(append(to, n), uint64(len(b))), b...)
-	}
-	head := field(nil, 1, []byte(t.Header.Principal))
-	if i := unhex(t.Header.Initiator); len(i) == 32 {
-		head = append(append(head, 2), i...)
-	}
-	if t.Header.Memo != "" {
-		head = field(head, 3, []byte(t.Header.Memo))
-	}
-	if t.Header.Metadata != "" {
-		head = field(head, 4, unhex(t.Header.Metadata))
-	}
-	if x := t.Header.Expire; x != nil {
-		var b []byte
-		if x.AtTime != nil {
-			b = binary.AppendVarint([]byte{1}, x.AtTime.Unix())
-		}
-		head = field(head, 5, b)
-	}
-	if x := t.Header.HoldUntil; x != nil {
-		var b []byte
-		if x.MinorBlock != 0 {
-			b = binary.AppendUvarint([]byte{1}, x.MinorBlock)
-		}
-		head = field(head, 6, b)
-	}
-	for _, a := range t.Header.Authorities {
-		head = field(head, 7, []byte(a))
 	}
 	entry := []byte{1, 3}
 	for _, x := range t.Body.Entry.Data {

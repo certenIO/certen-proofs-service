@@ -130,7 +130,6 @@ func (n Node) transaction(ctx context.Context, txHash [32]byte) (raw []byte, pen
 }
 
 func (n Node) read(ctx context.Context, txHash [32]byte) (Record, error) {
-	name := hex.EncodeToString(txHash[:])
 	raw, pending, err := n.transaction(ctx, txHash)
 	if err != nil {
 		return Record{}, err
@@ -139,6 +138,22 @@ func (n Node) read(ctx context.Context, txHash [32]byte) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
+	r, block, at, err := n.receipt(ctx, in.Principal, txHash)
+	if pending && errors.Is(err, ErrNotOnMainChain) {
+		return Record{}, fmt.Errorf("%w: %w", ErrPending, err)
+	} else if err != nil {
+		return Record{}, err
+	}
+	out := Record{Transaction: raw, Block: block, Receipt: r}
+	out.Time, err = n.headerTime(ctx, out.Block, at)
+	return out, err
+}
+
+// receipt leads from a transaction on the main chain of an account to a root of its partition, and is checked. block and at are of the block that
+// executed it.
+func (n Node) receipt(ctx context.Context, account string, txHash [32]byte) (r Receipt, block uint64, at time.Time, err error) {
+	none := func(err error) (Receipt, uint64, time.Time, error) { return Receipt{}, 0, time.Time{}, err }
+	name := hex.EncodeToString(txHash[:])
 	var c struct {
 		Entry   string
 		Receipt *struct {
@@ -148,34 +163,31 @@ func (n Node) read(ctx context.Context, txHash [32]byte) (Record, error) {
 			LocalBlockTime time.Time
 		}
 	}
-	if err := n.query(ctx, in.Principal, map[string]any{"queryType": "chain", "name": "main", "entry": name, "includeReceipt": true}, &c); pending && errors.Is(err, ErrNotOnMainChain) {
-		return Record{}, fmt.Errorf("%w: %w", ErrPending, err)
-	} else if err != nil {
-		return Record{}, err
+	if err := n.query(ctx, account, map[string]any{"queryType": "chain", "name": "main", "entry": name, "includeReceipt": true}, &c); err != nil {
+		return none(err)
 	}
 	if !strings.EqualFold(c.Entry, name) || c.Receipt == nil || c.Receipt.LocalBlock == 0 || !strings.EqualFold(c.Receipt.Start, name) {
-		return Record{}, errors.New("the node gives no receipt of the main chain for the transaction")
+		return none(errors.New("the node gives no receipt of the main chain for the transaction"))
 	}
-	out := Record{Transaction: raw, Block: c.Receipt.LocalBlock, Receipt: Receipt{Entries: []Entry{}}}
-	at := txHash[:]
+	r.Entries = []Entry{}
+	hash := txHash[:]
 	for _, e := range c.Receipt.Entries {
 		h, err := hex.DecodeString(e.Hash)
 		if err != nil || len(h) != 32 {
-			return Record{}, errors.New("a receipt with a step that is no hash")
+			return none(errors.New("a receipt with a step that is no hash"))
 		}
-		pair := append(append([]byte{}, h...), at...)
+		pair := append(append([]byte{}, h...), hash...)
 		if e.Right {
-			pair = append(append([]byte{}, at...), h...)
+			pair = append(append([]byte{}, hash...), h...)
 		}
 		sum := sha256.Sum256(pair)
-		at = sum[:]
-		out.Receipt.Entries = append(out.Receipt.Entries, Entry{"0x" + hex.EncodeToString(h), e.Right})
+		hash = sum[:]
+		r.Entries = append(r.Entries, Entry{"0x" + hex.EncodeToString(h), e.Right})
 	}
-	if out.Receipt.Anchor = "0x" + hex.EncodeToString(at); !strings.EqualFold(out.Receipt.Anchor, "0x"+c.Receipt.Anchor) {
-		return Record{}, errors.New("a receipt that does not lead to its anchor")
+	if r.Anchor = "0x" + hex.EncodeToString(hash); !strings.EqualFold(r.Anchor, "0x"+c.Receipt.Anchor) {
+		return none(errors.New("a receipt that does not lead to its anchor"))
 	}
-	out.Time, err = n.headerTime(ctx, out.Block, c.Receipt.LocalBlockTime)
-	return out, err
+	return r, c.Receipt.LocalBlock, c.Receipt.LocalBlockTime, nil
 }
 
 // headerTime is the time of header block+1 on the partition that executed the transaction. The receipt names no partition. It gives the time
@@ -231,7 +243,11 @@ func (n Node) commit(ctx context.Context, url string, height uint64) (time.Time,
 }
 
 func (n Node) query(ctx context.Context, scope string, query map[string]any, out any) error {
-	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "query", "params": map[string]any{"scope": scope, "query": query}})
+	return n.ask(ctx, "query", map[string]any{"scope": scope, "query": query}, out)
+}
+
+func (n Node) ask(ctx context.Context, method string, params map[string]any, out any) error {
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 	if err != nil {
 		return err
 	}
