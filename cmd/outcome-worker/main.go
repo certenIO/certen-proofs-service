@@ -5,6 +5,7 @@
 //	outcome-worker add --config FILE --chain ID --kernel ADDR --kind N --tx HASH               put a leg into the database
 //	outcome-worker run --config FILE                                                           all legs of the database, until stopped
 //	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --entry HASH --ruling same_outcome|entry_wrong --operator NAME --reason TEXT [--evidence FILE]
+//	outcome-worker verifier --socket FILE --file FILE --release-list FILE [--node FILE]         the separate verifier, in a container without a network
 //	outcome-worker close --config FILE --subject TEXT --operator NAME --reason TEXT                end the alarm of one subject, as the report names it
 //	                                                                                              what an operator says of an entry on the account that is not the worker's
 //
@@ -20,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -72,6 +74,8 @@ type Config struct {
 	Verifier string `json:"verifier"`
 	// VerifierNode is the program that runs it, such as /usr/bin/node. "": the file runs by itself.
 	VerifierNode string `json:"verifierNode"`
+	// VerifierSocket is the unix socket behind which `outcome-worker verifier` runs it in a container without a network. "": it runs beside this worker.
+	VerifierSocket string `json:"verifierSocket"`
 	// Writer is who writes the entries, where, and for which chains. Missing: nobody, and the worker ends at the evidence.
 	Writer *accwrite.Config `json:"writer"`
 	// Gateway hears how far each leg is, when it is set (https://host), and may be asked for a list of payments. Its credential is in OUTCOME_SERVICE_TOKEN_SECRET.
@@ -95,8 +99,11 @@ func main() {
 }
 
 func command(ctx context.Context, args []string, out io.Writer, every time.Duration) error {
+	if len(args) > 0 && args[0] == "verifier" {
+		return serveVerifier(ctx, args[1:], out)
+	}
 	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "rule" && args[0] != "close" {
-		return errors.New("say leg, add, run, rule or close")
+		return errors.New("say leg, add, run, rule, close or verifier")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	config := f.String("config", "", "the config file")
@@ -165,6 +172,9 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	}
 	if by := elsewhere(c)[k.ChainID]; by != "" {
 		return fmt.Errorf("the legs of chain %d are served by %s, not by this worker", k.ChainID, by)
+	}
+	if c.VerifierSocket != "" && c.Verifier == "" {
+		return errors.New("the config: with verifierSocket, verifier names the same program as in the verifier's container, for its hash")
 	}
 	if c.Writer != nil && c.Verifier == "" {
 		return errors.New("the config: a writer needs the separate verifier, for nothing is written without its word")
@@ -289,15 +299,12 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		go func() { f.Run(feeding, every); close(fed) }()
 		defer func() { stop(); <-fed }() // before the store is closed
 	}
-	var v verify.Program
+	var v worker.Verifier
 	if c.Verifier == "" {
 		say("no verifier in the config: evidence stays unverified, so no leg becomes `verified`")
 	} else {
-		if v, err = program(c); err != nil {
+		if v, err = program(c, say); err != nil {
 			return err
-		}
-		if v.Apart = verify.Apart(); !v.Apart {
-			say("this machine lets us start no program without a network: the verifier has the one of this worker")
 		}
 		gating, stop := context.WithCancel(ctx)
 		gated := make(chan struct{})
@@ -358,16 +365,75 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 var patience = 2 * time.Minute
 
 // program is the separate verifier as the config names it.
-func program(c Config) (verify.Program, error) {
+func program(c Config, say func(string, ...any)) (worker.Verifier, error) {
 	raw, err := os.ReadFile(c.Verifier)
 	if err != nil {
-		return verify.Program{}, fmt.Errorf("the verifier: %w", err)
+		return nil, fmt.Errorf("the verifier: %w", err)
 	}
-	return verify.Program{Node: c.VerifierNode, File: c.Verifier, Hash: evidence.Hash(raw), Releases: c.ReleaseList, Timeout: patience}, nil
+	if c.VerifierSocket != "" {
+		list, err := os.ReadFile(c.ReleaseList)
+		if err != nil {
+			return nil, err
+		}
+		say("the verifier runs behind %s", c.VerifierSocket)
+		return verify.Remote{Socket: c.VerifierSocket, Hash: evidence.Hash(raw), Releases: evidence.Hash(list), Timeout: 2*patience + 30*time.Second}, nil // it is run twice
+	}
+	p := verify.Program{Node: c.VerifierNode, File: c.Verifier, Hash: evidence.Hash(raw), Releases: c.ReleaseList, Timeout: patience, Apart: verify.Apart()}
+	if !p.Apart {
+		say("this machine lets us start no program without a network, and the config has no verifierSocket: the verifier has the network of this worker")
+	}
+	return p, nil
+}
+
+// serveVerifier is the whole of the verifier's container: no config, no secret, no database.
+func serveVerifier(ctx context.Context, args []string, out io.Writer) error {
+	f := flag.NewFlagSet("verifier", flag.ContinueOnError)
+	socket := f.String("socket", "", "the unix socket to answer on")
+	node := f.String("node", "", "the program that runs the verifier, such as /usr/bin/node; empty: it runs by itself")
+	file := f.String("file", "", "the verifier's program")
+	list := f.String("release-list", "", "the release list")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() > 0 || *socket == "" || *file == "" || *list == "" {
+		return errors.New("verifier needs --socket, --file and --release-list")
+	}
+	raw, err := os.ReadFile(*file)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(*list); err != nil {
+		return err
+	}
+	if up := networks(); up != "" {
+		return fmt.Errorf("this container has the network %s: give it none (network_mode: none)", up)
+	}
+	l, err := verify.Listen(*socket)
+	if err != nil {
+		return err
+	}
+	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
+	say("verifier %s on %s", evidence.Hash(raw), *socket)
+	return verify.Serve(ctx, l, verify.Program{Node: *node, File: *file, Hash: evidence.Hash(raw), Releases: *list, Timeout: patience}, say)
+}
+
+// networks names a network interface with an address that leads out of the machine; "" when there is none. A variable for the tests, which run on machines
+// that have one.
+var networks = func() string {
+	all, err := net.Interfaces()
+	if err != nil {
+		return "that cannot be told: " + err.Error()
+	}
+	for _, i := range all {
+		if at, _ := i.Addrs(); i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 && len(at) > 0 {
+			return i.Name
+		}
+	}
+	return ""
 }
 
 func rule(ctx context.Context, c Config, s store.Store, r store.Ruling, evidence []byte, say func(string, ...any)) error {
-	v, err := program(c)
+	v, err := program(c, say)
 	if err != nil {
 		return err
 	}

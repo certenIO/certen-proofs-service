@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -59,6 +60,16 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// chainAway gives a config one chain whose nodes do not answer.
+func chainAway(t *testing.T, c *Config) {
+	t.Helper()
+	chains, _ := json.Marshal([]any{map[string]any{"chainId": 84532, "from": 1, "pin": chain.Pin{Number: 1, Hash: common.Hash{1}},
+		"providers": []chain.Provider{{Operator: "x", URL: "http://127.0.0.1:1"}, {Operator: "y", URL: "http://127.0.0.2:1"}}}})
+	if err := json.Unmarshal(chains, &c.Chains); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // built puts a leg with finished evidence into the store, as the worker leaves it.
 func built(t *testing.T, s store.Store) store.Leg {
 	t.Helper()
@@ -108,11 +119,7 @@ func TestRunAsksTheVerifier(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: "http://127.0.0.1:1/v3"}, {Operator: "b", API: "http://127.0.0.2:1/v3"}}}
-	chains, _ := json.Marshal([]any{map[string]any{"chainId": 84532, "from": 1, "pin": chain.Pin{Number: 1, Hash: common.Hash{1}},
-		"providers": []chain.Provider{{Operator: "x", URL: "http://127.0.0.1:1"}, {Operator: "y", URL: "http://127.0.0.2:1"}}}})
-	if err := json.Unmarshal(chains, &c.Chains); err != nil {
-		t.Fatal(err)
-	}
+	chainAway(t, &c)
 	was := patience
 	defer func() { patience = was }()
 	// until runs the program with a verifier of that name, until its state or its output is what is waited for
@@ -254,6 +261,72 @@ func TestRunAsksTheVerifier(t *testing.T) {
 		}
 		verified(t, s, l)
 	})
+}
+
+// The verifier in a container of its own: the worker asks it through a socket, and while it is away no leg is let through.
+func TestRunWithAVerifierBehindASocket(t *testing.T) {
+	dir, err := os.MkdirTemp("", "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, socket := filepath.Join(dir, "l"), filepath.Join(dir, "s")
+	if err := os.WriteFile(list, simchain.Releases, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"verifier", "--socket", socket, "--file", self, "--release-list", list}
+	real := networks
+	defer func() { networks = real }()
+	networks = func() string { return "eth0" }
+	if err := command(context.Background(), args, io.Discard, 0); err == nil || !strings.Contains(err.Error(), "network_mode: none") {
+		t.Error("a verifier with a network: ", err)
+	}
+	networks = func() string { return "" }
+	c := Config{ReleaseList: list, Verifier: self, VerifierSocket: socket, Accumulate: []accumulate.Node{{Operator: "a", API: "http://127.0.0.1:1/v3"}}}
+	chainAway(t, &c)
+	pass := func(phase string) (store.Store, store.Leg) {
+		t.Helper()
+		s := store.NewMemory()
+		l := built(t, s)
+		ctx, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		done := make(chan error)
+		go func() { done <- run(ctx, c, s, io.Discard, 10*time.Millisecond) }()
+		for is, _ := s.State(ctx, l.Key); is.Phase != phase; is, _ = s.State(ctx, l.Key) {
+			if ctx.Err() != nil {
+				t.Fatal(is.Phase, is.Hold, is.Detail)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("it ended: %v", err)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		stop()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		return s, l
+	}
+	s, l := pass(store.Held)
+	if is, _ := s.State(context.Background(), l.Key); is.Hold != "verifier_crashed" {
+		t.Error(is.Hold)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- command(ctx, args, io.Discard, 0) }()
+	for _, err := os.Stat(socket); err != nil; _, err = os.Stat(socket) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	pass(store.Verified)
+	stop()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
 }
 
 // An operator ends an alarm by name (T-139). For a payment the nodes must say that there is none.

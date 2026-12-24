@@ -16,6 +16,8 @@ RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X main.commit=$C
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates nodejs && adduser -D -H worker && node -e 'process.exit(+process.versions.node.split(".")[0] < 22)'
 COPY --from=builder /outcome-worker /schemamigrate /usr/local/bin/
+# the folder of the verifier's socket: a new volume there takes over its owner
+RUN mkdir /run/verifier && chown worker /run/verifier
 USER worker
 ENTRYPOINT ["outcome-worker"]
 CMD ["run", "--config", "/etc/outcome-worker/config.json"]

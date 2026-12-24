@@ -1,0 +1,51 @@
+# The outcome worker and its separate verifier (C07). The verifier is somebody else's code that reads bytes from outside, so it has no network, no secret,
+# no capability and no file to write but its scratch space. All that joins the two is a unix socket in the volume `verifier`.
+#
+#   OUTCOME_IMAGE=... OUTCOME_CONFIG=... OUTCOME_VERIFIER_DIR=... docker compose -f docker-compose.outcome-worker.yml up -d
+#
+# In the config: "verifier": "/verifier/certen-verify.js", "verifierSocket": "/run/verifier/socket", "releaseList": "/lists/release-list.json".
+services:
+  outcome-verifier:
+    image: ${OUTCOME_IMAGE:?the image of Dockerfile.outcome-worker}
+    command: ["verifier", "--socket", "/run/verifier/socket", "--node", "/usr/bin/node", "--file", "/verifier/certen-verify.js", "--release-list", "/lists/release-list.json"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 1.0
+    tmpfs: ["/tmp:size=256m,mode=1777,noexec,nosuid,nodev"]
+    volumes:
+      - verifier:/run/verifier
+      - ${OUTCOME_VERIFIER_DIR:?the folder of certen-verify.js}:/verifier:ro
+      - ${OUTCOME_LISTS_DIR:?the folder of release-list.json}:/lists:ro
+    restart: unless-stopped
+
+  outcome-worker:
+    image: ${OUTCOME_IMAGE}
+    command: ["run", "--config", "/config/outcome-worker.json"]
+    environment: # values come from the shell or the env file of the service, never from here
+      OUTCOME_DATABASE_URL:
+      OUTCOME_SERVICE_TOKEN_SECRET:
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    volumes:
+      - verifier:/run/verifier:ro
+      - ${OUTCOME_VERIFIER_DIR}:/verifier:ro
+      - ${OUTCOME_LISTS_DIR}:/lists:ro
+      - ${OUTCOME_CONFIG:?the config file}:/config/outcome-worker.json:ro
+      - ${OUTCOME_REPORT_DIR:?the folder of the report}:/reports
+    networks: [outcome]
+    restart: unless-stopped # it does not wait for the verifier: while that is away no leg is let through
+
+volumes:
+  verifier:
+
+networks:
+  outcome:
+    external: true
+    name: ${OUTCOME_NETWORK:?the network of its database}
