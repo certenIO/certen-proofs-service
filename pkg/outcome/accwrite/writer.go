@@ -174,12 +174,12 @@ func (w *Writer) Pass(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	amends, err := w.amends(ctx, lines, fixes)
+	fixing := slices.ContainsFunc(fixes, func(c store.WriteBack) bool { return c.State == store.Claimed })
+	whole := w.compared.IsZero() || w.Now().Sub(w.compared) >= reconcile
+	amends, err := w.amends(ctx, lines, fixes, whole)
 	if err != nil {
 		return err
 	}
-	fixing := slices.ContainsFunc(fixes, func(c store.WriteBack) bool { return c.State == store.Claimed })
-	whole := w.compared.IsZero() || w.Now().Sub(w.compared) >= reconcile
 	if whole {
 		w.forget()
 	}

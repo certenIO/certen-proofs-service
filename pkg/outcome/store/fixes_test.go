@@ -25,8 +25,8 @@ func fixes(t *testing.T, s store.Store) {
 	file := []byte("a file of a written leg")
 	is := store.State{Phase: store.Verified, Status: "executed", Block: 7, Time: 8, BlockHash: hashed("b"), Evidence: hashed("c"), Size: 6, File: evidence.Hash(file), Tx: hashed("t")}
 	ok(errors.Join(s.AddLeg(ctx, store.Leg{Key: key, Operators: 2}), s.PutFile(ctx, is.File, file), s.SetState(ctx, key, is)))
-	claim := func(of, envelope string) store.WriteBack {
-		return store.WriteBack{Key: key, Account: "acc://a", Worker: "w", Evidence: hashed(of), Entry: []byte(of), EntryHash: entry.Hash([]byte(of)), Envelope: []byte("e"), EnvelopeTx: hashed(envelope), Expire: 100}
+	claim := func(of, envelope string) store.WriteBack { // of the entry before, which is another one for "two"
+		return store.WriteBack{Key: key, Corrects: map[bool]string{true: hashed("one's own"), false: hashed("eh")}[of == "two"], Account: "acc://a", Worker: "w", Evidence: hashed(of), Entry: []byte(of), EntryHash: entry.Hash([]byte(of)), Envelope: []byte("e"), EnvelopeTx: hashed(envelope), Expire: 100}
 	}
 	if s.ClaimFix(ctx, claim("one", "e1")) == nil {
 		t.Fatal("a correction of a leg that has no entry")
@@ -69,9 +69,25 @@ func fixes(t *testing.T, s store.Store) {
 	if err := s.LandFix(ctx, landed); !errors.Is(err, store.ErrClaimed) {
 		t.Fatal(err)
 	}
+	for name, c := range map[string]store.WriteBack{"a second correction of one entry": claim("other", "e6"), "the same bytes": func() store.WriteBack { c := claim("one", "e7"); c.Corrects = hashed("z"); return c }()} {
+		if err := s.ClaimFix(ctx, c); !errors.Is(err, store.ErrClaimed) {
+			t.Fatal(name, err)
+		}
+	}
+	rival := claim("rival", "") // another worker has corrected the same entry, and that stands on the account
+	rival.Tx, rival.Position, rival.Receipt = hashed("a3"), 8, []byte(`{"a": 3}`)
+	ok(s.LandFix(ctx, rival))
 	found := claim("two", "") // it stood on the account, and this store did not know
 	found.Tx, found.Position, found.Receipt = hashed("a2"), 10, []byte(`{"a": 2}`)
 	ok(s.LandFix(ctx, found))
+	if err := s.ClaimFix(ctx, func() store.WriteBack { c := claim("three", "e8"); c.Corrects = found.Corrects; return c }()); !errors.Is(err, store.ErrClaimed) {
+		t.Fatal("an entry that another worker has corrected", err)
+	}
+	back := claim("back", "e9") // the first outcome holds again: its evidence does not matter, only the entry before it
+	back.Evidence, back.Corrects = hashed("one"), found.EntryHash
+	ok(s.ClaimFix(ctx, back))
+	back.Tx, back.Position, back.Receipt = hashed("a4"), 11, []byte(`{"a": 4}`)
+	ok(s.LandFix(ctx, back))
 	nowhere := claim("three", "")
 	if s.LandFix(ctx, nowhere) == nil {
 		t.Fatal("landed nowhere")
@@ -81,11 +97,11 @@ func fixes(t *testing.T, s store.Store) {
 	var got []string
 	for _, x := range mine(list) {
 		got = append(got, x.State+" "+string(x.Entry))
-		if x.State == store.Landed && (x.Tx == "" || x.Position == 0 || len(x.Receipt) == 0 || x.Evidence != hashed(string(x.Entry)) || x.Since.IsZero()) {
+		if x.State == store.Landed && (x.Tx == "" || x.Position == 0 || len(x.Receipt) == 0 || x.Corrects == "" || string(x.Entry) != "back" && x.Evidence != hashed(string(x.Entry)) || x.Since.IsZero()) {
 			t.Fatalf("%+v", x)
 		}
 	}
-	if want := []string{"not_sent one", "written one", "written two"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"not_sent one", "written one", "written rival", "written two", "written back"}; !reflect.DeepEqual(got, want) {
 		t.Fatal(got)
 	}
 	if x, err := s.State(ctx, key); err != nil || x != is {
@@ -96,6 +112,35 @@ func fixes(t *testing.T, s store.Store) {
 	}
 	if said, err := s.Pushes(ctx, key); err != nil || len(said) != 1 || string(said[0].Body) != `{"phase":"corrected"}` {
 		t.Fatal(said, err)
+	}
+}
+
+// Of two corrections of one entry the one that stands first on the account counts, and what follows the other one does not.
+func TestChainEnd(t *testing.T) {
+	row := func(position uint64, hash, corrects string) store.WriteBack {
+		return store.WriteBack{State: store.Landed, Position: position, EntryHash: hash, Corrects: corrects}
+	}
+	claimed := row(9, "x", "b")
+	claimed.State = store.Claimed
+	for name, c := range map[string]struct {
+		rows []store.WriteBack
+		want string
+	}{
+		"none":                    {nil, ""},
+		"the entry itself":        {[]store.WriteBack{row(1, "a", "")}, ""},
+		"a chain, in any order":   {[]store.WriteBack{row(3, "c", "b"), row(2, "b", "a")}, "c"},
+		"a fork":                  {[]store.WriteBack{row(4, "z", "a"), row(2, "b", "a")}, "b"},
+		"what follows the other":  {[]store.WriteBack{row(4, "z", "a"), row(2, "b", "a"), row(5, "y", "z")}, "b"},
+		"and what follows it":     {[]store.WriteBack{row(4, "z", "a"), row(2, "b", "a"), row(5, "y", "z"), row(6, "c", "b")}, "c"},
+		"one that is not written": {[]store.WriteBack{row(2, "b", "a"), claimed}, "b"},
+	} {
+		got := ""
+		if end := store.ChainEnd("a", c.rows); end != nil {
+			got = end.EntryHash
+		}
+		if got != c.want {
+			t.Errorf("%s: %q", name, got)
+		}
 	}
 }
 

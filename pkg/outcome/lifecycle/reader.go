@@ -100,7 +100,7 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 	for i, x := range all {
 		if c := corrections[[4]string{x.tx, x.kind, x.leg.ChainID, x.leg.Kernel}]; c != nil {
 			all[i].leg.Corrections = c.told
-			all[i].leg.correct(c.lines, x.core, c.entries)
+			all[i].leg.correct(c.lines, x.core, c.entry, c.rows)
 			if at := c.told[len(c.told)-1].At; at.After(x.updated) {
 				all[i].updated = at
 			}
@@ -139,9 +139,10 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 
 // corrected is what there is under one leg.
 type corrected struct {
-	told    []Correction
-	lines   []store.Correction
-	entries map[string]string // of the account, by the evidence of the outcome that they say
+	told  []Correction
+	lines []store.Correction
+	entry string            // the hash of the leg's first entry
+	rows  []store.WriteBack // the others on the account
 }
 
 // corrections are the lines under the legs, by transaction, kind, chain and kernel. A database that does not have their table yet has none; one that does not let
@@ -183,7 +184,7 @@ func (r *Reader) corrections(ctx context.Context, only []string) (map[[4]string]
 			}
 		}
 		if out[k] == nil {
-			out[k] = &corrected{entries: map[string]string{}}
+			out[k] = &corrected{}
 		}
 		out[k].told, out[k].lines = append(out[k].told, c), append(out[k].lines, line)
 	}
@@ -193,20 +194,21 @@ func (r *Reader) corrections(ctx context.Context, only []string) (map[[4]string]
 	if len(out) == 0 {
 		return out, nil
 	}
-	entries, err := r.DB.QueryContext(ctx, `SELECT tx_hash, kind::text, chain_id::text, kernel, evidence_sha256, accumulate_tx FROM kernel_correction_entries
-		WHERE state = 'written' AND ($1::text[] IS NULL OR tx_hash = ANY($1::text[]))`, pq.Array(only))
+	entries, err := r.DB.QueryContext(ctx, `SELECT tx_hash, kind::text, chain_id::text, kernel, COALESCE(o.entry_hash, ''), e.evidence_sha256, e.accumulate_tx, e.entry_hash, COALESCE(e.corrects, ''), e.position
+		FROM kernel_correction_entries e JOIN kernel_leg_outcomes o USING (chain_id, kernel, kind, tx_hash) WHERE e.state = 'written' AND ($1::text[] IS NULL OR tx_hash = ANY($1::text[]))`, pq.Array(only))
 	if err != nil {
 		return nil, fmt.Errorf("the outcome worker's database: %w", err)
 	}
 	defer entries.Close()
 	for entries.Next() {
 		var k [4]string
-		var evidence, tx string
-		if err := entries.Scan(&k[0], &k[1], &k[2], &k[3], &evidence, &tx); err != nil {
+		var first string
+		c := store.WriteBack{State: store.Landed}
+		if err := entries.Scan(&k[0], &k[1], &k[2], &k[3], &first, &c.Evidence, &c.Tx, &c.EntryHash, &c.Corrects, &c.Position); err != nil {
 			return nil, fmt.Errorf("the outcome worker's database: %w", err)
 		}
 		if out[k] != nil {
-			out[k].entries[evidence] = tx
+			out[k].entry, out[k].rows = first, append(out[k].rows, c)
 		}
 	}
 	if err := entries.Err(); err != nil {

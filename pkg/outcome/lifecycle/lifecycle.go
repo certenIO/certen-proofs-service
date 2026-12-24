@@ -68,19 +68,28 @@ type Outcome struct {
 	FileSHA256  string `json:"file_sha256,omitempty"`
 }
 
-// correct puts what holds now in the place of the leg's first outcome. entries are those of the account that say a corrected outcome, by its evidence.
-func (l *Leg) correct(lines []store.Correction, core string, entries map[string]string) {
+// correct puts what holds now in the place of the leg's first outcome. entry is the hash of the leg's first entry, and rows are
+// the others that the store knows on the account.
+func (l *Leg) correct(lines []store.Correction, core, entry string, rows []store.WriteBack) {
 	own := store.State{Evidence: core, Status: l.Status, Reason: l.Reason, Tx: l.EVMTx, File: l.FileSHA256}
 	is := store.Stand(own, lines)
 	l.Unsettled = !is.Stands
+	first, says, by := l.WriteBackTx, core, l.WriteBackTx // the last entry that counts on the account: what it says, and where it is
+	if i := slices.IndexFunc(rows, func(c store.WriteBack) bool { return c.EntryHash == entry }); i >= 0 {
+		first, says = "", rows[i].Evidence // the first entry was written late, and says another outcome than the leg's own
+	}
+	if end := store.ChainEnd(entry, rows); end != nil {
+		says, by = end.Evidence, end.Tx
+	}
+	if says != is.Now.Evidence {
+		by = ""
+	}
 	if is.Now.Evidence == own.Evidence {
-		if len(is.Changes) > 0 && entries[own.Evidence] != "" {
-			l.WriteBackTx = entries[own.Evidence] // the first outcome holds again, and the last entry says so
-		}
+		l.WriteBackTx = by // the first outcome holds, maybe again
 		return
 	}
-	l.First = &Outcome{l.Status, l.Reason, l.EVMTx, l.WriteBackTx, l.CoreSHA256, l.FileSHA256}
-	l.Status, l.Reason, l.EVMTx, l.WriteBackTx = is.Now.Status, is.Now.Reason, is.Now.Tx, entries[is.Now.Evidence]
+	l.First = &Outcome{l.Status, l.Reason, l.EVMTx, first, l.CoreSHA256, l.FileSHA256}
+	l.Status, l.Reason, l.EVMTx, l.WriteBackTx = is.Now.Status, is.Now.Reason, is.Now.Tx, by
 	if l.CoreSHA256 != "" { // it is proven
 		l.CoreSHA256, l.FileSHA256 = is.Now.Evidence, is.Now.File
 	}

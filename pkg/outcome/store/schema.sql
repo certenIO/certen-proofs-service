@@ -326,11 +326,13 @@ CREATE TABLE kernel_correction_entries (
     tx_hash         text NOT NULL,
     -- of the outcome that it tells
     evidence_sha256 text NOT NULL CHECK (evidence_sha256 ~ '^0x[0-9a-f]{64}$'),
+    -- the hash of the entry before it. NULL: this is the first entry of the leg, which says an outcome that came in the place of the leg's own
+    corrects        text CHECK (corrects ~ '^0x[0-9a-f]{64}$'),
     state           text NOT NULL CHECK (state IN ('claimed', 'written', 'not_sent')),
     account         text NOT NULL,
     worker          text NOT NULL,
     entry           bytea NOT NULL,
-    entry_hash      text NOT NULL CHECK (entry_hash = '0x' || encode(sha256(sha256(entry)), 'hex')),
+    entry_hash      text NOT NULL CHECK (entry_hash = '0x' || encode(sha256(sha256(entry)), 'hex') AND entry_hash <> corrects),
     -- NULL: it stood on the account before it was claimed
     envelope        bytea CHECK (envelope <> ''),
     envelope_tx     text UNIQUE CHECK (envelope_tx ~ '^0x[0-9a-f]{64}$'),
@@ -347,12 +349,14 @@ CREATE TABLE kernel_correction_entries (
     CHECK ((state = 'written') = (accumulate_tx IS NOT NULL) AND (state = 'written') = (position IS NOT NULL) AND (state = 'written') = (receipt IS NOT NULL)),
     CHECK ((state = 'not_sent') = (given_up_at IS NOT NULL) AND (given_up_at IS NULL OR given_up_at > expire))
 );
--- One for each leg and evidence, for ever, and one open claim of a leg at a time.
-CREATE UNIQUE INDEX one_correction ON kernel_correction_entries (chain_id, kernel, kind, tx_hash, evidence_sha256) WHERE state <> 'not_sent';
+-- This worker corrects an entry once, for ever, and has one open claim of a leg at a time. A row without an envelope is what another worker has written, and that may
+-- correct the same entry: the one that stands first on the account counts.
+CREATE UNIQUE INDEX one_correction ON kernel_correction_entries (chain_id, kernel, kind, tx_hash, corrects) WHERE state <> 'not_sent' AND envelope IS NOT NULL;
+CREATE UNIQUE INDEX one_row_of_an_entry ON kernel_correction_entries (chain_id, kernel, kind, tx_hash, entry_hash) WHERE state <> 'not_sent';
 CREATE UNIQUE INDEX one_open_correction ON kernel_correction_entries (chain_id, kernel, kind, tx_hash) WHERE state = 'claimed';
 CREATE FUNCTION kernel_correction_rules() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.evidence_sha256 IS DISTINCT FROM OLD.evidence_sha256 THEN
+    IF (NEW.evidence_sha256, NEW.corrects) IS DISTINCT FROM (OLD.evidence_sha256, OLD.corrects) THEN
         RAISE EXCEPTION 'what was claimed does not change';
     END IF;
     RETURN NEW;

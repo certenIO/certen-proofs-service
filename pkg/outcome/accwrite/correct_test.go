@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -133,11 +134,33 @@ func TestACorrectionOnTheAccount(t *testing.T) {
 	}
 	w.passes(x, 5)
 	w.says(l, first.Evidence, first.Evidence+">"+is.Evidence, is.Evidence+">"+third.Evidence, third.Evidence+">"+first.Evidence, "= "+first.Evidence)
-	// And the second outcome holds again: there is no second correction with its evidence, and a person is called.
+	// The second outcome comes back, though it was told before: what is corrected is the last entry, and each one once. The gateway hears of the last time.
 	w.replaced(l, first.BlockHash, 9)
-	w.passes(x, 60)
-	if w.l.submitted != 4 || w.alarms(again) != 1 {
+	w.passes(x, 5)
+	chain := []string{first.Evidence, first.Evidence + ">" + is.Evidence, is.Evidence + ">" + third.Evidence, third.Evidence + ">" + first.Evidence, first.Evidence + ">" + is.Evidence}
+	w.says(l, append(slices.Clone(chain), "= "+is.Evidence)...)
+	all, _ = w.store.Pushes(ctx, l.Key)
+	if last := string(all[len(all)-1].Body); !strings.Contains(last, `"correction":4`) || !strings.Contains(last, `"entryTx"`) {
+		t.Fatal(last)
+	}
+	// A fifth one still, and no sixth: a person is called.
+	w.replaced(l, is.BlockHash, 11)
+	w.passes(x, 5)
+	chain = append(chain, is.Evidence+">"+third.Evidence)
+	w.says(l, append(slices.Clone(chain), "= "+third.Evidence)...)
+	if w.l.submitted != 6 || w.alarms(usedUp) != 0 {
 		t.Fatal(w.l.submitted, w.heard)
+	}
+	w.replaced(l, third.BlockHash, 9)
+	w.passes(x, 60)
+	if w.l.submitted != 6 || w.alarms(usedUp) != 1 {
+		t.Fatal(w.l.submitted, w.heard)
+	}
+	// What the account says holds again, and that trouble is over.
+	w.replaced(l, is.BlockHash, 11)
+	w.passes(x, 30)
+	if all, _ := w.store.Troubles(ctx); w.l.submitted != 6 || slices.ContainsFunc(all, func(x store.InTrouble) bool { return x.Kind == usedUp }) {
+		t.Fatal(w.l.submitted, all)
 	}
 	if w.alarms(store.Contradictory)+w.alarms(foreignEntry)+w.alarms(unreadable)+w.alarms(entryGone) != 0 {
 		t.Fatal(w.heard)
@@ -146,7 +169,7 @@ func TestACorrectionOnTheAccount(t *testing.T) {
 	w.store = store.NewMemory()
 	w.leg(w.store, base, 1, "")
 	w.passes(w.start(), 3)
-	if s := w.state(l); s.Phase != store.Written || s.EntryTx != first.EntryTx || w.l.submitted != 4 {
+	if s := w.state(l); s.Phase != store.Written || s.EntryTx != first.EntryTx || w.l.submitted != 6 {
 		t.Fatalf("%+v", s)
 	}
 }
@@ -219,6 +242,51 @@ func TestACorrectionThatIsStopped(t *testing.T) {
 	w.passes(w.start(), 2)
 	if w.alarms(entryGone) != 1 {
 		t.Fatal(w.heard)
+	}
+}
+
+// Two workers with stores of their own correct the same entry at once, each by what it knows. Both corrections stand on the account: the one that stands first counts,
+// and the chain goes on from it alone.
+func TestTwoCorrectionsOfOneEntry(t *testing.T) {
+	w, l, first, nine := begun(t, true)
+	one := w.store
+	a := w.start()
+	two := store.NewMemory()
+	w.store = two
+	w.leg(two, base, 1, "")
+	b := w.start()
+	w.passes(b, 3)
+	eleven := w.replaced(l, first.BlockHash, 11)
+	w.l.keep = true // both have claimed before either stands there
+	w.passes(a, 1)
+	w.passes(b, 1)
+	w.l.mu.Lock()
+	w.l.keep = false
+	w.l.mu.Unlock()
+	w.store = one
+	w.replaced(l, nine.BlockHash, 11) // now both know the same
+	for range 40 {
+		w.pass(a)
+		w.pass(b)
+	}
+	fork := []string{first.Evidence, first.Evidence + ">" + nine.Evidence, first.Evidence + ">" + eleven.Evidence, nine.Evidence + ">" + eleven.Evidence, "= " + eleven.Evidence}
+	w.says(l, fork...)
+	for name, s := range map[string]store.Store{"the first": one, "the second": two} {
+		rows, _ := s.Fixes(ctx)
+		end := store.ChainEnd(first.EntryHash, rows)
+		if end == nil || end.Position != 4 || end.Evidence != eleven.Evidence {
+			t.Errorf("%s does not know the end of the chain: %d rows", name, len(rows))
+			continue
+		}
+		pushes, _ := s.Pushes(ctx, l.Key) // and its gateway hears of that entry last, and never of the one that does not count
+		if last := string(pushes[len(pushes)-1].Body); !strings.Contains(last, `"entryTx":"`+end.Tx[2:]+`"`) {
+			t.Errorf("%s: %s", name, last)
+		}
+		for _, r := range rows {
+			if r.Position == 3 && slices.ContainsFunc(pushes, func(p store.Push) bool { return strings.Contains(string(p.Body), r.Tx[2:]) }) {
+				t.Errorf("%s tells of the entry that does not count", name)
+			}
+		}
 	}
 }
 

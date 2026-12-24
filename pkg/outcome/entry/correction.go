@@ -103,13 +103,23 @@ func (c Correction) Follows(before Said) bool {
 	return c.Key == before.Key && c.Corrects == before.Hash && before.State.Evidence == c.Was.Evidence && before.State.Size == c.Was.Size && before.Same(c.Index, c.Was)
 }
 
-// Newest gives what holds of a leg by its entry and the corrections of it, in the order in which they stand on the account. A correction counts when it follows what
-// held until then, and so each counts once. Every other one, a copy or one that names something else, says nothing.
-func Newest(first Said, corrections []Correction) Said {
+// Chain gives the corrections that count, by the entry of a leg and all corrections of it in the order in which they stand on the account. The first one counts that
+// follows the entry, then the first after it that follows that one, and so on. So each entry is corrected once: of two that correct the same one, as two workers may
+// write them, the one that stands first on the account counts, and what follows the other one does not. An outcome may come back, and the chain never runs in a
+// circle, for each names the hash of the one before.
+func Chain(first Said, corrections []Correction) (out []Correction) {
 	for _, c := range corrections {
 		if c.Follows(first) {
-			first = c.Said
+			first, out = c.Said, append(out, c)
 		}
+	}
+	return out
+}
+
+// Newest gives what holds of a leg: the end of the chain, or the entry itself.
+func Newest(first Said, corrections []Correction) Said {
+	if c := Chain(first, corrections); len(c) > 0 {
+		return c[len(c)-1].Said
 	}
 	return first
 }

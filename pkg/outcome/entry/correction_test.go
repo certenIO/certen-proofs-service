@@ -86,6 +86,21 @@ func TestNewest(t *testing.T) {
 	unnamed, twisted := two, two
 	unnamed.Corrects = first.Hash
 	twisted.Was.Block++
+	rival := corrected() // of the same entry, with another outcome, and what follows it
+	rival.State.Evidence = h("c")
+	b, _ = rival.encode()
+	rival, _ = ReadCorrection(b)
+	after := corrected()
+	after.State.Evidence, after.Corrects, after.Was = h("d"), rival.Hash, rival.State
+	b, _ = after.encode()
+	after, _ = ReadCorrection(b)
+	back := Correction{Said: Said{Key: key, Index: 2, State: ran()}, Corrects: one.Hash, Was: one.State, Number: 6, Gone: h("6"), Found: h("2")} // the first outcome again
+	b, _ = back.encode()
+	back, _ = ReadCorrection(b)
+	again := corrected() // and the second one, with the evidence of before
+	again.Corrects, again.Was = back.Hash, back.State
+	b, _ = again.encode()
+	again, _ = ReadCorrection(b)
 	elsewhere := one
 	elsewhere.Key.ChainID++
 	for name, x := range map[string]struct {
@@ -101,6 +116,12 @@ func TestNewest(t *testing.T) {
 		"one that says another thing of it": {[]Correction{one, liar}, one.Hash},
 		"one that names another entry":      {[]Correction{one, unnamed}, one.Hash},
 		"one with another block of it":      {[]Correction{one, twisted}, one.Hash},
+		"two of one entry":                  {[]Correction{one, rival}, one.Hash},
+		"in the other order":                {[]Correction{rival, one}, rival.Hash},
+		"what follows the second of them":   {[]Correction{one, rival, after}, one.Hash},
+		"and what follows the first":        {[]Correction{one, rival, after, two}, two.Hash},
+		"an outcome that comes back":        {[]Correction{one, back}, back.Hash},
+		"and goes again":                    {[]Correction{one, back, again}, again.Hash},
 		"one of another leg":                {[]Correction{elsewhere}, first.Hash},
 	} {
 		if got := Newest(first, x.list); got.Hash != x.want {

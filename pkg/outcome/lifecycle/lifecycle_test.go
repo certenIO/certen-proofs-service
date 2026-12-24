@@ -2,9 +2,12 @@ package lifecycle
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
 func leg(i int, phase, status, reason string) Leg {
@@ -91,5 +94,50 @@ func TestWhoseAPaymentIs(t *testing.T) {
 	}
 	if (Payment{}).Of("") {
 		t.Error("no name is somebody")
+	}
+}
+
+// write_back_tx is the end of the chain on the account, when that says what holds, and nothing otherwise.
+func TestTheEntryThatSaysWhatHolds(t *testing.T) {
+	state := func(name string) *store.State {
+		return &store.State{Evidence: name, Status: "executed", File: "file " + name}
+	}
+	gone := func(hash string) store.Correction {
+		return store.Correction{About: store.Replaced, Hash: hash, Found: "x"}
+	}
+	now := func(name string) store.Correction {
+		return store.Correction{About: store.Outcome, Hash: name, State: state(name), Blocks: []store.Block{{Hash: name}}}
+	}
+	back := store.Correction{About: store.Restored, Hash: "a"}
+	row := func(position uint64, hash, corrects, says string) store.WriteBack {
+		return store.WriteBack{State: store.Landed, Position: position, EntryHash: hash, Corrects: corrects, Evidence: says, Tx: "tx " + hash}
+	}
+	b, a2, b2 := row(2, "e2", "e1", "b"), row(3, "e3", "e2", "a"), row(4, "e4", "e3", "b")
+	toB, toA := []store.Correction{gone("a"), now("b")}, []store.Correction{gone("a"), now("b"), gone("b"), back}
+	again := append(slices.Clone(toA), gone("a"), now("b"))
+	for name, x := range map[string]struct {
+		lines       []store.Correction
+		rows        []store.WriteBack
+		want, first string
+	}{
+		"not corrected yet": {toB, nil, "", "tx e1"},
+		"corrected":         {toB, []store.WriteBack{b}, "tx e2", "tx e1"},
+		"the first again, and the account is wrong": {toA, []store.WriteBack{b}, "", ""},
+		"the first again, corrected":                {toA, []store.WriteBack{b, a2}, "tx e3", ""},
+		"the first again, never corrected":          {toA, nil, "tx e1", ""},
+		"the second again, and not told":            {again, []store.WriteBack{b, a2}, "", "tx e1"},
+		"the second again":                          {again, []store.WriteBack{b, a2, b2}, "tx e4", "tx e1"},
+		"a fork":                                    {toB, []store.WriteBack{b, row(5, "e9", "e1", "c")}, "tx e2", "tx e1"},
+		"the first entry says it":                   {toB, []store.WriteBack{{State: store.Landed, Position: 1, EntryHash: "e1", Evidence: "b", Tx: "tx e1"}}, "tx e1", ""},
+	} {
+		l := Leg{Status: "executed", WriteBackTx: "tx e1", CoreSHA256: "a", FileSHA256: "file a"}
+		l.correct(x.lines, "a", "e1", x.rows)
+		first := ""
+		if l.First != nil {
+			first = l.First.WriteBackTx
+		}
+		if l.WriteBackTx != x.want || first != x.first {
+			t.Errorf("%s: %q, and first %q", name, l.WriteBackTx, first)
+		}
 	}
 }

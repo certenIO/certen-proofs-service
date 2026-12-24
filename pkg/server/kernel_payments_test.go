@@ -321,8 +321,8 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 		t.Errorf("the first entry stands as if it said the outcome of now: %s", raw2)
 	}
 	// Its correction stands on the account.
-	if _, err := outcomes.Exec(`INSERT INTO kernel_correction_entries (chain_id, kernel, kind, tx_hash, evidence_sha256, state, account, worker, entry, entry_hash, accumulate_tx, position, receipt)
-		SELECT chain_id, kernel, kind, tx_hash, '0x' || repeat('d4', 32), 'written', 'acc://w.acme/results', 'test', '{}', '0x' || encode(sha256(sha256('{}')), 'hex'), '0x' || repeat('e5', 32), 7, '{}' FROM kernel_leg_outcomes`); err != nil {
+	if _, err := outcomes.Exec(`INSERT INTO kernel_correction_entries (chain_id, kernel, kind, tx_hash, evidence_sha256, state, account, worker, entry, entry_hash, accumulate_tx, position, receipt, corrects)
+		SELECT chain_id, kernel, kind, tx_hash, '0x' || repeat('d4', 32), 'written', 'acc://w.acme/results', 'test', '{}', '0x' || encode(sha256(sha256('{}')), 'hex'), '0x' || repeat('e5', 32), 7, '{}', entry_hash FROM kernel_leg_outcomes`); err != nil {
 		t.Fatal(err)
 	}
 	if _, body, raw := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id); body["write_back_tx"] != "0x"+strings.Repeat("e5", 32) {
