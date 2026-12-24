@@ -29,6 +29,7 @@ type world struct {
 	again  func() (store.State, []byte, error)
 	rests  error
 	log    []string
+	news   []string // for the gateway
 }
 
 func (w *world) header(n uint64) *types.Header {
@@ -68,6 +69,11 @@ func (w *world) reconciler() *Reconciler {
 				return nil, w.away
 			}
 			return w.header(n), nil
+		},
+		News: func(l store.Leg, was store.State, now store.Change, number int) ([][]byte, error) {
+			body := fmt.Sprintf("%d: %s by %d to %s by %d, for %d is %.6s and not %.6s", number, was.Status, was.Block, now.State.Status, now.State.Block, now.Number, now.Found, now.Hash)
+			w.news = append(w.news, body)
+			return [][]byte{[]byte(body)}, nil
 		},
 		Again: func(context.Context, store.Leg) (store.State, []byte, error) { return w.again() },
 		Rests: func(_ context.Context, file []byte, l store.Leg, s store.State) ([]worker.Rests, error) {
@@ -127,6 +133,7 @@ func TestAReplacedBlockOfAWrittenLeg(t *testing.T) {
 	w.pass(r, 1)
 	alarm := worker.Block(84532, 9, was) + " block_replaced:84532"
 	w.alarms(alarm)
+	x9 := w.hash(9)
 	if x := w.lines("block_replaced 9")[0]; x.Hash != was || x.Found != w.hash(9) || x.Key != w.leg.Key {
 		t.Fatalf("%+v", x)
 	}
@@ -168,8 +175,9 @@ func TestAReplacedBlockOfAWrittenLeg(t *testing.T) {
 	}
 	// It is settled, and the alarm stays until a person ends it; then nobody is called for it again.
 	w.pass(r, 0)
-	w.alarms(alarm)
-	if err := w.store.CloseAlarm(ctx, worker.Block(84532, 9, was), "me", "seen", false); err != nil {
+	corrected := worker.Outcome(w.leg.Key) + " corrected_outcome"
+	w.alarms(alarm, corrected)
+	if err := errors.Join(w.store.CloseAlarm(ctx, worker.Block(84532, 9, was), "me", "seen", false), w.store.CloseAlarm(ctx, worker.Outcome(w.leg.Key), "me", "seen", false)); err != nil {
 		t.Fatal(err)
 	}
 	for range 200 {
@@ -186,6 +194,39 @@ func TestAReplacedBlockOfAWrittenLeg(t *testing.T) {
 	w.branch = map[uint64]string{}
 	w.pass(r, 0)
 	w.lines("block_replaced 9", "outcome 11", "block_replaced 11", "block_restored 9")
+	// The gateway hears of both changes, in the same write as the line.
+	want := []string{fmt.Sprintf("1: executed by 9 to not_executed by 11, for 9 is %.6s and not %.6s", x9, was), fmt.Sprintf("2: not_executed by 11 to executed by 9, for 9 is %.6s and not %.6s", was, x9)}
+	said, err := w.store.Pushes(ctx, w.leg.Key)
+	if err != nil || len(said) != 2 || string(said[0].Body) != want[0] || string(said[1].Body) != want[1] || len(w.news) != 2 {
+		t.Fatalf("%q %v, want %q", w.news, err, want)
+	}
+}
+
+// A later block than the one that decides is replaced, on which the file rests too. The outcome is the same, and its new file counts: nobody is told of a correction.
+func TestTheSameOutcomeByAnotherFile(t *testing.T) {
+	w := begin(t)
+	row, _ := w.store.Finality(ctx, w.own.Evidence)
+	row.Blocks = append(row.Blocks, store.Block{Hash: w.hash(20), Number: "20"})
+	if err := w.store.SetFinality(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	w.branch[20] = "b"
+	r := w.reconciler()
+	due := w.pass(r, 1)
+	is, raw := w.own, []byte("the same core, and another later block")
+	is.Phase, is.EntryHash, is.EntryTx, is.File = store.Built, "", "", evidence.Hash(raw)
+	w.again = func() (store.State, []byte, error) { return is, raw, nil }
+	if err := r.Judge(ctx, due[0]); err != nil {
+		t.Fatal(err)
+	}
+	w.lines("block_replaced 20", "outcome 9")
+	w.pass(r, 0)
+	if len(w.news) != 0 {
+		t.Fatal(w.news)
+	}
+	if list, _ := w.store.Alarms(ctx); len(list) != 1 {
+		t.Fatal(list)
+	}
 }
 
 // A start later knows what was found, and a leg that is judged while the chain comes back gets no second outcome.

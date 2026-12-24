@@ -47,6 +47,16 @@ type message struct {
 	EntryTx        string `json:"entryTx,omitempty"` // of phase 9. The gateway takes no hash and no position of the entry; both stand in the store
 }
 
+// about names the leg.
+func (m *message) about(leg store.Leg, legs []derivation.Leg) {
+	g := legs[leg.Index]
+	m.TxHash, m.LegIndex, m.LegCount, m.ChainID, m.Kernel = leg.TxHash[2:], leg.Index, len(legs), leg.ChainID, leg.Kernel
+	m.Kind, m.PayloadHash, m.NotAfter = "EXECUTE", "0x"+hex.EncodeToString(g.PayloadHash[:]), g.NotAfter
+	if leg.Kind == 2 {
+		m.Kind = "CONTROL"
+	}
+}
+
 // MaxNumber is the greatest number that the gateway can read. Nothing can be told of a leg whose window ends later.
 const MaxNumber = 1<<53 - 1
 
@@ -59,16 +69,13 @@ func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Pu
 	if g.NotAfter > MaxNumber {
 		return nil, nil
 	}
+	before = slices.DeleteFunc(slices.Clone(before), func(p store.Push) bool { return corrects(p.Body) }) // these say nothing of how far the leg is
 	said := [][]byte{}
 	for _, p := range before {
 		said = append(said, p.Body)
 	}
 	body := func(m message) []byte {
-		m.TxHash, m.LegIndex, m.LegCount, m.ChainID, m.Kernel = leg.TxHash[2:], leg.Index, len(legs), leg.ChainID, leg.Kernel
-		m.Kind, m.PayloadHash, m.NotAfter = "EXECUTE", "0x"+hex.EncodeToString(g.PayloadHash[:]), g.NotAfter
-		if leg.Kind == 2 {
-			m.Kind = "CONTROL"
-		}
+		m.about(leg, legs)
 		raw, _ := json.Marshal(m) // strings and numbers only
 		return raw
 	}
@@ -154,7 +161,8 @@ type wait struct {
 const (
 	firstWait = 30 * time.Second
 	longest   = time.Hour
-	patience  = time.Hour // before an operator is called
+	patience  = time.Hour      // before an operator is called
+	untold    = 24 * time.Hour // the same for a correction that the gateway does not understand: it may have version 1 only
 )
 
 // inRow: after so many the gateway is in trouble, and not the messages. Then one message in each pass is enough to find out.
@@ -219,13 +227,16 @@ func (s *Sender) Pass(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	stuck := map[store.Key]bool{}
+	stuck, untaken := map[store.Key]bool{}, map[store.Key]bool{} // untaken: a correction waits, which keeps back later corrections only
 	for _, p := range waiting {
-		if stuck[p.Key] || s.now().Before(s.later[p.ID].until) {
-			stuck[p.Key] = true
+		subject, correction, behind := fmt.Sprintf("the status of leg %s on chain %d", p.TxHash, p.ChainID), corrects(p.Body), stuck
+		if correction {
+			subject, behind = fmt.Sprintf("the correction of leg %s on chain %d", p.TxHash, p.ChainID), untaken
+		}
+		if stuck[p.Key] || correction && untaken[p.Key] || s.now().Before(s.later[p.ID].until) {
+			behind[p.Key] = true
 			continue
 		}
-		subject := fmt.Sprintf("the status of leg %s on chain %d", p.TxHash, p.ChainID)
 		code, said, err := s.send(ctx, p.Body)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -252,7 +263,7 @@ func (s *Sender) Pass(ctx context.Context) error {
 			}
 			continue
 		}
-		stuck[p.Key] = true
+		behind[p.Key] = true
 		w := min(max(2*s.later[p.ID].last, firstWait), longest)
 		s.later[p.ID] = wait{s.now().Add(w), w, err == nil && refused(code)}
 		why := fmt.Sprintf("status %d: %s", code, said)
@@ -261,7 +272,11 @@ func (s *Sender) Pass(ctx context.Context) error {
 		}
 		if err == nil && refused(code) {
 			s.failed = 0
-			if err := s.trouble(ctx, subject, "not_understood", why, 0); err != nil {
+			name, limit := "not_understood", time.Duration(0)
+			if correction {
+				name, limit = "correction_untold", untold
+			}
+			if err := s.trouble(ctx, subject, name, why, limit); err != nil {
 				return err
 			}
 			continue

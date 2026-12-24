@@ -300,6 +300,15 @@ func News(ctx context.Context, from store.Store, leg store.Leg, s store.State) (
 	return status.News(leg, in.Legs, s, before)
 }
 
+// Correction is what the gateway is to hear when the number-th change of a leg's outcome holds. entryTx: see status.Correction.
+func Correction(leg store.Leg, was store.State, now store.Change, number int, entryTx string) ([][]byte, error) {
+	in, err := accumulate.Open(leg.Record.Transaction)
+	if err != nil {
+		return nil, err
+	}
+	return status.Correction(leg, in.Legs, was, now, number, entryTx), nil
+}
+
 // SaysTheSame is whether the separate verifier has called a file with this evidence verified, for this leg and with this outcome. It is for an entry
 // whose evidence is not ours: s is our outcome, with the hash that the entry names (DESIGN 4).
 func SaysTheSame(line []byte, leg store.Leg, s store.State) error {

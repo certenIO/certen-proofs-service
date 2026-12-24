@@ -46,9 +46,11 @@ type Reconciler struct {
 	// Replaced calls a person for a block, and Trouble for what else goes wrong: see worker.Worker.
 	Replaced func(ctx context.Context, chain, number uint64, hash, found string) error
 	Trouble  func(ctx context.Context, subject, kind, detail string) error
-	Log      func(string, ...any)
-	Now      func() time.Time
-	Beat     func()
+	// News makes what the gateway is to hear of a change: see worker.Correction. nil: nothing.
+	News func(l store.Leg, was store.State, now store.Change, number int) ([][]byte, error)
+	Log  func(string, ...any)
+	Now  func() time.Time
+	Beat func()
 
 	next  map[store.Key]time.Time
 	tried map[store.Key]time.Time
@@ -145,10 +147,7 @@ func (r *Reconciler) Pass(ctx context.Context) ([]Leg, error) {
 	if err != nil {
 		return nil, err
 	}
-	lines := map[store.Key][]store.Correction{}
-	for _, c := range list {
-		lines[c.Key] = append(lines[c.Key], c)
-	}
+	lines := store.ByLeg(list)
 	p := &pass{Reconciler: r, blocks: map[place]answer{}, troubles: map[string]bool{}, failed: map[uint64]error{}, asked: map[uint64]bool{}}
 	for _, x := range troubles {
 		p.troubles[x.Subject] = true
@@ -198,8 +197,16 @@ func (p *pass) leg(ctx context.Context, l store.Leg, lines []store.Correction) (
 		p.next[l.Key] = p.now().Add(oldest)
 		return s, false, nil
 	}
+	if now := store.Stand(s, lines); len(lines) > 0 && now.Stands && now.Now.Evidence != s.Evidence { // of a corrected outcome of level 3 too no block is replaced any more
+		if row, err := p.Store.Finality(ctx, now.Now.Evidence); err == nil && row.Level >= settled {
+			p.next[l.Key] = p.now().Add(oldest)
+			return s, false, nil
+		} else if err != nil && !errors.Is(err, store.ErrAbsent) {
+			return s, false, err
+		}
+	}
 	// The deciding block alone would do: a chain does not replace a block and keep a later one. The others say which was the first.
-	replaced, unknown, err := p.look(ctx, l, lines, blocksOf(s, row.Blocks))
+	replaced, unknown, err := p.look(ctx, l, s, &lines, blocksOf(s, row.Blocks))
 	if err != nil {
 		return s, false, err
 	}
@@ -215,7 +222,7 @@ func (p *pass) leg(ctx context.Context, l store.Leg, lines []store.Correction) (
 		if c.About != store.Outcome {
 			continue
 		}
-		gone, unknown, err := p.look(ctx, l, lines, blocksOf(*c.State, c.Blocks))
+		gone, unknown, err := p.look(ctx, l, s, &lines, blocksOf(*c.State, c.Blocks))
 		return s, gone && !unknown, err
 	}
 	return s, !unknown, nil
@@ -230,7 +237,7 @@ func blocksOf(s store.State, more []store.Block) []store.Block {
 }
 
 // look reads the hashes of blocks that evidence of the leg rests on, and writes down what has changed. unknown: a block could not be read.
-func (p *pass) look(ctx context.Context, l store.Leg, lines []store.Correction, blocks []store.Block) (replaced, unknown bool, err error) {
+func (p *pass) look(ctx context.Context, l store.Leg, own store.State, lines *[]store.Correction, blocks []store.Block) (replaced, unknown bool, err error) {
 	for _, b := range blocks {
 		number, err := strconv.ParseUint(b.Number, 10, 64)
 		if err != nil {
@@ -254,7 +261,7 @@ func (p *pass) look(ctx context.Context, l store.Leg, lines []store.Correction, 
 			continue
 		}
 		var last store.Correction // of this block
-		for _, c := range lines {
+		for _, c := range *lines {
 			if c.Hash == b.Hash && c.About != store.Outcome {
 				last = c
 			}
@@ -267,14 +274,14 @@ func (p *pass) look(ctx context.Context, l store.Leg, lines []store.Correction, 
 			}
 			if last.About == store.Replaced {
 				p.Log("%s: the chain has block %d (%s) again", worker.Subject(l.Key), number, b.Hash)
-				if err := p.Store.Correct(ctx, store.Correction{Key: l.Key, About: store.Restored, Number: number, Hash: b.Hash}); err != nil {
+				if err := p.correct(ctx, l, own, lines, store.Correction{Key: l.Key, About: store.Restored, Number: number, Hash: b.Hash}); err != nil {
 					return false, false, err
 				}
 			}
 			continue
 		}
 		replaced = true
-		if last.About == store.Replaced && last.Found == is.hash && settledAfter(lines, last) {
+		if last.About == store.Replaced && last.Found == is.hash && settledAfter(*lines, last) {
 			continue // a person was called, and what holds now is written down
 		}
 		if err := p.Replaced(ctx, l.ChainID, number, b.Hash, is.hash); err != nil {
@@ -282,7 +289,7 @@ func (p *pass) look(ctx context.Context, l store.Leg, lines []store.Correction, 
 		}
 		if last.About != store.Replaced || last.Found != is.hash {
 			p.Log("%s: it rests on block %d (%s), and the chain has %s there now", worker.Subject(l.Key), number, b.Hash, is.hash)
-			if err := p.Store.Correct(ctx, store.Correction{Key: l.Key, About: store.Replaced, Number: number, Hash: b.Hash, Found: is.hash}); err != nil {
+			if err := p.correct(ctx, l, own, lines, store.Correction{Key: l.Key, About: store.Replaced, Number: number, Hash: b.Hash, Found: is.hash}); err != nil {
 				return false, false, err
 			}
 		}
@@ -293,6 +300,35 @@ func (p *pass) look(ctx context.Context, l store.Leg, lines []store.Correction, 
 // settledAfter says whether the leg has got another outcome since that line.
 func settledAfter(lines []store.Correction, since store.Correction) bool {
 	return slices.ContainsFunc(lines, func(c store.Correction) bool { return c.About == store.Outcome && c.ID > since.ID })
+}
+
+// correct adds a line under a leg. When another outcome holds by it, a person is called, and the gateway hears of it.
+func (r *Reconciler) correct(ctx context.Context, l store.Leg, own store.State, lines *[]store.Correction, c store.Correction) error {
+	was := store.Stand(own, *lines)
+	c.ID = 1 // after all others; the store gives the true one
+	if n := len(*lines); n > 0 {
+		c.ID = (*lines)[n-1].ID + 1
+	}
+	now := store.Stand(own, append(slices.Clone(*lines), c))
+	var news [][]byte
+	if n := len(now.Changes); n > len(was.Changes) {
+		x, err := now.Changes[n-1], error(nil)
+		if r.News != nil {
+			if news, err = r.News(l, was.Now, x, n); err != nil {
+				return err
+			}
+		}
+		// First the call: a program that is stopped between the two calls twice, and never not at all.
+		if err := r.Trouble(ctx, worker.Outcome(l.Key), worker.Corrected, fmt.Sprintf("it was %s %s by block %d (%s), and now it is %s %s by block %d (%s), with the evidence %s. What was written stays, and the correction stands beside it",
+			was.Now.Status, was.Now.Reason, was.Now.Block, was.Now.BlockHash, x.State.Status, x.State.Reason, x.State.Block, x.State.BlockHash, x.State.Evidence)); err != nil {
+			return err
+		}
+	}
+	if err := r.Store.Correct(ctx, c, news...); err != nil {
+		return err
+	}
+	*lines = append(*lines, c)
+	return nil
 }
 
 // Judge judges one leg from the beginning, and adds the outcome that the chain gives now when the separate verifier has verified its evidence.
@@ -312,8 +348,21 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 	if is.Phase != store.Built || evidence.Hash(file) != is.File {
 		return errors.New("there is no evidence yet")
 	}
-	if is.BlockHash == l.Own.BlockHash {
-		return nil // the chain has its block again, and the next pass says so
+	list, err := r.Store.Corrections(ctx)
+	if err != nil {
+		return err
+	}
+	lines := store.ByLeg(list)[l.Key]
+	before := store.Stand(l.Own, lines)
+	if before.Stands { // it was settled meanwhile
+		return nil
+	}
+	if is.Evidence == before.Now.Evidence {
+		// The same outcome. Either the chain has every block again, and the next pass says so, or a later block of the file is another one: then the new file counts.
+		gone, err := r.gone(ctx, l.ChainID, lines)
+		if err != nil || !gone {
+			return err
+		}
 	}
 	rests, err := r.Rests(ctx, file, l.Leg, is)
 	if err != nil {
@@ -327,10 +376,32 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 		c.Blocks = append(c.Blocks, store.Block{Hash: b.Hash, Number: b.Number, Role: b.Role})
 	}
 	is.Phase, c.State = store.Verified, &is
-	if err := errors.Join(r.Store.PutFile(all, is.File, file), r.Store.Correct(all, c)); err != nil {
+	if err := r.Store.PutFile(all, is.File, file); err != nil {
 		return err
 	}
-	r.Log("ALARM %s: corrected_outcome: it was %s %s by block %d, and now it is %s %s by block %d; what was written stays, and the correction stands beside it", worker.Subject(l.Key),
-		l.Own.Status, l.Own.Reason, l.Own.Block, is.Status, is.Reason, is.Block)
+	if err := r.correct(all, l.Leg, l.Own, &lines, c); err != nil {
+		return err
+	}
+	r.Log("%s: the chain says now %s %s by block %d", worker.Subject(l.Key), is.Status, is.Reason, is.Block)
 	return nil
+}
+
+// gone says whether the chain still lacks a block that the lines call replaced.
+func (r *Reconciler) gone(ctx context.Context, chain uint64, lines []store.Correction) (bool, error) {
+	open := map[string]store.Correction{}
+	for _, c := range lines {
+		if delete(open, c.Hash); c.About == store.Replaced {
+			open[c.Hash] = c
+		}
+	}
+	for hash, c := range open {
+		h, err := r.Header(ctx, chain, c.Number)
+		if err != nil {
+			return false, err
+		}
+		if h.Hash().Hex() != hash {
+			return true, nil
+		}
+	}
+	return false, nil
 }

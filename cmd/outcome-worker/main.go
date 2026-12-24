@@ -411,6 +411,9 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 // and corrects nothing.
 func reconciler(c Config, w *worker.Worker, v worker.Verifier, s store.Store, say func(string, ...any), every time.Duration) *reconcile.Reconciler {
 	r := &reconcile.Reconciler{Store: s, Serves: map[uint64]bool{}, Replaced: w.Replaced, Trouble: w.Trouble, Log: say, Beat: func() { w.Beat("reconcile") },
+		News: func(l store.Leg, was store.State, now store.Change, number int) ([][]byte, error) {
+			return worker.Correction(l, was, now, number, "")
+		},
 		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
 			return w.Chains[id].Header(ctx, number)
 		},

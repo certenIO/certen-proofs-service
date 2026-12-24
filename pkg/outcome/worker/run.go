@@ -77,7 +77,12 @@ func (w *Worker) trouble(ctx context.Context, subject, kind, detail string) erro
 const (
 	Unanswered    = "recheck_unanswered"
 	blockReplaced = "block_replaced"
+	// Corrected: another outcome of a finished leg holds now. It has no patience either, and only a person ends it.
+	Corrected = "corrected_outcome"
 )
+
+// Outcome is the name of a leg's outcome in troubles.
+func Outcome(k store.Key) string { return "the outcome of " + subject(k) }
 
 // Block is the name of a block in troubles. Its hash is in it, so that a second replacement in the same place is a trouble of its own.
 func Block(chain, number uint64, hash string) string {
