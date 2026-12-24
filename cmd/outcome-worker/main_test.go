@@ -287,10 +287,16 @@ func TestRunStartsAnyway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a, err := http.Get("http://" + at + "/v1/evidence/" + is.File[2:]); err != nil || a.StatusCode != http.StatusOK {
-		t.Errorf("the evidence is not given on %q: %v", at, err)
-	} else {
-		a.Body.Close()
+	for _, want := range []int{http.StatusNotFound, http.StatusOK} { // not before the separate verifier has accepted it
+		if a, err := http.Get("http://" + at + "/v1/evidence/" + is.File[2:]); err != nil || a.StatusCode != want {
+			t.Errorf("the evidence of a leg that is %s, on %q: %v %v", is.Phase, at, a, err)
+		} else {
+			a.Body.Close()
+		}
+		is.Phase = store.Verified
+		if err := m.SetState(ctx, l.Key, is); err != nil {
+			t.Fatal(err)
+		}
 	}
 	stop()
 	if err := <-done; err != nil {
