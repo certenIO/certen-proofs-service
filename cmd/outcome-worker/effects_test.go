@@ -373,6 +373,25 @@ func TestWithoutAnAsserterNothingChanges(t *testing.T) {
 	}
 }
 
+// A CONTROL has no batch, so it declares nothing, whatever its payload looks like.
+func TestAControlDeclaresNothing(t *testing.T) {
+	d := &declared{t: t, s: simchain.Start(t, 84532), code: simchain.Accepts}
+	d.s.Until(simchain.ControlCff7, true)
+	d.s.Code(asserter, d.code)
+	d.s.Finish()
+	d.nodes = [2]*simchain.Provider{d.s.Provider(1), d.s.Provider(2)}
+	raw := d.s.Intents[9]
+	in, err := accumulate.Open(raw)
+	if err != nil || in.Legs[0].Kind != 2 {
+		t.Fatal(in, err)
+	}
+	l := store.Leg{Key: worker.Key(in.Legs[0], in.TxHash), Operators: 2, Record: accumulate.Record{Transaction: raw, Block: 1, Time: 1796867014,
+		Receipt: accumulate.Receipt{Anchor: common.Hash(in.TxHash).Hex(), Entries: []accumulate.Entry{}}}}
+	if _, got := written(t, d.must(named(t, d.right()), effects.Format), l); got != `{"declaration":null,"verdict":"no_effect_declared","which":[],"why":null}` {
+		t.Error(got)
+	}
+}
+
 // An asserter counts only with the code of the release at its address, and only from the release in force.
 func TestTheAsserterIsThatOfTheRelease(t *testing.T) {
 	d := startDeclared(t)
