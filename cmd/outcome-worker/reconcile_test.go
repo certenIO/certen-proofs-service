@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,7 @@ func (v withBlocks) Verify(ctx context.Context, file []byte) ([]byte, error) {
 		return nil, err
 	}
 	s := v.is()
-	x["blocks"] = []any{map[string]any{"role": "the deciding block", "number": "9", "hash": s.BlockHash, "basis": "caller", "level": 1}}
+	x["blocks"] = []any{map[string]any{"role": "the deciding block", "number": fmt.Sprint(s.Block), "hash": s.BlockHash, "basis": "caller", "level": 1}}
 	return json.Marshal(x)
 }
 

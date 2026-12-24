@@ -2,8 +2,11 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -85,15 +88,85 @@ func TestTheOutcomeToldFirstStands(t *testing.T) {
 	}
 }
 
-// Another block decides now: the second reading has closed a gap, or the chain has replaced the block (DESIGN 4). The leg goes on with what the chain says.
+// Another block decides now, and the chain has replaced the one of before (DESIGN 4). The leg's own messages tell nothing of it, and its row keeps the first outcome: a
+// person is called, and the leg waits until reconcile has written down what holds. Then it goes on, and the writer writes what holds.
 func TestASecondReadingByAnotherBlock(t *testing.T) {
 	x, l, first, now := told(t, func(s *store.State) { s.Block, s.BlockHash = s.Block-1, common.Hash{7}.Hex() })
-	first.Phase, first.Hold, first.Retry = store.Held, store.Checking, 1
-	set(t, x, l, first)
+	again := first
+	again.Phase, again.Hold, again.Retry = store.Held, store.Checking, 1
+	set(t, x, l, again)
+	f := &keeping{Store: x.Store}
+	x.Store = f
 	round(t, x)
-	if is, _ := x.Store.State(ctx, l.Key); is != now || level(t, x, contradiction) != "" {
+	is, _ := x.Store.State(ctx, l.Key)
+	if want := first; is.Phase != store.Held || is.Hold != blockReplaced || goesOn(is) != want || level(t, x, contradiction) != "" || level(t, x, "block_replaced") != "urgent" {
+		t.Fatalf("%+v, %q %q", is, level(t, x, contradiction), level(t, x, "block_replaced"))
+	}
+	n := f.n
+	round(t, x)
+	if f.n != n {
+		t.Error("it is judged in every round, and reconcile does that")
+	}
+	replaced := store.Correction{Key: l.Key, About: store.Replaced, Number: first.Block, Hash: first.BlockHash, Found: common.Hash{8}.Hex()}
+	if err := x.Store.Correct(ctx, replaced); err != nil {
+		t.Fatal(err)
+	}
+	round(t, x)
+	if s, _ := x.Store.State(ctx, l.Key); s != is {
+		t.Fatalf("it goes on before anybody knows what holds: %+v", s)
+	}
+	is = now
+	is.Phase = store.Verified
+	if err := x.Store.Correct(ctx, store.Correction{Key: l.Key, About: store.Outcome, Number: is.Block, Hash: is.BlockHash, State: &is, Blocks: []store.Block{{Hash: is.BlockHash}}}); err != nil {
+		t.Fatal(err)
+	}
+	round(t, x)
+	if s, _ := x.Store.State(ctx, l.Key); s != first {
+		t.Fatalf("it does not go on: %+v", s)
+	}
+	if h := heard(t, x, l); strings.Contains(h, now.Evidence[2:]) {
+		t.Error("the leg's own messages tell of the second outcome: ", h)
+	}
+	set(t, x, l, again) // and what is known does not call a person
+	if round(t, x); level(t, x, contradiction) != "" {
+		t.Error(level(t, x, contradiction))
+	}
+	if s, _ := x.Store.State(ctx, l.Key); s != first {
+		t.Errorf("%+v", s)
+	}
+}
+
+// The block of before is still on the chain, so no block was replaced: that is a contradiction, and the first outcome stands.
+func TestASecondReadingByAnotherBlockWhileTheFirstIsThere(t *testing.T) {
+	x, l, first, now := told(t, func(*store.State) {})
+	h, err := x.Chains[l.ChainID].Header(ctx, now.Block-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Block, first.BlockHash = now.Block-1, h.Hash().Hex()
+	again := first
+	again.Phase, again.Hold, again.Retry = store.Held, store.Checking, 1
+	set(t, x, l, again)
+	round(t, x)
+	if is, _ := x.Store.State(ctx, l.Key); is != first || level(t, x, contradiction) != "urgent" {
 		t.Errorf("%+v, %q", is, level(t, x, contradiction))
 	}
+}
+
+// line is what the separate verifier says of a leg with this outcome.
+func line(l store.Leg, s store.State) []byte {
+	some := func(s string) any {
+		if s == "" {
+			return nil
+		}
+		return s
+	}
+	raw, _ := json.Marshal(map[string]any{"verdict": "verified", "reason": nil, "evidenceHash": s.Evidence,
+		"actionKey": map[string]any{"chainId": fmt.Sprint(l.ChainID), "kernel": l.Kernel, "kind": l.Kind, "legIndex": l.Index, "txHash": l.TxHash},
+		"outcome": map[string]any{"status": s.Status, "reason": some(s.Reason), "leaf": s.Leaf, "authorization": s.Authorization, "transaction": some(s.Tx),
+			"block": map[string]any{"hash": s.BlockHash, "number": fmt.Sprint(s.Block), "timestamp": fmt.Sprint(s.Time)}},
+		"effects": map[string]any{"declaration": some(s.Declaration), "verdict": s.Effect, "which": []int{}, "why": some(s.Why)}})
+	return raw
 }
 
 // keeping counts what is kept.
@@ -107,27 +180,50 @@ func (f *keeping) PutFile(ctx context.Context, hash string, raw []byte) error {
 	return f.Store.PutFile(ctx, hash, raw)
 }
 
-// The first outcome was told, and then the leg was held for something else, so its row has it no more. The second build is not told: the leg is held by the name
-// of the contradiction, and is not judged again until a person ends the alarm.
-func TestAContradictionOfALegWithoutItsFirstOutcome(t *testing.T) {
+// An older version has lost the first outcome from the row while the leg was held for something else. The second one is not told and does not stand in the row either.
+// The gate puts the first one back, and then it is as if it had never been lost.
+func TestARowWithoutItsFirstOutcome(t *testing.T) {
 	x, l, first, now := told(t, func(s *store.State) { s.Tx = common.Hash{7}.Hex() })
-	first.Phase, first.Hold, first.Retry = store.Held, store.Checking, 1
-	set(t, x, l, first)
 	gap := store.State{Phase: store.Held, Hold: "log_gap"}
-	if _, err := x.contradicts(ctx, l, first, gap); err != nil { // what Judge does when the second reading gives no outcome
-		t.Fatal(err)
-	}
 	set(t, x, l, gap)
+	round(t, x)
+	is, _ := x.Store.State(ctx, l.Key)
+	if is.Hold != rowLost || is.Evidence != "" || is.Status != "" || is.Tx != "" || strings.Contains(heard(t, x, l), now.Evidence[2:]) {
+		t.Fatalf("%+v %s", is, heard(t, x, l))
+	}
+	says := func(s store.State) verifier {
+		return func([]byte) ([]byte, error) { return line(l, s), nil }
+	}
+	if err := x.recall(ctx, says(now), l, is); err == nil {
+		t.Fatal("the verifier has read something else out of the file")
+	}
+	running, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	x.Gates(running, says(first), time.Minute)
+	is, _ = x.Store.State(ctx, l.Key)
+	if is.Hold != rowLost || goesOn(is) != first {
+		t.Fatalf("the first outcome is not in the row again:\n%+v\n%+v", is, first)
+	}
+	round(t, x)
+	if is, _ := x.Store.State(ctx, l.Key); is != first || level(t, x, contradiction) != "urgent" {
+		t.Errorf("%+v, %q", is, level(t, x, contradiction))
+	}
+}
+
+// The verifier has refused the first evidence, and another version gives another outcome by the same block. Nothing goes on before a person has decided.
+func TestAContradictionOfWhatWasRefused(t *testing.T) {
+	x, l, first, now := told(t, func(s *store.State) { s.Tx = common.Hash{7}.Hex() })
+	x.Build = "new"
+	refused := first
+	refused.Phase, refused.Hold, refused.Refused = store.Held, "evidence_refused:state", "old"
+	set(t, x, l, refused)
 	f := &keeping{Store: x.Store}
 	x.Store = f
 	said := calls(x, contradiction)
 	round(t, x)
 	is, _ := x.Store.State(ctx, l.Key)
-	if is.Phase != store.Held || is.Hold != Contradicted || is.Evidence != "" || strings.Contains(heard(t, x, l), now.Evidence[2:]) {
+	if is.Hold != Contradicted || is.Evidence != first.Evidence || is.Tx != first.Tx || strings.Contains(heard(t, x, l), now.Evidence[2:]) {
 		t.Fatalf("%+v %s", is, heard(t, x, l))
-	}
-	if _, err := x.Store.File(ctx, now.File); err != nil {
-		t.Error("the second file is not kept: ", err)
 	}
 	n := f.n
 	for range 3 {
@@ -136,12 +232,24 @@ func TestAContradictionOfALegWithoutItsFirstOutcome(t *testing.T) {
 	if f.n != n || *said != 1 || level(t, x, contradiction) != "urgent" {
 		t.Errorf("%d files more, %d calls, %q", f.n-n, *said, level(t, x, contradiction))
 	}
-	about, _ := Contradiction(l.Key, now.Block)
-	if err := x.Store.CloseAlarm(ctx, about, "a", "the first node lied", false); err != nil {
+	about, _ := Contradiction(l.Key, first, now.Evidence)
+	if err := x.Store.CloseAlarm(ctx, about, "a", "seen", false); err != nil {
 		t.Fatal(err)
 	}
 	round(t, x)
+	if is, _ := x.Store.State(ctx, l.Key); is != first || level(t, x, contradiction) != "" {
+		t.Errorf("a person has ended it, and the leg does not go on with what was told: %+v", is)
+	}
+}
+
+// What the verifier has refused is built otherwise by another version, and says the same of the leg: that is the leg's own evidence now.
+func TestAnotherVersionBuildsItOtherwise(t *testing.T) {
+	x, l, first, now := told(t, func(*store.State) {})
+	x.Build = "new"
+	first.Phase, first.Hold, first.Refused = store.Held, "evidence_refused:state", "old"
+	set(t, x, l, first)
+	round(t, x)
 	if is, _ := x.Store.State(ctx, l.Key); is != now || level(t, x, contradiction) != "" {
-		t.Errorf("a person has decided, and the leg does not go on: %+v", is)
+		t.Errorf("%+v, %q", is, level(t, x, contradiction))
 	}
 }

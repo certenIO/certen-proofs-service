@@ -259,41 +259,45 @@ func TestFinalityOfACorrectedOutcome(t *testing.T) {
 	}
 }
 
-// The chain has replaced the deciding block between two builds: of course the evidence is another one.
-func TestAReplacedBlockIsNoContradiction(t *testing.T) {
+// The alarm names block, hash and evidence, so that a person ends this contradiction and no other one.
+func TestAPersonEndsThisContradiction(t *testing.T) {
 	w, _, l := alone(t)
 	state := func(phase, evidence, block string) store.State {
 		return store.State{Phase: phase, Evidence: evidence, Block: 7, BlockHash: block}
 	}
-	step := func(was, is store.State, want string) {
+	step := func(evidence, block, other, want string) {
 		t.Helper()
-		if _, err := w.contradicts(ctx, l, was, is); err != nil {
+		if _, err := w.weigh(ctx, l, state(store.Held, evidence, block), state(store.Built, other, block)); err != nil {
 			t.Fatal(err)
 		}
 		if got := level(t, w, contradiction); got != want {
-			t.Errorf("%+v to %+v: %q, not %q", was, is, got, want)
+			t.Errorf("%s and %s by %s: %q, not %q", evidence, other, block, got, want)
 		}
 	}
-	step(state(store.Held, "0x01", "0xa1"), state(store.Held, "0x02", "0xa2"), "")
-	step(state(store.Held, "0x02", "0xa2"), state(store.Built, "0x01", "0xa1"), "") // and back again
-	step(state(store.Held, "0x01", "0xa1"), state(store.Built, "0x03", "0xa1"), "urgent")
+	end := func() {
+		t.Helper()
+		about, _, _ := strings.Cut(text(t, w, contradiction), ": ")
+		if err := w.Store.CloseAlarm(ctx, about, "a", "seen", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step("0x01", "0xa1", "0x03", "urgent")
 	is := text(t, w, contradiction)
-	for _, want := range []string{l.TxHash, "contradiction:84532:7", "0x01", "0x03"} {
+	for _, want := range []string{l.TxHash, "contradiction:84532:7", "0x01", "0x03", "0xa1", "evidence_holds"} {
 		if !strings.Contains(is, want) {
 			t.Errorf("%q does not say %q", is, want)
 		}
 	}
-	// Only a person ends it, by the name that the report gives, and the same builds do not call again.
 	said := calls(w, contradiction)
-	step(state(store.Held, "0x03", "0xa1"), state(store.Built, "0x03", "0xa1"), "urgent")
+	step("0x01", "0xa1", "0x03", "urgent")
 	if *said != 0 {
 		t.Error("called twice for one contradiction")
 	}
-	about, _, _ := strings.Cut(is, ": ")
-	if err := w.Store.CloseAlarm(ctx, about, "a", "seen", false); err != nil {
-		t.Fatal(err)
-	}
-	step(state(store.Held, "0x03", "0xa1"), state(store.Built, "0x03", "0xa1"), "")
+	end()
+	step("0x01", "0xa1", "0x03", "") // the same builds do not call again
+	step("0x01", "0xa1", "0x04", "urgent")
+	end()
+	step("0x01", "0xa2", "0x03", "urgent") // the chain has another block 7 now
 }
 
 // By its real cause: the separate verifier refuses the file of a leg (ALERTS.md section 6, "Evidence verification failed").

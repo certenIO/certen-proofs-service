@@ -239,6 +239,20 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 			return false, err // a person was called, and he decides
 		}
 	}
+	if c := w.Chains[l.ChainID]; c != nil && was.Hold == blockReplaced {
+		is, on, err := w.settled(ctx, c, l, was)
+		if err != nil {
+			w.sayOnce(c, subject(l.Key), err)
+			return ctx.Err() != nil, w.trouble(after, subject(l.Key), noAnswer, err.Error())
+		}
+		if !on { // reconcile judges it
+			return false, w.Store.TroubleOver(after, subject(l.Key))
+		}
+		if err := w.note(after, l, is); err != nil && !errors.Is(err, store.ErrDecided) {
+			return false, err
+		}
+		return false, w.Store.TroubleOver(after, subject(l.Key))
+	}
 	if store.OfWriter(was.Hold) {
 		return false, nil // the evidence is good, and the writer goes on by itself
 	}
@@ -287,7 +301,7 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	switch is.Phase {
 	case store.Held:
 		kind := is.Hold
-		if kind == Contradicted { // its alarm is there, under its own name
+		if kind == Contradicted || kind == blockReplaced { // its alarm is there, under its own name
 			return false, w.Store.TroubleOver(after, subject(l.Key))
 		}
 		if kind == reset {
@@ -316,6 +330,25 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 		}
 	}
 	return false, w.Store.TroubleOver(after, subject(l.Key))
+}
+
+// settled says whether a leg that waits for a correction can go on: reconcile has found what holds now, or the chain has the block again that decided it.
+func (w *Worker) settled(ctx context.Context, c *Chain, l store.Leg, was store.State) (is store.State, on bool, err error) {
+	list, err := w.Store.Corrections(ctx)
+	if err != nil {
+		return is, false, err
+	}
+	now := store.Stand(was, store.ByLeg(list)[l.Key])
+	if !now.Stands {
+		return is, false, nil
+	}
+	if len(now.Blocks) == 0 { // the leg's own outcome: nobody has written down that its block was replaced, or it is there again
+		h, err := c.Header(ctx, was.Block)
+		if err != nil || h.Hash().Hex() != was.BlockHash {
+			return is, false, err
+		}
+	}
+	return goesOn(was), true, nil
 }
 
 var numbers = regexp.MustCompile(`0x[0-9a-f]+|-?[0-9][0-9.]*`)

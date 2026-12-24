@@ -280,6 +280,14 @@ func (w *Worker) Gates(ctx context.Context, v Verifier, every time.Duration) {
 				break
 			}
 			now := w.now()
+			if s.Phase == store.Held && s.Evidence == "" && now.Sub(asked[l.Key]) >= pause {
+				asked[l.Key] = now
+				if err := w.safely(func() error { return w.recall(ctx, v, l, s) }); err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrDecided) {
+					w.Log("%s: %v", subject(l.Key), err)
+				}
+				w.Beat("gate")
+				continue
+			}
 			waits := s.Hold == crashed || !store.OfWriter(s.Hold) && s.Retry != 0 && uint64(now.Unix()) >= s.Retry && s.Hold != store.Checking
 			if s.Phase != store.Built && !(s.Phase == store.Held && waits) || now.Sub(asked[l.Key]) < pause {
 				continue

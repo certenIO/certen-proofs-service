@@ -182,23 +182,36 @@ func TestContradiction(t *testing.T) {
 		return store.State{Phase: phase, Evidence: evidence, Block: 7}
 	}
 	w, _, l := alone(t)
-	step := func(was, is store.State, want string) {
+	step := func(was, is store.State, want string) store.State {
 		t.Helper()
-		if _, err := w.contradicts(ctx, l, was, is); err != nil {
+		out, err := w.weigh(ctx, l, was, is)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got := level(t, w, contradiction); got != want {
 			t.Errorf("%+v to %+v: %q, not %q", was, is, got, want)
 		}
+		return out
 	}
 	step(store.State{}, state(store.Built, "0x01"), "")
 	step(state(store.Held, "0x01"), state(store.Built, "0x01"), "")
 	refused := state(store.Held, "0x09")
 	refused.Refused = "an older version"
-	step(refused, state(store.Built, "0x01"), "")
-	step(state(store.Held, "0x01"), state(store.Held, ""), "") // the hash goes, and is remembered
-	step(state(store.Held, ""), state(store.Built, "0x01"), "")
-	step(state(store.Held, ""), state(store.Built, "0x02"), "urgent")
+	if is := step(refused, state(store.Built, "0x01"), ""); is != state(store.Built, "0x01") {
+		t.Errorf("what was refused is not built otherwise: %+v", is)
+	}
+	is := step(state(store.Held, "0x01"), state(store.Held, ""), "") // a look without an outcome takes nothing away
+	if is != state(store.Held, "0x01") {
+		t.Errorf("%+v", is)
+	}
+	is = step(state(store.Held, "0x01"), state(store.Open, ""), "") // nor does one by which the leg is open
+	if is.Phase != store.Held || is.Hold != "log_gap" || is.Evidence != "0x01" {
+		t.Errorf("%+v", is)
+	}
+	step(is, state(store.Built, "0x01"), "")
+	if is = step(is, state(store.Built, "0x02"), "urgent"); is != state(store.Built, "0x01") {
+		t.Errorf("the outcome told first does not stand: %+v", is)
+	}
 	if all, _ := w.Store.Alarms(ctx); len(all) != 1 || all[0].Kind != "contradiction:84532:7" {
 		t.Errorf("%+v", all)
 	}

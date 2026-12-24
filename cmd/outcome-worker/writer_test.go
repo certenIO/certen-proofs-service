@@ -23,13 +23,17 @@ func TestWriterInTheConfig(t *testing.T) {
 		edit    func(c map[string]any)
 		want    string
 	}{
-		"no verifier":              {[]string{"run"}, func(c map[string]any) { c["writer"] = writer }, "separate verifier"},
-		"a name nobody knows":      {[]string{"run"}, func(c map[string]any) { c["writer"], c["verifier"] = map[string]any{"acount": "x"}, "v" }, "config"},
-		"a ruling, and no writer":  {[]string{"rule"}, func(map[string]any) {}, "no writer"},
-		"rule without a database":  {[]string{"rule"}, func(c map[string]any) { c["writer"], c["verifier"] = writer, "v" }, "invalid URL"},
-		"rebuild without its flag": {[]string{"rebuild"}, func(c map[string]any) { c["verifier"] = "v" }, "--from-genesis"},
-		"rebuild, and no verifier": {[]string{"rebuild", "--from-genesis"}, func(map[string]any) {}, "separate verifier"},
-		"rebuild, and no database": {[]string{"rebuild", "--from-genesis"}, func(c map[string]any) { c["verifier"] = "v" }, "invalid URL"},
+		"no verifier":                     {[]string{"run"}, func(c map[string]any) { c["writer"] = writer }, "separate verifier"},
+		"a name nobody knows":             {[]string{"run"}, func(c map[string]any) { c["writer"], c["verifier"] = map[string]any{"acount": "x"}, "v" }, "config"},
+		"a ruling, and no writer":         {[]string{"rule"}, func(map[string]any) {}, "no writer"},
+		"which evidence, and no verifier": {[]string{"rule", "--ruling", "evidence_holds", "--holds", "0xab"}, func(map[string]any) {}, "wants --holds and no entry, and the separate verifier"},
+		"which evidence, and none named":  {[]string{"rule", "--ruling", "evidence_holds"}, func(c map[string]any) { c["verifier"] = "v" }, "wants --holds"},
+		"evidence for an entry's ruling":  {[]string{"rule", "--ruling", "entry_wrong", "--holds", "0xab"}, func(c map[string]any) { c["verifier"] = "v" }, "wants --holds"},
+		"which evidence, no database":     {[]string{"rule", "--ruling", "evidence_holds", "--holds", "0xab"}, func(c map[string]any) { c["verifier"] = "v" }, "invalid URL"},
+		"rule without a database":         {[]string{"rule"}, func(c map[string]any) { c["writer"], c["verifier"] = writer, "v" }, "invalid URL"},
+		"rebuild without its flag":        {[]string{"rebuild"}, func(c map[string]any) { c["verifier"] = "v" }, "--from-genesis"},
+		"rebuild, and no verifier":        {[]string{"rebuild", "--from-genesis"}, func(map[string]any) {}, "separate verifier"},
+		"rebuild, and no database":        {[]string{"rebuild", "--from-genesis"}, func(c map[string]any) { c["verifier"] = "v" }, "invalid URL"},
 	} {
 		c := map[string]any{"releaseList": "l", "accumulate": []any{}, "chains": []any{}}
 		x.edit(c)

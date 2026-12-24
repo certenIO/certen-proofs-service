@@ -219,10 +219,8 @@ func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) 
 	if err != nil {
 		return store.State{}, err
 	}
-	if other, err := w.contradicts(ctx, leg, was, p.out); err != nil {
+	if p.out, err = w.weigh(ctx, leg, was, p.out); err != nil {
 		return store.State{}, err
-	} else if other {
-		p.out = firstStands(was, p.out)
 	}
 	return p.out, w.note(ctx, leg, p.out)
 }
@@ -441,7 +439,11 @@ func (p *pass) judge(ctx context.Context) error {
 	// No node may show the salt. That keeps the file back, and not the news that the leg ran. But until the address is proved to be a kernel's, any
 	// contract may have written these logs, so the news is not told as final: the gateway would take that for the outcome, for good.
 	launched := p.launch(ctx, created, kernel, args)
-	if p.out.Final = p.out.Final && launched == nil; was.Status == "" || p.out.Final && !was.Final {
+	told, err := p.w.toldCore(ctx, p.leg.Key)
+	if err != nil {
+		return err
+	}
+	if p.out.Final = p.out.Final && launched == nil; told == "" && was.Evidence == "" && (was.Status == "" || p.out.Final && !was.Final) {
 		if err := p.w.note(context.WithoutCancel(ctx), p.leg, p.out); err != nil {
 			return err
 		}

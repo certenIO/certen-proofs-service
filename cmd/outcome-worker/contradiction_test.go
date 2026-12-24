@@ -79,4 +79,40 @@ func TestAWrittenLegIsNotCorrectedByTheSameBlock(t *testing.T) {
 	if due, err := r.Pass(ctx); err != nil || len(due) != 0 {
 		t.Fatal("it is judged again and again: ", due, err)
 	}
+
+	// A person says by the command which one holds. The gateway hears that it is corrected and that no block was replaced, and the running worker goes on by it.
+	v := withBlocks{echo{l, func() store.State { return now }}}
+	if err := decide(ctx, c, s, v, l.Key, evidence.Hash([]byte("something else")), "eva", "the first node lied", t.Logf); err == nil {
+		t.Fatal("evidence of which nobody has heard")
+	}
+	if err := decide(ctx, c, s, v, l.Key, now.Evidence, "", "", t.Logf); err == nil {
+		t.Fatal("nobody says so")
+	}
+	if err := decide(ctx, c, s, v, l.Key, now.Evidence, "eva", "the first node lied", t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	lines, _ := s.Corrections(ctx)
+	said, _ := s.Pushes(ctx, l.Key)
+	if len(lines) != 2 || !lines[1].Ruled() || lines[1].Operator != "eva" || lines[1].State.Evidence != now.Evidence || len(said) != 1 {
+		t.Fatalf("%+v %+v", lines, said)
+	}
+	var m struct {
+		Phase, EvidenceSha256 string
+		Version               int
+		Was                   struct{ EvidenceSha256 string }
+		ReplacedBlock         struct {
+			Number          uint64
+			Hash, FoundHash string
+		}
+	}
+	if err := json.Unmarshal(said[0].Body, &m); err != nil || m.Phase != "corrected" || m.Version != 2 || "0x"+m.EvidenceSha256 != now.Evidence || "0x"+m.Was.EvidenceSha256 != was.Evidence ||
+		m.ReplacedBlock.Number != was.Block || m.ReplacedBlock.Hash != was.BlockHash || m.ReplacedBlock.FoundHash != was.BlockHash {
+		t.Fatalf("%s %v", said[0].Body, err)
+	}
+	if report, err = w.Report(ctx); err != nil || strings.Contains(string(report), `: contradiction"`) || !strings.Contains(string(report), "corrected_outcome") {
+		t.Fatal(string(report), err)
+	}
+	if due, err := r.Pass(ctx); err != nil || len(due) != 0 {
+		t.Fatal(due, err)
+	}
 }

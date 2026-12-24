@@ -28,6 +28,7 @@ type world struct {
 	own    store.State
 	again  func() (store.State, []byte, error)
 	rests  error
+	more   []uint64 // later blocks that the evidence rests on too
 	log    []string
 	news   []string // for the gateway
 }
@@ -48,10 +49,15 @@ func (w *world) file(status string, n uint64) (store.State, []byte) {
 var ctx = context.Background()
 
 func begin(t *testing.T) *world {
+	return with(t, func(s *store.State) { s.Phase, s.EntryHash, s.EntryTx = store.Written, "0x01", "0x02" })
+}
+
+// with is a leg in the state that edit makes of a finished one.
+func with(t *testing.T, edit func(*store.State)) *world {
 	w := &world{t: t, store: store.NewMemory(), now: time.Unix(1797990000, 0), branch: map[uint64]string{}}
 	w.leg = store.Leg{Key: store.Key{ChainID: 84532, Kernel: "0xab", Kind: 1, TxHash: "0xcd"}}
 	s, raw := w.file("executed", 9)
-	s.Phase, s.EntryHash, s.EntryTx = store.Written, "0x01", "0x02"
+	edit(&s)
 	w.own = s
 	if err := errors.Join(w.store.AddLeg(ctx, w.leg), w.store.PutFile(ctx, s.File, raw), w.store.SetState(ctx, w.leg.Key, s),
 		w.store.SetFinality(ctx, store.Finality{Core: s.Evidence, Level: 1, Blocks: []store.Block{{Hash: w.hash(5), Number: "5"}, {Hash: w.hash(9), Number: "9"}}})); err != nil {
@@ -77,7 +83,11 @@ func (w *world) reconciler() *Reconciler {
 		},
 		Again: func(context.Context, store.Leg) (store.State, []byte, error) { return w.again() },
 		Rests: func(_ context.Context, file []byte, l store.Leg, s store.State) ([]worker.Rests, error) {
-			return []worker.Rests{{Number: fmt.Sprint(s.Block), Hash: s.BlockHash, Role: "the deciding block"}}, w.rests
+			out := []worker.Rests{{Number: fmt.Sprint(s.Block), Hash: s.BlockHash, Role: "the deciding block"}}
+			for _, n := range w.more {
+				out = append(out, worker.Rests{Number: fmt.Sprint(n), Hash: w.hash(n), Role: "a later block"})
+			}
+			return out, w.rests
 		}}
 }
 

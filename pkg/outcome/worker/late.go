@@ -1,7 +1,9 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,6 +11,8 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
@@ -205,67 +209,192 @@ func (w *Worker) pins(ctx context.Context, id uint64, unpinned func(ctx context.
 		w.trouble(ctx, name, kind, strings.Join(missing, "; ")+": no proof of level 3 that rests on it holds until the finality pins have a row for it, here and in the published verifier (certen-sdk, packages/verify/tools/finality-pins/README.md)"))
 }
 
-// contradicts holds two builds of a leg's evidence against each other: whoever builds it, and whenever, makes the same bytes. was is the state before is.
-// The hash of a build is remembered, with its deciding block, while a leg is held in between. A build for another block is another outcome and no contradiction:
-// the chain has replaced the block, or the second look has found the right one. What the verifier has refused does not count: another version is to build it otherwise.
-// It says whether they contradict each other, and then a person was called.
-func (w *Worker) contradicts(ctx context.Context, l store.Leg, was, is store.State) (bool, error) {
-	if was.Evidence != "" && was.Refused == "" && was.Evidence != is.Evidence {
-		about, _ := Contradiction(l.Key, was.Block)
-		if _, err := w.Store.Trouble(ctx, about, was.Evidence+" "+was.BlockHash, w.now(), 1<<62); err != nil { // a mark, and never an alarm
-			return false, err
+// toldCore is the hash of the evidence with which the outcome of a leg was told, or "" when none was.
+func (w *Worker) toldCore(ctx context.Context, k store.Key) (core string, err error) {
+	all, err := w.Store.Pushes(ctx, k)
+	for _, p := range all {
+		var m struct{ Phase, EvidenceSHA256 string }
+		if json.Unmarshal(p.Body, &m) == nil && m.Phase != status.Corrected && m.EvidenceSHA256 != "" {
+			core = "0x" + m.EvidenceSHA256
 		}
 	}
-	if is.Evidence == "" {
-		return false, nil
+	return core, err
+}
+
+// weigh gives what the row of a leg says after another look at the chain (is), when its outcome was told before. The outcome told first stands until a correction: the
+// row keeps it, with its evidence, whatever the look has given, and so the leg's own messages never tell another one. When the look gives another outcome,
+//   - the block that decided the first one is still on the chain: the two contradict each other. A person is called, and the leg goes on with the first;
+//   - or it is not: the leg waits until reconcile has judged it from the beginning. What comes out is a correction.
+//
+// Only what the verifier has refused is built otherwise by another version, and then the leg's row takes it, as long as it says the same of the leg.
+func (w *Worker) weigh(ctx context.Context, l store.Leg, was, is store.State) (store.State, error) {
+	if was.Evidence == "" { // nothing was told, or an older version has lost it from the row
+		core, err := w.toldCore(ctx, l.Key)
+		if err != nil || core == "" || core == is.Evidence {
+			return is, err
+		}
+		if is.Evidence != "" {
+			return store.State{Phase: store.Held, Hold: rowLost, Detail: "its outcome was told with the evidence " + core + ", which its row does not name any more"}, nil
+		}
+		return store.State{Phase: is.Phase, Hold: is.Hold, Detail: is.Detail}, nil
 	}
-	all, err := w.Store.Troubles(ctx)
+	if is.Evidence == was.Evidence {
+		return is, nil
+	}
+	list, err := w.Store.Corrections(ctx)
 	if err != nil {
-		return false, err
+		return is, err
 	}
-	about, kind := Contradiction(l.Key, is.Block)
-	for _, x := range all {
-		if core, block, ok := strings.Cut(x.Kind, " "); ok && x.Subject == about && block == is.BlockHash && core != is.Evidence {
-			return true, w.trouble(ctx, about, kind, Differ(core, is.Evidence))
+	lines := store.ByLeg(list)[l.Key]
+	stop := func(hold, detail string) (store.State, error) {
+		was.Phase, was.Hold, was.Detail, was.Retry = store.Held, hold, detail, 0
+		return was, nil
+	}
+	switch {
+	case is.Phase == store.Held:
+		return stop(is.Hold, is.Detail)
+	case is.Evidence == "":
+		return stop("log_gap", fmt.Sprintf("block %d decided it, and by what the nodes give now nothing decides it", was.Block))
+	case was.Refused != "" && len(lines) == 0 && is.Status == was.Status && is.Reason == was.Reason && is.Tx == was.Tx:
+		return is, nil
+	}
+	told := store.Told(was, lines)
+	if !slices.ContainsFunc(told, func(s store.State) bool { return s.Evidence == is.Evidence }) {
+		found := ""
+		now := store.Stand(was, lines).Now
+		first, err := Against(told, now, is, func(s store.State) (bool, error) {
+			h, err := w.Chains[l.ChainID].Header(ctx, s.Block)
+			if err != nil {
+				return false, err
+			}
+			found = h.Hash().Hex()
+			return found == s.BlockHash, nil
+		})
+		if err != nil {
+			return is, err
+		}
+		if first == nil {
+			if err := w.Replaced(ctx, l.ChainID, now.Block, now.BlockHash, found); err != nil {
+				return is, err
+			}
+			return stop(blockReplaced, fmt.Sprintf("the chain has %s for block %d, which decided it, and it is judged again", found, now.Block))
+		}
+		about, kind := Contradiction(l.Key, *first, is.Evidence)
+		if ended, err := w.Store.Ended(ctx, about); err != nil {
+			return is, err
+		} else if !ended {
+			if err := w.trouble(ctx, about, kind, Differ(*first, is)); err != nil {
+				return is, err
+			}
+			if was.Refused != "" { // the verifier would refuse it again, so nothing goes on before a person has decided
+				return stop(Contradicted, "another judgement gives the evidence "+is.Evidence)
+			}
 		}
 	}
-	return false, nil
+	return goesOn(was), nil
 }
 
-// firstStands gives what the leg says when a new build contradicts the outcome told before (is). One of the two is wrong, and nobody knows which, so the first one
-// stands. When the row does not have it any more, the leg is held until a person ends the alarm; then it goes on with what the chain says. Both builds are kept:
-// the core of each is a file by its hash.
-func firstStands(was, is store.State) store.State {
-	if was.Evidence != "" && was.Refused == "" {
-		was.Phase, was.Hold, was.Detail, was.Retry = store.Built, "", "", 0
-		return was
+// goesOn is a held leg that goes on with the evidence that it has.
+func goesOn(s store.State) store.State {
+	s.Phase, s.Hold, s.Detail, s.Retry, s.Refused = store.Built, "", "", 0, ""
+	return s
+}
+
+// Against gives the outcome told before that a new one contradicts: the chain still has the block that decided it, so no block was replaced, and one of the two is
+// wrong. told are all of them, now the one that holds, and has says whether the chain has the block that decided an outcome. nil: there is none, and the new one
+// may correct what holds now. An error is no answer yet: a block could not be read, or the chain has moved on since the leg was judged.
+func Against(told []store.State, now, is store.State, has func(store.State) (bool, error)) (*store.State, error) {
+	for _, s := range slices.Backward(told) { // the same block needs no look at the chain. A person may have ruled which one holds, and that is the last
+		if s.Block == is.Block && s.BlockHash == is.BlockHash && s.Evidence != is.Evidence {
+			return &s, nil
+		}
 	}
-	was.Phase, was.Hold, was.Detail = store.Held, Contradicted, fmt.Sprintf("another build for block %d gave another core than %s", is.Block, is.Evidence)
-	return was
+	if is.Evidence == now.Evidence {
+		return nil, nil
+	}
+	if still, err := has(is); err != nil {
+		return nil, fmt.Errorf("whether the chain still has block %d: %w", is.Block, err)
+	} else if !still {
+		return nil, fmt.Errorf("the chain has another block %d again than the one by which the leg was judged", is.Block)
+	}
+	if still, err := has(now); err != nil {
+		return nil, fmt.Errorf("whether the chain still has block %d: %w", now.Block, err)
+	} else if !still {
+		return nil, nil
+	}
+	return &now, nil
 }
 
-// contradicted says whether nobody has ended the contradiction for which the leg is held.
+// contradicted says whether nobody has ended a contradiction of the leg.
 func (w *Worker) contradicted(ctx context.Context, l store.Leg) (bool, error) {
 	all, err := w.Store.Troubles(ctx)
-	return slices.ContainsFunc(all, func(x store.InTrouble) bool {
-		return strings.HasPrefix(x.Kind, contradiction+":") && strings.HasPrefix(x.Subject, evidenceOf+subject(l.Key))
-	}), err
+	return slices.ContainsFunc(all, func(x store.InTrouble) bool { return Contradicts(x, l.Key) }), err
 }
 
-const evidenceOf = "the evidence of "
+const (
+	evidenceOf = "the evidence of "
+	against    = ", against "
+	// Contradicted is the hold of a leg that waits for a person: another judgement contradicts evidence that the verifier has refused.
+	Contradicted = contradiction
+	// rowLost is the hold of a leg whose outcome was told, and whose row does not have the evidence. The gate puts it back: see recall.
+	rowLost = "first_evidence_missing"
+)
 
-// Contradicted is the hold of a leg of which two builds contradict each other, and whose row does not have the first one any more.
-const Contradicted = contradiction
+// Contradiction names the trouble that an outcome of a leg (first) is contradicted by another judgement, with this evidence. It has no patience, and only a person
+// ends it. The hash of the block and the evidence are in the name, so that what he has ended is this one and no other.
+func Contradiction(k store.Key, first store.State, evidence string) (about, kind string) {
+	return fmt.Sprintf("%s%s, by block %d (%s)%s%s", evidenceOf, subject(k), first.Block, first.BlockHash, against, evidence), fmt.Sprintf("%s:%d:%d", contradiction, k.ChainID, first.Block)
+}
 
-// Contradiction names the trouble that a leg's outcome, told as decided by this block, is contradicted by another build. It has no patience, and only a person ends
-// it. The block is in the name, so that what a person has ended is this one and no later one.
-func Contradiction(k store.Key, block uint64) (about, kind string) {
-	return fmt.Sprintf("%s%s, by block %d", evidenceOf, subject(k), block), fmt.Sprintf("%s:%d:%d", contradiction, k.ChainID, block)
+// Contradicts says whether a trouble is a contradiction of that leg.
+func Contradicts(x store.InTrouble, k store.Key) bool {
+	return strings.HasPrefix(x.Kind, contradiction+":") && strings.HasPrefix(x.Subject, evidenceOf+subject(k)+", ")
+}
+
+// Rival is the evidence that such a trouble holds against what was told.
+func Rival(about string) string {
+	_, evidence, _ := strings.Cut(about, against)
+	return evidence
 }
 
 // Differ is what a person hears of it.
-func Differ(was, is string) string {
-	return fmt.Sprintf("the core of the evidence was %s, and now it is %s", was, is)
+func Differ(first, is store.State) string {
+	return fmt.Sprintf("told first: %s %s by block %d in %q; and now: %s %s by block %d (%s) in %q. The core of the evidence was %s, and now it is %s. Nothing is corrected; the files are %s and %s. `outcome-worker rule --ruling evidence_holds --holds` with one of the two cores decides",
+		first.Status, first.Reason, first.Block, first.Tx, is.Status, is.Reason, is.Block, is.BlockHash, is.Tx, first.Evidence, is.Evidence, first.File, is.File)
+}
+
+// FileOf gives the smallest kept file with this core, or store.ErrAbsent. It reads all files.
+func (w *Worker) FileOf(ctx context.Context, core string) (name string, file []byte, err error) {
+	err = w.Store.EachFile(ctx, func(hash string, raw []byte) error {
+		var f struct{ Core json.RawMessage }
+		if json.Unmarshal(raw, &f) == nil && f.Core != nil && evidence.Hash(f.Core) == core && (file == nil || len(raw) < len(file)) {
+			name, file = hash, bytes.Clone(raw)
+		}
+		return nil
+	})
+	if err == nil && file == nil {
+		err = store.ErrAbsent
+	}
+	return name, file, err
+}
+
+// recall puts the outcome that was told back into the row of a held leg that does not have it: an older version of this program lost it there. The separate verifier
+// reads it out of the kept file.
+func (w *Worker) recall(ctx context.Context, v Verifier, l store.Leg, s store.State) error {
+	core, err := w.toldCore(ctx, l.Key)
+	if err != nil || core == "" {
+		return err
+	}
+	name, file, err := w.FileOf(ctx, core)
+	if err != nil {
+		return fmt.Errorf("the evidence %s with which its outcome was told: %w", core, err)
+	}
+	is, err := w.Reread(ctx, v, l, file)
+	if err != nil {
+		return err
+	}
+	is.Phase, is.Hold, is.Detail, is.File, is.Final = store.Held, s.Hold, s.Detail, name, true
+	return w.note(ctx, l, is)
 }
 
 // database calls a person when connections to the database, or locks in it, are waited for all the time.

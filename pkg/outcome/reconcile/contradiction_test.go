@@ -1,10 +1,11 @@
 package reconcile
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -34,13 +35,12 @@ func (w *world) gives(name string, edit func(*store.State)) store.State {
 }
 
 func (w *world) contradictions() (n int) {
-	about, kind := worker.Contradiction(w.leg.Key, 9)
 	all, err := w.store.Alarms(ctx)
 	if err != nil {
 		w.t.Fatal(err)
 	}
 	for _, a := range all {
-		if a.Subject == about && a.Kind == kind && kind == "contradiction:84532:9" {
+		if worker.Contradicts(store.InTrouble{Subject: a.Subject, Kind: a.Kind}, w.leg.Key) && a.Kind == "contradiction:84532:9" && strings.Contains(a.Subject, w.own.BlockHash) {
 			n++
 		}
 	}
@@ -104,22 +104,25 @@ func TestNoCorrectionWithoutAReplacedBlock(t *testing.T) {
 	}
 }
 
-// A person ends the alarm. The same builds do not call him again, and when the deciding block is replaced for true, the leg is corrected.
+// A person only ends the alarm. Then the outcome told first stands: the leg gets a line that it holds, without the block that is gone, the same builds do not call him
+// again, and when the deciding block is replaced for true, the leg is corrected.
 func TestAPersonEndsAContradiction(t *testing.T) {
 	w, r, due := later(t)
-	w.gives("x", another)
+	is := w.gives("x", another)
 	if err := r.Judge(ctx, due); err != nil {
 		t.Fatal(err)
 	}
-	about, _ := worker.Contradiction(w.leg.Key, 9)
+	w.pass(r, 0)
+	about, _ := worker.Contradiction(w.leg.Key, w.own, is.Evidence)
 	if err := w.store.CloseAlarm(ctx, about, "me", "a node lied", false); err != nil {
 		t.Fatal(err)
 	}
 	r = w.reconciler()
-	again := w.pass(r, 1)[0] // once a day it is looked at: the file must come to rest on the chain's blocks
-	r.tried[again.Key] = w.now
-	if err := r.Judge(ctx, again); err != nil {
+	if err := r.Judge(ctx, w.pass(r, 1)[0]); err != nil {
 		t.Fatal(err)
+	}
+	if l := w.lines("block_replaced 20", "outcome 9")[1]; l.State.Evidence != w.own.Evidence || l.Ruled() || len(l.Blocks) != 1 || len(w.news) != 0 {
+		t.Fatalf("%+v %q", l, w.news)
 	}
 	for range 20 {
 		w.pass(r, 0)
@@ -127,14 +130,6 @@ func TestAPersonEndsAContradiction(t *testing.T) {
 	if w.contradictions() != 0 || w.called() != 1 {
 		t.Fatal("called again", w.called())
 	}
-	w.lines("block_replaced 20")
-	w.now = w.now.Add(24 * time.Hour)
-	due = w.pass(r, 1)[0]
-	w.gives("the same core", func(*store.State) {})
-	if err := r.Judge(ctx, due); err != nil {
-		t.Fatal(err)
-	}
-	w.lines("block_replaced 20", "outcome 9")
 
 	w.branch[9] = "b"
 	due = w.pass(r, 1)[0]
@@ -144,6 +139,230 @@ func TestAPersonEndsAContradiction(t *testing.T) {
 	}
 	if l := w.lines("block_replaced 20", "outcome 9", "block_replaced 9", "outcome 9"); l[3].State.Status != "not_executed" || len(w.news) != 1 || w.contradictions() != 0 {
 		t.Fatalf("%+v %q", l[3], w.news)
+	}
+}
+
+// say is a person's word which evidence holds.
+func (w *world) say(r *Reconciler, evidence string) error {
+	return r.Rule(ctx, w.leg, evidence, "eva", "a node lied", func(_ context.Context, core string) (store.State, []byte, error) {
+		is, raw, err := w.again()
+		if is.Evidence != core {
+			return is, raw, store.ErrAbsent
+		}
+		is.Phase = store.Verified
+		return is, raw, err
+	})
+}
+
+// He says that the first one holds: the alarm ends, nobody hears of a correction, and the same second evidence calls nobody again.
+func TestThePersonSaysThatTheFirstHolds(t *testing.T) {
+	w, r, due := later(t)
+	is := w.gives("x", another)
+	if err := w.say(r, w.own.Evidence); err == nil {
+		t.Fatal("there is nothing to rule yet")
+	}
+	if err := r.Judge(ctx, due); err != nil {
+		t.Fatal(err)
+	}
+	if w.contradictions() != 1 {
+		t.Fatal(w.log)
+	}
+	w.more = []uint64{21}
+	if err := w.say(r, w.own.Evidence); err != nil {
+		t.Fatal(err)
+	}
+	if l := w.lines("block_replaced 20", "outcome 9")[1]; !l.Ruled() || l.Operator != "eva" || l.State.Evidence != w.own.Evidence || len(w.news) != 0 || w.contradictions() != 0 {
+		t.Fatalf("%+v %q", l, w.news)
+	}
+	// The later block of its file is replaced, and the same second evidence comes again: nobody is called, and the first still holds.
+	w.branch[21] = "b"
+	r = w.reconciler()
+	if err := r.Judge(ctx, w.pass(r, 1)[0]); err != nil {
+		t.Fatal(err)
+	}
+	if l := w.lines("block_replaced 20", "outcome 9", "block_replaced 21", "outcome 9")[3]; l.State.Evidence != w.own.Evidence || l.Ruled() || w.contradictions() != 0 || w.called() != 1 || len(w.news) != 0 {
+		t.Fatalf("%+v, %d calls, %q", l, w.called(), w.news)
+	}
+	w.pass(r, 0)
+	// Other evidence is another contradiction.
+	w.branch[21] = "c"
+	r = w.reconciler()
+	w.gives("y", func(s *store.State) { s.Evidence = evidence.Hash([]byte("a third core")) })
+	if err := r.Judge(ctx, w.pass(r, 1)[0]); err != nil {
+		t.Fatal(err)
+	}
+	if w.contradictions() != 1 {
+		t.Fatal("a third evidence calls nobody", is.Evidence)
+	}
+}
+
+// due is a pass of which nobody knows how many legs it gives.
+func (w *world) due(r *Reconciler) []Leg {
+	w.t.Helper()
+	w.now = w.now.Add(Every)
+	list, err := r.Pass(ctx)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return list
+}
+
+// He says that the second one holds: a correction like any other, by which no block was replaced. A later replaced block is judged as usual.
+func TestThePersonSaysThatTheSecondHolds(t *testing.T) {
+	w, r, due := later(t)
+	is := w.gives("x", func(s *store.State) { another(s); s.Status, s.Reason, s.Tx = "not_executed", "window_passed", "" })
+	if err := r.Judge(ctx, due); err != nil {
+		t.Fatal(err)
+	}
+	w.rests = worker.ErrOther
+	if err := w.say(r, is.Evidence); !errors.Is(err, worker.ErrOther) {
+		t.Fatal("the separate verifier does not accept it: ", err)
+	}
+	w.rests = nil
+	if err := w.say(r, evidence.Hash([]byte("something"))); err == nil {
+		t.Fatal("evidence of which nobody has heard")
+	}
+	if w.lines("block_replaced 20"); w.contradictions() != 1 || len(w.news) != 0 {
+		t.Fatal("something was done")
+	}
+	if err := w.say(r, is.Evidence); err != nil {
+		t.Fatal(err)
+	}
+	l := w.lines("block_replaced 20", "outcome 9")
+	want := fmt.Sprintf("1: executed by 9 to not_executed by 9, for 9 is %.6s and not %.6s", w.own.BlockHash, w.own.BlockHash)
+	if !l[1].Ruled() || l[1].State.Evidence != is.Evidence || w.contradictions() != 0 || len(w.news) != 1 || w.news[0] != want {
+		t.Fatalf("%+v %q", l[1], w.news)
+	}
+	r = w.reconciler()
+	for range 5 {
+		w.pass(r, 0)
+	}
+	// Block 20 is there again: the own outcome does not come back by that.
+	w.branch[20] = ""
+	w.pass(r, 0)
+	w.lines("block_replaced 20", "outcome 9", "block_restored 20")
+	if s := store.Stand(w.own, w.lines("block_replaced 20", "outcome 9", "block_restored 20")); s.Now.Evidence != is.Evidence || !s.Stands {
+		t.Fatalf("%+v", s)
+	}
+	// The deciding block is replaced.
+	w.branch[9] = "b"
+	due = w.pass(r, 1)[0]
+	third := w.gives("the new branch", func(s *store.State) { s.Evidence, s.BlockHash = evidence.Hash([]byte("a third core")), w.hash(9) })
+	if err := r.Judge(ctx, due); err != nil {
+		t.Fatal(err)
+	}
+	if l := w.lines("block_replaced 20", "outcome 9", "block_restored 20", "block_replaced 9", "outcome 9"); l[4].State.Evidence != third.Evidence || l[4].Ruled() || len(w.news) != 2 || w.contradictions() != 0 {
+		t.Fatalf("%+v %q", l[4], w.news)
+	}
+	w.pass(r, 0)
+}
+
+// Whoever has ruled for the second one can still rule for the first one, and that is told as well.
+func TestAPersonChangesHisMind(t *testing.T) {
+	w, r, due := later(t)
+	is := w.gives("x", another)
+	if err := errors.Join(r.Judge(ctx, due), w.say(r, is.Evidence), w.say(r, w.own.Evidence)); err != nil {
+		t.Fatal(err)
+	}
+	l := w.lines("block_replaced 20", "outcome 9", "outcome 9")
+	if s := store.Stand(w.own, l); s.Now.Evidence != w.own.Evidence || !s.Stands || len(s.Changes) != 2 || len(w.news) != 2 {
+		t.Fatalf("%+v %q", s, w.news)
+	}
+	r = w.reconciler()
+	for range 5 {
+		w.pass(r, 0)
+	}
+	if w.contradictions() != 0 || w.called() != 1 {
+		t.Fatal(w.log)
+	}
+}
+
+// The chain goes from A to B, back to A and to B again, and the worker is started anew between. Each time the outcome of the chain holds in the end, told by its line.
+func TestTheChainGoesBackAndForth(t *testing.T) {
+	w := begin(t)
+	a := w.own
+	w.branch[9] = "b"
+	b, raw := w.file("not_executed", 9)
+	w.again = func() (store.State, []byte, error) {
+		if w.branch[9] == "b" {
+			return b, raw, nil
+		}
+		is := a
+		is.Phase, is.EntryHash, is.EntryTx = store.Built, "", ""
+		file, err := w.store.File(ctx, a.File)
+		return is, file, err
+	}
+	for i, x := range []struct{ branch, holds string }{{"b", b.Evidence}, {"", a.Evidence}, {"b", b.Evidence}, {"", a.Evidence}, {"b", b.Evidence}} {
+		w.branch[9] = x.branch
+		for range 4 {
+			r := w.reconciler()
+			for _, due := range w.due(r) {
+				if err := r.Judge(ctx, due); err != nil {
+					t.Fatal(i, err)
+				}
+			}
+		}
+		list, _ := w.store.Corrections(ctx)
+		if s := store.Stand(a, list); s.Now.Evidence != x.holds || !s.Stands || len(w.news) != i+1 || w.contradictions() != 0 {
+			t.Fatalf("%d: %s holds, %v, %d told, %q", i, s.Now.Status, s.Stands, len(w.news), w.log)
+		}
+		w.pass(w.reconciler(), 0)
+	}
+}
+
+// A leg that the writer or the gate holds has evidence, and nobody else looks at its blocks.
+func TestAHeldLegIsLookedAt(t *testing.T) {
+	for _, hold := range []string{store.NoCredits, store.Contradictory, store.SubmitUnknown, store.Unsure, "evidence_refused:state", "block_replaced"} {
+		w := with(t, func(s *store.State) { s.Phase, s.Hold = store.Held, hold })
+		r := w.reconciler()
+		w.pass(r, 0)
+		w.branch[9] = "b"
+		w.pass(r, 1)
+		w.lines("block_replaced 9")
+	}
+	w := with(t, func(s *store.State) { *s = store.State{Phase: store.Held, Hold: "log_gap"} }) // and one without evidence is read by the round
+	if w.pass(w.reconciler(), 0); len(w.asked) != 0 {
+		t.Fatal(w.asked)
+	}
+}
+
+// A leg with evidence of level 3 is not looked at any more, but one that has lines and does not stand is, for it is to be judged.
+func TestLevelThreeWithLines(t *testing.T) {
+	w := begin(t)
+	w.branch[9] = "b"
+	w.pass(w.reconciler(), 1)
+	row, _ := w.store.Finality(ctx, w.own.Evidence)
+	row.Level, row.File, row.By = 3, w.own.File, "x"
+	if err := w.store.SetFinality(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	w.pass(w.reconciler(), 1)
+}
+
+// What cannot be read of a block that the leg's own evidence rests on is not taken for a replaced one, also when there are lines already.
+func TestAnUnknownBlockIsNotDue(t *testing.T) {
+	w := begin(t)
+	w.branch[9] = "b"
+	r := w.reconciler()
+	w.pass(r, 1)
+	w.away = errors.New("away")
+	w.pass(w.reconciler(), 0)
+	w.lines("block_replaced 9")
+}
+
+// While it was judged another one has written what holds: nothing is added and nothing told.
+func TestALegThatWasSettledMeanwhile(t *testing.T) {
+	w := begin(t)
+	w.branch[9] = "b"
+	r := w.reconciler()
+	due := w.pass(r, 1)[0]
+	is, raw := w.file("not_executed", 9)
+	w.again = func() (store.State, []byte, error) { return is, raw, nil }
+	if err := errors.Join(r.Judge(ctx, due), r.Judge(ctx, due)); err != nil {
+		t.Fatal(err)
+	}
+	if w.lines("block_replaced 9", "outcome 9"); len(w.news) != 1 {
+		t.Fatal(w.news)
 	}
 }
 

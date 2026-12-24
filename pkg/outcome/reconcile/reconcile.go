@@ -6,7 +6,8 @@
 // the separate verifier has verified it, is added as a correction. Nothing is taken away or changed: not the leg, not its evidence, not its entry.
 //
 // A correction needs a replaced block. When the block that decided the outcome told before is still on the chain and a new judgement says something else, one of the
-// two is wrong: nothing is corrected, the outcome told first stands, both files are kept, and a person is called (worker.Contradiction).
+// two is wrong: nothing is corrected, the outcome told first stands, both files are kept, and a person is called (worker.Contradiction). He ends the alarm, and the
+// first one stands; or he rules which one holds (Rule), and then the other one is corrected like any other.
 //
 // What stands on the Accumulate account is held against the store by the writer (accwrite).
 package reconcile
@@ -128,8 +129,8 @@ type answer struct {
 type pass struct {
 	*Reconciler
 	blocks   map[place]answer
-	troubles map[string]bool // the subjects that are in trouble
-	called   map[string]bool // those for which somebody was called
+	troubles map[string]bool   // the subjects that are in trouble
+	called   []store.InTrouble // those for which somebody was called
 	failed   map[uint64]error
 	asked    map[uint64]bool
 }
@@ -152,11 +153,11 @@ func (r *Reconciler) Pass(ctx context.Context) ([]Leg, error) {
 		return nil, err
 	}
 	lines := store.ByLeg(list)
-	p := &pass{Reconciler: r, blocks: map[place]answer{}, troubles: map[string]bool{}, called: map[string]bool{}, failed: map[uint64]error{}, asked: map[uint64]bool{}}
+	p := &pass{Reconciler: r, blocks: map[place]answer{}, troubles: map[string]bool{}, failed: map[uint64]error{}, asked: map[uint64]bool{}}
 	for _, x := range troubles {
 		p.troubles[x.Subject] = true
 		if x.Raised {
-			p.called[x.Subject] = true
+			p.called = append(p.called, x)
 		}
 	}
 	var due []Leg
@@ -172,9 +173,7 @@ func (r *Reconciler) Pass(ctx context.Context) ([]Leg, error) {
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", worker.Subject(l.Key), err))
 		} else if open {
-			if waits, err := p.contradicted(ctx, l, told(s, lines[l.Key])); err != nil {
-				errs = append(errs, err)
-			} else if !waits {
+			if !p.contradicted(l, store.Told(s, lines[l.Key])) {
 				due = append(due, Leg{l, s})
 			}
 		}
@@ -197,8 +196,8 @@ func (p *pass) leg(ctx context.Context, l store.Leg, lines []store.Correction) (
 	if s, err = p.Store.State(ctx, l.Key); err != nil {
 		return s, false, err
 	}
-	if !slices.Contains([]string{store.Built, store.Verified, store.Writing, store.Written}, s.Phase) {
-		return s, false, nil // whoever works on it reads the chain
+	if s.Evidence == "" { // nothing was told of it, and whoever works on it reads the chain. A leg that is held with its evidence is not read by anybody else
+		return s, false, nil
 	}
 	row, err := p.Store.Finality(ctx, s.Evidence)
 	if err != nil && !errors.Is(err, store.ErrAbsent) {
@@ -221,7 +220,7 @@ func (p *pass) leg(ctx context.Context, l store.Leg, lines []store.Correction) (
 	if err != nil {
 		return s, false, err
 	}
-	if !replaced {
+	if !replaced && len(store.Stand(s, lines).Blocks) == 0 { // else a person has ruled, and an outcome holds that rests on blocks of its own
 		if !unknown {
 			// The older a block, the less often: after a day every quarter of an hour, after a month every seven hours.
 			age := p.now().Sub(time.Unix(int64(s.Time), 0))
@@ -234,40 +233,21 @@ func (p *pass) leg(ctx context.Context, l store.Leg, lines []store.Correction) (
 			continue
 		}
 		gone, unknown, err := p.look(ctx, l, s, &lines, blocksOf(*c.State, c.Blocks))
-		return s, gone && !unknown, err
+		// When the leg's own outcome came back and has gone again, the blocks of the other one may all be there: it is judged anew all the same.
+		return s, (gone || !store.Stand(s, lines).Stands) && !unknown, err
 	}
 	return s, !unknown, nil
 }
 
-// told are the outcomes that were found for a leg, the first one first.
-func told(own store.State, lines []store.Correction) []store.State {
-	out := []store.State{own}
-	for _, c := range lines {
-		if c.State != nil {
-			out = append(out, *c.State)
-		}
-	}
-	return out
-}
-
-// contradicted says whether a leg is not to be judged again now: a judgement has contradicted an outcome whose block is still on the chain, and would again. After a
-// person has ended that, it is judged once a day, for its evidence must come to rest on the blocks that the chain has.
-func (p *pass) contradicted(ctx context.Context, l store.Leg, outcomes []store.State) (bool, error) {
-	for _, s := range outcomes {
-		if p.blocks[place{l.ChainID, s.Block}].hash != s.BlockHash {
-			continue
-		}
-		about, _ := worker.Contradiction(l.Key, s.Block)
-		if p.called[about] {
-			return true, nil
-		}
-		if ended, err := p.Store.Ended(ctx, about); err != nil {
-			return false, err
-		} else if ended && p.now().Sub(p.tried[l.Key]) < oldest {
-			return true, nil
-		}
-	}
-	return false, nil
+// contradicted says whether a leg is not to be judged again now: a judgement has contradicted an outcome whose block is still on the chain, a person was called,
+// and has not decided yet.
+func (p *pass) contradicted(l store.Leg, told []store.State) bool {
+	return slices.ContainsFunc(p.called, func(x store.InTrouble) bool {
+		return worker.Contradicts(x, l.Key) && slices.ContainsFunc(told, func(s store.State) bool {
+			about, _ := worker.Contradiction(l.Key, s, worker.Rival(x.Subject))
+			return about == x.Subject && p.blocks[place{l.ChainID, s.Block}].hash == s.BlockHash
+		})
+	})
 }
 
 func blocksOf(s store.State, more []store.Block) []store.Block {
@@ -347,9 +327,10 @@ func settledAfter(lines []store.Correction, since store.Correction) bool {
 // correct adds a line under a leg. When another outcome holds by it, a person is called, and the gateway hears of it.
 func (r *Reconciler) correct(ctx context.Context, l store.Leg, own store.State, lines *[]store.Correction, c store.Correction) error {
 	was := store.Stand(own, *lines)
-	c.ID = 1 // after all others; the store gives the true one
-	if n := len(*lines); n > 0 {
-		c.ID = (*lines)[n-1].ID + 1
+	known := len(*lines)
+	c.After, c.ID = &known, 1 // after all others; the store gives the true one
+	if known > 0 {
+		c.ID = (*lines)[known-1].ID + 1
 	}
 	now := store.Stand(own, append(slices.Clone(*lines), c))
 	var news [][]byte
@@ -406,23 +387,26 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 			return err
 		}
 	}
-	if first, err := r.contradicted(ctx, l.ChainID, told(l.Own, lines), before.Now, is); err != nil {
-		return err
-	} else if first != nil {
-		return r.contradiction(all, l.Leg, *first, is, file)
-	}
-	rests, err := r.Rests(ctx, file, l.Leg, is)
+	first, err := worker.Against(store.Told(l.Own, lines), before.Now, is, func(s store.State) (bool, error) { return r.has(ctx, l.ChainID, s.Block, s.BlockHash) })
 	if err != nil {
 		return err
 	}
-	c := store.Correction{Key: l.Key, About: store.Outcome, Number: is.Block, Hash: is.BlockHash}
-	for _, b := range rests {
-		if _, err := strconv.ParseUint(b.Number, 10, 64); err != nil || !strings.HasPrefix(b.Hash, "0x") {
-			return errors.New("the separate verifier names a block that is none")
+	if first != nil {
+		if err := r.Store.PutFile(all, is.File, file); err != nil {
+			return err
 		}
-		c.Blocks = append(c.Blocks, store.Block{Hash: b.Hash, Number: b.Number, Role: b.Role})
+		if goesOn, err := r.contradiction(all, l, lines, *first, is); err != nil || !goesOn {
+			return err
+		}
+		is = *first // a person has decided for it, and it holds again
+		if file, err = r.Store.File(ctx, is.File); err != nil {
+			return err
+		}
 	}
-	is.Phase, c.State = store.Verified, &is
+	c, err := r.outcome(ctx, l.Leg, is, file, first != nil)
+	if err != nil {
+		return err
+	}
 	if err := r.Store.PutFile(all, is.File, file); err != nil {
 		return err
 	}
@@ -453,48 +437,52 @@ func (r *Reconciler) gone(ctx context.Context, chain uint64, lines []store.Corre
 	return false, nil
 }
 
-// contradicted gives the outcome told before that the new one contradicts: the chain still has the block that decided it. An error is no answer yet: a block could
-// not be read, or the chain has moved on since the leg was judged.
-func (r *Reconciler) contradicted(ctx context.Context, chain uint64, outcomes []store.State, now, is store.State) (*store.State, error) {
-	for _, s := range outcomes { // the same block needs no look at the chain
-		if s.Block == is.Block && s.BlockHash == is.BlockHash && s.Evidence != is.Evidence {
-			return &s, nil
-		}
-	}
-	if is.Evidence == now.Evidence {
-		return nil, nil
-	}
-	has := func(s store.State) (bool, error) {
-		h, err := r.Header(ctx, chain, s.Block)
-		if err != nil {
-			return false, fmt.Errorf("whether the chain still has block %d: %w", s.Block, err)
-		}
-		return h.Hash().Hex() == s.BlockHash, nil
-	}
-	if still, err := has(is); err != nil {
-		return nil, err
-	} else if !still {
-		return nil, fmt.Errorf("the chain has another block %d again than the one by which the leg was judged", is.Block)
-	}
-	if still, err := has(now); err != nil || !still {
-		return nil, err
-	}
-	return &now, nil
+func (r *Reconciler) has(ctx context.Context, chain, number uint64, hash string) (bool, error) {
+	h, err := r.Header(ctx, chain, number)
+	return err == nil && h.Hash().Hex() == hash, err
 }
 
-// contradiction calls a person and keeps the second file. Nothing is corrected. When a person has ended this one before, only the log says it.
-func (r *Reconciler) contradiction(ctx context.Context, l store.Leg, first, is store.State, file []byte) error {
-	about, kind := worker.Contradiction(l.Key, first.Block)
-	detail := fmt.Sprintf("told first: %s %s by block %d in %q; and now: %s %s by block %d (%s) in %q. %s. Nothing is corrected; the files are %s and %s", first.Status, first.Reason, first.Block,
-		first.Tx, is.Status, is.Reason, is.Block, is.BlockHash, is.Tx, worker.Differ(first.Evidence, is.Evidence), first.File, is.File)
-	if ended, err := r.Store.Ended(ctx, about); err != nil {
-		return err
-	} else if ended {
-		r.Log("%s: %s, and a person has ended that alarm: %s", worker.Subject(l.Key), kind, detail)
-		return nil
+// outcome makes the line that this outcome holds, when the separate verifier confirms it and the chain has the blocks that it rests on. person: he has decided for this
+// evidence. Then it holds also when the chain has replaced one of them that is not the deciding one, and that block is left out.
+func (r *Reconciler) outcome(ctx context.Context, l store.Leg, is store.State, file []byte, person bool) (c store.Correction, err error) {
+	rests, err := r.Rests(ctx, file, l, is)
+	if err != nil {
+		return c, err
 	}
-	if err := r.Store.PutFile(ctx, is.File, file); err != nil {
-		return err
+	c = store.Correction{Key: l.Key, About: store.Outcome, Number: is.Block, Hash: is.BlockHash}
+	if still, err := r.has(ctx, l.ChainID, is.Block, is.BlockHash); err != nil {
+		return c, err
+	} else if !still {
+		return c, fmt.Errorf("the chain does not have block %d (%s), which decides this outcome", is.Block, is.BlockHash)
 	}
-	return r.Trouble(ctx, about, kind, detail)
+	for _, b := range rests {
+		number, err := strconv.ParseUint(b.Number, 10, 64)
+		if err != nil || !strings.HasPrefix(b.Hash, "0x") {
+			return c, errors.New("the separate verifier names a block that is none")
+		}
+		if still, err := r.has(ctx, l.ChainID, number, b.Hash); err != nil {
+			return c, err
+		} else if !still && !person {
+			return c, fmt.Errorf("the chain has another block %d again than the one on which the new evidence rests", number)
+		} else if still {
+			c.Blocks = append(c.Blocks, store.Block{Hash: b.Hash, Number: b.Number, Role: b.Role})
+		}
+	}
+	is.Phase, is.Hold, is.Detail, is.Refused, is.Retry, is.EntryHash, is.EntryTx, is.EntryPosition = store.Verified, "", "", "", 0, "", "", 0
+	c.State = &is
+	return c, nil
+}
+
+// contradiction calls a person. Nothing is corrected. goesOn: he has ended this one before, or ruled against the new outcome, so the first one stands.
+func (r *Reconciler) contradiction(ctx context.Context, l Leg, lines []store.Correction, first, is store.State) (goesOn bool, err error) {
+	about, kind := worker.Contradiction(l.Key, first, is.Evidence)
+	ended, err := r.Store.Ended(ctx, about)
+	if err != nil {
+		return false, err
+	}
+	if ended || store.Overruled(l.Own, lines, is.Evidence) {
+		r.Log("%s: %s, and a person has decided that before: %s", worker.Subject(l.Key), kind, worker.Differ(first, is))
+		return true, nil
+	}
+	return false, r.Trouble(ctx, about, kind, worker.Differ(first, is))
 }
