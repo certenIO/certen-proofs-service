@@ -38,6 +38,8 @@ var (
 	ErrTooFew   = errors.New("too few providers answered")
 	ErrReset    = errors.New("the chain is not the pinned one")
 	ErrNoTx     = errors.New("no such transaction")
+	// ErrStateGone: every node of the chain said that it has not the state of that block any more. Asking again is of no use.
+	ErrStateGone = errors.New("no node has the state of the block any more")
 )
 
 // Provider is one node and who runs it.
@@ -548,16 +550,55 @@ func (c *Chain) StateAt(ctx context.Context, h *types.Header, want map[common.Ad
 }
 
 // SlotsAt gives the value of every slot in want after the block h, each proven from its state root. Zero: the proof shows that the slot, or the whole account, is not in the
-// state. A node that has forgotten the state, or whose proof does not hold, answers nothing, and the next one is asked; when none is left that is an error.
-// The nodes are those that prove the values, and no other.
+// state. A node that has forgotten the state, or whose proof does not hold, answers nothing, and the next one is asked; when none is left that is an error,
+// and ErrStateGone only when each of them said that the state is gone. The nodes are those that prove the values, and no other.
 func (c *Chain) SlotsAt(ctx context.Context, h *types.Header, want map[common.Address][]common.Hash) (Slots, error) {
-	return anyOf(ctx, c, "storage proofs", func(ctx context.Context, r *rpc.Client) (Slots, error) {
+	var gone atomic.Int64 // each node is asked once
+	got, err := anyOf(ctx, c, "storage proofs", func(ctx context.Context, r *rpc.Client) (Slots, error) {
 		s, err := stateOf(ctx, r, h, want)
 		if err != nil {
+			if forgotten(err) {
+				gone.Add(1)
+			}
 			return Slots{}, err
 		}
 		return s.Slots(want)
 	}, nil)
+	if err != nil && int(gone.Load()) == len(c.nodes) {
+		err = fmt.Errorf("%w: %w", ErrStateGone, err)
+	}
+	return got, err
+}
+
+// lost are the words with which the programs of the nodes say that they have dropped the state of a block: geth and its kin, reth, Erigon. waits are those of one that
+// may have it later. Every other answer is a fault of the moment, for after ErrStateGone nobody asks again.
+var (
+	lost  = regexp.MustCompile(`(?i)\bmissing trie node [0-9a-f]{64}\b|\bstate (0x[0-9a-f]{64} )?(is )?not available\b|\bdistance to target block exceeds\b|\brequested block is too old\b`)
+	waits = regexp.MustCompile(`(?i)\byet\b|sync|index|future|again|retry|later|tempor|limit`)
+)
+
+// forgotten says whether a node itself said so, in an answer of JSON-RPC. A page of a proxy before it says nothing about the state.
+func forgotten(err error) bool {
+	var said rpc.Error
+	return errors.As(err, &said) && lost.MatchString(said.Error()) && !waits.MatchString(said.Error())
+}
+
+// ProbeState proves one storage slot as Slots of a payment are proven, at a block that is as old as theirs can be when they are asked for: `behind` before the final one.
+// The operators have to agree on the block. It takes about seven requests, and no more than one more for each node that fails.
+func (c *Chain) ProbeState(ctx context.Context, behind time.Duration, a common.Address, slot common.Hash) error {
+	final, err := c.Final(ctx)
+	if err != nil {
+		return err
+	}
+	n := final.Number.Uint64()
+	h, err := c.Header(ctx, n-min(n, uint64(float64(ahead[c.ID])*behind.Hours()/3)))
+	if err != nil {
+		return err
+	}
+	if _, err = c.SlotsAt(ctx, h, map[common.Address][]common.Hash{a: {slot}}); err != nil {
+		return fmt.Errorf("block %s: %w", h.Number, err)
+	}
+	return nil
 }
 
 // stateOf is what one node gives as the proofs of these slots at the block h. Nothing of it is checked here.

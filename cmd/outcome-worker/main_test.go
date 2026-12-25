@@ -341,7 +341,8 @@ func TestRunStartsAnyway(t *testing.T) {
 	} else {
 		raw, _ := io.ReadAll(a.Body)
 		a.Body.Close()
-		for _, want := range []string{"certen_outcome_store_up 1\n", `certen_outcome_legs{chain="84532",state="`, `certen_outcome_last_round_timestamp_seconds{part="chain 11155111"} `} {
+		for _, want := range []string{"certen_outcome_store_up 1\n", `certen_outcome_legs{chain="84532",state="`, `certen_outcome_last_round_timestamp_seconds{part="chain 11155111"} `,
+			`certen_outcome_state_proof_checked_timestamp_seconds{chain_id="84532"} `} {
 			if !strings.Contains(string(raw), want) {
 				t.Errorf("there is no %s in the numbers:\n%s", want, raw)
 			}
@@ -351,6 +352,16 @@ func TestRunStartsAnyway(t *testing.T) {
 				t.Errorf("the numbers tell of %s", secret)
 			}
 		}
+	}
+	for probed := false; !probed && ctx.Err() == nil; time.Sleep(50 * time.Millisecond) { // the state proofs are probed at the start
+		if a, err := http.Get("http://" + at + "/metrics"); err == nil {
+			raw, _ := io.ReadAll(a.Body)
+			a.Body.Close()
+			probed = strings.Contains(string(raw), `certen_outcome_state_proof_failures{chain_id="84532"} `)
+		}
+	}
+	if ctx.Err() != nil {
+		t.Error("nobody probes the state proofs of Base")
 	}
 	stop()
 	if err := <-done; err != nil {

@@ -125,7 +125,8 @@ npm run dev
 
 What an operator needs to know of the kernel payments stands at `/metrics` of the outcome worker, on its inner address `evidenceListen` (`:8092` in the examples), which is never
 published: `certen_outcome_*`, for legs by state and the age of the oldest open one, evidence files by finality level, the finality runner's last look at each chain, the days left of
-the finality pins, the writer's last entry, open claims and open corrections. `certen_outcome_store_up 0` means that the numbers from the database are missing, and not that they
+the finality pins, the writer's last entry, open claims and open corrections, and for each chain how its probe of the state proofs went, which is made at the start and then every six hours
+(`certen_outcome_state_proof_failures`, `certen_outcome_state_proof_checked_timestamp_seconds`). `certen_outcome_store_up 0` means that the numbers from the database are missing, and not that they
 are zero. Without `evidenceListen` the worker gives none.
 
 The proof explorer shows a kernel payment at `/kernel/<intent id or transaction hash>`. In compose its nginx passes only the three questions of that page on to the proofs service

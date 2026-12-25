@@ -12,6 +12,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
@@ -181,7 +182,7 @@ func TestWhatSlotsHeld(t *testing.T) {
 	if code, body := ask(h, good); code != http.StatusServiceUnavailable || strings.Contains(body, "value") {
 		t.Error(code, body)
 	}
-	for err, want := range map[error]int{store.ErrAbsent: http.StatusNotFound, errors.New("https://node/key"): http.StatusServiceUnavailable} {
+	for err, want := range map[error]int{store.ErrAbsent: http.StatusNotFound, fmt.Errorf("%w: https://node/key", chain.ErrStateGone): http.StatusGone, chain.ErrTooFew: http.StatusServiceUnavailable, errors.New("https://node/key"): http.StatusServiceUnavailable} {
 		p.err = err
 		if code, body := ask(h, good); code != want || strings.Contains(body, "key") {
 			t.Error(err, code, body)

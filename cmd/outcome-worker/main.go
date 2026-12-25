@@ -474,7 +474,12 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		go func() { defer close(reported); report(reporting, w, c.Report, every) }()
 		defer func() { stop(); <-reported }() // before the store is closed
 	}
-	if c.Evidence != "" {
+	if c.Evidence != "" { // who gives no evidence is asked for no slots, and probes nothing
+		counted.Probe = w.Probed
+		probing, end := context.WithCancel(ctx)
+		probed := make(chan struct{})
+		go func() { defer close(probed); w.ProbeStates(probing, worker.ProbeEvery) }()
+		defer func() { end(); <-probed }()
 		stop, err := give(c.Evidence, s, w, counted, say)
 		if err != nil {
 			return fmt.Errorf("evidenceListen: %w", err)

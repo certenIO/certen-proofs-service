@@ -163,6 +163,16 @@ func TestTheNumbers(t *testing.T) {
 	next("it is back", "store_up 1")
 
 	// A worker without a writer and without finality does not speak of them.
+	lacks(t, "nobody probes", next("nobody probes", "store_up 1"), "state_proof")
+	n.Probe = func(c uint64) (int, time.Time) {
+		return map[uint64]int{base: 2}[c], map[uint64]time.Time{base: ago(1), arb: ago(3)}[c]
+	}
+	said = next("the probes", `state_proof_failures{chain_id="84532"} 2`, `state_proof_checked_timestamp_seconds{chain_id="84532"} 1.7969964e+09`, `state_proof_failures{chain_id="421614"} 0`,
+		`state_proof_checked_timestamp_seconds{chain_id="2017"} 0`)
+	lacks(t, "a chain without a probe yet", said, `state_proof_failures{chain_id="2017"}`)
+	s.fail = "counts"
+	next("the probes without the store", "store_up 0", `state_proof_failures{chain_id="84532"} 2`)
+	s.fail, n.Probe = "", nil
 	n.Writes, n.Rises, n.PinsEnd = false, nil, time.Time{}
 	lacks(t, "a small worker", next("a small worker", "store_up 1"), "last_write", "open_claims", "finality_", "oldest_not_final")
 }

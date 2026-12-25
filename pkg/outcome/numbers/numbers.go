@@ -39,8 +39,10 @@ type Numbers struct {
 	Rises   []uint64
 	PinsEnd time.Time                   // the zero time: it makes no finality
 	Beats   func() map[string]time.Time // when each part of the program last did a round
-	Log     func(string, ...any)
-	Now     func() time.Time
+	// Probe is how the last probe of a chain's state proofs went (worker.Probe). nil: this worker makes none.
+	Probe func(chain uint64) (failures int, checked time.Time)
+	Log   func(string, ...any)
+	Now   func() time.Time
 
 	looked sync.Map // by chain: when the finality runner last got through all its legs
 	mu     sync.Mutex
@@ -192,6 +194,8 @@ var (
 	lastWrite   = describe("last_write_timestamp_seconds", "When an entry of this worker was last read back from Accumulate. 0: never.")
 	claims      = describe("open_claims", "Entries that were claimed, and neither read back nor given up.", "kind")
 	claimed     = describe("oldest_open_claim_timestamp_seconds", "When the oldest of them was claimed. Missing: there is none.", "kind")
+	proofs      = describe("state_proof_failures", "How many probes in a row no node of the chain could prove a storage slot, at a block as old as those of payments. Missing: there was no probe yet.", "chain_id")
+	probed      = describe("state_proof_checked_timestamp_seconds", "When the last such probe ended. 0: none since the start.", "chain_id")
 	corrections = describe("open_corrections", "Finished legs of which another outcome holds than the last entry on Accumulate says, or a block of the evidence is gone.", "chain")
 )
 
@@ -222,6 +226,14 @@ func (n *Numbers) Collect(out chan<- prometheus.Metric) {
 		t, _ := n.looked.Load(c)
 		last, _ := t.(time.Time)
 		when(looked, last, fmt.Sprint(c))
+	}
+	if n.Probe != nil {
+		for _, c := range n.Chains {
+			failures, checked := n.Probe(c)
+			if when(probed, checked, fmt.Sprint(c)); !checked.IsZero() {
+				give(proofs, float64(failures), fmt.Sprint(c))
+			}
+		}
 	}
 	r := n.reading()
 	if r.err != nil {
