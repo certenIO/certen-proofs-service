@@ -212,6 +212,24 @@ func TestLeg(t *testing.T) {
 
 // A chain that is away when the program starts, and one with another pin, keep no other chain waiting. The wrong one is called by its name. What the
 // gate refuses waits for another commit or another release list.
+// The evidence server gives what the worker knows of the approvers, also when the store has not taken it yet.
+func TestTheServerAsksTheWorkerForTheApprovers(t *testing.T) {
+	ctx, m, w := context.Background(), store.NewMemory(), &worker.Worker{}
+	w.Store = noNames{m}
+	if _, err := (served{m, w}).Approvers(ctx, "0x01"); err == nil || err.Error() != "asked by the worker" {
+		t.Fatal(err)
+	}
+	if _, err := (served{m, w}).Whole(ctx, "0x01"); !errors.Is(err, store.ErrAbsent) {
+		t.Fatal(err)
+	}
+}
+
+type noNames struct{ store.Store }
+
+func (noNames) Approvers(context.Context, string) (store.Approvers, error) {
+	return store.Approvers{}, errors.New("asked by the worker")
+}
+
 func TestRunStartsAnyway(t *testing.T) {
 	s := simchain.Start(t, 84532)
 	s.Until(simchain.Run27a6, true)

@@ -332,6 +332,16 @@ func elsewhere(c Config) map[uint64]string {
 	return out
 }
 
+// served is the store, but for the approvers: of them the worker may have a newer answer.
+type served struct {
+	serve.Source
+	w *worker.Worker
+}
+
+func (s served) Approvers(ctx context.Context, file string) (store.Approvers, error) {
+	return s.w.Approvers(ctx, file)
+}
+
 // run looks at the legs of the store and tells the gateway, until ctx ends.
 func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time.Duration) error {
 	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
@@ -437,7 +447,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		if !ok {
 			return errors.New("evidenceListen: this store cannot give evidence")
 		}
-		stop, err := serve.Start(c.Evidence, source, say)
+		stop, err := serve.Start(c.Evidence, served{source, w}, say)
 		if err != nil {
 			return fmt.Errorf("evidenceListen: %w", err)
 		}
