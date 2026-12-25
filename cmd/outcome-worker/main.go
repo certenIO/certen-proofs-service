@@ -26,6 +26,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -47,6 +48,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
 	final "github.com/certen/proofs-service/pkg/outcome/finality"
+	"github.com/certen/proofs-service/pkg/outcome/numbers"
 	"github.com/certen/proofs-service/pkg/outcome/rebuild"
 	"github.com/certen/proofs-service/pkg/outcome/reconcile"
 	"github.com/certen/proofs-service/pkg/outcome/release"
@@ -105,7 +107,7 @@ type Config struct {
 	Gateway string `json:"gateway"`
 	// Report is the file that says, twice a minute, what a person must look at: for the watch that calls one.
 	Report string `json:"report"`
-	// Evidence is the address, such as ":8092", on which the verified evidence is given to the gateway (package serve). It belongs on an inner network. Missing: closed.
+	// Evidence is the address, such as ":8092", on which the verified evidence is given to the gateway (package serve), and the numbers for Prometheus at /metrics (package numbers). It belongs on an inner network. Missing: closed.
 	Evidence string `json:"evidenceListen"`
 }
 
@@ -336,6 +338,14 @@ func elsewhere(c Config) map[uint64]string {
 type served struct {
 	serve.Source
 	w *worker.Worker
+	n *numbers.Numbers // nil: none
+}
+
+func (s served) Metrics() http.Handler {
+	if s.n == nil {
+		return nil
+	}
+	return s.n.Handler()
 }
 
 func (s served) Approvers(ctx context.Context, file string) (store.Approvers, error) {
@@ -348,12 +358,12 @@ func (s served) Slots(ctx context.Context, core string, k store.Key, want map[co
 }
 
 // give serves the evidence in s on an address, until the returned function is called.
-func give(address string, s store.Store, w *worker.Worker, say func(string, ...any)) (stop func(), err error) {
+func give(address string, s store.Store, w *worker.Worker, n *numbers.Numbers, say func(string, ...any)) (stop func(), err error) {
 	source, ok := s.(serve.Source)
 	if !ok {
 		return nil, errors.New("this store cannot give evidence")
 	}
-	return serve.Start(address, served{source, w}, say)
+	return serve.Start(address, served{source, w, n}, say)
 }
 
 // run looks at the legs of the store and tells the gateway, until ctx ends.
@@ -377,6 +387,14 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		}
 	}
 	w.Level3 = final.Level3(s)
+	source, ok := s.(numbers.Source)
+	if !ok {
+		return errors.New("this store cannot be counted")
+	}
+	counted := &numbers.Numbers{Source: source, Ends: w.Ends, Writes: c.Writer != nil, Beats: w.Beats, Log: say}
+	for _, x := range c.Chains {
+		counted.Chains = append(counted.Chains, x.ID)
+	}
 	if len(c.Payments) == 0 {
 		say("no list of payments in the config: legs come in by `outcome-worker add` only")
 	} else {
@@ -423,7 +441,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	if c.Finality == nil {
 		say("no finality in the config: every leg stays at finality level 1")
 	} else {
-		stop, err := finish(ctx, c, w, v, s, say, every)
+		stop, err := finish(ctx, c, w, v, s, counted, say, every)
 		if err != nil {
 			return err
 		}
@@ -457,7 +475,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		defer func() { stop(); <-reported }() // before the store is closed
 	}
 	if c.Evidence != "" {
-		stop, err := give(c.Evidence, s, w, say)
+		stop, err := give(c.Evidence, s, w, counted, say)
 		if err != nil {
 			return fmt.Errorf("evidenceListen: %w", err)
 		}
@@ -531,13 +549,14 @@ func reconciler(c Config, w *worker.Worker, v worker.Verifier, s store.Store, sa
 }
 
 // finish starts what brings finished legs to their highest finality, and gives the function that ends it.
-func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, s store.Store, say func(string, ...any), every time.Duration) (stop func(), err error) {
+func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, s store.Store, n *numbers.Numbers, say func(string, ...any), every time.Duration) (stop func(), err error) {
 	nodes := map[uint64][]string{}
 	for _, x := range c.Chains {
 		if final.Bounds[x.ID] == 0 {
 			say("chain %d has no rule of finality: its legs stay at level 1", x.ID)
 			continue
 		}
+		n.Rises = append(n.Rises, x.ID)
 		for _, p := range x.Providers {
 			if strings.HasPrefix(p.URL, "http") {
 				nodes[x.ID] = append(nodes[x.ID], p.URL)
@@ -550,12 +569,19 @@ func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, 
 	if err != nil {
 		return nil, err
 	}
+	pins, err := final.Pins(c.Finality.Pins)
+	if err != nil {
+		return nil, err
+	}
+	if n.PinsEnd, err = final.End(pins); err != nil {
+		return nil, err
+	}
 	live, err := final.NewLive(*c.Finality)
 	if err != nil {
 		return nil, err
 	}
 	w.Beat("pins")
-	keeper := &final.Keeper{Store: s, Maker: library, Build: w.Build, Builders: cmp.Or(c.Finality.Builders, 2), Log: say, Beat: func() { w.Beat("finality") }, Replaced: w.Replaced,
+	keeper := &final.Keeper{Store: s, Maker: library, Build: w.Build, Builders: cmp.Or(c.Finality.Builders, 2), Log: say, Beat: func() { w.Beat("finality") }, Replaced: w.Replaced, Looked: n.Looked, Chains: n.Rises,
 		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
 			return w.Chains[id].Header(ctx, number)
 		},

@@ -222,7 +222,7 @@ func TestTheServerAsksTheWorkerForTheApprovers(t *testing.T) {
 	}
 	for want, by := range map[int]*worker.Worker{http.StatusOK: {Store: m}, http.StatusServiceUnavailable: {Store: noNames{m}}} {
 		var out lockedBuffer
-		stop, err := give("127.0.0.1:0", m, by, log.New(&out, "", 0).Printf)
+		stop, err := give("127.0.0.1:0", m, by, nil, log.New(&out, "", 0).Printf)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -334,6 +334,22 @@ func TestRunStartsAnyway(t *testing.T) {
 		is.Phase = store.Verified
 		if err := m.SetState(ctx, l.Key, is); err != nil {
 			t.Fatal(err)
+		}
+	}
+	if a, err := http.Get("http://" + at + "/metrics"); err != nil || a.StatusCode != http.StatusOK {
+		t.Errorf("the numbers: %v %v", a, err)
+	} else {
+		raw, _ := io.ReadAll(a.Body)
+		a.Body.Close()
+		for _, want := range []string{"certen_outcome_store_up 1\n", `certen_outcome_legs{chain="84532",state="`, `certen_outcome_last_round_timestamp_seconds{part="chain 11155111"} `} {
+			if !strings.Contains(string(raw), want) {
+				t.Errorf("there is no %s in the numbers:\n%s", want, raw)
+			}
+		}
+		for _, secret := range []string{tx, is.File[2:], s.Kernel.Hex()[2:], "acc://", "http"} {
+			if strings.Contains(strings.ToLower(string(raw)), strings.ToLower(secret)) {
+				t.Errorf("the numbers tell of %s", secret)
+			}
 		}
 	}
 	stop()

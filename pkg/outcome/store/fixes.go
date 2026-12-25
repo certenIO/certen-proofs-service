@@ -106,6 +106,9 @@ func (m *Memory) LandFix(_ context.Context, c WriteBack, pushes ...[]byte) error
 		was = &m.fixes[len(m.fixes)-1]
 	}
 	was.State, was.Tx, was.Position, was.Receipt = Landed, c.Tx, c.Position, bytes.Clone(c.Receipt)
+	if len(was.Envelope) > 0 {
+		m.wrote = now()
+	}
 	m.tell(c.Key, pushes)
 	return nil
 }

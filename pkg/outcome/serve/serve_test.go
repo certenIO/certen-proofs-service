@@ -39,6 +39,28 @@ func (b *broken) Accepted(c context.Context, h string) ([]byte, error) {
 	return b.Source.Accepted(c, h)
 }
 
+type metered struct {
+	Source
+	h http.Handler
+}
+
+func (m metered) Metrics() http.Handler { return m.h }
+
+// The numbers stand at /metrics when there are any.
+func TestNumbersAreGiven(t *testing.T) {
+	numbers := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "a 1") })
+	for name, x := range map[string]struct {
+		s    Source
+		code int
+	}{"with": {metered{store.NewMemory(), numbers}, 200}, "without": {metered{store.NewMemory(), nil}, 404}, "a source without them": {store.NewMemory(), 404}} {
+		w := httptest.NewRecorder()
+		Handler(x.s, t.Logf).ServeHTTP(w, httptest.NewRequest("GET", "http://x/metrics", nil))
+		if w.Code != x.code || x.code == 200 && w.Body.String() != "a 1" {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestEvidenceIsGiven(t *testing.T) {
 	ctx, raw := context.Background(), []byte(`{"format":"zkev-file/1"}`)
 	core, file := evidence.Hash([]byte("core")), evidence.Hash(raw)

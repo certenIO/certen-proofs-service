@@ -19,6 +19,8 @@
 // by a Merkle proof from the state root of that block (T-213). Zero is an answer by proof as well. When no node gives the proofs, that is 503: ask again.
 // The proofs of all slots that were asked about come into the newest file as its addition `slots`, once that file has a finality level of 2 or 3: then it is another file.
 //
+//	GET /metrics                                  numbers for Prometheus (package numbers)
+//
 // It reads only, and it names no payment: who may see what is decided by the gateway. It belongs on an inner network. 404 is said only when the store has
 // answered; anything else is 503, so that a fault never reads as "there is none".
 package serve
@@ -54,6 +56,11 @@ type Source interface {
 // Prover is a Source that can ask the chains, too.
 type Prover interface {
 	Slots(ctx context.Context, core string, k store.Key, want map[common.Address][]common.Hash) (store.Block, map[common.Address]map[common.Hash]common.Hash, error)
+}
+
+// Metered is a Source with numbers for Prometheus, given at /metrics. They name no payment and nobody.
+type Metered interface {
+	Metrics() http.Handler
 }
 
 const slow = 10 * time.Second
@@ -121,6 +128,11 @@ func Handler(s Source, log func(string, ...any)) http.Handler {
 		}
 	}
 	mux := http.NewServeMux()
+	if m, ok := s.(Metered); ok {
+		if h := m.Metrics(); h != nil {
+			mux.Handle("GET /metrics", h)
+		}
+	}
 	mux.HandleFunc("GET /v1/evidence/{hash}/files", func(w http.ResponseWriter, r *http.Request) {
 		answer(w, r, func(ctx context.Context, core string) ([]byte, string, error) {
 			file, err := s.Whole(ctx, core)

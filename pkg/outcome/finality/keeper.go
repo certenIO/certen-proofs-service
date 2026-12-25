@@ -38,6 +38,9 @@ type Keeper struct {
 	Log      func(string, ...any)
 	Now      func() time.Time
 	Beat     func()
+	// Looked hears of each of Chains, after a pass, that all its legs were gone through without a fault. A proof that is waited for is none.
+	Looked func(chain uint64)
+	Chains []uint64
 
 	mu    sync.Mutex
 	units map[unit]*progress
@@ -58,7 +61,7 @@ type unit struct {
 type progress struct {
 	have  bool
 	next  time.Time
-	wait  time.Duration
+	wait  time.Duration // 0 but after a fault
 	why   string
 	check time.Time
 }
@@ -144,7 +147,7 @@ func (k *Keeper) Pass(ctx context.Context) error {
 	lines := store.ByLeg(list)
 	var wants []*want
 	var due []job
-	seen := map[unit]bool{}
+	seen, bad := map[unit]bool{}, map[uint64]bool{}
 	for _, l := range legs {
 		levels := k.Maker.Levels(l.ChainID)
 		if at, ok := k.done[l.Key]; len(levels) == 0 || ok && k.now().Sub(at.at) < audit && len(lines[l.Key]) == 0 && slots[at.core] == k.slots[at.core] {
@@ -168,12 +171,15 @@ func (k *Keeper) Pass(ctx context.Context) error {
 				return ctx.Err()
 			}
 			k.Log("finality of %s: %v", worker.Subject(l.Key), err)
+			bad[l.ChainID] = true
 			continue
 		}
 		if err := k.safely(func() error { return k.join(ctx, w, slots[s.Evidence]) }); err != nil && ctx.Err() == nil {
 			k.Log("the storage slots of %s: %v", worker.Subject(l.Key), err)
+			bad[l.ChainID] = true
 		}
 		if w.row.Level >= w.top || len(w.row.Blocks) == 0 {
+			bad[l.ChainID] = bad[l.ChainID] || k.file(s.Evidence).wait > 0
 			if w.row.Level >= w.top && k.now().Sub(k.file(s.Evidence).check) < audit {
 				k.done[l.Key] = ready{k.now(), s.Evidence}
 			}
@@ -201,6 +207,20 @@ func (k *Keeper) Pass(ctx context.Context) error {
 		}
 		if err := k.safely(func() error { return k.rise(ctx, w) }); err != nil && ctx.Err() == nil {
 			k.Log("finality of %s: %v", worker.Subject(w.leg.Key), err)
+			bad[w.leg.ChainID] = true
+		}
+	}
+	for _, w := range wants { // what failed is tried again later, and until then it is a fault
+		bad[w.leg.ChainID] = bad[w.leg.ChainID] || k.file(w.is.Evidence).wait > 0
+		for _, b := range w.row.Blocks {
+			for _, u := range k.missing(w.leg.ChainID, b.Hash, k.Maker.Levels(w.leg.ChainID)) {
+				bad[w.leg.ChainID] = bad[w.leg.ChainID] || k.of(u).wait > 0
+			}
+		}
+	}
+	for _, id := range k.Chains {
+		if ctx.Err() == nil && !bad[id] && k.Looked != nil {
+			k.Looked(id)
 		}
 	}
 	return ctx.Err()

@@ -142,7 +142,7 @@ func (p *Postgres) State(ctx context.Context, k Key) (s State, err error) {
 		err = ErrAbsent
 	}
 	if err == nil {
-		err = s.readEffects(effect)
+		err = s.ReadEffects(effect)
 	}
 	return s, err
 }
@@ -156,7 +156,8 @@ func (s State) effectsText() string {
 	return strings.Join([]string{s.Effect, cmp.Or(s.Declaration, "-"), cmp.Or(s.Unmet, "-"), cmp.Or(s.Why, "-")}, " ")
 }
 
-func (s *State) readEffects(text string) error {
+// ReadEffects reads the column.
+func (s *State) ReadEffects(text string) error {
 	x := strings.Split(text, " ")
 	if len(x) == 1 {
 		s.Effect = text

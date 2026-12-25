@@ -226,6 +226,34 @@ func TestOneBlockShortIsNoLevel(t *testing.T) {
 	}
 }
 
+// A look counts when nothing of the chain failed, also while a proof is waited for. What failed counts until it is made.
+func TestALookWithoutAFault(t *testing.T) {
+	w := begin(t)
+	k := w.keeper("one")
+	var seen []uint64
+	k.Chains, k.Looked = []uint64{84532, 421614}, func(id uint64) { seen = append(seen, id) }
+	look := func(name string, after time.Duration, want ...uint64) {
+		t.Helper()
+		seen, w.now = nil, w.now.Add(after)
+		w.pass(k)
+		if !slices.Equal(seen, want) {
+			t.Errorf("%s: %v, want %v", name, seen, want)
+		}
+	}
+	w.eta = w.now.Add(time.Minute)
+	look("it waits for the chain", 0, 84532, 421614)
+	was := k.Header
+	k.Header = func(context.Context, uint64, uint64) (*types.Header, error) { return nil, errors.New("away") }
+	look("the chain is away", 10*time.Minute, 421614)
+	look("and nothing is due", time.Second, 421614)
+	k.Header, w.refuse, w.open[2], w.open[3] = was, true, true, true
+	look("the verifier refuses the file", 10*time.Minute, 421614)
+	look("and is not asked again yet", time.Second, 421614)
+	w.refuse = false
+	look("it is made", 10*time.Minute, 84532, 421614)
+	w.has(3)
+}
+
 func TestOnlyWhatTheSeparateVerifierConfirms(t *testing.T) {
 	w := begin(t)
 	w.open[2], w.open[3], w.refuse = true, true, true

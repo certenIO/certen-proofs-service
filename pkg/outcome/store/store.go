@@ -267,13 +267,16 @@ type Memory struct {
 
 	corrections []Correction
 	fixes       []WriteBack // of corrections, on the account
+
+	found map[Key]time.Time // when a leg came in
+	wrote time.Time         // when an entry that was claimed here was last read back
 }
 
 type trouble struct{ since, alarmed time.Time }
 
 // NewMemory is an empty one.
 func NewMemory() *Memory {
-	return &Memory{accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
+	return &Memory{found: map[Key]time.Time{}, accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
 		finality: map[string]Finality{}, proofs: map[string][]byte{}, slots: map[string][]byte{}, approvers: map[string]*question{}, captures: finality.NewMemCaptureStore()}
 }
 
@@ -284,7 +287,7 @@ func (m *Memory) AddLeg(_ context.Context, l Leg) error {
 	defer m.mu.Unlock()
 	was, ok := m.states[l.Key]
 	if !ok {
-		m.legs, m.states[l.Key] = append(m.legs, l), State{}
+		m.legs, m.states[l.Key], m.found[l.Key] = append(m.legs, l), State{}, now()
 	} else if i := slices.IndexFunc(m.legs, func(x Leg) bool { return x.Key == l.Key }); unfinished(was.Phase) && l.Operators >= m.legs[i].Operators {
 		m.legs[i] = l
 	}

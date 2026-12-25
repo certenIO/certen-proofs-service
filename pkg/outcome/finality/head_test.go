@@ -102,4 +102,12 @@ func TestHeadBeyondThePins(t *testing.T) {
 	if !errors.As(err, &c) || c.PendingState().Reason != "finality_ledger_incomplete" {
 		t.Fatal(err)
 	}
+	// End is the first second of that period, by the clock of the beacon chain: genesis 2022-06-20 14:00:00 UTC, and 8192 slots of 12 seconds for each period.
+	p, err := Pins("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at, err := End(p); err != nil || at.Unix() != 1655733600+(1445+65)*8192*12 {
+		t.Fatal(at, err)
+	}
 }

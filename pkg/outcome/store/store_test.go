@@ -34,6 +34,7 @@ func TestMemory(t *testing.T) {
 	corrections(t, store.NewMemory())
 	fixes(t, store.NewMemory())
 	rebuilt(t, store.NewMemory())
+	numbers(t, store.NewMemory())
 }
 
 // TestPostgres makes a schema and a login of its own in the database of CERTEN_TEST_DB, and takes both away again. The login may write what the
@@ -167,6 +168,7 @@ func TestPostgres(t *testing.T) {
 	corrections(t, p)
 	fixes(t, p)
 	rebuilt(t, p)
+	numbers(t, p)
 	// The database itself keeps the chain of corrections whole, also when two programs pass the store's own look at the same time.
 	if _, err := one.ExecContext(ctx, `INSERT INTO kernel_correction_entries (chain_id, kernel, kind, tx_hash, evidence_sha256, corrects, state, account, worker, entry, entry_hash, envelope, envelope_tx, expire,
 			accumulate_tx, position, receipt)
