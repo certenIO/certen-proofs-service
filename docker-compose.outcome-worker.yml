@@ -7,6 +7,10 @@
 # How hard the free nodes are used is set for each chain, in requests a second to each provider (2 when it is missing, 10 on Adiri):
 #   "chains": [{"chainId": 11155111, "from": 1, "requestsPerSecond": 2, "providers": [{"operator": "...", "url": "..."}, {"operator": "...", "url": "..."}]}]
 # The proofs of finality have their own: "finality": {"requestsPerSecond": 1}. A slow rate makes outcomes late and loses none.
+# When the log says that requestsPerSecond is low for the work, raise it. Adiri takes no less than 2.
+#
+# A new version: stop the old worker, run `schemamigrate -outcome`, start the new one. Back to an older version: an older one refuses a config with a word that it does
+# not know, so take `requestsPerSecond` out of the chains first when it is from before that setting. The database stays as it is.
 services:
   outcome-verifier:
     image: ${OUTCOME_IMAGE:?the image of Dockerfile.outcome-worker}
