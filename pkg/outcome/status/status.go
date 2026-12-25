@@ -233,8 +233,10 @@ func (s *Sender) Pass(ctx context.Context) error {
 	stuck, silent, untaken := map[store.Key]bool{}, map[store.Key]bool{}, map[store.Key]bool{}
 	for _, p := range waiting {
 		subject, correction, behind := Subject(p.Key), corrects(p.Body), stuck
+		older := fmt.Sprintf("the status of leg %s on chain %d", p.TxHash, p.ChainID) // as versions before this one named it, for all kernels of the chain
 		if correction {
-			subject, behind = fmt.Sprintf("the correction of leg %s on chain %d", p.TxHash, p.ChainID), untaken
+			subject, behind = "the correction of "+named(p.Key), untaken
+			older = strings.Replace(older, "status", "correction", 1)
 		}
 		if behind[p.Key] || correction && silent[p.Key] {
 			behind[p.Key] = true
@@ -255,7 +257,7 @@ func (s *Sender) Pass(ctx context.Context) error {
 				maps.DeleteFunc(s.later, func(_ int64, w wait) bool { return !w.refused })
 			}
 			s.failed = 0
-			if err := errors.Join(s.store.TroubleOver(ctx, subject, otherFacts), s.store.TroubleOver(ctx, "the gateway")); err != nil { // what was refused stays so
+			if err := errors.Join(s.store.TroubleOver(ctx, subject, otherFacts), s.store.TroubleOver(ctx, older, otherFacts), s.store.TroubleOver(ctx, "the gateway")); err != nil { // what was refused stays so
 				return err
 			}
 			end := store.Taken // also when it was known already
@@ -306,8 +308,11 @@ func (s *Sender) Pass(ctx context.Context) error {
 const otherFacts = "other_facts"
 
 // Subject names the messages of a leg, as the alarms do.
-func Subject(k store.Key) string {
-	return fmt.Sprintf("the status of leg %s on chain %d", k.TxHash, k.ChainID)
+func Subject(k store.Key) string { return "the status of " + named(k) }
+
+// named has the kernel too, for a payment may have legs to two kernels of one chain.
+func named(k store.Key) string {
+	return fmt.Sprintf("leg %s of kernel %s on chain %d, kind %d", k.TxHash, k.Kernel, k.ChainID, k.Kind)
 }
 
 // refused: the answer is about this message, and not about the gateway or the credential.

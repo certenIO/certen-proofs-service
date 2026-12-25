@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -113,6 +114,71 @@ func TestWhatIsRefusedKeepsNothingBack(t *testing.T) {
 				t.Fatalf("refused: %q, %d of them are named to a person, %d alarms are open: %q", refused, calls, open, heard)
 			}
 		})
+	}
+}
+
+// A message waits for its next time, and only then the correction comes. When the gateway has refused the message the correction goes at once; when nobody answered it waits.
+func TestACorrectionWaitsForAnAnswerOnly(t *testing.T) {
+	is := not
+	is.Phase, is.File = store.Verified, hash("f0")
+	for code, want := range map[int]string{400: "aa corrected", 503: ""} {
+		g := &gateway{codes: map[string]int{"aa observed": code}, seen: map[string]bool{}}
+		srv := httptest.NewServer(g)
+		defer srv.Close()
+		s, now, l := store.NewMemory(), time.Now(), leg("aa")
+		put(t, s, l, ran)
+		sender, err := NewSender(srv.URL, "k", s, t.Logf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender.now = func() time.Time { return now }
+		if err := sender.Pass(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(s.PutFile(ctx, is.File, []byte("x")), s.Correct(ctx, store.Correction{Key: l.Key, About: store.Outcome, Number: is.Block, Hash: is.BlockHash, State: &is},
+			Correction(l, legs, ran, store.Change{State: is, Number: 42, Hash: hash("b1"), Found: hash("b9")}, 1, "")...)); err != nil {
+			t.Fatal(err)
+		}
+		g.got = nil
+		if err := sender.Pass(ctx); err != nil || strings.Join(g.got, ",") != want {
+			t.Errorf("after %d: %q %v, want %q", code, g.got, err, want)
+		}
+	}
+}
+
+// A payment may have legs to two kernels of one chain. Each has troubles of its own, and what an older version noted for both ends when the message is taken.
+func TestTwoKernelsOfOneChain(t *testing.T) {
+	a, b := leg("aa"), leg("aa")
+	b.Kernel = "0x" + strings.Repeat("5b", 20)
+	if Subject(a.Key) == Subject(b.Key) {
+		t.Fatal(Subject(a.Key))
+	}
+	g := &gateway{seen: map[string]bool{}}
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	s := store.NewMemory()
+	put(t, s, a, ran)
+	old := fmt.Sprintf("the status of leg %s on chain %d", a.TxHash, a.ChainID)
+	for _, x := range [][2]string{{old, "no_answer"}, {old, otherFacts}, {Subject(a.Key), "no_answer"}, {Subject(b.Key), "no_answer"}} {
+		if _, err := s.Trouble(ctx, x[0], x[1], time.Now(), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sender, err := NewSender(srv.URL, "k", s, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var left []string
+	list, _ := s.Troubles(ctx)
+	for _, x := range list {
+		left = append(left, x.Subject+" "+x.Kind)
+	}
+	slices.Sort(left)
+	if want := []string{Subject(b.Key) + " no_answer", old + " " + otherFacts}; !slices.Equal(left, slices.Sorted(slices.Values(want))) {
+		t.Fatalf("%q", left)
 	}
 }
 
