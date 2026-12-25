@@ -190,14 +190,18 @@ func TestAVerifierThatDoesNotAnswerIsAskedAgain(t *testing.T) {
 	k := w.keeper("one")
 	w.pass(k)
 	want := w.put(1)
-	was := k.Rests
+	was, tried := k.Rests, 0
 	k.Rests = func(context.Context, []byte, store.Leg, store.State) ([]worker.Rests, error) {
+		tried++
 		return nil, errors.New("no answer")
 	}
 	w.now = w.now.Add(time.Minute)
 	w.pass(k)
 	if w.holds(3) != "" {
 		t.Fatal("not confirmed")
+	}
+	if w.pass(k); tried != 1 {
+		t.Fatalf("asked %d times without a pause", tried)
 	}
 	k.Rests, w.now = was, w.now.Add(2*time.Minute)
 	w.pass(k)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -159,6 +160,27 @@ func TestWhatSlotsHeldAfterTheBlockOfALeg(t *testing.T) {
 	truth("and it is made again")
 	if !bytes.Equal(kept(), whole) {
 		t.Error("it is another proof")
+	}
+	var good evidence.Slots
+	if err := json.Unmarshal(whole, &good); err != nil {
+		t.Fatal(err)
+	}
+	for i := range good.Nodes { // the next question is about a slot that is not named yet, and does not bring the lost node back
+		one := good
+		one.Nodes = slices.Delete(slices.Clone(good.Nodes), i, i+1)
+		raw, err := evidence.Bytes(&one)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := x.Store.PutSlotProof(ctx, core, raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, got, err := x.Slots(ctx, core, k, map[common.Address][]common.Hash{nobody: {never}}); err != nil || len(got[nobody]) != 1 || got[nobody][never] != (common.Hash{}) {
+			t.Fatalf("node %d of the kept proof is lost, and another slot is asked: %v %v", i, got, err)
+		}
+	}
+	if err := x.Store.PutSlotProof(ctx, core, whole); err != nil {
+		t.Fatal(err)
 	}
 	pruned(gone)
 	want = map[common.Address][]common.Hash{at: {{31: 9}, slot, slot}} // the nodes that are kept show this one too, and then the file has to name it
