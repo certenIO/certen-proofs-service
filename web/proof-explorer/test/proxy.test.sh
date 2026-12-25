@@ -5,7 +5,7 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/.."
 name=explorer-proxy-test-$$ net=explorer-proxy-test-$$
-done_() { docker rm -f "$name-web" "$name-api" >/dev/null 2>&1 || true; docker network rm "$net" >/dev/null 2>&1 || true; docker rmi -f "$name" >/dev/null 2>&1 || true; }
+done_() { docker rm -f "$name-other" "$name-web" "$name-api" >/dev/null 2>&1 || true; docker network rm "$net" >/dev/null 2>&1 || true; docker rmi -f "$name" >/dev/null 2>&1 || true; }
 trap done_ EXIT
 docker build -q -t "$name" . >/dev/null
 docker network create --subnet "${SUBNET:-10.213.78.0/24}" "$net" >/dev/null
@@ -46,6 +46,16 @@ for path in /metrics /health /v1/evidence/x "/api/v1/kernel/evidence/$h/0/level%
   is "not passed on: $path" "$(ask --path-as-is "${login[@]}" "http://localhost$path" | grep -c '"GET"\|"POST"' || true)" 0
 done
 for method in POST PUT DELETE; do is "$method" "$(code "${login[@]}" -X "$method" "$at/kernel/evidence/$h/0/level")" 403; done
+# One client that asks without end is held back, whatever address it names. Another one is not, and the service has not heard the rest.
+docker exec "$name-web" sh -c "for i in \$(seq 150); do curl -s -o /dev/null -w '%{http_code}\n' -H 'X-Forwarded-For: 10.9.8.'\$i -H 'X-Real-IP: 10.9.8.'\$i $at/kernel/evidence/$h/0/level; done; curl -s -D - $at/kernel/evidence/$h/0/level" >"${TMPDIR:-/tmp}/$name" # 401: it reached the service
+passed=$(grep -c '^401' "${TMPDIR:-/tmp}/$name" || true) held=$(grep -c '^429' "${TMPDIR:-/tmp}/$name" || true)
+told=$(grep -ciE '^HTTP/1.1 429|^Retry-After: 30|"code":"RATE_LIMITED"' "${TMPDIR:-/tmp}/$name" || true)
+rm -f "${TMPDIR:-/tmp}/$name"
+is "of 150 questions at once $passed pass, $held are held back" "$([ $((passed + held)) = 150 ] && [ "$passed" -ge 20 ] && [ "$held" -ge 50 ] && echo right)" right
+is 'what it is told' "$told" 3
+is 'the pages, for the same client' "$(code http://localhost/kernel/$h)" 200
+other=$(docker run --rm --name "$name-other" --network "$net" node:18-alpine wget -S -O /dev/null --header "Authorization: $secret" "http://$name-web/api/v1/kernel/evidence/$h/0/level" 2>&1 || true)
+is 'another client meanwhile' "$(grep -c 'HTTP/1.1 200' <<<"$other")" 1
 is 'the token in the log' "$(docker logs "$name-web" 2>&1 | grep -c 't0ken' || true)" 0
 is 'the questions in the log' "$(docker logs "$name-web" 2>&1 | grep -c "\"GET /api/v1/intent/kernel:$h/lifecycle HTTP/1.1\" 200" || true)" 1
 exit "$bad"
