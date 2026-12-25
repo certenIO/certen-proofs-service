@@ -65,33 +65,40 @@ func (p *Postgres) Whole(ctx context.Context, core string) (file string, err err
 }
 
 // Accepted gives the bytes of a file that the separate verifier has accepted: the own one of a leg whose evidence is verified, or one with finality of
-// its core, and so of a corrected outcome. One with finality is given for ever, also when a newer one took its place: somebody may have kept its hash. ErrAbsent for every
-// other, also when the store has it.
+// its core, and so of a corrected outcome. One with finality is given for ever, also when a newer one took its place: somebody may have kept its hash. The file that the row
+// of a core names counts as well: an older version of the program, which knows no list of these files, may have written it. ErrAbsent for every other, also when the store has it.
 func (m *Memory) Accepted(_ context.Context, file string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, s := range m.states {
-		if slices.Contains(passed, s.Phase) && file != "" && (s.File == file || s.Evidence != "" && m.accepted[file] == s.Evidence) {
+		if slices.Contains(passed, s.Phase) && file != "" && (s.File == file || s.Evidence != "" && m.shown(file, s.Evidence)) {
 			if raw, ok := m.files["file/"+file]; ok {
 				return raw, nil
 			}
 		}
 	}
 	for _, c := range m.corrections {
-		if raw, ok := m.files["file/"+file]; ok && c.State != nil && (c.State.File == file || m.accepted[file] == c.State.Evidence) {
+		if raw, ok := m.files["file/"+file]; ok && c.State != nil && (c.State.File == file || m.shown(file, c.State.Evidence)) {
 			return raw, nil
 		}
 	}
 	return nil, ErrAbsent
 }
 
+// shown says whether this is a file with finality of a core.
+func (m *Memory) shown(file, core string) bool {
+	return m.accepted[file] == core || m.finality[core].File == file
+}
+
 // Accepted is that of Memory.
 func (p *Postgres) Accepted(ctx context.Context, file string) (raw []byte, err error) {
-	err = p.db.QueryRowContext(ctx, `SELECT e.bytes FROM kernel_evidence e WHERE e.sha256 = $1 AND (
+	err = p.db.QueryRowContext(ctx, `WITH shown AS (SELECT file_sha256, evidence_sha256 FROM kernel_accepted_files WHERE file_sha256 = $1
+			UNION ALL SELECT file_sha256, evidence_sha256 FROM kernel_leg_finality WHERE file_sha256 = $1)
+		SELECT e.bytes FROM kernel_evidence e WHERE e.sha256 = $1 AND (
 		EXISTS (SELECT 1 FROM kernel_leg_outcomes o WHERE o.file_sha256 = $1 AND o.phase IN ($2, $3, $4)) OR
-		EXISTS (SELECT 1 FROM kernel_accepted_files f JOIN kernel_leg_outcomes o ON o.evidence_sha256 = f.evidence_sha256 WHERE f.file_sha256 = $1 AND o.phase IN ($2, $3, $4)) OR
+		EXISTS (SELECT 1 FROM shown f JOIN kernel_leg_outcomes o ON o.evidence_sha256 = f.evidence_sha256 WHERE o.phase IN ($2, $3, $4)) OR
 		EXISTS (SELECT 1 FROM kernel_outcome_corrections c WHERE c.file_sha256 = $1) OR
-		EXISTS (SELECT 1 FROM kernel_accepted_files f JOIN kernel_outcome_corrections c ON c.evidence_sha256 = f.evidence_sha256 WHERE f.file_sha256 = $1))`,
+		EXISTS (SELECT 1 FROM shown f JOIN kernel_outcome_corrections c ON c.evidence_sha256 = f.evidence_sha256))`,
 		file, passed[0], passed[1], passed[2]).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrAbsent

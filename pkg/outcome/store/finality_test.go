@@ -70,6 +70,10 @@ func finals(t *testing.T, s store.Store) {
 		t.Fatalf("%+v", got)
 	}
 	serves(better)
+	// An older version of the program writes this row and knows no list of the files that are given. What the row names is given all the same.
+	ok(s.Disown(ctx, f.File))
+	serves(better)
+	ok(s.SetFinality(ctx, f))
 	if is, err := s.State(ctx, l.Key); err != nil || is.File != evidence.Hash(file) || is.Evidence != core {
 		t.Fatalf("the leg has changed: %+v %v", is, err)
 	}
