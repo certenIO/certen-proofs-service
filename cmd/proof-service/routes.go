@@ -22,6 +22,8 @@ type service struct {
 	seen       *server.Viewer
 	identities server.IdentityProofs
 	evidence   func(ctx context.Context, sha string) ([]byte, error)
+	level      func(ctx context.Context, core string) (server.Level, error)
+	asked      *requests
 	logger     *log.Logger
 }
 
@@ -63,11 +65,14 @@ func routes(x service) []route {
 		txCenterHandlers.WithKernelPayments(x.seen)
 		lifecycleHandlers.WithKernelPayments(x.seen)
 		recordHandlers.WithKernelPayments(x.seen)
-		evidenceHandlers = server.NewEvidenceHandlers(x.seen, x.evidence, logger)
+		evidenceHandlers = server.NewEvidenceHandlers(x.seen, x.evidence, logger).WithLevels(x.level)
 	}
 
 	var out []route
 	serve := func(pattern string, handle http.HandlerFunc) { out = append(out, route{pattern, handle}) }
+
+	// Numbers for Prometheus, by the same rule as /health: without a login (authIsPublicPath), for they name nobody
+	serve("/metrics", x.asked.give)
 
 	// Health check endpoint
 	serve("/health", func(w http.ResponseWriter, r *http.Request) {

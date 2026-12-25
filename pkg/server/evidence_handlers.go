@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,17 +57,45 @@ func EvidenceFrom(address string) (func(ctx context.Context, sha string) ([]byte
 	}, nil
 }
 
+// Level says which file about an outcome has the highest finality, and how high it is: 1 is included, 2 and 3 are those of the chain's finality rules.
+type Level struct {
+	File  string `json:"file"` // its bare hash
+	Level uint8  `json:"finalityLevel"`
+}
+
+// LevelsFrom asks the same address as from (EvidenceFrom) for the newest file about a core, whose bare hash is given.
+func LevelsFrom(from func(ctx context.Context, path string) ([]byte, error)) func(ctx context.Context, core string) (Level, error) {
+	return func(ctx context.Context, core string) (l Level, err error) {
+		raw, err := from(ctx, core+"/files")
+		if err == nil {
+			err = json.Unmarshal(raw, &l)
+		}
+		if err == nil && (!bareTx.MatchString(l.File) || l.Level < 1 || l.Level > 3) {
+			err = errors.New("the outcome worker names no file, or no level")
+		}
+		return l, err
+	}
+}
+
 // EvidenceHandlers give the evidence file of a leg: GET /api/v1/kernel/evidence/{transaction hash}/{leg index}. With it anybody checks the outcome
-// offline (`certen-verify FILE`, of @certen.io/proof-verify).
+// offline (`certen-verify FILE`, of @certen.io/proof-verify). That file is the leg's own and never changes. The same path with /newest behind it gives the file about the
+// same outcome that has the highest finality until now, and with /level what level that one has.
 type EvidenceHandlers struct {
 	payments *Viewer // nil: not known here
 	file     func(ctx context.Context, sha string) ([]byte, error)
+	level    func(ctx context.Context, core string) (Level, error) // nil: not known here
 	logger   *log.Logger
+}
+
+// WithLevels takes the source of the finality levels.
+func (h *EvidenceHandlers) WithLevels(level func(ctx context.Context, core string) (Level, error)) *EvidenceHandlers {
+	h.level = level
+	return h
 }
 
 // NewEvidenceHandlers takes the source of the payments, and of the files. Without one of them the route refuses by name.
 func NewEvidenceHandlers(p KernelPayments, file func(ctx context.Context, sha string) ([]byte, error), logger *log.Logger) *EvidenceHandlers {
-	return &EvidenceHandlers{viewer(p), file, logger}
+	return &EvidenceHandlers{payments: viewer(p), file: file, logger: logger}
 }
 
 var bareTx = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -78,12 +107,13 @@ func (h *EvidenceHandlers) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tx, index, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/api/v1/kernel/evidence/"), "/")
+	index, which, more := strings.Cut(index, "/")
 	n, err := strconv.Atoi(index)
-	if tx = strings.TrimPrefix(strings.ToLower(tx), lifecycle.IntentIDPrefix); err != nil || n < 0 || !bareTx.MatchString(tx) {
-		refuse(w, http.StatusBadRequest, "INVALID_PATH", "The path is a transaction hash and the index of a leg")
+	if tx = strings.TrimPrefix(strings.ToLower(tx), lifecycle.IntentIDPrefix); err != nil || n < 0 || !bareTx.MatchString(tx) || more && which != "newest" && which != "level" {
+		refuse(w, http.StatusBadRequest, "INVALID_PATH", "The path is a transaction hash and the index of a leg, and may end in /newest or /level")
 		return
 	}
-	if h.payments == nil || h.file == nil {
+	if h.payments == nil || h.file == nil || more && h.level == nil {
 		refuse(w, http.StatusServiceUnavailable, "KERNEL_EVIDENCE_NOT_CONFIGURED", "This service cannot give evidence files")
 		return
 	}
@@ -101,6 +131,24 @@ func (h *EvidenceHandlers) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sha := strings.TrimPrefix(p.Legs[n].FileSHA256, "0x")
+	if more {
+		var is Level
+		if is, err = h.level(r.Context(), strings.TrimPrefix(p.Legs[n].CoreSHA256, "0x")); err != nil {
+			h.logger.Printf("Error reading the finality level of leg %d of %s: %v", n, tx, err)
+			refuse(w, http.StatusServiceUnavailable, "KERNEL_EVIDENCE_UNAVAILABLE", "The outcome of this leg is proven, and its evidence cannot be read now")
+			return
+		}
+		if which == "level" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "private, no-store")
+			_ = json.NewEncoder(w).Encode(struct {
+				Level uint8  `json:"finality_level"`
+				File  string `json:"file_sha256"`
+			}{is.Level, "0x" + is.File})
+			return
+		}
+		sha = is.File
+	}
 	raw, err := h.file(r.Context(), sha)
 	if sum := sha256.Sum256(raw); err == nil && hex.EncodeToString(sum[:]) != sha {
 		err = errors.New("the file that was given has another hash")

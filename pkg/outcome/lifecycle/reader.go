@@ -63,14 +63,15 @@ type row struct {
 	operators      int
 	found, updated time.Time
 	leg            Leg
-	core           string // also of a leg that is not proven
+	core           string      // also of a leg that is not proven
+	effect         store.State // the effects of the outcome that holds, and nothing else
 }
 
 // read takes the rows in one statement, so that a payment of several legs is read at one moment. only is nil for all.
 func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 	// entry_tx came with the writer. On a database that does not have the column yet, the name means that of none, and is NULL.
 	rows, err := r.DB.QueryContext(ctx, `SELECT tx_hash, kind::text, leg_index, chain_id::text, kernel, COALESCE(phase, 'waiting'), COALESCE(hold_reason, ''), COALESCE(status, ''), COALESCE(reason, ''),
-			COALESCE(evm_tx, ''), COALESCE((SELECT entry_tx FROM (SELECT o.*) i), ''), COALESCE(evidence_sha256, ''), COALESCE(file_sha256, ''), final, accumulate_operators, created_at, updated_at
+			COALESCE(evm_tx, ''), COALESCE((SELECT entry_tx FROM (SELECT o.*) i), ''), COALESCE(evidence_sha256, ''), COALESCE(file_sha256, ''), final, accumulate_operators, created_at, updated_at, COALESCE(effects, '')
 		FROM kernel_leg_outcomes o CROSS JOIN (SELECT NULL::text AS entry_tx) none WHERE $1::text[] IS NULL OR tx_hash = ANY($1::text[]) ORDER BY tx_hash, leg_index`, pq.Array(only))
 	if err != nil {
 		return nil, fmt.Errorf("the outcome worker's database: %w", err)
@@ -79,10 +80,14 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 	var all []row
 	for rows.Next() {
 		var x row
+		var effect string
 		l := &x.leg
 		if err := rows.Scan(&x.tx, &x.kind, &l.LegIndex, &l.ChainID, &l.Kernel, &l.Phase, &l.HoldReason, &l.Status, &l.Reason, &l.EVMTx, &l.WriteBackTx, &l.CoreSHA256, &l.FileSHA256, &l.Final,
-			&x.operators, &x.found, &x.updated); err != nil {
+			&x.operators, &x.found, &x.updated, &effect); err != nil {
 			return nil, fmt.Errorf("the outcome worker's database: %w", err)
+		}
+		if err := x.effect.ReadEffects(effect); err != nil {
+			return nil, fmt.Errorf("leg %d of %s: %w", l.LegIndex, x.tx, err)
 		}
 		x.core = l.CoreSHA256
 		if !l.Proven() {
@@ -101,8 +106,18 @@ func (r *Reader) read(ctx context.Context, only []string) ([]Payment, error) {
 		if c := corrections[[4]string{x.tx, x.kind, x.leg.ChainID, x.leg.Kernel}]; c != nil {
 			all[i].leg.Corrections = c.told
 			all[i].leg.correct(c.lines, x.core, c.entry, c.rows)
+			if is := store.Stand(store.State{Evidence: x.core}, c.lines).Now; is.Evidence != x.core {
+				all[i].effect = is
+			}
 			if at := c.told[len(c.told)-1].At; at.After(x.updated) {
 				all[i].updated = at
+			}
+		}
+	}
+	for i, x := range all {
+		if x.leg.Proven() {
+			if all[i].leg.Effects, err = effects(x.effect); err != nil {
+				return nil, fmt.Errorf("leg %d of %s: %w", x.leg.LegIndex, x.tx, err)
 			}
 		}
 	}

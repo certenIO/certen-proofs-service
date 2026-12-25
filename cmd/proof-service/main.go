@@ -132,6 +132,7 @@ func main() {
 	}
 	// OUTCOME_EVIDENCE_URL: the inner address on which the outcome worker gives its files.
 	var evidenceFile func(ctx context.Context, sha string) ([]byte, error)
+	var evidenceLevel func(ctx context.Context, core string) (server.Level, error)
 	if v := os.Getenv("OUTCOME_EVIDENCE_URL"); v != "" {
 		if seen == nil {
 			logger.Fatalf("refusing to start: OUTCOME_EVIDENCE_URL needs OUTCOME_DATABASE_URL, which says whose the evidence is")
@@ -139,16 +140,20 @@ func main() {
 		if evidenceFile, err = server.EvidenceFrom(v); err != nil {
 			logger.Fatalf("refusing to start: %v", err)
 		}
+		evidenceLevel = server.LevelsFrom(evidenceFile)
 	}
 
 	// Set up HTTP router
 	mux := http.NewServeMux()
-	for _, r := range routes(service{cfg: cfg, repos: repos, connected: dbClient != nil, seen: seen, identities: identityProofs, evidence: evidenceFile, logger: logger}) {
+	asked := newRequests()
+	list := routes(service{cfg: cfg, repos: repos, connected: dbClient != nil, seen: seen, identities: identityProofs, evidence: evidenceFile, level: evidenceLevel, asked: asked, logger: logger})
+	asked.know(list)
+	for _, r := range list {
 		mux.HandleFunc(r.pattern, r.handle)
 	}
 
 	// Middleware chain (outermost first):
-	//   recover -> auth -> rate-limit -> CORS -> preserve-raw-path -> mux
+	//   count -> recover -> auth -> rate-limit -> CORS -> preserve-raw-path -> mux
 	// recover catches panics; auth short-circuits before CORS and sets the
 	// principal; rate-limit (after auth) exempts the trusted gateway.
 	//
@@ -159,7 +164,7 @@ func main() {
 	// one-time service token and 401s forever.
 	logAuthStatus(logger)
 	startAuthNonceReaper()
-	handler := recoverMiddleware(logger)(
+	handler := asked.over(recoverMiddleware(logger)(
 		authMiddleware(logger)(
 			rateLimitMiddleware(
 				corsMiddleware(cfg.CORSOrigins)(
@@ -167,7 +172,7 @@ func main() {
 				),
 			),
 		),
-	)
+	))
 
 	// Create HTTP server
 	srv := &http.Server{

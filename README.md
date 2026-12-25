@@ -121,6 +121,14 @@ npm run dev
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/health` | Health check endpoint |
+| `GET` | `/metrics` | Requests by route and status, for Prometheus. Open without a login, by the same rule as `/health`; no label names a payment, an account or a caller |
+
+What an operator needs to know of the kernel payments stands at `/metrics` of the outcome worker, on its inner address `evidenceListen` (`:8092` in the examples), which is never
+published: `certen_outcome_*`, for legs by state and the age of the oldest open one, evidence files by finality level, the finality runner's last look at each chain, the days left of
+the finality pins, the writer's last entry, open claims and open corrections. `certen_outcome_store_up 0` means that the numbers from the database are missing, and not that they
+are zero. Without `evidenceListen` the worker gives none.
+
+The proof explorer shows a kernel payment at `/kernel/<intent id or transaction hash>`.
 
 ## Configuration
 
