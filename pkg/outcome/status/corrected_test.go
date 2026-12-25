@@ -1,6 +1,8 @@
 package status
 
 import (
+	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -26,6 +28,116 @@ func TestTheMessageOfACorrection(t *testing.T) {
 	far[1].NotAfter = MaxNumber + 1
 	if Correction(leg("aa"), far, ran, now, 1, "") != nil {
 		t.Error("a number that the gateway cannot read")
+	}
+}
+
+// What the gateway refuses for good stays in the store, and a person is called. It keeps nothing back, least of all the correction that the gateway needs to hear: also
+// after a start, and when an older version of this program has stopped the leg there. What got no answer still keeps back what comes after it.
+func TestWhatIsRefusedKeepsNothingBack(t *testing.T) {
+	is := not
+	is.Phase, is.File = store.Verified, hash("f0")
+	for name, x := range map[string]struct {
+		codes       map[string]int
+		stopped     bool // the message was refused before this program started
+		want, later string
+		refused     string
+	}{
+		"a refused outcome":                          {map[string]int{"aa observed": 409, "aa evidence_built": 409}, false, "aa seen,aa observed,aa evidence_built,aa corrected,aa corrected", "", "observed evidence_built"},
+		"a leg that was stopped by an older version": {map[string]int{"aa evidence_built": 409}, true, "aa evidence_built,aa corrected,aa corrected", "", "observed evidence_built"},
+		"a refused correction":                       {map[string]int{"aa corrected": 409}, false, "aa seen,aa observed,aa evidence_built,aa corrected,aa corrected", "", "corrected corrected"},
+		"one that is not understood":                 {map[string]int{"aa observed": 400}, false, "aa seen,aa observed,aa corrected,aa corrected", "aa observed,aa evidence_built", ""},
+		"one without an answer":                      {map[string]int{"aa observed": 503}, false, "aa seen,aa observed", "aa observed,aa evidence_built,aa corrected,aa corrected", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := &gateway{codes: x.codes, seen: map[string]bool{}}
+			srv := httptest.NewServer(g)
+			defer srv.Close()
+			s, now, heard := store.NewMemory(), time.Now(), []string{}
+			l := leg("aa")
+			put(t, s, l, ran)
+			if err := s.PutFile(ctx, is.File, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			for n := 1; n <= 2; n++ {
+				if err := s.Correct(ctx, store.Correction{Key: l.Key, About: store.Outcome, Number: is.Block, Hash: is.BlockHash, State: &is},
+					Correction(l, legs, ran, store.Change{State: is, Number: 42, Hash: hash("b1"), Found: hash("b9")}, n, "")...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if all, _ := s.Pushes(ctx, l.Key); x.stopped {
+				if err := errors.Join(s.EndPush(ctx, all[0].ID, store.Taken), s.EndPush(ctx, all[1].ID, store.Refused)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sender, err := NewSender(srv.URL, "k", s, func(f string, a ...any) { heard = append(heard, fmt.Sprintf(f, a...)) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			sender.now = func() time.Time { return now }
+			for i, want := range []string{x.want, "", x.later} {
+				if g.got = nil; i == 2 {
+					g.codes, now = nil, now.Add(firstWait)
+				}
+				if err := sender.Pass(ctx); err != nil || strings.Join(g.got, ",") != want {
+					t.Fatalf("pass %d: %q %v, want %q", i, g.got, err, want)
+				}
+			}
+			var refused []string
+			all, _ := s.Pushes(ctx, l.Key)
+			for _, p := range all {
+				if p.End == store.Refused {
+					refused = append(refused, word(p.Body))
+				} else if p.End != store.Taken {
+					t.Errorf("%s waits", p.Body)
+				}
+			}
+			calls := 0
+			for _, h := range heard {
+				if strings.HasPrefix(h, "ALARM") && strings.Contains(h, ": "+otherFacts+": ") && strings.Contains(h, "refused message") {
+					calls++
+				}
+			}
+			list, _ := s.Alarms(ctx)
+			open := 0
+			for _, a := range list {
+				if a.Kind == otherFacts {
+					open++
+				}
+			}
+			sent := len(refused)
+			if x.stopped {
+				sent--
+			}
+			if strings.Join(refused, " ") != x.refused || calls != sent || (open > 0) != (sent > 0) {
+				t.Fatalf("refused: %q, %d of them are named to a person, %d alarms are open: %q", refused, calls, open, heard)
+			}
+		})
+	}
+}
+
+// Whether the gateway shows another outcome than the first one with evidence is read from the messages, and the numbers of later corrections follow the one that says so.
+func TestTheGatewayHasAnotherOutcome(t *testing.T) {
+	push := func(phase, end string) store.Push {
+		return store.Push{Body: []byte(`{"phase":"` + phase + `"}`), End: end}
+	}
+	seen, observed := push("seen", store.Taken), push("observed", store.Refused)
+	upheld := store.Push{Body: Upheld(leg("aa"), legs, not, "")[0]}
+	corrected := store.Push{Body: Correction(leg("aa"), legs, ran, store.Change{State: not, Number: 42, Hash: hash("b1"), Found: hash("b9")}, 1, "")[0]}
+	for i, x := range []struct {
+		said   []store.Push
+		denied bool
+		shift  int
+	}{
+		{nil, false, 0}, {[]store.Push{seen, push("observed", store.Taken)}, false, 0}, {[]store.Push{seen, push("observed", "")}, false, 0}, {[]store.Push{seen, observed}, true, 0},
+		{[]store.Push{push("held", store.Refused)}, false, 0}, {[]store.Push{seen, observed, corrected}, false, 0}, {[]store.Push{seen, observed, upheld}, false, 1},
+		{[]store.Push{seen, observed, upheld, corrected}, false, 1},
+	} {
+		if Denied(x.said) != x.denied || Shift(x.said) != x.shift {
+			t.Errorf("%d: %v %d", i, Denied(x.said), Shift(x.said))
+		}
+	}
+	if !strings.Contains(string(upheld.Body), `"correction":1,"was":{"outcome":"not_executed"`) || !strings.Contains(string(upheld.Body), `"hash":"`+not.BlockHash+`","foundHash":"`+not.BlockHash+`"`) {
+		t.Errorf("%s", upheld.Body)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/entry"
+	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
@@ -272,12 +273,12 @@ func (w *Writer) row(x entry.Said, corrects string) store.WriteBack {
 	return store.WriteBack{Key: x.Key, Account: w.Account, Worker: w.Name, Evidence: x.State.Evidence, Corrects: corrects, Entry: x.Bytes, EntryHash: x.Hash}
 }
 
-// news is what the gateway is to hear when the entry in tx says the outcome with this evidence. An outcome may come back: the last time counts.
-func news(leg store.Leg, own store.State, lines []store.Correction, evidence, tx string) (out [][]byte, err error) {
-	was := own
+// news is what the gateway is to hear when the entry in tx says the outcome with this evidence. An outcome may come back: the last time counts. said is what was told before.
+func news(leg store.Leg, own store.State, lines []store.Correction, evidence, tx string, said []store.Push) (out [][]byte, err error) {
+	was, shift := own, status.Shift(said)
 	for i, x := range store.Stand(own, lines).Changes {
 		if x.State.Evidence == evidence {
-			if out, err = worker.Correction(leg, was, x, i+1, tx); err != nil {
+			if out, err = worker.Correction(leg, was, x, i+1+shift, tx); err != nil {
 				return nil, err
 			}
 		}
@@ -289,11 +290,11 @@ func news(leg store.Leg, own store.State, lines []store.Correction, evidence, tx
 // toldOf tells the gateway which entry says what holds, unless it was told.
 func (w *Writer) toldOf(ctx context.Context, k store.Key, evidence, tx string, lines []store.Correction) error {
 	return w.with(ctx, k, func(leg store.Leg, own store.State) error {
-		out, err := news(leg, own, lines, evidence, tx)
+		said, err := w.Store.Pushes(ctx, k)
 		if err != nil {
 			return err
 		}
-		said, err := w.Store.Pushes(ctx, k)
+		out, err := news(leg, own, lines, evidence, tx, said)
 		if err != nil {
 			return err
 		}
@@ -323,7 +324,11 @@ func (w *Writer) landFix(ctx context.Context, v view, c store.WriteBack, f *foun
 	}
 	c.Tx, c.Position = f.tx, f.position
 	return w.with(ctx, c.Key, func(leg store.Leg, own store.State) error {
-		out, err := news(leg, own, lines, c.Evidence, f.tx)
+		said, err := w.Store.Pushes(ctx, c.Key)
+		if err != nil {
+			return err
+		}
+		out, err := news(leg, own, lines, c.Evidence, f.tx, said)
 		if err != nil {
 			return err
 		}

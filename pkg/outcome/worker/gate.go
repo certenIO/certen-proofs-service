@@ -367,6 +367,19 @@ func Correction(leg store.Leg, was store.State, now store.Change, number int, en
 	return status.Correction(leg, in.Legs, was, now, number, entryTx), nil
 }
 
+// Upheld is what a gateway is to hear that has refused the first outcome of a leg, when a person says that it holds: see status.Upheld. None when it has not refused it.
+func Upheld(ctx context.Context, from store.Store, leg store.Leg, is store.State, entryTx string) ([][]byte, error) {
+	said, err := from.Pushes(ctx, leg.Key)
+	if err != nil || !status.Denied(said) {
+		return nil, err
+	}
+	in, err := accumulate.Open(leg.Record.Transaction)
+	if err != nil {
+		return nil, err
+	}
+	return status.Upheld(leg, in.Legs, is, entryTx), nil
+}
+
 // SaysTheSame is whether the separate verifier has called a file with this evidence verified, for this leg and with this outcome. It is for an entry
 // whose evidence is not ours: s is our outcome, with the hash that the entry names (DESIGN 4).
 func SaysTheSame(line []byte, leg store.Leg, s store.State) error {

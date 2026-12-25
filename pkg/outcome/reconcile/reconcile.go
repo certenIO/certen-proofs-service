@@ -27,6 +27,7 @@ import (
 
 	"github.com/certen/proofs-service/lift/pkg/ethrpc"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
@@ -55,9 +56,11 @@ type Reconciler struct {
 	Trouble  func(ctx context.Context, subject, kind, detail string) error
 	// News makes what the gateway is to hear of a change: see worker.Correction. nil: nothing.
 	News func(l store.Leg, was store.State, now store.Change, number int) ([][]byte, error)
-	Log  func(string, ...any)
-	Now  func() time.Time
-	Beat func()
+	// Upheld makes what it is to hear when a person says that the first outcome holds, which it has refused: see worker.Upheld. nil: nothing.
+	Upheld func(ctx context.Context, l store.Leg, is store.State, entryTx string) ([][]byte, error)
+	Log    func(string, ...any)
+	Now    func() time.Time
+	Beat   func()
 
 	next  map[store.Key]time.Time
 	tried map[store.Key]time.Time
@@ -330,7 +333,8 @@ func settledAfter(lines []store.Correction, since store.Correction) bool {
 }
 
 // correct adds a line under a leg. When another outcome holds by it, a person is called, and the gateway hears of it.
-func (r *Reconciler) correct(ctx context.Context, l store.Leg, own store.State, lines *[]store.Correction, c store.Correction) error {
+// news is for the gateway beside that.
+func (r *Reconciler) correct(ctx context.Context, l store.Leg, own store.State, lines *[]store.Correction, c store.Correction, news ...[]byte) error {
 	was := store.Stand(own, *lines)
 	known := len(*lines)
 	c.After, c.ID = &known, 1 // after all others; the store gives the true one
@@ -338,11 +342,14 @@ func (r *Reconciler) correct(ctx context.Context, l store.Leg, own store.State, 
 		c.ID = (*lines)[known-1].ID + 1
 	}
 	now := store.Stand(own, append(slices.Clone(*lines), c))
-	var news [][]byte
 	if n := len(now.Changes); n > len(was.Changes) {
-		x, err := now.Changes[n-1], error(nil)
+		x := now.Changes[n-1]
 		if r.News != nil {
-			if news, err = r.News(l, was.Now, x, n); err != nil {
+			said, err := r.Store.Pushes(ctx, l.Key)
+			if err != nil {
+				return err
+			}
+			if news, err = r.News(l, was.Now, x, n+status.Shift(said)); err != nil {
 				return err
 			}
 		}

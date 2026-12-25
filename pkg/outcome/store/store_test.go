@@ -465,7 +465,7 @@ func conformance(t *testing.T, s store.Store) {
 	ok(s.EndPush(ctx, waiting[0].ID, store.Taken))
 	same(said(s.WaitingPushes(ctx)), []string{"aa 2", "bb 3", "aa 4"})
 	ok(s.EndPush(ctx, waiting[1].ID, store.Refused))
-	same(said(s.WaitingPushes(ctx)), []string{"bb 3"})
+	same(said(s.WaitingPushes(ctx)), []string{"bb 3", "aa 4"}) // it keeps nothing back
 	same(said(s.Pushes(ctx, a.Key)), []string{"aa 1taken", "aa 2refused", "aa 4"})
 	absent(s.EndPush(ctx, 1<<40, store.Taken))
 

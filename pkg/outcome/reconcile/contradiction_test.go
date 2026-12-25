@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -145,8 +146,10 @@ func TestAPersonEndsAContradiction(t *testing.T) {
 }
 
 // say is a person's word which evidence holds.
-func (w *world) say(r *Reconciler, evidence string) error {
-	return r.Rule(ctx, w.leg, evidence, "eva", "a node lied", func(_ context.Context, core string) (store.State, []byte, error) {
+func (w *world) say(r *Reconciler, evidence string) error { return w.against(r, evidence, "") }
+
+func (w *world) against(r *Reconciler, evidence, rival string) error {
+	return r.Rule(ctx, w.leg, evidence, rival, "eva", "a node lied", func(_ context.Context, core string) (store.State, []byte, error) {
 		is, raw, err := w.again()
 		if is.Evidence != core {
 			return is, raw, store.ErrAbsent
@@ -154,6 +157,66 @@ func (w *world) say(r *Reconciler, evidence string) error {
 		is.Phase = store.Verified
 		return is, raw, err
 	})
+}
+
+// Two judgements contradict what was told. A ruling ends the one that it names, by its own evidence or by the one against which it holds, and the other one goes on calling. The
+// same ruling a second time adds nothing.
+func TestARulingEndsWhatItNames(t *testing.T) {
+	for name, x := range map[string]struct {
+		holds, against string // o is what was told first, and x and y contradict it
+		open, lines    string
+	}{
+		"for the first, against nobody":      {"o", "", "x y", ""},
+		"for the first, against one":         {"o", "x", "y", "o"},
+		"for the first, against the other":   {"o", "y", "x", "o"},
+		"for one of them":                    {"x", "", "y", "x"},
+		"for one of them, against the other": {"x", "y", "", "x"},
+		"against a stranger":                 {"o", "z", "x y", ""},
+	} {
+		w, r, due := later(t)
+		core := map[string]string{"o": w.own.Evidence, "z": evidence.Hash([]byte("z"))}
+		about := map[string]string{}
+		for _, by := range []string{"y", "x"} {
+			is := w.gives(by, func(s *store.State) { s.Evidence = evidence.Hash([]byte(by)) })
+			if err := r.Judge(ctx, due); err != nil {
+				t.Fatal(name, err)
+			}
+			core[by] = is.Evidence
+			about[by], _ = worker.Contradiction(w.leg.Key, w.own, is.Evidence)
+		}
+		if w.contradictions() != 2 {
+			t.Fatal(name, w.log)
+		}
+		for again := range 2 {
+			err := w.against(r, core[x.holds], core[x.against])
+			if (err != nil) != (x.lines == "") && again == 0 {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if err != nil && x.against == "" && again == 0 && (!strings.Contains(err.Error(), core["x"]) || !strings.Contains(err.Error(), core["y"])) {
+				t.Fatalf("%s: he is not told which there are: %v", name, err)
+			}
+			var open, holds []string
+			for _, by := range []string{"x", "y"} {
+				if list, _ := w.store.Troubles(ctx); slices.ContainsFunc(list, func(z store.InTrouble) bool { return z.Subject == about[by] }) {
+					open = append(open, by)
+				}
+				if n := len(slices.DeleteFunc(slices.Clone(w.log), func(l string) bool { return !strings.HasPrefix(l, "ALARM ENDED "+about[by]+": by eva") })); (n == 1) == slices.Contains(open, by) {
+					t.Fatalf("%s: the end of %s is said %d times: %q", name, by, n, w.log)
+				}
+			}
+			list, _ := w.store.Corrections(ctx)
+			for _, c := range list {
+				for by := range core {
+					if c.Ruled() && c.State.Evidence == core[by] {
+						holds = append(holds, by)
+					}
+				}
+			}
+			if strings.Join(open, " ") != x.open || strings.Join(holds, " ") != x.lines {
+				t.Fatalf("%s, time %d: open %q, ruled %q", name, again+1, open, holds)
+			}
+		}
+	}
 }
 
 // He says that the first one holds: the alarm ends, nobody hears of a correction, and the same second evidence calls nobody again.

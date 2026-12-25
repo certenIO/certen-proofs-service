@@ -42,4 +42,4 @@ npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
 OUTCOME_MESSAGES=$messages NODE_ENV=test API_KEY_HASH_SALT=ci-fixed-salt-value-do-not-use-in-prod WEBHOOK_SIGNING_SECRET=ci-webhook-x \
   MNEMONIC_SIGNING_SECRET=ci-mnemonic-secret-do-not-use-in-prod VALIDATOR_DISCOVERY_OVERDUE_MIN=30 ALLOW_LOOPBACK_OUTBOUND=true \
   npx vitest run --pool=forks test/replay/replay.test.ts
-echo "The gateway in $CERTEN_GATEWAY_DIR takes every message."
+echo "The gateway in $CERTEN_GATEWAY_DIR takes every message, but for those that it has to refuse."

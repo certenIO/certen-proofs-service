@@ -6,8 +6,9 @@
 //	outcome-worker run --config FILE                                                           all legs of the database, until stopped
 //	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --entry HASH --ruling same_outcome|entry_wrong --operator NAME --reason TEXT [--evidence FILE]
 //	                                                                                              what an operator says of an entry on the account that is not the worker's
-//	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --ruling evidence_holds --holds HASH --operator NAME --reason TEXT
-//	                                                                                              which one of two judgements of a leg holds that contradict each other, by the hash of its evidence
+//	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --ruling evidence_holds --holds HASH [--against HASH] --operator NAME --reason TEXT
+//	                                                                                              which one of two judgements of a leg holds that contradict each other, by the hash of its evidence;
+//	                                                                                              or that the first one holds, which the gateway has refused
 //	outcome-worker verifier --socket FILE --file FILE --release-list FILE [--node FILE]         the separate verifier, in a container without a network
 //	outcome-worker close --config FILE --subject TEXT --operator NAME --reason TEXT                end the alarm of one subject, as the report names it
 //
@@ -138,7 +139,7 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		f.StringVar(&dir, "out", "", "the folder for the files (default: outcome-<tx>)")
 	}
 	var r store.Ruling
-	var file, holds string
+	var file, holds, rival string
 	if args[0] == "rule" {
 		f.StringVar(&r.EntryTx, "entry", "", "the hash of the transaction that holds the entry")
 		f.StringVar(&r.Ruling, "ruling", "", "same_outcome or entry_wrong, of an entry; or "+evidenceHolds)
@@ -146,6 +147,7 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		f.StringVar(&r.Reason, "reason", "", "why")
 		f.StringVar(&file, "evidence", "", "the entry's evidence, a file of the form zkev-file/1")
 		f.StringVar(&holds, "holds", "", "with "+evidenceHolds+": the hash of the evidence that holds, as the alarm says it")
+		f.StringVar(&rival, "against", "", "with "+evidenceHolds+": the hash of the evidence against which it holds, when more than one contradicts it")
 	}
 	var genesis bool
 	if args[0] == "rebuild" {
@@ -205,8 +207,11 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if c.Finality != nil && c.Verifier == "" {
 		return errors.New("the config: finality needs the separate verifier, for no file is kept without its word")
 	}
-	if args[0] == "rule" && (r.Ruling == evidenceHolds || holds != "") {
+	if args[0] == "rule" && (r.Ruling == evidenceHolds || holds != "" || rival != "") {
 		holds = "0x" + strings.TrimPrefix(strings.ToLower(holds), "0x")
+		if rival != "" {
+			rival = "0x" + strings.TrimPrefix(strings.ToLower(rival), "0x")
+		}
 		if r.Ruling != evidenceHolds || r.EntryTx != "" || file != "" || holds == "0x" || c.Verifier == "" {
 			return errors.New("the ruling " + evidenceHolds + " wants --holds and no entry, and the separate verifier in the config")
 		}
@@ -220,7 +225,7 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		if err != nil {
 			return err
 		}
-		return decide(ctx, c, p, v, k, holds, r.Operator, r.Reason, say)
+		return decide(ctx, c, p, v, k, holds, rival, r.Operator, r.Reason, say)
 	}
 	if args[0] == "rule" {
 		if r.Key, r.EntryTx = k, "0x"+strings.TrimPrefix(strings.ToLower(r.EntryTx), "0x"); c.Writer == nil {
@@ -456,6 +461,9 @@ func reconciler(c Config, w *worker.Worker, v worker.Verifier, s store.Store, sa
 		News: func(l store.Leg, was store.State, now store.Change, number int) ([][]byte, error) {
 			return worker.Correction(l, was, now, number, "")
 		},
+		Upheld: func(ctx context.Context, l store.Leg, is store.State, entryTx string) ([][]byte, error) {
+			return worker.Upheld(ctx, s, l, is, entryTx)
+		},
 		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
 			return w.Chains[id].Header(ctx, number)
 		},
@@ -632,7 +640,7 @@ func rows(ctx context.Context, c Config, s store.Store, say func(string, ...any)
 const evidenceHolds = "evidence_holds"
 
 // decide keeps a person's word which evidence of a leg holds: see reconcile.Rule. The running worker goes on by it.
-func decide(ctx context.Context, c Config, s store.Store, v worker.Verifier, k store.Key, evidence, operator, reason string, say func(string, ...any)) error {
+func decide(ctx context.Context, c Config, s store.Store, v worker.Verifier, k store.Key, evidence, rival, operator, reason string, say func(string, ...any)) error {
 	ctx, stop := context.WithCancel(ctx) // ends the connections of open
 	defer stop()
 	w, err := open(ctx, c, s, k.ChainID, say)
@@ -647,7 +655,7 @@ func decide(ctx context.Context, c Config, s store.Store, v worker.Verifier, k s
 	if i < 0 {
 		return errors.New("the database has no such leg")
 	}
-	err = reconciler(c, w, v, s, say, every).Rule(ctx, legs[i], evidence, operator, reason, func(ctx context.Context, core string) (store.State, []byte, error) {
+	err = reconciler(c, w, v, s, say, every).Rule(ctx, legs[i], evidence, rival, operator, reason, func(ctx context.Context, core string) (store.State, []byte, error) {
 		name, file, err := w.FileOf(ctx, core)
 		if err != nil {
 			return store.State{}, nil, err

@@ -97,7 +97,7 @@ type Push struct {
 // How a push ends. Until then it waits.
 const (
 	Taken   = "taken"
-	Refused = "refused" // the gateway has other facts: an alarm, and the leg's later messages are not sent
+	Refused = "refused" // the gateway has other facts, and never takes it: an alarm, and the message stays here
 )
 
 // ErrAbsent: there is no such row.
@@ -158,7 +158,7 @@ type Store interface {
 	// EachFile gives every file of evidence to do, one at a time, until an error.
 	EachFile(ctx context.Context, do func(hash string, raw []byte) error) error
 	Pushes(context.Context, Key) ([]Push, error)   // all ever made for a leg, in order
-	WaitingPushes(context.Context) ([]Push, error) // in order, without the legs that have a refused one
+	WaitingPushes(context.Context) ([]Push, error) // those of all legs that the gateway has neither taken nor refused, in order
 	EndPush(ctx context.Context, id int64, end string) error
 
 	// Of the writer: see claims.go. Claim, GiveUp and Land change the leg's state in the same write, or do nothing.
@@ -336,9 +336,7 @@ func (m *Memory) Pushes(_ context.Context, k Key) ([]Push, error) {
 func (m *Memory) WaitingPushes(context.Context) ([]Push, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return slices.DeleteFunc(slices.Clone(m.pushes), func(p Push) bool {
-		return p.End != "" || slices.ContainsFunc(m.pushes, func(q Push) bool { return q.Key == p.Key && q.End == Refused })
-	}), nil
+	return slices.DeleteFunc(slices.Clone(m.pushes), func(p Push) bool { return p.End != "" }), nil
 }
 
 func (m *Memory) EndPush(_ context.Context, id int64, end string) error {

@@ -82,13 +82,19 @@ func TestAWrittenLegIsNotCorrectedByTheSameBlock(t *testing.T) {
 
 	// A person says by the command which one holds. The gateway hears that it is corrected and that no block was replaced, and the running worker goes on by it.
 	v := withBlocks{echo{l, func() store.State { return now }}}
-	if err := decide(ctx, c, s, v, l.Key, evidence.Hash([]byte("something else")), "eva", "the first node lied", t.Logf); err == nil {
+	if err := decide(ctx, c, s, v, l.Key, evidence.Hash([]byte("something else")), "", "eva", "the first node lied", t.Logf); err == nil {
 		t.Fatal("evidence of which nobody has heard")
 	}
-	if err := decide(ctx, c, s, v, l.Key, now.Evidence, "", "", t.Logf); err == nil {
+	if err := decide(ctx, c, s, v, l.Key, now.Evidence, "", "", "", t.Logf); err == nil {
 		t.Fatal("nobody says so")
 	}
-	if err := decide(ctx, c, s, v, l.Key, now.Evidence, "eva", "the first node lied", t.Logf); err != nil {
+	if err := decide(ctx, c, s, v, l.Key, now.Evidence, "", "eva", "the first node lied", t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	if err := decide(ctx, c, s, v, l.Key, now.Evidence, was.Evidence, "eva", "the first node lied", t.Logf); err == nil {
+		t.Fatal("a ruling against evidence that contradicts nothing")
+	}
+	if err := decide(ctx, c, s, v, l.Key, now.Evidence, "", "eva", "the first node lied", t.Logf); err != nil { // once more, and nothing is added
 		t.Fatal(err)
 	}
 	lines, _ := s.Corrections(ctx)

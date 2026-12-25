@@ -298,8 +298,7 @@ const pushColumns = `id, chain_id, kernel, kind, tx_hash, body, coalesce(end_sta
 
 const pushesOfLeg = `SELECT ` + pushColumns + ` FROM kernel_status_pushes p WHERE ` + ofLeg + ` ORDER BY id`
 
-const waitingPushes = `SELECT ` + pushColumns + ` FROM kernel_status_pushes p WHERE end_state IS NULL AND NOT EXISTS (SELECT 1 FROM kernel_status_pushes r WHERE r.end_state = 'refused'
-		AND (r.chain_id, r.kernel, r.kind, r.tx_hash) = (p.chain_id, p.kernel, p.kind, p.tx_hash)) ORDER BY id`
+const waitingPushes = `SELECT ` + pushColumns + ` FROM kernel_status_pushes p WHERE end_state IS NULL ORDER BY id`
 
 func pushesIn(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)

@@ -222,20 +222,27 @@ func (s *Sender) Run(ctx context.Context, every time.Duration) {
 }
 
 // Pass sends every waiting message whose time has come, those of one leg in their order. One that is not taken keeps back the later ones of its leg
-// only, until its own time comes again.
+// only, until its own time comes again. The corrections of a leg have an order of their own: they wait for one of the others that got no answer, and not for one that the
+// gateway has refused, for they may be what it needs to hear. A message that is refused for good keeps nothing back. It stays in the store as refused, and a person is called.
 func (s *Sender) Pass(ctx context.Context) error {
 	waiting, err := s.store.WaitingPushes(ctx)
 	if err != nil {
 		return err
 	}
-	stuck, untaken := map[store.Key]bool{}, map[store.Key]bool{} // untaken: a correction waits, which keeps back later corrections only
+	// The legs of which a message waits that is no correction, those of which one of them got no answer, and those of which a correction waits.
+	stuck, silent, untaken := map[store.Key]bool{}, map[store.Key]bool{}, map[store.Key]bool{}
 	for _, p := range waiting {
-		subject, correction, behind := fmt.Sprintf("the status of leg %s on chain %d", p.TxHash, p.ChainID), corrects(p.Body), stuck
+		subject, correction, behind := Subject(p.Key), corrects(p.Body), stuck
 		if correction {
 			subject, behind = fmt.Sprintf("the correction of leg %s on chain %d", p.TxHash, p.ChainID), untaken
 		}
-		if stuck[p.Key] || correction && untaken[p.Key] || s.now().Before(s.later[p.ID].until) {
+		if behind[p.Key] || correction && silent[p.Key] {
 			behind[p.Key] = true
+			continue
+		}
+		if w := s.later[p.ID]; s.now().Before(w.until) {
+			behind[p.Key] = true
+			silent[p.Key] = silent[p.Key] || !correction && !w.refused
 			continue
 		}
 		code, said, err := s.send(ctx, p.Body)
@@ -248,16 +255,18 @@ func (s *Sender) Pass(ctx context.Context) error {
 				maps.DeleteFunc(s.later, func(_ int64, w wait) bool { return !w.refused })
 			}
 			s.failed = 0
-			if err := errors.Join(s.store.TroubleOver(ctx, subject), s.store.TroubleOver(ctx, "the gateway")); err != nil {
+			if err := errors.Join(s.store.TroubleOver(ctx, subject, otherFacts), s.store.TroubleOver(ctx, "the gateway")); err != nil { // what was refused stays so
 				return err
 			}
 			end := store.Taken // also when it was known already
 			if code == http.StatusConflict {
-				// The gateway has another outcome for this leg. Saying it again changes nothing, and neither does what comes after it.
-				if err := s.trouble(ctx, subject, "other_facts", "the gateway has others than this worker, whose messages for this leg stop here: "+said, 0); err != nil {
+				// The gateway has another outcome for this leg. Saying it again changes nothing.
+				if _, err := s.store.Trouble(ctx, subject, otherFacts, s.now(), 0); err != nil {
 					return err
 				}
-				stuck[p.Key], end = true, store.Refused
+				s.log("ALARM %s: %s: the gateway has others than this worker, and has refused message %d (%s) for good: %s. When the evidence of the worker holds, `outcome-worker rule --ruling evidence_holds --holds` with its hash tells the gateway so",
+					subject, otherFacts, p.ID, word(p.Body), said)
+				end = store.Refused
 			}
 			if err := s.store.EndPush(ctx, p.ID, end); err != nil {
 				return err
@@ -265,6 +274,7 @@ func (s *Sender) Pass(ctx context.Context) error {
 			continue
 		}
 		behind[p.Key] = true
+		silent[p.Key] = silent[p.Key] || !correction && !(err == nil && refused(code))
 		w := min(max(2*s.later[p.ID].last, firstWait), longest)
 		s.later[p.ID] = wait{s.now().Add(w), w, err == nil && refused(code)}
 		why := fmt.Sprintf("status %d: %s", code, said)
@@ -290,6 +300,14 @@ func (s *Sender) Pass(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// otherFacts is the trouble of a message that the gateway has refused for good. Only a person ends it.
+const otherFacts = "other_facts"
+
+// Subject names the messages of a leg, as the alarms do.
+func Subject(k store.Key) string {
+	return fmt.Sprintf("the status of leg %s on chain %d", k.TxHash, k.ChainID)
 }
 
 // refused: the answer is about this message, and not about the gateway or the credential.

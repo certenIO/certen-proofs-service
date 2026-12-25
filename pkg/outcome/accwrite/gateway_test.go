@@ -1,13 +1,17 @@
 package accwrite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +21,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
 	again "github.com/certen/proofs-service/pkg/outcome/reconcile"
+	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
 )
@@ -60,6 +65,9 @@ func tellIn(t *testing.T, corrections bool, in store.Store) *told {
 		Header: func(_ context.Context, _, n uint64) (*types.Header, error) { return w.at(n), nil },
 		News: func(l store.Leg, was store.State, now store.Change, number int) ([][]byte, error) {
 			return worker.Correction(l, was, now, number, "")
+		},
+		Upheld: func(ctx context.Context, l store.Leg, is store.State, entryTx string) ([][]byte, error) {
+			return worker.Upheld(ctx, w.store, l, is, entryTx)
 		},
 		Again: func(_ context.Context, _ store.Leg, keep []byte) (store.State, []byte, error) {
 			if keep != nil {
@@ -146,7 +154,7 @@ func (w *told) look() {
 
 func (w *told) rule(is store.State, _ []byte) {
 	w.t.Helper()
-	if err := w.r.Rule(ctx, w.leg, is.Evidence, "eva", "a node lied", func(ctx context.Context, core string) (store.State, []byte, error) {
+	if err := w.r.Rule(ctx, w.leg, is.Evidence, "", "eva", "a node lied", func(ctx context.Context, core string) (store.State, []byte, error) {
 		is, file := w.gives()
 		is.Phase = store.Verified
 		return is, file, nil
@@ -269,6 +277,157 @@ type said struct {
 	Core     string            `json:"core"`
 	Phase    string            `json:"phase"`
 	Number   int               `json:"correction"`
+	Refused  []int             `json:"refused,omitempty"` // the messages that it refuses for good, by their place
+}
+
+// gateway is what the gateway of cecd1e9 does with a message, as far as its answer goes; tools/gateway-replay holds that against the true one.
+type gateway struct {
+	outcome, reason, tx, evidence string
+	before                        [][4]string // what it has shown before a correction
+	correction                    int
+	refused                       []int
+	n                             int
+}
+
+func (g *gateway) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	var m struct {
+		Phase, Outcome, Reason, ExecuteTx, EvidenceSha256 string
+		Final                                             bool
+		Correction                                        int
+		Was                                               struct{ Outcome, Reason, ExecuteTx, EvidenceSha256 string }
+	}
+	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+		rw.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	g.n++
+	is := [4]string{m.Outcome, m.Reason, m.ExecuteTx, m.EvidenceSha256}
+	says := func(x [4]string) bool {
+		return is[0] == x[0] && is[1] == x[1] && is[2] == x[2] && (is[3] == "" || x[3] == "" || is[3] == x[3])
+	}
+	now := [4]string{g.outcome, g.reason, g.tx, g.evidence}
+	switch {
+	case m.Phase == "held" || m.Phase == "seen" && !m.Final:
+		return
+	case m.Phase == status.Corrected && m.Correction <= g.correction:
+		if m.Correction == g.correction && !says(now) {
+			break
+		}
+		return
+	case m.Phase == status.Corrected:
+		g.before = append(g.before, now, [4]string{m.Was.Outcome, m.Was.Reason, m.Was.ExecuteTx, m.Was.EvidenceSha256})
+		g.correction = m.Correction
+	case g.outcome != "" && !says(now) && slices.ContainsFunc(g.before, says):
+		return
+	case g.outcome != "" && !says(now):
+		g.refused = append(g.refused, g.n-1)
+		rw.WriteHeader(http.StatusConflict)
+		return
+	}
+	g.outcome, g.reason, g.tx = is[0], is[1], is[2]
+	if is[3] != "" {
+		g.evidence = is[3]
+	}
+}
+
+// An older version of this program (2616a02) has told an outcome for good before there was evidence, and the evidence says another one. Its messages are still in the
+// store, and the gateway refuses what the evidence says. A person rules that it holds, or the chain corrects it: in the end the gateway shows what holds.
+func anOlderFinalWord(t *testing.T) (out []said) {
+	raw, err := os.ReadFile("testdata/pushes-2616a02.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old []json.RawMessage
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		do   func(w *told, send func())
+		want string // the phases, and the outcome that the gateway shows in the end
+	}{
+		{"an older version told another outcome, and a person rules", func(w *told, _ func()) {
+			w.rule(w.not())
+			w.rule(w.not()) // a second time nothing is told
+		}, "corrected: not_executed written 1"},
+		{"an older version told another outcome, a person rules, and the block is replaced", func(w *told, send func()) {
+			w.rule(w.not())
+			send()
+			w.block("c", w.ran)
+		}, "corrected corrected corrected: executed written 2"},
+		{"an older version told another outcome, and the block is replaced", func(w *told, _ func()) {
+			w.block("c", w.ran)
+		}, "corrected corrected: executed written 1"},
+	} {
+		for _, where := range []string{"memory", "postgres"} {
+			t.Run(c.name+", "+where, func(t *testing.T) {
+				var in store.Store
+				if where == "postgres" {
+					open, _ := database(t)
+					if open == nil {
+						t.Log("CERTEN_TEST_DB is not set: the messages on PostgreSQL are sent in CI")
+						return
+					}
+					in = open()
+				}
+				w, g := tellIn(t, true, in), &gateway{}
+				at := httptest.NewServer(g)
+				defer at.Close()
+				sender, err := status.NewSender(at.URL, "k", w.store, w.log)
+				if err != nil {
+					t.Fatal(err)
+				}
+				send := func() {
+					t.Helper()
+					if err := sender.Pass(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				is, _ := w.ran()
+				is.Phase, is.Evidence, is.File, is.Size = store.Observed, "", "", 0
+				if err := w.store.SetState(ctx, w.leg.Key, is, old[0], old[1]); err != nil { // the two that were told for good
+					t.Fatal(err)
+				}
+				w.chain[D] = "b"
+				w.note(w.not())
+				w.passes(w.x, 4)
+				list, _ := w.store.Pushes(ctx, w.leg.Key)
+				if len(list) != len(old) {
+					t.Fatal(w.phases(w.leg.Key))
+				}
+				for i, p := range list { // the store holds what the older version has made, byte for byte
+					if !bytes.Equal(p.Body, old[i]) {
+						t.Fatalf("message %d: %s, and 2616a02 made %s", i, p.Body, old[i])
+					}
+				}
+				send()
+				if g.outcome != "executed" || fmt.Sprint(g.refused) != "[2 3 4 5 6]" || w.alarms("other_facts") != 5 {
+					t.Fatalf("the gateway shows %q, and has refused %v: %s", g.outcome, g.refused, strings.Join(w.heard, "\n"))
+				}
+				c.do(w, send)
+				send()
+				list, _ = w.store.Pushes(ctx, w.leg.Key)
+				lines, _ := w.store.Corrections(ctx)
+				now := store.Stand(w.state(w.leg), lines).Now
+				got := fmt.Sprintf("%s: %s written %d", strings.Join(strings.Fields(w.phases(w.leg.Key))[len(old):], " "), now.Status, g.correction)
+				if got != c.want || g.outcome != now.Status || "0x"+g.evidence != now.Evidence || len(g.refused) != 5 || g.n != len(list) {
+					t.Fatalf("%s, want %s; the gateway shows %+v\n%s", got, c.want, g, strings.Join(w.heard, "\n"))
+				}
+				if waiting, _ := w.store.WaitingPushes(ctx); len(waiting) != 0 {
+					t.Fatal(len(waiting), " messages wait for ever")
+				}
+				if in != nil {
+					return
+				}
+				x := said{Name: c.name, Outcome: now.Status, Reason: now.Reason, Core: now.Evidence[2:], Phase: "written", Number: g.correction, Refused: g.refused}
+				for _, p := range list {
+					x.Messages = append(x.Messages, p.Body)
+				}
+				out = append(out, x)
+			})
+		}
+	}
+	return out
 }
 
 // These are the messages of every case in which an outcome is told, changes, or is decided by a person. With OUTCOME_MESSAGES they are written to that file, and
@@ -359,6 +518,7 @@ func TestMessagesForTheGateway(t *testing.T) {
 			all = append(all, leg)
 		}
 	}
+	all = append(all, anOlderFinalWord(t)...)
 	if to := os.Getenv("OUTCOME_MESSAGES"); to != "" {
 		raw, err := json.MarshalIndent(all, "", " ")
 		if err == nil {

@@ -61,7 +61,44 @@ func Correction(leg store.Leg, legs []derivation.Leg, was store.State, now store
 	return [][]byte{raw}
 }
 
-func corrects(body []byte) bool {
+func corrects(body []byte) bool { return word(body) == Corrected }
+
+// word is the phase of a message.
+func word(body []byte) string {
 	var m struct{ Phase string }
-	return json.Unmarshal(body, &m) == nil && m.Phase == Corrected
+	_ = json.Unmarshal(body, &m) // what is no message has none
+	return m.Phase
+}
+
+// Denied says whether the gateway has another outcome of a leg than the first one with evidence: it has refused that, and no correction was made since. It is so when an
+// older version of this program has told an outcome before there was evidence, and the evidence says another one.
+func Denied(said []store.Push) (out bool) {
+	for _, p := range said {
+		if corrects(p.Body) {
+			return false
+		}
+		out = out || p.End == store.Refused && store.Decided(p.Body)
+	}
+	return out
+}
+
+// Upheld is the message by which such a gateway hears that the outcome with this evidence holds: a correction in which no block was replaced and a person has decided. What it
+// has shown before has no evidence, so nothing can be named in `was` but the outcome that holds; the gateway keeps beside it what it had told. entryTx is that of the
+// entry on the account, or empty.
+func Upheld(leg store.Leg, legs []derivation.Leg, is store.State, entryTx string) [][]byte {
+	return Correction(leg, legs, is, store.Change{State: is, Number: is.Block, Hash: is.BlockHash, Found: is.BlockHash}, 1, entryTx)
+}
+
+// Shift is how many corrections the gateway has heard of that are none in the store (Upheld). The numbers of the others follow them.
+func Shift(said []store.Push) (n int) {
+	for _, p := range said {
+		var m struct {
+			Phase, EvidenceSha256 string
+			Was                   struct{ EvidenceSha256 string }
+		}
+		if json.Unmarshal(p.Body, &m) == nil && m.Phase == Corrected && m.EvidenceSha256 == m.Was.EvidenceSha256 {
+			n = 1
+		}
+	}
+	return n
 }
