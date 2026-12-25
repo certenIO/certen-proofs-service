@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -176,4 +177,23 @@ func TestTheLastEntryOnTheAccount(t *testing.T) {
 			t.Errorf("%s, want %s", got, want)
 		}
 	}
+}
+
+// hangs is a store that never answers.
+type hangs struct{ table }
+
+func (*hangs) Counts(ctx context.Context) ([]store.Count, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// Prometheus gives up after 10 seconds, and then it would hear nothing at all: neither that the store is away nor what is known without it.
+func TestAStoreThatHangsIsToldInTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, from := &Numbers{Source: &hangs{}, Chains: []uint64{1}}, time.Now()
+		has(t, "a store that hangs", ask(t, n), "store_up 0")
+		if d := time.Since(from); d > 7*time.Second {
+			t.Errorf("the answer took %s", d)
+		}
+	})
 }

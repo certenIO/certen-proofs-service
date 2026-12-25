@@ -59,7 +59,7 @@ func (n *Numbers) now() time.Time {
 
 const (
 	keep    = 15 * time.Second // that long one reading of the store serves everybody who asks
-	patient = 10 * time.Second // for the store
+	patient = 5 * time.Second  // for the store: Prometheus itself waits 10 s, and has to hear that the store does not answer
 )
 
 // phases are all of a leg. The first one is of a leg that is known and of which nothing can be said yet.
