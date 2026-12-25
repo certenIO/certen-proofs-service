@@ -145,6 +145,11 @@ func (s *orderStore) file(key string) string {
 // write saves o. The caller holds mu.
 func (s *orderStore) write(o *Order) error {
 	o.Updated = time.Now().UTC()
+	return s.save(o)
+}
+
+// save is write for what is no change of where the order stands: whoever waits since its last change does not wait anew.
+func (s *orderStore) save(o *Order) error {
 	b, err := json.MarshalIndent(o, "", " ")
 	if err != nil {
 		return err
@@ -207,6 +212,19 @@ func (s *orderStore) change(key string, fn func(*Order)) (*Order, error) {
 		return nil, err
 	}
 	return c.clone(), nil
+}
+
+// end marks an order as past its end time, for good.
+func (s *orderStore) end(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.byKey[key]
+	if !ok {
+		return fmt.Errorf("no order %q", key)
+	}
+	c := o.clone()
+	c.Ended = true
+	return s.save(c)
 }
 
 // list is the matching orders, oldest first.

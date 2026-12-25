@@ -693,7 +693,7 @@ func (w *worker) seal(o *Order) error {
 	if o.Ended {
 		return nil
 	}
-	_, err := w.orders.change(o.key(), func(o *Order) { o.Ended = true })
+	err := w.orders.end(o.key())
 	o.Ended = err == nil
 	return err
 }
