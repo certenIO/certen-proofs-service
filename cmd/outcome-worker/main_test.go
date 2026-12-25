@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -210,17 +211,31 @@ func TestLeg(t *testing.T) {
 	}
 }
 
-// A chain that is away when the program starts, and one with another pin, keep no other chain waiting. The wrong one is called by its name. What the
-// gate refuses waits for another commit or another release list.
 // The evidence server gives what the worker knows of the approvers, also when the store has not taken it yet.
 func TestTheServerAsksTheWorkerForTheApprovers(t *testing.T) {
-	ctx, m, w := context.Background(), store.NewMemory(), &worker.Worker{}
-	w.Store = noNames{m}
-	if _, err := (served{m, w}).Approvers(ctx, "0x01"); err == nil || err.Error() != "asked by the worker" {
+	ctx, m := context.Background(), store.NewMemory()
+	file, core := []byte("a file"), evidence.Hash([]byte("a core"))
+	l := store.Leg{Key: store.Key{ChainID: 1, Kernel: "0x01", Kind: 1, TxHash: "0x02"}}
+	if err := errors.Join(m.AddLeg(ctx, l), m.PutFile(ctx, evidence.Hash(file), file),
+		m.SetState(ctx, l.Key, store.State{Phase: store.Verified, Status: "executed", Evidence: core, File: evidence.Hash(file)})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (served{m, w}).Whole(ctx, "0x01"); !errors.Is(err, store.ErrAbsent) {
-		t.Fatal(err)
+	for want, by := range map[int]*worker.Worker{http.StatusOK: {Store: m}, http.StatusServiceUnavailable: {Store: noNames{m}}} {
+		var out lockedBuffer
+		stop, err := give("127.0.0.1:0", m, by, log.New(&out, "", 0).Printf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, at, _ := strings.Cut(out.String(), "evidence is served on ")
+		a, err := http.Get("http://" + strings.TrimSpace(at) + "/v1/evidence/" + core[2:] + "/files")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Body.Close()
+		stop()
+		if a.StatusCode != want || strings.Contains(out.String(), "asked by the worker") != (want != http.StatusOK) {
+			t.Errorf("%d, want %d: %s", a.StatusCode, want, out.String())
+		}
 	}
 }
 
@@ -230,6 +245,8 @@ func (noNames) Approvers(context.Context, string) (store.Approvers, error) {
 	return store.Approvers{}, errors.New("asked by the worker")
 }
 
+// A chain that is away when the program starts, and one with another pin, keep no other chain waiting. The wrong one is called by its name. What the
+// gate refuses waits for another commit or another release list.
 func TestRunStartsAnyway(t *testing.T) {
 	s := simchain.Start(t, 84532)
 	s.Until(simchain.Run27a6, true)

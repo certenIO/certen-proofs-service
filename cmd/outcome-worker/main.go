@@ -342,6 +342,15 @@ func (s served) Approvers(ctx context.Context, file string) (store.Approvers, er
 	return s.w.Approvers(ctx, file)
 }
 
+// give serves the evidence in s on an address, until the returned function is called.
+func give(address string, s store.Store, w *worker.Worker, say func(string, ...any)) (stop func(), err error) {
+	source, ok := s.(serve.Source)
+	if !ok {
+		return nil, errors.New("this store cannot give evidence")
+	}
+	return serve.Start(address, served{source, w}, say)
+}
+
 // run looks at the legs of the store and tells the gateway, until ctx ends.
 func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time.Duration) error {
 	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
@@ -443,11 +452,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		defer func() { stop(); <-reported }() // before the store is closed
 	}
 	if c.Evidence != "" {
-		source, ok := s.(serve.Source)
-		if !ok {
-			return errors.New("evidenceListen: this store cannot give evidence")
-		}
-		stop, err := serve.Start(c.Evidence, served{source, w}, say)
+		stop, err := give(c.Evidence, s, w, say)
 		if err != nil {
 			return fmt.Errorf("evidenceListen: %w", err)
 		}
