@@ -375,7 +375,10 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 			err = fmt.Errorf("a fault of this program: %v", x)
 		}
 	}()
-	ctx, stop := chain.Within(all, budget, r.beat)
+	slow := chain.Each(budget, func(waited time.Duration) {
+		r.Log("%s: requestsPerSecond of chain %d is low for the work: the new judgement of this leg has waited %s for its turn at the nodes", worker.Subject(l.Key), l.ChainID, waited.Round(time.Second))
+	})
+	ctx, stop := chain.Within(all, budget, func(waited time.Duration) { r.beat(); slow(waited) })
 	defer stop()
 	is, file, err := r.Again(ctx, l.Leg, nil)
 	if err != nil {

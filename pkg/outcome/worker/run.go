@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -187,7 +188,12 @@ func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) (e
 		return err
 	}
 	legs = slices.DeleteFunc(legs, func(l store.Leg) bool { return w.Chains[l.ChainID] != c })
-	ctx, stop := chain.Within(all, budget, func() { w.beats.Store(c, w.now()) }) // a round that waits for its turn at the nodes does not hang
+	var left atomic.Int64
+	left.Store(int64(len(legs)))
+	slow := chain.Each(budget, func(waited time.Duration) {
+		w.Log("chain %d: requestsPerSecond is low for the work: this round has waited %s for its turn at the nodes, and %d of its %d legs are not looked at yet", c.ID, waited.Round(time.Second), left.Load(), len(legs))
+	})
+	ctx, stop := chain.Within(all, budget, func(waited time.Duration) { w.beats.Store(c, w.now()); slow(waited) }) // a round that waits for its turn at the nodes does not hang
 	defer stop()
 	if c != nil {
 		if answers, err := w.follow(ctx, c); err != nil {
@@ -215,7 +221,7 @@ func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) (e
 		if err != nil {
 			return err
 		}
-		if c != nil {
+		if left.Add(-1); c != nil {
 			c.last = l.Key
 		}
 	}

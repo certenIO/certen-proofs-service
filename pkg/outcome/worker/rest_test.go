@@ -957,11 +957,16 @@ func TestASlowRateLosesNoLeg(t *testing.T) {
 	if err := x.Chains[base].Rate(rate); err != nil {
 		t.Fatal(err)
 	}
+	var said []string
+	x.Log = func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }
 	began := time.Now()
 	if err := x.round(ctx, x.Chains[base], whole); err != nil {
 		t.Fatal(err)
 	}
 	took := time.Since(began)
+	if all := strings.Join(said, "\n"); !strings.Contains(all, "chain 84532: requestsPerSecond is low for the work: this round has waited 2s") || !strings.Contains(all, "1 of its 1 legs are not looked at yet") {
+		t.Errorf("nobody hears that the rate is low: %s", all)
+	}
 	is, err := x.Store.State(ctx, w.leg(cfdc, cfdcTime).Key)
 	if err != nil || is.Phase != store.Built && is.Phase != store.Verified {
 		t.Fatalf("after %s: %+v %v", took, is, err)

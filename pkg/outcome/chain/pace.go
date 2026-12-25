@@ -49,8 +49,12 @@ func paceOf(id uint64, u *url.URL) *pace {
 
 // Rate sets how many requests a second go to each node. Without it there is no limit.
 func (c *Chain) Rate(perSecond float64) error {
-	if !(perSecond >= lowestRate && perSecond <= highestRate) {
-		return fmt.Errorf("chain %d: requestsPerSecond is from %v to %v, and it is %v", c.ID, lowestRate, highestRate, perSecond)
+	least := lowestRate
+	if c.ID == Adiri { // it makes a block each second, and every header is read
+		least = 2
+	}
+	if !(perSecond >= least && perSecond <= highestRate) {
+		return fmt.Errorf("chain %d: requestsPerSecond is from %v to %v, and it is %v", c.ID, least, float64(highestRate), perSecond)
 	}
 	for _, n := range c.nodes {
 		n.pace.mu.Lock()
@@ -126,10 +130,12 @@ type clock struct {
 	left    time.Duration
 	since   time.Time
 	waiting int
+	stood   time.Time     // when it began to stand
+	waited  time.Duration // how long it has stood in all
 	over    bool
 	timer   *time.Timer
 	stop    context.CancelFunc
-	alive   func()
+	alive   func(waited time.Duration)
 }
 
 type clockKey struct{}
@@ -140,8 +146,9 @@ type round struct {
 	c *clock
 }
 
-// Within is context.WithTimeout, but for the time that is spent waiting for a turn at the nodes. alive is called after each such wait, for it is no standstill.
-func Within(ctx context.Context, d time.Duration, alive func()) (context.Context, context.CancelFunc) {
+// Within is context.WithTimeout, but for the time that is spent waiting for a turn at the nodes. alive is called after each such wait, for it is no standstill,
+// with the time that was spent so in all.
+func Within(ctx context.Context, d time.Duration, alive func(waited time.Duration)) (context.Context, context.CancelFunc) {
 	c := &clock{left: d, since: time.Now(), alive: alive}
 	inner, stop := context.WithCancel(context.WithValue(ctx, clockKey{}, c))
 	c.stop = stop
@@ -167,7 +174,8 @@ func (c *clock) stand() {
 	defer c.mu.Unlock()
 	if c.waiting++; c.waiting == 1 {
 		c.timer.Stop()
-		c.left -= time.Since(c.since)
+		c.stood = time.Now()
+		c.left -= c.stood.Sub(c.since)
 	}
 }
 
@@ -175,11 +183,23 @@ func (c *clock) goOn() {
 	c.mu.Lock()
 	if c.waiting--; c.waiting == 0 {
 		c.since = time.Now()
+		c.waited += c.since.Sub(c.stood)
 		c.timer.Reset(max(c.left, 0))
 	}
+	waited := c.waited
 	c.mu.Unlock()
 	if c.alive != nil {
-		c.alive()
+		c.alive(waited)
+	}
+}
+
+// Each gives a function for Within that calls say once for every d that was waited. When it is called at all, the rate of the chain is low for the work.
+func Each(d time.Duration, say func(waited time.Duration)) func(waited time.Duration) {
+	var told atomic.Int64
+	return func(waited time.Duration) {
+		if n, old := int64(waited/d), told.Load(); n > old && told.CompareAndSwap(old, n) {
+			say(waited)
+		}
 	}
 }
 
