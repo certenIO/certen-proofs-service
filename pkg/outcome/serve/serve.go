@@ -1,6 +1,6 @@
 // Package serve gives the evidence of the outcome worker to CERTEN's gateway, in the form in which the Midnight writer gives its own:
 //
-//	GET /v1/evidence/{sha256 of the core}/files   {"core": "..", "file": "..", "finalityLevel": 3}
+//	GET /v1/evidence/{sha256 of the core}/files   {"core": "..", "file": "..", "finalityLevel": 3, "approvers": .., "approversChecked": .., "approversReason": ".."}
 //	GET /v1/evidence/{sha256 of the file}         the bytes
 //
 // Only files that the separate verifier has accepted are given, by either question; the store holds others too, that nobody has judged or that were refused. When
@@ -8,6 +8,10 @@
 //
 // The file is the newest one. finalityLevel is the level (1, 2 or 3) that the separate verifier gave to every block it rests on, by proofs in that file; 1: the file
 // proves no finality.
+//
+// The last three say who approved the payment, as the separate verifier found it in that very file: approvers is its object with the names, or "not_shown";
+// approversChecked is true only when it called the file verified; approversReason is why the names are not shown, or not checked. None of the three is there when the
+// verifier said nothing of approvers. What it said of another file with the same core is never given for this one.
 //
 // It reads only, and it names no payment: who may see what is decided by the gateway. It belongs on an inner network. 404 is said only when the store has
 // answered; anything else is 503, so that a fault never reads as "there is none".
@@ -31,6 +35,7 @@ type Source interface {
 	Whole(ctx context.Context, core string) (file string, err error)
 	Accepted(ctx context.Context, file string) ([]byte, error)
 	Finality(ctx context.Context, core string) (store.Finality, error)
+	Approvers(ctx context.Context, file string) (store.Approvers, error)
 }
 
 const slow = 10 * time.Second
@@ -76,11 +81,18 @@ func Handler(s Source, log func(string, ...any)) http.Handler {
 			} else if err != nil && !errors.Is(err, store.ErrAbsent) {
 				return nil, "", err
 			}
+			var names *store.Approvers
+			if a, err := s.Approvers(ctx, file); err == nil {
+				names = &a
+			} else if !errors.Is(err, store.ErrAbsent) {
+				return nil, "", err
+			}
 			raw, err := json.Marshal(struct {
 				Core  string `json:"core"`
 				File  string `json:"file"`
 				Level uint8  `json:"finalityLevel"`
-			}{core[2:], file[2:], level})
+				*store.Approvers
+			}{core[2:], file[2:], level, names})
 			return raw, "application/json", err
 		})
 	})

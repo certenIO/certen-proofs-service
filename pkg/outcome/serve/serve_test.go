@@ -171,3 +171,49 @@ func TestTheNewestFileAndItsLevel(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 }
+
+// Beside a file stands what the separate verifier said of the approvers in that very file, and nothing when it said nothing: then the answer is, byte for byte, that of before.
+func TestTheApproversOfThatVeryFile(t *testing.T) {
+	ctx, m := context.Background(), store.NewMemory()
+	core, old, final := evidence.Hash([]byte("core")), evidence.Hash([]byte("old")), evidence.Hash([]byte("new"))
+	key := store.Key{ChainID: 84532, Kernel: "0x01", Kind: 1, TxHash: "0x02"}
+	ok := func(errs ...error) {
+		t.Helper()
+		if err := errors.Join(errs...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ok(m.AddLeg(ctx, store.Leg{Key: key}), m.SetState(ctx, key, store.State{Phase: store.Verified, Evidence: core, File: old}))
+	var from Source = m
+	gives := func(file, level, more string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		Handler(from, t.Logf).ServeHTTP(w, httptest.NewRequest("GET", "http://x/v1/evidence/"+core[2:]+"/files", nil))
+		if want := `{"core":"` + core[2:] + `","file":"` + file[2:] + `","finalityLevel":` + level + more + `}`; w.Body.String() != want {
+			t.Fatalf("%s, want %s", w.Body, want)
+		}
+	}
+	gives(old, "1", "")
+	names := `{"authorities":[{"authority":"acc://a.acme/book","version":1}]}`
+	ok(m.SetApprovers(ctx, old, &store.Approvers{Said: []byte(names), Checked: true}))
+	gives(old, "1", `,"approvers":`+names+`,"approversChecked":true`)
+	ok(m.SetApprovers(ctx, old, &store.Approvers{Said: []byte(names), Reason: "block_not_trusted"}))
+	gives(old, "1", `,"approvers":`+names+`,"approversChecked":false,"approversReason":"block_not_trusted"`)
+	ok(m.SetFinality(ctx, store.Finality{Core: core, Level: 3, File: final, By: "x"}))
+	gives(final, "3", "") // the names are those of the older file
+	ok(m.SetApprovers(ctx, final, &store.Approvers{Said: []byte(store.NotShown), Reason: "authority_not_given"}))
+	gives(final, "3", `,"approvers":"not_shown","approversChecked":false,"approversReason":"authority_not_given"`)
+
+	from = lost{m} // a fault is never "nothing was said"
+	w := httptest.NewRecorder()
+	Handler(from, t.Logf).ServeHTTP(w, httptest.NewRequest("GET", "http://x/v1/evidence/"+core[2:]+"/files", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
+type lost struct{ Source }
+
+func (lost) Approvers(context.Context, string) (store.Approvers, error) {
+	return store.Approvers{}, errors.New("away")
+}
