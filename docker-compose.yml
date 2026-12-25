@@ -21,6 +21,22 @@ services:
     networks:
       - certen-validators_certen-net
 
+  # The tables of IDENTITY_DATABASE_URL, a database of its own. Run by hand once (`docker compose run --rm identity-migrate`); again does no harm. `up` leaves it out.
+  identity-migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["setup"]
+    restart: "no"
+    entrypoint: ["./schemamigrate"]
+    command: ["-identity"]
+    healthcheck:
+      disable: true
+    environment:
+      DATABASE_URL: ${IDENTITY_DATABASE_URL:-}
+    networks:
+      - certen-validators_certen-net
+
   # Proof Artifact API Service
   proof-service:
     build:

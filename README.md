@@ -167,7 +167,7 @@ values come from `.env`; then `docker compose up -d proof-service`.
 | `PROOF_REQUESTS` | `on` | This service ends proof requests. Only when the validators' own fulfiller has stopped. Needs `OUTCOME_DATABASE_URL`. Every other word than `on` stops the start |
 | `PROOF_REQUEST_ON_DEMAND_DEADLINE` | `30m` | How long a request on demand may wait before it fails; empty is 30 minutes, 1 minute at least |
 | `PROOF_REQUEST_CADENCE_DEADLINE` | `24h` | The same for one on cadence; empty is 24 hours |
-| `IDENTITY_DATABASE_URL` | `postgres://identity:PASSWORD@certen-postgres:5432/certen_identity?sslmode=disable` | Where the tables of `pkg/identity/schema.sql` are, which are applied by hand once. The login reads and writes these two tables. Which identities a signed-in user has proven; without it a user sees no kernel payment, and only the gateway does |
+| `IDENTITY_DATABASE_URL` | `postgres://identity:PASSWORD@certen-postgres:5432/certen_identity?sslmode=disable` | Where the proven identities are kept. The login owns the database. Once, before the first start: `docker compose run --rm identity-migrate`. Which identities a signed-in user has proven; without it a user sees no kernel payment, and only the gateway does |
 | `IDENTITY_ACCUMULATE_NODES` | `'[{"operator":"one","api":"https://one.example/v3"},{"operator":"two","api":"https://two.example/v3"}]'` | The nodes that say whether a key is on an identity's page, of two operators at least. Set together with `IDENTITY_DATABASE_URL` or not at all. In `.env` in single quotes |
 | `IDENTITY_ONE_OPERATOR_NETWORK` | `DevNet` | Only on a test network that one operator runs: the name that its nodes give (Kermit gives `DevNet`). Then nodes of one operator are enough. Refused for the main network |
 

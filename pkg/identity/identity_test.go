@@ -45,10 +45,11 @@ func testDB(t *testing.T) (*sql.DB, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = db.Exec(`DROP SCHEMA ` + name + ` CASCADE`); db.Close() })
-	for _, s := range []string{`CREATE SCHEMA ` + name, Schema} {
-		if _, err := db.Exec(s); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := db.Exec(`CREATE SCHEMA ` + name); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
 	}
 	return db, u.String()
 }
