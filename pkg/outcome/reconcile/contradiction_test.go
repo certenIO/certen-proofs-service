@@ -189,10 +189,11 @@ func TestARulingEndsWhatItNames(t *testing.T) {
 		}
 		for again := range 2 {
 			err := w.against(r, core[x.holds], core[x.against])
-			if (err != nil) != (x.lines == "") && again == 0 {
+			// The second time he is told that y still waits, when he did not name it.
+			if refused := x.lines == "" || again == 1 && x.open != "" && x.against == ""; (err != nil) != refused {
 				t.Fatalf("%s: %v", name, err)
 			}
-			if err != nil && x.against == "" && again == 0 && (!strings.Contains(err.Error(), core["x"]) || !strings.Contains(err.Error(), core["y"])) {
+			if err != nil && x.against == "" && (again == 0 && !strings.Contains(err.Error(), core["x"]) || !strings.Contains(err.Error(), core["y"])) {
 				t.Fatalf("%s: he is not told which there are: %v", name, err)
 			}
 			var open, holds []string

@@ -52,20 +52,23 @@ func (r *Reconciler) Rule(ctx context.Context, l store.Leg, evidence, rival, ope
 			return err
 		}
 	}
-	known := evidence == now.Evidence && (len(open) > 0 || len(tell) > 0 || ruledLast(lines, evidence)) || store.Overruled(own, lines, evidence) || // or it was held against something that was told
+	ruled := evidence == now.Evidence && ruledLast(lines, evidence)
+	known := evidence == now.Evidence && (len(open) > 0 || len(tell) > 0 || ruled) || store.Overruled(own, lines, evidence) || // or it was held against something that was told
 		slices.ContainsFunc(open, func(x store.InTrouble) bool { return worker.Rival(x.Subject) == evidence })
+	over := false // a person has ended the contradiction with that rival before
 	for _, s := range told {
-		about, _ := worker.Contradiction(l.Key, s, evidence)
-		ended, err := r.Store.Ended(ctx, about)
-		if err != nil {
-			return err
+		for _, by := range []string{evidence, rival} {
+			about, _ := worker.Contradiction(l.Key, s, by)
+			ended, err := r.Store.Ended(ctx, about)
+			if err != nil {
+				return err
+			}
+			known, over = known || ended && by == evidence, over || ended && by == rival
 		}
-		known = known || ended
 	}
 	if !known {
 		return fmt.Errorf("no judgement of this leg with the evidence %s contradicts another one, so there is nothing to rule", evidence)
 	}
-	ruled := evidence == now.Evidence && ruledLast(lines, evidence)
 	var ends []store.InTrouble
 	rivals := map[string]bool{}
 	for _, x := range open {
@@ -75,7 +78,7 @@ func (r *Reconciler) Rule(ctx context.Context, l store.Leg, evidence, rival, ope
 		}
 	}
 	switch {
-	case rival != "" && !rivals[rival]:
+	case rival != "" && !rivals[rival] && !(ruled && over):
 		return fmt.Errorf("no judgement of this leg with the evidence %s waits for a ruling", rival)
 	case rival != "" || rivals[evidence]:
 	case len(rivals) == 1 && !ruled:
