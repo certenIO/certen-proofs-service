@@ -24,16 +24,14 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"flag"
 	"log"
 	"os"
 
-	_ "github.com/lib/pq"
-
 	schema "github.com/certen/proofs-service/lift/db"
 	"github.com/certen/proofs-service/pkg/identity"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/pgopen"
 )
 
 func main() {
@@ -53,9 +51,9 @@ func main() {
 	if dsn == "" {
 		log.Fatal("DATABASE_URL is required")
 	}
-	db, err := sql.Open("postgres", dsn)
+	db, err := pgopen.Open("DATABASE_URL", dsn)
 	if err != nil {
-		log.Fatalf("opening database: %v", err)
+		log.Fatal(err)
 	}
 	defer db.Close()
 	if err := db.Ping(); err != nil {

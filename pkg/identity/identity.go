@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/pgopen"
 )
 
 // Schema makes the tables.
@@ -335,9 +336,9 @@ func FromEnv(ctx context.Context, env func(string) string, logger *log.Logger) (
 	if len(operators) < 2 && network == "" {
 		return nil, errors.New("IDENTITY_ACCUMULATE_NODES must name nodes of two operators: one alone cannot say whose an identity is")
 	}
-	db, err := sql.Open("postgres", address)
+	db, err := pgopen.Open("IDENTITY_DATABASE_URL", address)
 	if err != nil {
-		return nil, errors.New("IDENTITY_DATABASE_URL cannot be read") // the error of the driver may hold the password
+		return nil, err
 	}
 	db.SetMaxOpenConns(4)
 	db.SetConnMaxLifetime(time.Minute)

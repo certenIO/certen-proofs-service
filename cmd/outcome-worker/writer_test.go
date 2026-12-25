@@ -29,11 +29,11 @@ func TestWriterInTheConfig(t *testing.T) {
 		"which evidence, and no verifier": {[]string{"rule", "--ruling", "evidence_holds", "--holds", "0xab"}, func(map[string]any) {}, "wants --holds and no entry, and the separate verifier"},
 		"which evidence, and none named":  {[]string{"rule", "--ruling", "evidence_holds"}, func(c map[string]any) { c["verifier"] = "v" }, "wants --holds"},
 		"evidence for an entry's ruling":  {[]string{"rule", "--ruling", "entry_wrong", "--holds", "0xab"}, func(c map[string]any) { c["verifier"] = "v" }, "wants --holds"},
-		"which evidence, no database":     {[]string{"rule", "--ruling", "evidence_holds", "--holds", "0xab"}, func(c map[string]any) { c["verifier"] = "v" }, "invalid URL"},
-		"rule without a database":         {[]string{"rule"}, func(c map[string]any) { c["writer"], c["verifier"] = writer, "v" }, "invalid URL"},
+		"which evidence, no database":     {[]string{"rule", "--ruling", "evidence_holds", "--holds", "0xab"}, func(c map[string]any) { c["verifier"] = "v" }, "OUTCOME_DATABASE_URL cannot be read"},
+		"rule without a database":         {[]string{"rule"}, func(c map[string]any) { c["writer"], c["verifier"] = writer, "v" }, "OUTCOME_DATABASE_URL cannot be read"},
 		"rebuild without its flag":        {[]string{"rebuild"}, func(c map[string]any) { c["verifier"] = "v" }, "--from-genesis"},
 		"rebuild, and no verifier":        {[]string{"rebuild", "--from-genesis"}, func(map[string]any) {}, "separate verifier"},
-		"rebuild, and no database":        {[]string{"rebuild", "--from-genesis"}, func(c map[string]any) { c["verifier"] = "v" }, "invalid URL"},
+		"rebuild, and no database":        {[]string{"rebuild", "--from-genesis"}, func(c map[string]any) { c["verifier"] = "v" }, "OUTCOME_DATABASE_URL cannot be read"},
 	} {
 		c := map[string]any{"releaseList": "l", "accumulate": []any{}, "chains": []any{}}
 		x.edit(c)

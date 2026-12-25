@@ -13,9 +13,8 @@ import (
 	"log"
 	"time"
 
-	_ "github.com/lib/pq" // PostgreSQL driver
-
 	"github.com/certen/proofs-service/pkg/config"
+	"github.com/certen/proofs-service/pkg/pgopen"
 )
 
 // Client represents a database client with connection pooling and automatic reconnection
@@ -56,9 +55,9 @@ func NewClient(cfg *config.Config, opts ...ClientOption) (*Client, error) {
 	}
 
 	// Open database connection
-	db, err := sql.Open("postgres", cfg.DatabaseURL)
+	db, err := pgopen.Open("DATABASE_URL", cfg.DatabaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open database: %w", err)
+		return nil, err
 	}
 
 	// Configure connection pool with aggressive recycling to survive DB restarts

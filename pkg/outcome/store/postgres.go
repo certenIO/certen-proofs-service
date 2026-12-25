@@ -18,6 +18,7 @@ import (
 	"github.com/lib/pq" // also the PostgreSQL driver
 
 	"github.com/certen/proofs-service/pkg/outcome/lights"
+	"github.com/certen/proofs-service/pkg/pgopen"
 )
 
 // Schema makes the tables. The migration job runs it, not the worker.
@@ -31,11 +32,11 @@ type Postgres struct {
 	alone *sql.Conn
 }
 
-// OpenPostgres connects, and refuses a login that could change what is append-only: a superuser, or the owner of a table (3.3).
+// OpenPostgres connects to the address of OUTCOME_DATABASE_URL, and refuses a login that could change what is append-only: a superuser, or the owner of a table (3.3).
 func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
-	db, err := sql.Open("postgres", url)
+	db, err := pgopen.Open("OUTCOME_DATABASE_URL", url)
 	if err != nil {
-		return nil, errors.New("the database URL cannot be read") // the driver's own text may hold the password
+		return nil, err
 	}
 	db.SetMaxOpenConns(20) // a program that never waits for one would take all that the server has
 	var tables int

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/lib/pq"
+
+	"github.com/certen/proofs-service/pkg/pgopen"
 )
 
 // The database roles of certen_proofs (VR C14 WP3 reviews 2 and 3):
@@ -595,9 +597,9 @@ func OpenMigrator(ctx context.Context, db *sql.DB, dsn string, r Roles) (*sql.DB
 	if err != nil {
 		return nil, user, err
 	}
-	m, err := sql.Open("postgres", as)
+	m, err := pgopen.Open("DATABASE_URL", as)
 	if err != nil {
-		return nil, user, errors.New("the database URL cannot be read")
+		return nil, user, err
 	}
 	var cur string
 	if err := m.QueryRowContext(ctx, "SELECT current_user").Scan(&cur); err != nil {
