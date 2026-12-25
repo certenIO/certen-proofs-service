@@ -24,3 +24,5 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - run: npm run build
+      - name: The image passes on what the page asks, and nothing else
+        run: bash test/proxy.test.sh

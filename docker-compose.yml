@@ -62,6 +62,8 @@ services:
     depends_on:
       - proof-service
     restart: unless-stopped
+    networks: # its nginx passes the questions of the page of a kernel payment on to proof-service
+      - certen-validators_certen-net
 
 networks:
   certen-validators_certen-net:

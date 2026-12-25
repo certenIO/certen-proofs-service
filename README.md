@@ -128,7 +128,8 @@ published: `certen_outcome_*`, for legs by state and the age of the oldest open 
 the finality pins, the writer's last entry, open claims and open corrections. `certen_outcome_store_up 0` means that the numbers from the database are missing, and not that they
 are zero. Without `evidenceListen` the worker gives none.
 
-The proof explorer shows a kernel payment at `/kernel/<intent id or transaction hash>`.
+The proof explorer shows a kernel payment at `/kernel/<intent id or transaction hash>`. In compose its nginx passes only the three questions of that page on to the proofs service
+(`web/proof-explorer/nginx.conf`, tested by `web/proof-explorer/test/proxy.test.sh`); the pages of the old proofs need a service that is reached in another way.
 
 ## Configuration
 

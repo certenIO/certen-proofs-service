@@ -16,3 +16,4 @@ pkg/outcome/finality/testdata/* -text
 # A shell reads it, also from a checkout on Windows.
 tools/gateway-replay/run.sh text eol=lf
 .github/scripts/capture-gaps-test.sh text eol=lf
+web/proof-explorer/test/proxy.test.sh text eol=lf
