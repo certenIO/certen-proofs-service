@@ -124,6 +124,10 @@ type Worker struct {
 	waited int64 // how many had to wait for a connection until now
 	// details are what the report adds to some troubles, by subject and kind. After a start they come with the next look.
 	details sync.Map
+
+	keeping sync.Mutex       // one answer about approvers is kept at a time
+	owing   sync.Mutex       // of owes, and never held for long
+	owes    map[string]*owed // by file: what is said of its approvers and is not in the store yet
 }
 
 func (w *Worker) now() time.Time {

@@ -269,6 +269,10 @@ func (w *Worker) Rests(ctx context.Context, v Verifier, file []byte, leg store.L
 // about again after a while; what was refused waits for another version, by which one judges it anew. Whether an entry is written is not its affair.
 func (w *Worker) Gates(ctx context.Context, v Verifier, every time.Duration) {
 	asked := map[store.Key]time.Time{}
+	kept := make(chan struct{})
+	keeping, stop := context.WithCancel(context.WithoutCancel(ctx))
+	go func() { defer close(kept); w.keep(keeping, every) }()
+	defer func() { stop(); <-kept }() // after the last answer of this loop
 	w.Beat("gate")
 	for ctx.Err() == nil {
 		legs, err := w.Store.Unwritten(ctx)

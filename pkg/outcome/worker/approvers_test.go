@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
@@ -33,6 +35,7 @@ func TestWhatIsSaidOfTheApprovers(t *testing.T) {
 		"a verifier without the word":        {`"checks":[]`, true, ""},
 		"too many":                           {`"approvers":{"a":"` + strings.Repeat("x", store.MostSaid) + `"}`, true, store.NotShown + " false approvers_too_large"},
 		"another form":                       {`"approvers":[1]`, true, "error"},
+		"text that is no UTF-8":              {`"approvers":{"a":"` + string([]byte{0xff}) + `"}`, true, "error"},
 		"null":                               {`"approvers":null`, true, "error"},
 		"checks in another form":             {`"checks":{},"approvers":` + byWhom, true, "error"},
 	} {
@@ -157,4 +160,223 @@ func TestTheApproversStandWithTheirFile(t *testing.T) {
 		}
 		is(y.Store, st.File, "")
 	}
+}
+
+// moody keeps nothing of approvers while it is off. asked counts the tries.
+type moody struct {
+	store.Store
+	mu    sync.Mutex
+	off   bool
+	asked int
+	hangs chan struct{} // not nil: a try waits until it ends
+}
+
+func (f *moody) SetApprovers(ctx context.Context, file string, a *store.Approvers) error {
+	f.mu.Lock()
+	f.asked++
+	off, hangs := f.off, f.hangs
+	f.mu.Unlock()
+	if hangs != nil {
+		<-hangs
+	}
+	if off {
+		return errors.New("no room")
+	}
+	return f.Store.SetApprovers(ctx, file, a)
+}
+
+func (f *moody) set(off bool, hangs chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.off, f.hangs = off, hangs
+}
+
+func (f *moody) tries() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.asked
+}
+
+// owing is a worker over a store that can fail, with a clock and a log of its own. says gives it an answer about one file.
+type owing struct {
+	*Worker
+	f     *moody
+	mu    sync.Mutex
+	at    time.Time
+	heard string
+}
+
+func owes(t *testing.T) *owing {
+	o := &owing{f: &moody{Store: store.NewMemory()}, at: time.Unix(1_800_000_000, 0)}
+	o.Worker = &Worker{Store: o.f, Now: func() time.Time { o.mu.Lock(); defer o.mu.Unlock(); return o.at }, Log: func(f string, a ...any) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		o.heard += fmt.Sprintf(f, a...) + "\n"
+	}}
+	return o
+}
+
+func (o *owing) on(d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.at = o.at.Add(d)
+}
+
+func (o *owing) log() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.heard
+}
+
+const ownFile = "0x01"
+
+func (o *owing) says(word, names string) {
+	var a verdict
+	line := []byte(`{"verdict":"` + word + `","reason":` + map[bool]string{true: "null", false: `"state"`}[word == "verified"] + `,"outcome":{},"effects":{},"actionKey":{"chainId":"0"},
+		"approvers":` + names + `}`)
+	if err := a.read(line); err != nil {
+		panic(err)
+	}
+	a.Outcome.Block.Number, a.Outcome.Block.Timestamp = "0", "0"
+	o.approved(ctx, ownFile, store.Leg{}, store.State{}, line, a)
+}
+
+func (o *owing) gives(t *testing.T, want string) {
+	t.Helper()
+	got := ""
+	if a, err := o.Approvers(ctx, ownFile); err == nil {
+		got = fmt.Sprintf("%s %v %s", a.Said, a.Checked, a.Reason)
+	} else if !errors.Is(err, store.ErrAbsent) {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("%q, want %q", got, want)
+	}
+}
+
+func until(t *testing.T, what string, is func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); !is(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("not in 10 s: %s", what)
+		}
+	}
+}
+
+// AR-1. Names that were checked are not given as checked after a later answer that takes it back, whether its names have a form that is read, and whether it can be kept.
+func TestALaterAnswerTakesCheckedBack(t *testing.T) {
+	for name, x := range map[string]struct {
+		words string
+		off   bool
+		want  string
+	}{
+		"refused":                            {byWhom, false, byWhom + " false state"},
+		"refused, not kept":                  {byWhom, true, byWhom + " false state"},
+		"refused, in another form":           {`[1]`, false, ""},
+		"refused, in another form, not kept": {`[1]`, true, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := owes(t)
+			o.says("verified", byWhom)
+			o.gives(t, byWhom+" true ")
+			o.f.set(x.off, nil)
+			o.says("refused", x.words)
+			o.gives(t, x.want)
+			if !x.off {
+				if a, err := o.Store.Approvers(ctx, ownFile); err == nil && a.Checked {
+					t.Fatal("the store still has them as checked")
+				}
+			}
+		})
+	}
+	o := owes(t) // and names are not checked before they are kept
+	o.f.set(true, nil)
+	o.says("verified", byWhom)
+	o.gives(t, "")
+}
+
+// AR-2. An answer that could not be kept is tried again, after a time that grows, until it is kept. The log has each try. Only the newest answer about a file is kept.
+func TestAnAnswerThatIsNotKeptIsTriedAgain(t *testing.T) {
+	o := owes(t)
+	o.f.set(true, nil)
+	o.says("refused", byWhom)
+	running, stop := context.WithCancel(ctx)
+	ended := make(chan struct{})
+	go func() { defer close(ended); o.keep(running, time.Millisecond) }()
+	defer func() { stop(); <-ended }()
+	n := 1
+	for _, wait := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 32 * time.Minute, time.Hour, time.Hour} {
+		until(t, "a line in the log", func() bool {
+			return strings.Count(o.log(), "tried again in "+wait.String()+":") > 0 && o.f.tries() == n
+		})
+		o.on(wait - time.Second)
+		time.Sleep(20 * time.Millisecond)
+		if got := o.f.tries(); got != n {
+			t.Fatalf("%d tries before %s have passed, want %d", got, wait, n)
+		}
+		o.on(time.Second)
+		n++
+		until(t, "another try", func() bool { return o.f.tries() == n })
+	}
+	until(t, "the last line", func() bool { return strings.Count(o.log(), "tried again in 1h0m0s:") == 3 })
+	o.says("verified", byWhom) // newer
+	o.f.set(false, nil)
+	o.on(time.Hour)
+	until(t, "it is kept", func() bool { return strings.Contains(o.log(), "is kept now") })
+	o.gives(t, byWhom+" true ")
+	n = o.f.tries()
+	o.on(24 * time.Hour)
+	time.Sleep(20 * time.Millisecond)
+	if o.f.tries() != n || strings.Contains(o.log(), "ALARM") {
+		t.Fatalf("what is kept is tried again: %s", o.log())
+	}
+}
+
+// A store that hangs over one answer holds no other up: the next one waits beside the leg, and in the end the newest stands.
+func TestAnAnswerThatHangsHoldsNoLegUp(t *testing.T) {
+	o := owes(t)
+	hangs := make(chan struct{})
+	o.f.set(false, hangs)
+	first := make(chan struct{})
+	go func() { defer close(first); o.says("verified", byWhom) }()
+	until(t, "the first try", func() bool { return o.f.tries() == 1 })
+	second := make(chan struct{})
+	go func() { defer close(second); o.says("refused", byWhom) }()
+	select {
+	case <-second:
+	case <-time.After(5 * time.Second):
+		t.Error("the second answer waits for the first")
+	}
+	o.f.set(false, nil)
+	close(hangs)
+	<-first
+	<-second
+	o.gives(t, byWhom+" false state") // the first came into the store after the second was known
+	running, stop := context.WithCancel(ctx)
+	stop()
+	o.keep(running, time.Hour) // what is owed at the end is tried a last time
+	if a, err := o.Store.Approvers(ctx, ownFile); err != nil || a.Checked {
+		t.Fatalf("%+v %v", a, err)
+	}
+	o.f.set(true, nil)
+	o.says("refused", `[1]`)
+	o.keep(running, time.Hour)
+	if !strings.Contains(o.log(), "is not kept: the worker ends") {
+		t.Fatal(o.log())
+	}
+}
+
+// The loop of the gate is what tries again.
+func TestTheGateKeepsWhatIsOwed(t *testing.T) {
+	o := owes(t)
+	o.f.set(true, nil)
+	o.says("refused", byWhom)
+	o.f.set(false, nil)
+	o.on(time.Minute)
+	running, stop := context.WithCancel(ctx)
+	ended := make(chan struct{})
+	go func() { defer close(ended); o.Gates(running, nil, time.Millisecond) }()
+	until(t, "it is kept", func() bool { _, err := o.Store.Approvers(ctx, ownFile); return err == nil })
+	stop()
+	<-ended
 }
