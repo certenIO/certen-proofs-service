@@ -386,6 +386,36 @@ func freedBy(t *testing.T, g *Gate, id string) []*Order {
 	return g.orders.view(named(g, id)).FreedBy
 }
 
+// The clock of the machine steps back after an order has ended and its nonce was used up. The order stays ended, also after a restart, and is never signed again.
+func TestAnEndedOrderStaysEnded(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprint("restart ", restart), func(t *testing.T) {
+			t.Parallel()
+			n := startNode(t, "--no-mining", "--slots-in-an-epoch", "8")
+			r := newRig(t, n, "relayer")
+			x := refuseAll(t, n, r)
+			x.refuseCalls()
+			var back atomic.Int64
+			tune := func(w *worker) { w.clock = func() time.Time { return time.Now().Add(-time.Duration(back.Load())) } }
+			g, stop := r.open(tune)
+			a := order("a", 1)
+			a.NotAfter = time.Now().Add(2 * time.Second).Unix()
+			place(t, g, a)
+			until(t, g, "a", "being freed", func(*Order) bool { return n.num("eth_getTransactionCount", r.from["relayer"], "pending") == 1 })
+			back.Store(int64(time.Hour))
+			if restart {
+				stop()
+				g, _ = r.open(tune)
+			}
+			tries := len(named(g, "a").Tries)
+			o := until(t, g, "a", "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return o.State == Failed })
+			if used := n.num("eth_getTransactionCount", r.from["relayer"], "latest"); used != 1 || len(o.Tries) != tries || n.times(1) != 0 || !strings.HasPrefix(o.Reason, "expired") {
+				t.Fatalf("%d nonces are used, and it was signed %d times, %d of them after its end: %s", used, len(o.Tries), len(o.Tries)-tries, o.Reason)
+			}
+		})
+	}
+}
+
 // An order ends as failed only when nothing signed for it can run any more. Until then it is open and says why, and is not sent
 // again. On a key without other orders the gate uses the nonce up itself; what that cost is shown with the order.
 func TestEndedOrderThatCanStillRun(t *testing.T) {
@@ -395,7 +425,12 @@ func TestEndedOrderThatCanStillRun(t *testing.T) {
 			n := startNode(t, "--no-mining", "--slots-in-an-epoch", "8")
 			r := newRig(t, n, "relayer")
 			x := refuseAll(t, n, r)
-			g, stop := r.open(nil)
+			var tune func(*worker)
+			if then == "another order takes the nonce" {
+				// Each order is refused once and then rests, so no send is cut in the middle by the stop below: one that is stays in flight, and may run.
+				tune = func(w *worker) { w.every, w.maxPause = time.Minute, time.Minute }
+			}
+			g, stop := r.open(tune)
 			a := order("a", 1)
 			a.NotAfter = time.Now().Add(3 * time.Second).Unix()
 			place(t, g, a)
@@ -405,9 +440,10 @@ func TestEndedOrderThatCanStillRun(t *testing.T) {
 				place(t, g, order("b", 2))
 				until(t, g, "b", "refused", isRefused)
 				stop()
-				time.Sleep(time.Until(time.Unix(a.NotAfter+1, 0)))
 				x.first()
-				g, _ = r.open(nil)
+				g, _ = r.open(func(w *worker) { // the end time of a is over, whatever the clock of the machine does meanwhile
+					w.clock = func() time.Time { return time.Now().Add(10 * time.Minute) }
+				})
 			}
 			o := until(t, g, "a", "ended", func(o *Order) bool { return o.State == Failed || strings.HasPrefix(o.Reason, "ended") })
 			if o.State != Queued || !strings.Contains(o.Reason, "nonce 0") {

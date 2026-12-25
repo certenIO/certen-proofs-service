@@ -133,8 +133,9 @@ type worker struct {
 	flying   map[string]time.Time // orders in flight -> since when this process has seen them so; under mu
 	stuck    time.Duration        // how long that may last before a person is called, and again after each such time
 	called   map[string]time.Time
-	signing  string // the order a first transaction is being signed for
-	freeing  string // the empty transfer being signed for a nonce at which another order is in flight
+	signing  string           // the order a first transaction is being signed for
+	freeing  string           // the empty transfer being signed for a nonce at which another order is in flight
+	clock    func() time.Time // the wall clock against which an end time is held; nil: that of the machine
 
 	mu      sync.Mutex
 	balance *big.Int
@@ -269,6 +270,9 @@ func (w *worker) useUp(ctx context.Context) error {
 		}
 		if o.State != Queued && time.Since(since) < w.sender.stuckAfter { // queued: it was begun already
 			continue
+		}
+		if err := w.seal(o); err != nil {
+			return err
 		}
 		if err := w.replace(ctx, e, o); err != nil {
 			return fmt.Errorf("order %s has ended, and its nonce %d is not used up yet: %w", o.ID, e.Nonce, err)
@@ -625,6 +629,9 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 		}
 		if t.Nonce > nonce { // it could still run after the new one
 			if w.ended(o) != "" {
+				if err := w.seal(o); err != nil {
+					return false, err
+				}
 				if err := w.free(o, nonce); err != nil {
 					return false, err
 				}
@@ -667,10 +674,28 @@ const signedAhead = "it was signed for a later nonce than the key is at now; it 
 
 // ended is how the reason of an order past its end time begins. An empty transfer has none: its nonce must be used up.
 func (w *worker) ended(o *Order) string {
-	if o.Frees == nil && time.Now().Unix() > o.NotAfter {
+	if o.Frees == nil && (o.Ended || w.now().Unix() > o.NotAfter) {
 		return "ended, but "
 	}
 	return ""
+}
+
+func (w *worker) now() time.Time {
+	if w.clock != nil {
+		return w.clock()
+	}
+	return time.Now()
+}
+
+// seal keeps with an order that its end time has passed, before anything is done because of that. A clock can step back, by the second that a virtual machine corrects or by
+// more: without this the order would not be over any more, and would be signed again behind the empty transfer that took its nonce.
+func (w *worker) seal(o *Order) error {
+	if o.Ended {
+		return nil
+	}
+	_, err := w.orders.change(o.key(), func(o *Order) { o.Ended = true })
+	o.Ended = err == nil
+	return err
 }
 
 // grounded reports whether the nonce below this one stays spent. A transaction this gate has no record of (a refused one that
@@ -706,6 +731,9 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 		return w.end(o, nonce, "not needed: another transaction used the nonce")
 	}
 	if w.ended(o) != "" {
+		if err := w.seal(o); err != nil {
+			return err
+		}
 		return w.end(o, nonce, "expired: it could not be sent before its end time")
 	}
 	if ok, err := w.grounded(ctx, nonce); err != nil {

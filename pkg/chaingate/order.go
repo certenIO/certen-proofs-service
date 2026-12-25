@@ -59,6 +59,7 @@ type Order struct {
 	Tries   []Try          `json:"tries,omitempty"` // everything ever signed for it, saved before it can leave this process
 	Frees   *uint64        `json:"frees,omitempty"` // the gate's own empty transfer: the nonce it uses up
 	For     string         `json:"for,omitempty"`   // and the order it does that for: the key of that order
+	Ended   bool           `json:"ended,omitempty"` // it was seen past its end time, and stays ended whatever the clock says later
 	Created time.Time      `json:"created"`
 	Updated time.Time      `json:"updated"`
 }
