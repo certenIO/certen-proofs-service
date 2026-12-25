@@ -44,6 +44,8 @@ jobs:
       - name: The report of the capture gaps tells a whole store from one with holes
         run: bash .github/scripts/capture-gaps-test.sh
 
+  # This job stays red until the branches with the new pins are merged, in this order: certen-contracts, certen-validator, certen-sdk, and this repository.
+  # On main certen-sdk still has the pins of before, and certen-contracts has not published the light client links 1379 to 1445. That is what it is to say.
   pins:
     runs-on: ubuntu-latest
     steps:
