@@ -609,3 +609,19 @@ func TestAQuestionThatIsNotNotedHoldsNothingUp(t *testing.T) {
 		t.Fatalf("an answer without a place was kept: %+v %v", a, err)
 	}
 }
+
+// An answer that this worker still holds is written later, and the verifier is not asked for it again.
+func TestAnAnswerThatIsHeldIsNotAskedForAgain(t *testing.T) {
+	m, l, st, on := crash(t)
+	o, asked := owesOn(m), 0
+	v := verifier(func([]byte) ([]byte, error) { asked++; return full(l, st, `"approvers":`+byWhom), nil })
+	o.f.set(true, nil)
+	file, _ := m.File(ctx, st.File)
+	if _, err := o.Rests(ctx, v, file, l, st); err != nil {
+		t.Fatal(err)
+	}
+	on(24 * time.Hour)
+	if err := o.askAgain(ctx, v); err != nil || asked != 1 {
+		t.Fatalf("asked %d times, %v", asked, err)
+	}
+}
