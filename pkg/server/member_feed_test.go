@@ -207,13 +207,26 @@ func TestFeedFollowsMemberRecords(t *testing.T) {
 		t.Fatalf("a member without a lifecycle row must be served with a null hash: %+v", got)
 	}
 
-	// Recorded anew: served again at its new place, from a cursor that had passed the old one.
+	// The records of others go on: one of them has settled after this member's.
+	stranger := "feed-stranger-" + uuid.NewString()
+	t.Cleanup(func() { db.Exec(`DELETE FROM intent_member_outcomes WHERE intent_id = $1`, stranger) })
+	if _, err := db.ExecContext(ctx, `INSERT INTO intent_member_outcomes (intent_id, chain_id, settlement, proof_cycle, legs, recorded_at)
+		VALUES ($1, 421614, 'none', 'refused', 1, now() - interval '5500 milliseconds')`, stranger); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recorded anew: served again at its new place, from a cursor that had passed the old one. A record is stamped when it is made, so its place is behind every cursor that was
+	// given before; here it is just behind this one, which stands on the record of the stranger or on one of another test.
 	page := getMemberFeed(t, h, url.Values{"after": {v1}, "limit": {"500"}})
 	for page.Next != "" {
 		page = getMemberFeed(t, h, url.Values{"after": {page.Next}, "limit": {"500"}})
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE intent_member_outcomes SET proof_cycle = 'proof_pending', recorded_at = now() - interval '6 seconds'
-		WHERE intent_id = $1`, f.intentID); err != nil {
+	at, err := decodeFeedCursor(page.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE intent_member_outcomes SET proof_cycle = 'proof_pending', recorded_at = $2
+		WHERE intent_id = $1`, f.intentID, at.Member.RecordedAt.Add(time.Microsecond)); err != nil {
 		t.Fatal(err)
 	}
 	again := getMemberFeed(t, h, url.Values{"after": {page.Cursor}, "limit": {"500"}})
