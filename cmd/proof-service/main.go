@@ -163,6 +163,7 @@ func main() {
 	// an acc:// tx hash in the path triggers a 301 that replays the caller's
 	// one-time service token and 401s forever.
 	logAuthStatus(logger)
+	logger.Print(partsOff(os.Getenv))
 	startAuthNonceReaper()
 	handler := asked.over(recoverMiddleware(logger)(
 		authMiddleware(logger)(

@@ -37,6 +37,18 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:3001}
       DEVELOPMENT_MODE: ${DEVELOPMENT_MODE:-false}
+      # The parts that need a setting of their own, from .env (README.md, "Kernel payments and identities"). Empty: the part is off, and the start says so in one line.
+      # settings_test.go fails when the program reads a setting that does not stand here.
+      OUTCOME_DATABASE_URL: ${OUTCOME_DATABASE_URL:-}
+      OUTCOME_EVIDENCE_URL: ${OUTCOME_EVIDENCE_URL:-}
+      PROOF_REQUESTS: ${PROOF_REQUESTS:-}
+      PROOF_REQUEST_ON_DEMAND_DEADLINE: ${PROOF_REQUEST_ON_DEMAND_DEADLINE:-}
+      PROOF_REQUEST_CADENCE_DEADLINE: ${PROOF_REQUEST_CADENCE_DEADLINE:-}
+      IDENTITY_DATABASE_URL: ${IDENTITY_DATABASE_URL:-}
+      IDENTITY_ACCUMULATE_NODES: ${IDENTITY_ACCUMULATE_NODES:-}
+      IDENTITY_ONE_OPERATOR_NETWORK: ${IDENTITY_ONE_OPERATOR_NETWORK:-}
+      CERTEN_PINNED_INCARNATION: ${CERTEN_PINNED_INCARNATION:-}
+      PROOF_V2_LARGE_SERVES_MAX: ${PROOF_V2_LARGE_SERVES_MAX:-}
     ports:
       # Only this machine and the services on its network reach it. BIND_ADDR=0.0.0.0 opens it.
       - "${BIND_ADDR:-127.0.0.1}:${API_PORT:-8080}:8080"

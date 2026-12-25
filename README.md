@@ -147,6 +147,58 @@ The proof explorer shows a kernel payment at `/kernel/<intent id or transaction 
 | `API_KEY_REQUIRED` | `false` | Require API keys for access |
 | `RATE_LIMIT_REQUESTS` | `100` | Requests per minute per client |
 | `DEVELOPMENT_MODE` | `false` | Enable relaxed validation |
+| `AUTH_REQUIRED` | - | `true` outside development, or the service does not start. In compose it is `PROOFS_AUTH_REQUIRED` of `.env` |
+| `PROOFS_SERVICE_TOKEN_SECRET_V1` | - | The secret that the gateway signs its requests with |
+| `FIREBASE_PROJECT_ID` | - | The project whose sign-in tokens are accepted |
+| `PROOF_V2_LARGE_SERVES_MAX` | _(built in)_ | How many large proof v2 documents are given at the same time, 1 at least |
+
+`docker-compose.yml` passes on only what stands there. The settings of the list above that it does not name (`API_HOST`, `API_KEY_REQUIRED`, `RATE_LIMIT_REQUESTS`) are for a
+service that is started without it. `cmd/proof-service/settings_test.go` fails when the program reads a setting that compose neither passes on nor is meant to leave out.
+
+#### Kernel payments and identities
+
+These parts are off until they are set. The service starts without them and says so in one line of its log, `Off: ...`, with the setting that each one wants. In compose the
+values come from `.env`; then `docker compose up -d proof-service`.
+
+| Variable | Example | Description |
+|----------|---------|-------------|
+| `OUTCOME_DATABASE_URL` | `postgres://outcome_reader:PASSWORD@certen-postgres:5432/certen_outcomes?sslmode=disable` | The outcome worker's database, with a login that only reads. Turns on kernel payments: their lifecycle, and whose they are |
+| `OUTCOME_EVIDENCE_URL` | `http://vr-outcome:8092` | The outcome worker's inner address (its `evidenceListen`), for the evidence files. Needs `OUTCOME_DATABASE_URL`; the service does not start with this one alone |
+| `PROOF_REQUESTS` | `on` | This service ends proof requests. Only when the validators' own fulfiller has stopped. Needs `OUTCOME_DATABASE_URL`. Every other word than `on` stops the start |
+| `PROOF_REQUEST_ON_DEMAND_DEADLINE` | `30m` | How long a request on demand may wait before it fails; empty is 30 minutes, 1 minute at least |
+| `PROOF_REQUEST_CADENCE_DEADLINE` | `24h` | The same for one on cadence; empty is 24 hours |
+| `IDENTITY_DATABASE_URL` | `postgres://identity:PASSWORD@certen-postgres:5432/certen_identity?sslmode=disable` | Where the tables of `pkg/identity/schema.sql` are, which are applied by hand once. The login reads and writes these two tables. Which identities a signed-in user has proven; without it a user sees no kernel payment, and only the gateway does |
+| `IDENTITY_ACCUMULATE_NODES` | `'[{"operator":"one","api":"https://one.example/v3"},{"operator":"two","api":"https://two.example/v3"}]'` | The nodes that say whether a key is on an identity's page, of two operators at least. Set together with `IDENTITY_DATABASE_URL` or not at all. In `.env` in single quotes |
+| `IDENTITY_ONE_OPERATOR_NETWORK` | `DevNet` | Only on a test network that one operator runs: the name that its nodes give (Kermit gives `DevNet`). Then nodes of one operator are enough. Refused for the main network |
+
+The host names of the examples have to be known on the network of this service, `certen-validators_certen-net`. The outcome worker has to be on it too, by that name.
+
+### The block-proof monitor
+
+It proves every new final block of each settlement chain as a payment in it would be proven, and says when one cannot be. It is off until these steps are taken, on the host:
+
+```
+# 1. In this repository: the image, and the file with the RPC addresses. Two different hosts at least for each chain; further ones stand after the first, with commas.
+docker build -t certen-block-monitor .
+install -m 600 /dev/null ../block-monitor.env
+#    Write into ../block-monitor.env, with the addresses of your providers:
+#      ETHEREUM_SEPOLIA_RPC_URL=https://...
+#      ETHEREUM_SEPOLIA_URL_FALLBACKS=https://...,https://...
+#      BASE_SEPOLIA_RPC_URL=https://...
+#      BASE_SEPOLIA_URL_FALLBACKS=https://...
+#      ARBITRUM_SEPOLIA_RPC_URL=https://...
+#      ARBITRUM_SEPOLIA_URL_FALLBACKS=https://...
+#      TELCOIN_ADIRI_RPC_URL=https://...
+#      TELCOIN_ADIRI_URL_FALLBACKS=https://...
+
+# 2. Start it. The older monitor of the validators' image has the same container name, and has to be stopped and removed before.
+BLOCK_MONITOR_IMAGE=certen-block-monitor BLOCK_MONITOR_NETWORK=certen-validators_certen-net BLOCK_MONITOR_ENV=../block-monitor.env \
+  docker compose -f docker-compose.block-monitor.yml up -d
+docker logs certen-block-proof-monitor    # "following chain 11155111 through [...]", and so for each chain
+
+# 3. In the gateway's repository: let Prometheus watch it. Without this step no alert speaks of it.
+install -m 644 monitoring/prometheus/targets/block-proof-monitor.yml.example monitoring/prometheus/targets/block-proof-monitor.yml
+```
 
 ### Database Schema
 
