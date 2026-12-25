@@ -17,6 +17,7 @@
 //
 // The third question is about the leg of kind EXECUTE that ran and that this core is about: what 1 to 16 storage slots held after the block in which it ran, in the order asked, each
 // by a Merkle proof from the state root of that block (T-213). Zero is an answer by proof as well. When no node gives the proofs, that is 503: ask again.
+// The proofs of all slots that were asked about come into the newest file as its addition `slots`, once that file has a finality level of 2 or 3: then it is another file.
 //
 // It reads only, and it names no payment: who may see what is decided by the gateway. It belongs on an inner network. 404 is said only when the store has
 // answered; anything else is 503, so that a fault never reads as "there is none".
