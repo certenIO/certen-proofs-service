@@ -103,6 +103,73 @@ func TestEvidenceIsGiven(t *testing.T) {
 	}
 }
 
+type prover struct {
+	Source
+	asked store.Key
+	want  map[common.Address][]common.Hash
+	err   error
+	short bool
+}
+
+func (p *prover) Slots(_ context.Context, _ string, k store.Key, want map[common.Address][]common.Hash) (store.Block, map[common.Address]map[common.Hash]common.Hash, error) {
+	p.asked, p.want = k, want
+	got := map[common.Address]map[common.Hash]common.Hash{}
+	for a, slots := range want {
+		got[a] = map[common.Hash]common.Hash{}
+		for _, s := range slots {
+			if !p.short {
+				got[a][s] = common.Hash{0: s[31], 31: a[19]}
+			}
+		}
+	}
+	return store.Block{Number: "7", Hash: "0xb1"}, got, p.err
+}
+
+// T-213: what slots held is asked of the worker for one leg, and answered in the order of the question, whole or not at all.
+func TestWhatSlotsHeld(t *testing.T) {
+	p := &prover{Source: store.NewMemory()}
+	core, tx, a, b := strings.Repeat("c0", 32), strings.Repeat("ab", 32), "0x"+strings.Repeat("00", 19)+"0a", "0x"+strings.Repeat("00", 19)+"0b"
+	slot := func(n string) string { return "0x" + strings.Repeat("00", 31) + n }
+	ask := func(h http.Handler, query string) (int, string) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "http://x/v1/evidence/"+core+"/slots?"+query, nil))
+		return w.Code, strings.TrimSpace(w.Body.String())
+	}
+	h, leg := Handler(p, t.Logf), "chain=84532&kernel="+a+"&tx="+tx
+	good := leg + "&slot=" + b + ":" + slot("02") + "&slot=" + a + ":" + slot("01") + "&slot=" + b + ":" + slot("01")
+	one := func(a, n, v string) string {
+		return `{"account":"` + a + `","slot":"` + slot(n) + `","value":"` + v + `"}`
+	}
+	value := func(s, a string) string { return "0x" + s + strings.Repeat("00", 30) + a }
+	want := `{"core":"` + core + `","block":"7","blockHash":"0xb1","slots":[` + one(b, "02", value("02", "0b")) + "," + one(a, "01", value("01", "0a")) + "," + one(b, "01", value("01", "0b")) + "]}"
+	if code, body := ask(h, good); code != http.StatusOK || body != want || p.asked != (store.Key{ChainID: 84532, Kernel: a, Kind: 1, TxHash: "0x" + tx}) {
+		t.Fatal(code, body, p.asked)
+	}
+	for _, q := range []string{leg, "", strings.Replace(good, "84532", "x", 1), strings.Replace(good, tx, tx[2:], 1), strings.Replace(good, "kernel=0x", "kernel=", 1), good + "&slot=" + a, good + "&slot=" + a + ":0x01",
+		leg + strings.Repeat("&slot="+a+":"+slot("01"), MostSlots+1)} {
+		if code, _ := ask(h, q); code != http.StatusBadRequest {
+			t.Errorf("%s: %d", q, code)
+		}
+	}
+	if code, _ := ask(h, leg+strings.Repeat("&slot="+a+":"+slot("01"), MostSlots)); code != http.StatusOK {
+		t.Error(code)
+	}
+	// What is not known is never a value.
+	p.short = true
+	if code, body := ask(h, good); code != http.StatusServiceUnavailable || strings.Contains(body, "value") {
+		t.Error(code, body)
+	}
+	for err, want := range map[error]int{store.ErrAbsent: http.StatusNotFound, errors.New("https://node/key"): http.StatusServiceUnavailable} {
+		p.err = err
+		if code, body := ask(h, good); code != want || strings.Contains(body, "key") {
+			t.Error(err, code, body)
+		}
+	}
+	if code, _ := ask(Handler(store.NewMemory(), t.Logf), good); code != http.StatusNotFound { // a store alone knows no chain
+		t.Error(code)
+	}
+}
+
 func TestStart(t *testing.T) {
 	var at string
 	log := func(f string, a ...any) { at = fmt.Sprintf(f, a...) }

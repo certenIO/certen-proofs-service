@@ -189,6 +189,16 @@ func TestRunAsksTheVerifier(t *testing.T) {
 				}
 				defer a.Body.Close()
 				got = a.StatusCode
+				// The worker behind the server knows the chains, so it is asked what slots held (T-213). They are away here.
+				want := map[int]int{http.StatusOK: http.StatusServiceUnavailable, http.StatusNotFound: http.StatusNotFound}[got]
+				held, err := http.Get(fmt.Sprintf("http://%s/v1/evidence/%s/slots?chain=%d&kernel=%s&tx=%s&slot=%s:0x%064x", at, is.Evidence[2:], l.ChainID, l.Kernel, l.TxHash[2:], l.Kernel, 1))
+				if err != nil {
+					return false
+				}
+				defer held.Body.Close()
+				if held.StatusCode != want {
+					t.Errorf("%s: the slots: %d", name, held.StatusCode)
+				}
 				return true
 			})
 			if got != want {

@@ -2,6 +2,8 @@
 //
 //	GET /v1/evidence/{sha256 of the core}/files   {"core": "..", "file": "..", "finalityLevel": 3, "approvers": .., "approversChecked": .., "approversReason": ".."}
 //	GET /v1/evidence/{sha256 of the file}         the bytes
+//	GET /v1/evidence/{sha256 of the core}/slots?chain=84532&kernel=0x..&tx=..&slot=0x{account}:0x{slot}&slot=..
+//	                                              {"core": "..", "block": "123", "blockHash": "0x..", "slots": [{"account", "slot", "value"}]}
 //
 // Only files that the separate verifier has accepted are given, by either question; the store holds others too, that nobody has judged or that were refused. When
 // finality has replaced a file, it is not there any more: ask for the files again.
@@ -13,6 +15,9 @@
 // approversChecked is true only when it called the file verified; approversReason is why the names are not shown, or not checked. None of the three is there when the
 // verifier said nothing of approvers. What it said of another file with the same core is never given for this one.
 //
+// The third question is about the leg of kind EXECUTE that ran and that this core is about: what 1 to 16 storage slots held after the block in which it ran, in the order asked, each
+// by a Merkle proof from the state root of that block (T-213). Zero is an answer by proof as well. When no node gives the proofs, that is 503: ask again.
+//
 // It reads only, and it names no payment: who may see what is decided by the gateway. It belongs on an inner network. 404 is said only when the store has
 // answered; anything else is 503, so that a fault never reads as "there is none".
 package serve
@@ -22,9 +27,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -38,14 +50,49 @@ type Source interface {
 	Approvers(ctx context.Context, file string) (store.Approvers, error)
 }
 
+// Prover is a Source that can ask the chains, too.
+type Prover interface {
+	Slots(ctx context.Context, core string, k store.Key, want map[common.Address][]common.Hash) (store.Block, map[common.Address]map[common.Hash]common.Hash, error)
+}
+
 const slow = 10 * time.Second
+
+// asking is how long the nodes may take for storage proofs, one after the other. It is shorter than the server's WriteTimeout.
+const asking = 45 * time.Second
+
+// MostSlots is how many slots one question may name.
+const MostSlots = 16
+
+var aSlot = regexp.MustCompile(`^(0x[0-9a-f]{40}):(0x[0-9a-f]{64})$`)
+
+// slotsOf reads the question of what slots held. false: it has not the form of one.
+func slotsOf(q url.Values) (k store.Key, want map[common.Address][]common.Hash, ok bool) {
+	id, err := strconv.ParseUint(q.Get("chain"), 10, 63)
+	k = store.Key{ChainID: id, Kernel: q.Get("kernel"), Kind: 1, TxHash: "0x" + q.Get("tx")}
+	list := q["slot"]
+	if err != nil || !isAddress.MatchString(k.Kernel) || !isHash(q.Get("tx")) || len(list) == 0 || len(list) > MostSlots {
+		return k, nil, false
+	}
+	want = map[common.Address][]common.Hash{}
+	for _, s := range list {
+		m := aSlot.FindStringSubmatch(s)
+		if m == nil {
+			return k, nil, false
+		}
+		a := common.HexToAddress(m[1])
+		want[a] = append(want[a], common.HexToHash(m[2]))
+	}
+	return k, want, true
+}
+
+var isAddress = regexp.MustCompile(`^0x[0-9a-f]{40}$`)
 
 func isHash(s string) bool {
 	raw, err := hex.DecodeString(s)
 	return err == nil && len(raw) == 32 && hex.EncodeToString(raw) == s
 }
 
-// Handler answers the two questions.
+// Handler answers the questions. That of the slots needs a Source that is a Prover.
 func Handler(s Source, log func(string, ...any)) http.Handler {
 	answer := func(w http.ResponseWriter, r *http.Request, get func(ctx context.Context, hash string) ([]byte, string, error)) {
 		hash := r.PathValue("hash")
@@ -53,7 +100,11 @@ func Handler(s Source, log func(string, ...any)) http.Handler {
 			http.Error(w, "no such evidence", http.StatusNotFound)
 			return
 		}
-		ctx, stop := context.WithTimeout(r.Context(), slow)
+		wait := slow
+		if strings.HasSuffix(r.URL.Path, "/slots") {
+			wait = asking
+		}
+		ctx, stop := context.WithTimeout(r.Context(), wait)
 		defer stop()
 		raw, kind, err := get(ctx, "0x"+hash)
 		switch {
@@ -96,6 +147,43 @@ func Handler(s Source, log func(string, ...any)) http.Handler {
 			return raw, "application/json", err
 		})
 	})
+	if p, ok := s.(Prover); ok {
+		mux.HandleFunc("GET /v1/evidence/{hash}/slots", func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			k, want, ok := slotsOf(q)
+			if !ok {
+				http.Error(w, "this names no slots of a leg", http.StatusBadRequest)
+				return
+			}
+			answer(w, r, func(ctx context.Context, core string) ([]byte, string, error) {
+				b, got, err := p.Slots(ctx, core, k, want)
+				if err != nil {
+					return nil, "", err
+				}
+				type slot struct {
+					Account string `json:"account"`
+					Slot    string `json:"slot"`
+					Value   string `json:"value"`
+				}
+				list := []slot{}
+				for _, s := range q["slot"] {
+					a, at, _ := strings.Cut(s, ":")
+					v, ok := got[common.HexToAddress(a)][common.HexToHash(at)]
+					if !ok {
+						return nil, "", fmt.Errorf("there is no value for %s", s)
+					}
+					list = append(list, slot{a, at, v.Hex()})
+				}
+				raw, err := json.Marshal(struct {
+					Core  string `json:"core"`
+					Block string `json:"block"`
+					Hash  string `json:"blockHash"`
+					Slots []slot `json:"slots"`
+				}{core[2:], b.Number, b.Hash, list})
+				return raw, "application/json", err
+			})
+		})
+	}
 	mux.HandleFunc("GET /v1/evidence/{hash}", func(w http.ResponseWriter, r *http.Request) {
 		answer(w, r, func(ctx context.Context, hash string) ([]byte, string, error) {
 			raw, err := s.Accepted(ctx, hash)

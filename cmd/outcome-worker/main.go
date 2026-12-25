@@ -332,7 +332,7 @@ func elsewhere(c Config) map[uint64]string {
 	return out
 }
 
-// served is the store, but for the approvers: of them the worker may have a newer answer.
+// served is the store, but for the approvers, of whom the worker may have a newer answer, and for what storage slots held.
 type served struct {
 	serve.Source
 	w *worker.Worker
@@ -340,6 +340,11 @@ type served struct {
 
 func (s served) Approvers(ctx context.Context, file string) (store.Approvers, error) {
 	return s.w.Approvers(ctx, file)
+}
+
+// Slots asks the chains, and only the worker knows them.
+func (s served) Slots(ctx context.Context, core string, k store.Key, want map[common.Address][]common.Hash) (store.Block, map[common.Address]map[common.Hash]common.Hash, error) {
+	return s.w.Slots(ctx, core, k, want)
 }
 
 // give serves the evidence in s on an address, until the returned function is called.

@@ -255,19 +255,8 @@ func (w *Worker) given(ctx context.Context, x store.Unanswered) (leg store.Leg, 
 	if i < 0 {
 		return leg, s, store.ErrAbsent
 	}
-	if s, err = w.Store.State(ctx, x.Key); err != nil || s.Evidence == x.Core {
-		return legs[i], s, err
-	}
-	lines, err := w.Store.Corrections(ctx)
-	if err != nil {
-		return leg, s, err
-	}
-	for _, c := range slices.Backward(lines) {
-		if c.Key == x.Key && c.State != nil && c.State.Evidence == x.Core {
-			return legs[i], *c.State, nil
-		}
-	}
-	return leg, s, store.ErrAbsent
+	s, err = w.outcome(ctx, x.Core, x.Key)
+	return legs[i], s, err
 }
 
 // Approvers gives what is said of the approvers in a file, for the evidence server. While a newer answer is owed that does not call them checked, that one is given and not the

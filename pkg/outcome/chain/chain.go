@@ -539,29 +539,62 @@ type State struct {
 // StateAt asks for the proof of every slot in want at the block h.
 func (c *Chain) StateAt(ctx context.Context, h *types.Header, want map[common.Address][]common.Hash) (State, error) {
 	return anyOf(ctx, c, "state proofs", func(ctx context.Context, r *rpc.Client) (State, error) {
-		s := State{Header: h}
+		s, err := stateOf(ctx, r, h, want)
+		if err == nil {
+			_, _, err = s.Read(want) // another node may do better
+		}
+		return s, err
+	}, nil)
+}
+
+// SlotsAt gives the value of every slot in want after the block h, each proven from its state root. Zero: the proof shows that the slot, or the whole account, is not in the
+// state. A node that has forgotten the state, or whose proof does not hold, answers nothing, and the next one is asked; when none is left that is an error.
+func (c *Chain) SlotsAt(ctx context.Context, h *types.Header, want map[common.Address][]common.Hash) (map[common.Address]map[common.Hash]common.Hash, error) {
+	return anyOf(ctx, c, "storage proofs", func(ctx context.Context, r *rpc.Client) (map[common.Address]map[common.Hash]common.Hash, error) {
+		s, err := stateOf(ctx, r, h, want)
+		if err != nil {
+			return nil, err
+		}
+		out := map[common.Address]map[common.Hash]common.Hash{}
 		for a, slots := range want {
-			var p struct {
-				AccountProof []hexutil.Bytes `json:"accountProof"`
-				StorageProof []struct {
-					Proof []hexutil.Bytes `json:"proof"`
-				} `json:"storageProof"`
+			got, _, err := s.account(a, slots)
+			if err != nil {
+				return nil, err
 			}
-			if err := r.CallContext(ctx, &p, "eth_getProof", a, slots, (*hexutil.Big)(new(big.Int).Set(h.Number))); err != nil {
-				return s, err
-			}
-			for _, n := range p.AccountProof {
-				s.Nodes = append(s.Nodes, n)
-			}
-			for _, x := range p.StorageProof {
-				for _, n := range x.Proof {
-					s.Nodes = append(s.Nodes, n)
+			out[a] = map[common.Hash]common.Hash{}
+			for _, slot := range slots {
+				if got != nil {
+					out[a][slot] = got.Slots[slot]
+				} else {
+					out[a][slot] = common.Hash{}
 				}
 			}
 		}
-		if _, _, err := s.Read(want); err != nil {
-			return s, err // another node may do better
-		}
-		return s, nil
+		return out, nil
 	}, nil)
+}
+
+// stateOf is what one node gives as the proofs of these slots at the block h. Nothing of it is checked here.
+func stateOf(ctx context.Context, r *rpc.Client, h *types.Header, want map[common.Address][]common.Hash) (State, error) {
+	s := State{Header: h}
+	for a, slots := range want {
+		var p struct {
+			AccountProof []hexutil.Bytes `json:"accountProof"`
+			StorageProof []struct {
+				Proof []hexutil.Bytes `json:"proof"`
+			} `json:"storageProof"`
+		}
+		if err := r.CallContext(ctx, &p, "eth_getProof", a, slots, (*hexutil.Big)(new(big.Int).Set(h.Number))); err != nil {
+			return s, err
+		}
+		for _, n := range p.AccountProof {
+			s.Nodes = append(s.Nodes, n)
+		}
+		for _, x := range p.StorageProof {
+			for _, n := range x.Proof {
+				s.Nodes = append(s.Nodes, n)
+			}
+		}
+	}
+	return s, nil
 }
