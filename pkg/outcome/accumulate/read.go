@@ -130,6 +130,15 @@ func NoIntent(ctx context.Context, nodes []Node, txHash [32]byte) (operators int
 	return len(seen), nil
 }
 
+// errOther: the hash of what a node gives is not the one that was asked for.
+var errOther = errors.New("the transaction that the node gives has another hash")
+
+// Said is whether an error of Read is what a node says of the transaction: it has none with this hash, it has not executed it, or it gives another one. Every other error
+// is no answer.
+func Said(err error) bool {
+	return errors.Is(err, ErrNotOnMainChain) || errors.Is(err, errForm) || errors.Is(err, derivation.ErrIndex) || errors.Is(err, errOther)
+}
+
 // transaction gives the bytes as well, and whether the node says that it waits for signatures.
 func (n Node) transaction(ctx context.Context, txHash [32]byte) (raw []byte, pending bool, err error) {
 	var m struct {
@@ -144,7 +153,7 @@ func (n Node) transaction(ctx context.Context, txHash [32]byte) (raw []byte, pen
 	}
 	in, _, err := open(raw)
 	if err == nil && in.TxHash != txHash {
-		err = errors.New("the transaction that the node gives has another hash")
+		err = errOther
 	}
 	return raw, m.Status == "pending", err
 }

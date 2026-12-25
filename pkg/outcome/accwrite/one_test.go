@@ -107,6 +107,36 @@ func TestOneOperatorNetwork(t *testing.T) {
 		}
 	}
 
+	// A node that says it has no such transaction has answered, and so has one that gives other facts, though the other one is silent. Each is told at once as what it is.
+	// While enough nodes are silent that may have the leg, it is the silence that is told.
+	none := fmt.Errorf("op: %w", accumulate.ErrNotOnMainChain)
+	good, other := func(l store.Leg) (accumulate.Record, error) { return l.Record, nil }, func(l store.Leg) (accumulate.Record, error) { l.Record.Time++; return l.Record, nil }
+	fails := func(err error) func(store.Leg) (accumulate.Record, error) {
+		return func(store.Leg) (accumulate.Record, error) { return accumulate.Record{}, err }
+	}
+	for name, x := range map[string]struct {
+		nodes [2]func(store.Leg) (accumulate.Record, error)
+		words string
+	}{
+		"silent, and other facts":         {[2]func(store.Leg) (accumulate.Record, error){fails(errDead), other}, "gives it with other facts"},
+		"silent, and no such transaction": {[2]func(store.Leg) (accumulate.Record, error){fails(errDead), fails(none)}, "says: op: " + accumulate.ErrNotOnMainChain.Error()},
+		"good, and no such transaction":   {[2]func(store.Leg) (accumulate.Record, error){good, fails(none)}, "1 of the 2 nodes"},
+		"both wait for signatures":        {[2]func(store.Leg) (accumulate.Record, error){fails(fmt.Errorf("%w: %w", accumulate.ErrPending, none)), fails(fmt.Errorf("%w: %w", accumulate.ErrPending, none))}, "0 of the 2 nodes"},
+	} {
+		w := on("DevNet")
+		l := leg(w)
+		w.read = func(n accumulate.Node) (accumulate.Record, error) {
+			if n.API == w.nodes[1].url {
+				return x.nodes[1](l)
+			}
+			return x.nodes[0](l)
+		}
+		w.passes(w.start(), 3)
+		if all := strings.Join(w.heard, "\n"); w.l.submitted != 0 || w.alarms("too_few_operators") != 1 || !strings.Contains(all, x.words) || strings.Contains(all, "they do not answer") {
+			t.Errorf("%s: %s", name, all)
+		}
+	}
+
 	// one node shows nothing of the account: nothing is known, and nothing written
 	w = on("DevNet")
 	l = leg(w)

@@ -157,11 +157,11 @@ func (w *Writer) correct(ctx context.Context, v view, list []amend) (made bool, 
 			w.checked[k] = w.Now()
 			continue
 		}
-		if ok, err := w.given(ctx, a.leg); err != nil {
+		if against, err := w.given(ctx, a.leg); err != nil {
 			w.unread(a.leg, err)
 			continue
-		} else if !ok {
-			if err := w.trouble(ctx, subject(k), "too_few_operators", "no correction for a leg that the nodes of two operators have not given"); err != nil {
+		} else if against != "" {
+			if err := w.trouble(ctx, subject(k), "too_few_operators", "no correction for this leg: "+against); err != nil {
 				return made, err
 			}
 			continue
