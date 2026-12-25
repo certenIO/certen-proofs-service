@@ -455,3 +455,27 @@ BEGIN
 END $$;
 
 COMMIT;
+
+-- What storage slots held after the block in which a leg ran, for the file of its evidence (T-213). Everything from here on is run alone on a database that has the tables above
+-- already: Migrate does that, and changes no row.
+BEGIN;
+
+-- The addition `slots` of a core (ZKEV1 9.8) with every slot that was asked about. It names no value, and nobody's expectation. A question about further slots writes it anew.
+CREATE TABLE kernel_slot_proofs (
+    evidence_sha256 text PRIMARY KEY CHECK (evidence_sha256 ~ '^0x[0-9a-f]{64}$'),
+    sha256          text NOT NULL CHECK (sha256 = '0x' || encode(sha256(addition), 'hex')),
+    addition        bytea NOT NULL,
+    updated_at      timestamptz NOT NULL DEFAULT now()
+);
+
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE ON kernel_slot_proofs TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;

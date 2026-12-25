@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -175,6 +176,21 @@ type Records struct {
 	Nodes  []string `json:"nodes"`
 }
 
+// SlotAccount names storage slots of one account.
+type SlotAccount struct {
+	Address string   `json:"address"`
+	Slots   []string `json:"slots"`
+}
+
+// Slots shows what storage slots held after the deciding block of a leg that ran. It holds no value: whoever reads it computes them from the nodes and the block in the core.
+type Slots struct {
+	Accounts []SlotAccount `json:"accounts"`
+	Core     string        `json:"core"`
+	Format   string        `json:"format"`
+	Kind     string        `json:"kind"`
+	Nodes    []string      `json:"nodes"`
+}
+
 // File is a core with everything beside it, in one file.
 type File struct {
 	Additions []json.RawMessage `json:"additions"`
@@ -198,6 +214,8 @@ func Bytes(v any) ([]byte, error) {
 		x.Format, x.Kind = additionFormat, "hop"
 	case *Records:
 		x.Format, x.Kind = additionFormat, "records"
+	case *Slots:
+		x.Format, x.Kind = additionFormat, "slots"
 	case *File:
 		x.Format = fileFormat
 	default:
@@ -292,4 +310,34 @@ func Include(b *ethproof.Block, r Receipt) (*Inclusion, error) {
 	}
 	nodes := chain.NodeSet(append(append([][]byte{}, s.Tx.ProofNodes...), s.Receipt.ProofNodes...))
 	return &Inclusion{header, r.Tx, uint32(r.At), Hexes(nodes)}, nil
+}
+
+// WithSlots gives the file with this slots addition in place of the one that it has, if any. The core and everything else stay as they are, to the byte.
+func WithSlots(file, slots []byte) ([]byte, error) {
+	var f File
+	if err := json.Unmarshal(file, &f); err != nil {
+		return nil, err
+	}
+	var x Slots
+	if err := json.Unmarshal(slots, &x); err != nil {
+		return nil, err
+	}
+	if x.Kind != "slots" || x.Core != Hash(f.Core) {
+		return nil, errors.New("these are no slots of this core")
+	}
+	all, at := []json.RawMessage{}, 0
+	for _, a := range f.Additions {
+		var is struct{ Kind string }
+		if err := json.Unmarshal(a, &is); err != nil {
+			return nil, err
+		}
+		if is.Kind == "slots" {
+			continue
+		}
+		if all = append(all, a); is.Kind < "slots" {
+			at = len(all)
+		}
+	}
+	f.Additions = slices.Insert(all, at, json.RawMessage(slots))
+	return Bytes(&f)
 }

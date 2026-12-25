@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
@@ -49,7 +51,22 @@ func TestWhatSlotsHeldAfterTheBlockOfALeg(t *testing.T) {
 			t.Errorf("%s: %v %v", name, got, err)
 		}
 	}
+	forget := func() { // the proof that is kept: without it the nodes are asked
+		t.Helper()
+		if err := x.Store.PutSlotProof(ctx, core, []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	truth("honest nodes")
+	kept := func() []byte {
+		t.Helper()
+		raw, err := x.Store.SlotProof(ctx, core)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	whole := kept()
 
 	proof := func(change func(map[string]any)) simchain.Edit {
 		return func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
@@ -91,14 +108,82 @@ func TestWhatSlotsHeldAfterTheBlockOfALeg(t *testing.T) {
 			return out, w.s.RPC.CallContext(ctx, &out, "eth_getProof", a, s, "latest")
 		},
 	} {
+		forget()
 		w.nodes[0].Set(lie)
 		truth("one node " + name)
+		if !bytes.Equal(kept(), whole) {
+			t.Errorf("one node %s: another proof is kept", name)
+		}
+		forget()
 		w.nodes[1].Set(lie)
 		nothing("both nodes: it "+name, false)
 		w.nodes[0].Set(nil)
 		w.nodes[1].Set(nil)
 		truth("asked again, after: it " + name) // nothing of the lie stays
 	}
+
+	// What was proven once stays proven when no node has the state any more. A kept proof that does not hold is made again, and never answers.
+	gone := func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if m == "eth_getProof" {
+			return nil, errors.New("missing trie node")
+		}
+		return r, nil
+	}
+	pruned := func(e simchain.Edit) { w.nodes[0].Set(e); w.nodes[1].Set(e) }
+	pruned(gone)
+	truth("the nodes have forgotten the state")
+	all := want
+	want = map[common.Address][]common.Hash{at: {}}
+	for i := range 64 { // of so many, some need a node that is not kept
+		want[at] = append(want[at], common.Hash{5, 31: byte(i)})
+	}
+	nothing("a slot that was not asked before", false)
+	if !bytes.Equal(kept(), whole) {
+		t.Error("a question without an answer has changed the kept proof")
+	}
+	want = all
+	var spoilt evidence.Slots
+	if err := json.Unmarshal(whole, &spoilt); err != nil {
+		t.Fatal(err)
+	}
+	spoilt.Nodes = spoilt.Nodes[1:]
+	raw, err := evidence.Bytes(&spoilt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := x.Store.PutSlotProof(ctx, core, raw); err != nil {
+		t.Fatal(err)
+	}
+	nothing("a node of the kept proof is lost", false)
+	pruned(nil)
+	truth("and it is made again")
+	if !bytes.Equal(kept(), whole) {
+		t.Error("it is another proof")
+	}
+	pruned(gone)
+	want = map[common.Address][]common.Hash{at: {{31: 9}, slot, slot}} // the nodes that are kept show this one too, and then the file has to name it
+	if _, got, err := x.Slots(ctx, core, k, want); err != nil || got[at][slot] != (common.Hash{31: 5}) {
+		t.Fatal(got, err)
+	}
+	want = all
+	truth("those of before are still there beside a further one")
+	pruned(nil)
+	var both evidence.Slots
+	if err := json.Unmarshal(kept(), &both); err != nil || len(both.Accounts) != 2 || len(both.Accounts[0].Slots)+len(both.Accounts[1].Slots) != 4 || both.Core != core {
+		t.Fatalf("%+v %v", both, err)
+	}
+	many := map[common.Address][]common.Hash{at: {}}
+	for i := range mostSlots {
+		many[at] = append(many[at], common.Hash{1, 28: byte(i >> 8), 31: byte(i)})
+	}
+	before := kept()
+	if _, got, err := x.Slots(ctx, core, k, many); err != nil || len(got[at]) != mostSlots {
+		t.Fatal("more than a file takes are answered all the same: ", err)
+	}
+	if !bytes.Equal(kept(), before) {
+		t.Fatal("the proofs of before have gone")
+	}
+	forget()
 
 	// The evidence decides which block it is, and which leg.
 	other := is

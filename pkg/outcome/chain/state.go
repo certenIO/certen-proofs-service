@@ -36,6 +36,33 @@ func (s State) Read(want map[common.Address][]common.Hash) (map[common.Address]A
 	return out, NodeSet(used), nil
 }
 
+// Slots are values of storage slots, and the nodes that prove them from one state root, as a file holds them (NodeSet).
+type Slots struct {
+	Values map[common.Address]map[common.Hash]common.Hash
+	Nodes  [][]byte
+}
+
+// Slots walks from the header's state root to every slot in want. An account that is proven not to be there has zero in each. A missing node is an error, and never a zero.
+func (s State) Slots(want map[common.Address][]common.Hash) (Slots, error) {
+	out, used := map[common.Address]map[common.Hash]common.Hash{}, [][]byte{}
+	for a, slots := range want {
+		got, walked, err := s.account(a, slots)
+		if err != nil {
+			return Slots{}, err
+		}
+		used = append(used, walked...)
+		out[a] = map[common.Hash]common.Hash{}
+		for _, slot := range slots {
+			if got != nil {
+				out[a][slot] = got.Slots[slot]
+			} else {
+				out[a][slot] = common.Hash{}
+			}
+		}
+	}
+	return Slots{out, NodeSet(used)}, nil
+}
+
 // account walks from the header's state root to these slots of one account, and gives the nodes on the way. nil: the state is proven to have no such account.
 func (s State) account(address common.Address, slots []common.Hash) (*Account, [][]byte, error) {
 	raw, used, err := ethproof.ProofWalk(s.Header.Root, crypto.Keccak256(address[:]), s.Nodes)

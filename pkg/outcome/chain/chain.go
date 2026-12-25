@@ -549,28 +549,14 @@ func (c *Chain) StateAt(ctx context.Context, h *types.Header, want map[common.Ad
 
 // SlotsAt gives the value of every slot in want after the block h, each proven from its state root. Zero: the proof shows that the slot, or the whole account, is not in the
 // state. A node that has forgotten the state, or whose proof does not hold, answers nothing, and the next one is asked; when none is left that is an error.
-func (c *Chain) SlotsAt(ctx context.Context, h *types.Header, want map[common.Address][]common.Hash) (map[common.Address]map[common.Hash]common.Hash, error) {
-	return anyOf(ctx, c, "storage proofs", func(ctx context.Context, r *rpc.Client) (map[common.Address]map[common.Hash]common.Hash, error) {
+// The nodes are those that prove the values, and no other.
+func (c *Chain) SlotsAt(ctx context.Context, h *types.Header, want map[common.Address][]common.Hash) (Slots, error) {
+	return anyOf(ctx, c, "storage proofs", func(ctx context.Context, r *rpc.Client) (Slots, error) {
 		s, err := stateOf(ctx, r, h, want)
 		if err != nil {
-			return nil, err
+			return Slots{}, err
 		}
-		out := map[common.Address]map[common.Hash]common.Hash{}
-		for a, slots := range want {
-			got, _, err := s.account(a, slots)
-			if err != nil {
-				return nil, err
-			}
-			out[a] = map[common.Hash]common.Hash{}
-			for _, slot := range slots {
-				if got != nil {
-					out[a][slot] = got.Slots[slot]
-				} else {
-					out[a][slot] = common.Hash{}
-				}
-			}
-		}
-		return out, nil
+		return s.Slots(want)
 	}, nil)
 }
 

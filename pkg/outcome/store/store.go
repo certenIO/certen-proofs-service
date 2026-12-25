@@ -209,6 +209,11 @@ type Store interface {
 	PutAddition(ctx context.Context, chainID, number uint64, block string, level uint8, raw []byte) error
 	Captures() finality.CaptureStore
 
+	// Of the storage slots that were asked about, by core: see slots.go.
+	SlotProof(ctx context.Context, core string) ([]byte, error)
+	PutSlotProof(ctx context.Context, core string, raw []byte) error
+	SlotProofs(ctx context.Context) (map[string]string, error)
+
 	// Of who approved a payment, by the file that shows it: see approvers.go.
 	AskApprovers(ctx context.Context, file string) (question int64, err error)
 	SetApprovers(ctx context.Context, file string, question int64, by string, a *Approvers) error
@@ -256,6 +261,7 @@ type Memory struct {
 	finality  map[string]Finality
 	accepted  map[string]string // every file with finality that was accepted -> its core
 	proofs    map[string][]byte
+	slots     map[string][]byte    // by core
 	approvers map[string]*question // by file
 	captures  *finality.MemCaptureStore
 
@@ -268,7 +274,7 @@ type trouble struct{ since, alarmed time.Time }
 // NewMemory is an empty one.
 func NewMemory() *Memory {
 	return &Memory{accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
-		finality: map[string]Finality{}, proofs: map[string][]byte{}, approvers: map[string]*question{}, captures: finality.NewMemCaptureStore()}
+		finality: map[string]Finality{}, proofs: map[string][]byte{}, slots: map[string][]byte{}, approvers: map[string]*question{}, captures: finality.NewMemCaptureStore()}
 }
 
 func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }

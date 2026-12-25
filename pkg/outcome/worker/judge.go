@@ -125,6 +125,7 @@ type Worker struct {
 	// details are what the report adds to some troubles, by subject and kind. After a start they come with the next look.
 	details sync.Map
 
+	proving sync.Mutex       // one proof of slots is kept at a time
 	keeping sync.Mutex       // one answer about approvers is kept at a time
 	owing   sync.Mutex       // of owes, and never held for long
 	owes    map[string]*owed // by file: what is said of its approvers and is not in the store yet

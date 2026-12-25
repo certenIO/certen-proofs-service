@@ -126,10 +126,11 @@ func TestPostgres(t *testing.T) {
 	}
 	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 77")
 	// A database that has all but the list of the files that are given: those with finality that it has are put on it.
-	do("DROP TABLE kernel_file_approvers")
+	do("DROP TABLE kernel_slot_proofs")
 	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
 		t.Fatalf("a database without the newest table: %v", err)
 	}
+	do("DROP TABLE kernel_file_approvers")
 	do("DROP TABLE kernel_accepted_files")
 	do(`INSERT INTO kernel_evidence (sha256, bytes, size) VALUES ('0x' || encode(sha256('final'), 'hex'), 'final', 5)`)
 	do(`INSERT INTO kernel_leg_finality (evidence_sha256, blocks, level, file_sha256, checked_by) VALUES ('0x' || repeat('ab', 32), '[]', 3, '0x' || encode(sha256('final'), 'hex'), 'x')`)
@@ -157,6 +158,7 @@ func TestPostgres(t *testing.T) {
 	defer p.Close()
 	conformance(t, p)
 	finals(t, p)
+	slotProofs(t, p)
 	said(t, p)
 	do("DELETE FROM kernel_file_approvers")
 	unanswered(t, p, func(d time.Duration) {
