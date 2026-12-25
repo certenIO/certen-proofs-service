@@ -1,6 +1,6 @@
 # The block-proof monitor (cmd/blockproofcheck, before in the validators' repository): it proves every new final block of each settlement chain as a
 # payment in it would be proven, and counts the ones that cannot be, before a payment lands in one. Reads chains only: no database, no key, no Accumulate.
-#   BLOCK_MONITOR_IMAGE=<image of Dockerfile> BLOCK_MONITOR_NETWORK=<network of Prometheus> docker compose -f docker-compose.block-monitor.yml --env-file <file with the RPC addresses> up -d
+#   BLOCK_MONITOR_IMAGE=<image of Dockerfile> BLOCK_MONITOR_NETWORK=<network of Prometheus> BLOCK_MONITOR_ENV=<file with the RPC addresses> docker compose -f docker-compose.block-monitor.yml up -d
 # Prometheus asks for it by its container name (gateway monitoring/prometheus/prometheus.yml, job block-proof-monitor).
 name: certen-block-monitor
 services:
