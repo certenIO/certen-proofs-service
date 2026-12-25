@@ -79,6 +79,31 @@ func TestWhatStandsBesideACoreIsMadeAnew(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The core stays to the byte, whatever is in it that the chain says otherwise: the separate verifier judges that. Its header steps are those that are looked at.
+	edited := func(from, to string) store.State {
+		z := w.worker(nil)
+		if z.Keep = bytes.Replace(old, []byte(from), []byte(to), 1); bytes.Equal(z.Keep, old) {
+			t.Fatal(from, " is not in the core: the test shows nothing")
+		}
+		s := judge(t, z, l)
+		var f evidence.File
+		if err := json.Unmarshal(z.Keep, &f); err != nil {
+			t.Fatal(err)
+		}
+		if s.Phase == store.Built {
+			if core, _ := parts(t, fileOf(t, z, s)); core != evidence.Hash(f.Core) || s.Evidence != core {
+				t.Fatalf("another core was taken: %+v", s)
+			}
+		}
+		return s
+	}
+	if s := edited(`"controlUrl":"acc://`, `"controlUrl":"acc://x`); s.Phase != store.Built {
+		t.Fatalf("%+v", s)
+	}
+	if s := edited(`"headerHash":"0x`, `"headerHash":"0x00`); s.Phase == store.Built {
+		t.Fatal("the header steps of the core were not looked at")
+	}
+
 	// A core with another outcome, or of a release that nobody knows, does not stay.
 	for name, change := range map[string][2]string{
 		"another reason":  {`"reason":"window_passed"`, `"reason":"epoch_moved"`},
