@@ -3,6 +3,7 @@
 package chaingate
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
@@ -18,4 +19,9 @@ func lockFile(path string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// unlock frees it at once. To close the file is not enough: a program that this process has just started holds a copy of it until it runs, and the lock with it.
+func unlock(f *os.File) error {
+	return errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
 }

@@ -17,3 +17,6 @@ func lockFile(path string) (*os.File, error) {
 	}
 	return os.NewFile(uintptr(h), path), nil
 }
+
+// unlock frees it: no program that this process starts has a copy.
+func unlock(f *os.File) error { return f.Close() }
