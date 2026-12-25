@@ -408,6 +408,47 @@ func TestRoleStepsNeverHoldReadersUp(t *testing.T) {
 	measure("removal", 4*time.Second, func() error { return RemoveRoles(ctx, super, roles, testLocking) })
 }
 
+// A server whose lock_timeout does not go off in time holds no reader up either. PostgreSQL measures it by the clock on the wall, and one that is set back stretches it. A
+// step that works for long, and waits for nobody, is left alone.
+func TestTheClockOfTheServerIsNotTrusted(t *testing.T) {
+	db := openDB(t, superServer(t))
+	ctx := context.Background()
+	table := "clock_" + randomHex(5)
+	if _, err := db.Exec("CREATE TABLE " + table + " ()"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec("DROP TABLE " + table) })
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("LOCK TABLE " + table + " IN ACCESS SHARE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- runSteps(ctx, db, []step{{"late", "SET LOCAL lock_timeout = 0; ALTER TABLE " + table + " ADD x int"}, {"long", "SELECT pg_sleep(1)"}}, testLocking)
+	}()
+	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		short, stop := context.WithTimeout(ctx, 3*time.Second)
+		start := time.Now()
+		_, err := db.ExecContext(short, "SELECT count(*) FROM "+table)
+		if stop(); err != nil || time.Since(start) > time.Second {
+			t.Fatalf("a reader waited %s: %v", time.Since(start), err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("SELECT x FROM " + table); err != nil {
+		t.Fatal("the step was not done: ", err)
+	}
+}
+
 var statementStart = regexp.MustCompile(`(?is)^\s*(SELECT|INSERT|UPDATE|DELETE|WITH)\s`)
 
 // statements are the SQL string literals of the non-test Go files under the roots.

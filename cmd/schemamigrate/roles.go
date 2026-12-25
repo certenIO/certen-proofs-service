@@ -53,6 +53,9 @@ type step struct{ what, sql string }
 // (the lock_timeout), deadlock_detected and serialization_failure. Any other error stops the run at once.
 var retryable = map[string]bool{"55P03": true, "40P01": true, "40001": true}
 
+// errWaited: a step was cancelled from here, for it waited for a lock longer than it may.
+var errWaited = errors.New("it waited too long for a lock")
+
 // runSteps runs every step; a step that lost to another transaction (retryable) is put back and tried again in the
 // next round, after the others, until l.Deadline, when the run stops naming the first step still waiting.
 func runSteps(ctx context.Context, db *sql.DB, steps []step, l Locking) error {
@@ -60,6 +63,23 @@ func runSteps(ctx context.Context, db *sql.DB, steps []step, l Locking) error {
 	ms := l.LockTimeout.Milliseconds()
 	if ms < 1 {
 		ms = 1
+	}
+	// PostgreSQL measures lock_timeout by the clock on the wall. When that is set back meanwhile, as in a virtual machine, the statement waits longer by as much, and every
+	// reader behind it too. So a step that still waits after the time is up by the steady clock of this program is cancelled from here. One that works is left alone.
+	watch := func(ctx context.Context, pid int) (asked bool) {
+		for wait := l.LockTimeout + 200*time.Millisecond; ; wait = 50 * time.Millisecond {
+			select {
+			case <-ctx.Done():
+				return asked
+			case <-time.After(wait):
+			}
+			asked = true // it may be done though the answer does not come
+			var is bool
+			err := db.QueryRowContext(ctx, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'", pid).Scan(&is)
+			if err == nil && is {
+				return asked
+			}
+		}
 	}
 	for round := 1; len(steps) > 0; round++ {
 		var again []step
@@ -76,14 +96,28 @@ func runSteps(ctx context.Context, db *sql.DB, steps []step, l Locking) error {
 				if l.Observe != nil {
 					l.Observe(s.sql)
 				}
-				if _, err := tx.ExecContext(ctx, s.sql); err != nil {
+				var pid int
+				if err := tx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
 					return err
 				}
-				return tx.Commit()
+				watched, stop := context.WithCancel(ctx)
+				defer stop()
+				asked := make(chan bool, 1)
+				go func() { asked <- watch(watched, pid) }()
+				_, err = tx.ExecContext(ctx, s.sql)
+				stop()
+				ours := <-asked
+				if err == nil {
+					err = tx.Commit()
+				}
+				if ours && pqCodeOf(err) == "57014" {
+					return errWaited
+				}
+				return err
 			}()
 			switch code := pqCodeOf(err); {
 			case err == nil:
-			case retryable[code]:
+			case retryable[code] || errors.Is(err, errWaited):
 				again = append(again, s)
 			default:
 				return fmt.Errorf("%s: %w", s.what, err)
