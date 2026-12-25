@@ -44,6 +44,7 @@ func TestWhatIsRefusedKeepsNothingBack(t *testing.T) {
 	}{
 		"a refused outcome":                          {map[string]int{"aa observed": 409, "aa evidence_built": 409}, false, "aa seen,aa observed,aa evidence_built,aa corrected,aa corrected", "", "observed evidence_built"},
 		"a leg that was stopped by an older version": {map[string]int{"aa evidence_built": 409}, true, "aa evidence_built,aa corrected,aa corrected", "", "observed evidence_built"},
+		"one that is refused, and the next is taken": {map[string]int{"aa observed": 409}, false, "aa seen,aa observed,aa evidence_built,aa corrected,aa corrected", "", "observed"},
 		"a refused correction":                       {map[string]int{"aa corrected": 409}, false, "aa seen,aa observed,aa evidence_built,aa corrected,aa corrected", "", "corrected corrected"},
 		"one that is not understood":                 {map[string]int{"aa observed": 400}, false, "aa seen,aa observed,aa corrected,aa corrected", "aa observed,aa evidence_built", ""},
 		"one without an answer":                      {map[string]int{"aa observed": 503}, false, "aa seen,aa observed", "aa observed,aa evidence_built,aa corrected,aa corrected", ""},

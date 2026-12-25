@@ -283,6 +283,7 @@ type said struct {
 // gateway is what the gateway of cecd1e9 does with a message, as far as its answer goes; tools/gateway-replay holds that against the true one.
 type gateway struct {
 	outcome, reason, tx, evidence string
+	entry                         string      // the last one on the account of which it was told
 	before                        [][4]string // what it has shown before a correction
 	correction                    int
 	refused                       []int
@@ -291,10 +292,10 @@ type gateway struct {
 
 func (g *gateway) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	var m struct {
-		Phase, Outcome, Reason, ExecuteTx, EvidenceSha256 string
-		Final                                             bool
-		Correction                                        int
-		Was                                               struct{ Outcome, Reason, ExecuteTx, EvidenceSha256 string }
+		Phase, Outcome, Reason, ExecuteTx, EvidenceSha256, EntryTx string
+		Final                                                      bool
+		Correction                                                 int
+		Was                                                        struct{ Outcome, Reason, ExecuteTx, EvidenceSha256 string }
 	}
 	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
 		rw.WriteHeader(http.StatusBadRequest)
@@ -313,10 +314,13 @@ func (g *gateway) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		if m.Correction == g.correction && !says(now) {
 			break
 		}
+		if m.Correction == g.correction && m.EntryTx != "" {
+			g.entry = m.EntryTx
+		}
 		return
 	case m.Phase == status.Corrected:
 		g.before = append(g.before, now, [4]string{m.Was.Outcome, m.Was.Reason, m.Was.ExecuteTx, m.Was.EvidenceSha256})
-		g.correction = m.Correction
+		g.correction, g.entry = m.Correction, m.EntryTx
 	case g.outcome != "" && !says(now) && slices.ContainsFunc(g.before, says):
 		return
 	case g.outcome != "" && !says(now):
@@ -410,7 +414,7 @@ func anOlderFinalWord(t *testing.T) (out []said) {
 				lines, _ := w.store.Corrections(ctx)
 				now := store.Stand(w.state(w.leg), lines).Now
 				got := fmt.Sprintf("%s: %s written %d", strings.Join(strings.Fields(w.phases(w.leg.Key))[len(old):], " "), now.Status, g.correction)
-				if got != c.want || g.outcome != now.Status || "0x"+g.evidence != now.Evidence || len(g.refused) != 5 || g.n != len(list) {
+				if got != c.want || g.outcome != now.Status || "0x"+g.evidence != now.Evidence || g.entry == "" || len(g.refused) != 5 || g.n != len(list) {
 					t.Fatalf("%s, want %s; the gateway shows %+v\n%s", got, c.want, g, strings.Join(w.heard, "\n"))
 				}
 				if waiting, _ := w.store.WaitingPushes(ctx); len(waiting) != 0 {
