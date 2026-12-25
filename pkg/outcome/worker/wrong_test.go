@@ -48,9 +48,12 @@ func (n *noted) PutFile(c context.Context, hash string, raw []byte) error {
 // alarms counts the alarms of a worker from now on, and tells which. The kernel of the history has run more than the one leg that most tests give to the worker,
 // and it rightly calls for these runs: TestTheRoundTellsAnUnexplainedExecution counts them, and they are left out here.
 func alarms(x *Worker) *[]string {
+	var lock sync.Mutex // the chains are looked at side by side: without it one alarm can take the place of another
 	var out []string
 	x.Log = func(f string, a ...any) {
 		if strings.HasPrefix(f, "ALARM") && !slices.Contains(a, any(unexplained)) {
+			lock.Lock()
+			defer lock.Unlock()
 			out = append(out, fmt.Sprintf(f, a...))
 		}
 	}
