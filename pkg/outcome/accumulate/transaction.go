@@ -134,6 +134,14 @@ func field(to []byte, n byte, b []byte) []byte {
 	return append(binary.AppendUvarint(append(to, n), uint64(len(b))), b...)
 }
 
+// nested adds an object. One that wrote no field of its own is a single marker (writer.go of Accumulate: EmptyObject).
+func nested(to []byte, n byte, b []byte) []byte {
+	if len(b) == 0 {
+		b = []byte{0x80}
+	}
+	return field(to, n, b)
+}
+
 func (h header) bytes() ([]byte, error) {
 	var bad error
 	unhex := func(s string) []byte {
@@ -156,14 +164,14 @@ func (h header) bytes() ([]byte, error) {
 		if x.AtTime != nil {
 			b = binary.AppendVarint([]byte{1}, x.AtTime.Unix())
 		}
-		head = field(head, 5, b)
+		head = nested(head, 5, b)
 	}
 	if x := h.HoldUntil; x != nil {
 		var b []byte
 		if x.MinorBlock != 0 {
 			b = binary.AppendUvarint([]byte{1}, x.MinorBlock)
 		}
-		head = field(head, 6, b)
+		head = nested(head, 6, b)
 	}
 	for _, a := range h.Authorities {
 		head = field(head, 7, []byte(a))
