@@ -307,12 +307,17 @@ func (g *gateway) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return is[0] == x[0] && is[1] == x[1] && is[2] == x[2] && (is[3] == "" || x[3] == "" || is[3] == x[3])
 	}
 	now := [4]string{g.outcome, g.reason, g.tx, g.evidence}
+	refuse := func() {
+		g.refused = append(g.refused, g.n-1)
+		rw.WriteHeader(http.StatusConflict)
+	}
 	switch {
 	case m.Phase == "held" || m.Phase == "seen" && !m.Final:
 		return
 	case m.Phase == status.Corrected && m.Correction <= g.correction:
 		if m.Correction == g.correction && !says(now) {
-			break
+			refuse() // this correction is recorded with another outcome
+			return
 		}
 		if m.Correction == g.correction && m.EntryTx != "" {
 			g.entry = m.EntryTx
@@ -324,8 +329,7 @@ func (g *gateway) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	case g.outcome != "" && !says(now) && slices.ContainsFunc(g.before, says):
 		return
 	case g.outcome != "" && !says(now):
-		g.refused = append(g.refused, g.n-1)
-		rw.WriteHeader(http.StatusConflict)
+		refuse()
 		return
 	}
 	g.outcome, g.reason, g.tx = is[0], is[1], is[2]
