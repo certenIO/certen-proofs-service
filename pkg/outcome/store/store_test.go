@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"reflect"
@@ -157,6 +158,10 @@ func TestPostgres(t *testing.T) {
 	conformance(t, p)
 	finals(t, p)
 	said(t, p)
+	do("DELETE FROM kernel_file_approvers")
+	unanswered(t, p, func(d time.Duration) {
+		do(fmt.Sprintf("UPDATE kernel_file_approvers SET asked_at = asked_at - interval '%d seconds'", int(d.Seconds())))
+	})
 	corrections(t, p)
 	fixes(t, p)
 	rebuilt(t, p)

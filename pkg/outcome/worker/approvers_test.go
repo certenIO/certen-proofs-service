@@ -62,7 +62,7 @@ func TestWhatIsSaidOfTheApprovers(t *testing.T) {
 // deaf keeps nothing of approvers.
 type deaf struct{ store.Store }
 
-func (deaf) SetApprovers(context.Context, string, *store.Approvers) error {
+func (deaf) SetApprovers(context.Context, string, int64, string, *store.Approvers) error {
 	return errors.New("no room")
 }
 
@@ -171,7 +171,7 @@ type moody struct {
 	hangs chan struct{} // not nil: a try waits until it ends
 }
 
-func (f *moody) SetApprovers(ctx context.Context, file string, a *store.Approvers) error {
+func (f *moody) SetApprovers(ctx context.Context, file string, number int64, by string, a *store.Approvers) error {
 	f.mu.Lock()
 	f.asked++
 	off, hangs := f.off, f.hangs
@@ -182,7 +182,7 @@ func (f *moody) SetApprovers(ctx context.Context, file string, a *store.Approver
 	if off {
 		return errors.New("no room")
 	}
-	return f.Store.SetApprovers(ctx, file, a)
+	return f.Store.SetApprovers(ctx, file, number, by, a)
 }
 
 func (f *moody) set(off bool, hangs chan struct{}) {
@@ -206,8 +206,11 @@ type owing struct {
 	heard string
 }
 
-func owes(t *testing.T) *owing {
-	o := &owing{f: &moody{Store: store.NewMemory()}, at: time.Unix(1_800_000_000, 0)}
+func owes(t *testing.T) *owing { return owesOn(store.NewMemory()) }
+
+// owesOn is a worker beside others on one store.
+func owesOn(s *store.Memory) *owing {
+	o := &owing{f: &moody{Store: s}, at: time.Unix(1_800_000_000, 0)}
 	o.Worker = &Worker{Store: o.f, Now: func() time.Time { o.mu.Lock(); defer o.mu.Unlock(); return o.at }, Log: func(f string, a ...any) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
@@ -230,7 +233,9 @@ func (o *owing) log() string {
 
 const ownFile = "0x01"
 
-func (o *owing) says(word, names string) {
+func (o *owing) says(word, names string) { o.answers(o.ask(ctx, ownFile, store.Key{}), word, names) }
+
+func (o *owing) answers(number int64, word, names string) {
 	var a verdict
 	line := []byte(`{"verdict":"` + word + `","reason":` + map[bool]string{true: "null", false: `"state"`}[word == "verified"] + `,"outcome":{},"effects":{},"actionKey":{"chainId":"0"},
 		"approvers":` + names + `}`)
@@ -238,7 +243,7 @@ func (o *owing) says(word, names string) {
 		panic(err)
 	}
 	a.Outcome.Block.Number, a.Outcome.Block.Timestamp = "0", "0"
-	o.approved(ctx, ownFile, store.Leg{}, store.State{}, line, a)
+	o.approved(ctx, ownFile, number, store.Leg{}, store.State{}, line, a)
 }
 
 func (o *owing) gives(t *testing.T, want string) {
@@ -302,7 +307,7 @@ func TestAnAnswerThatIsNotKeptIsTriedAgain(t *testing.T) {
 	o.says("refused", byWhom)
 	running, stop := context.WithCancel(ctx)
 	ended := make(chan struct{})
-	go func() { defer close(ended); o.keep(running, time.Millisecond) }()
+	go func() { defer close(ended); o.keep(running, nil, time.Millisecond) }()
 	defer func() { stop(); <-ended }()
 	n := 1
 	for _, wait := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 32 * time.Minute, time.Hour, time.Hour} {
@@ -354,7 +359,7 @@ func TestAnAnswerThatHangsHoldsNoLegUp(t *testing.T) {
 	o.gives(t, byWhom+" false state") // the first came into the store after the second was known
 	running, stop := context.WithCancel(ctx)
 	stop()
-	o.keep(running, time.Hour)
+	o.keep(running, nil, time.Hour)
 	if a, err := o.Store.Approvers(ctx, ownFile); err != nil || a.Checked {
 		t.Fatalf("%+v %v", a, err)
 	}
@@ -368,14 +373,14 @@ func TestWhatIsOwedAtTheEndIsNotKeptWithoutALine(t *testing.T) {
 	o.f.set(true, nil)
 	o.says("refused", byWhom)
 	o.f.set(false, nil)
-	o.keep(running, time.Hour)
+	o.keep(running, nil, time.Hour)
 	if _, err := o.Store.Approvers(ctx, ownFile); err != nil {
 		t.Fatal(err)
 	}
 	o.f.set(true, nil)
 	o.says("refused", `[1]`)
-	o.keep(running, time.Hour)
-	if !strings.Contains(o.log(), "is not kept: the worker ends") {
+	o.keep(running, nil, time.Hour)
+	if !strings.Contains(o.log(), "is not kept: the worker ends, and the next one asks again") {
 		t.Fatal(o.log())
 	}
 }
@@ -393,4 +398,214 @@ func TestTheGateKeepsWhatIsOwed(t *testing.T) {
 	until(t, "it is kept", func() bool { _, err := o.Store.Approvers(ctx, ownFile); return err == nil })
 	stop()
 	<-ended
+}
+
+// AR-4. Two workers have asked about one file, and the one that could not keep its answer tries again after the other: the answer to the later question stands, whichever it is.
+func TestALateAnswerNeverReplacesThatToALaterQuestion(t *testing.T) {
+	for name, x := range map[string]struct{ first, second [2]string }{
+		"verified, then refused":        {[2]string{"verified", byWhom}, [2]string{"refused", byWhom}},
+		"refused, then verified":        {[2]string{"refused", byWhom}, [2]string{"verified", byWhom}},
+		"an older verifier, then names": {[2]string{"verified", `"not_shown"`}, [2]string{"verified", byWhom}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := store.NewMemory()
+			a, b := owesOn(m), owesOn(m)
+			a.f.set(true, nil)
+			a.says(x.first[0], x.first[1])
+			b.says(x.second[0], x.second[1])
+			want := byWhom + " true "
+			if x.second[0] != "verified" {
+				want = byWhom + " false state"
+			}
+			b.gives(t, want)
+			a.f.set(false, nil)
+			ended, stop := context.WithCancel(ctx)
+			stop()
+			a.keep(ended, nil, time.Hour)
+			b.gives(t, want)
+			a.gives(t, want)
+		})
+	}
+}
+
+// crash is a store with one leg whose own file is verified, and with a clock that the test moves.
+func crash(t *testing.T) (m *store.Memory, l store.Leg, st store.State, on func(time.Duration)) {
+	file := []byte("a file")
+	m, l = store.NewMemory(), store.Leg{Key: store.Key{ChainID: 1, Kernel: "0x01", Kind: 1, TxHash: "0x02"}}
+	st = store.State{Phase: store.Verified, Status: "executed", Authorization: "proven", Effect: "none", Block: 7, Time: 8, BlockHash: "0x03", Leaf: "0x04", Tx: "0x05", Evidence: evidence.Hash([]byte("a core")),
+		File: evidence.Hash(file)}
+	var mu sync.Mutex
+	at := time.Unix(1_800_000_000, 0)
+	m.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return at }
+	if err := errors.Join(m.AddLeg(ctx, l), m.PutFile(ctx, st.File, file), m.SetState(ctx, l.Key, st)); err != nil {
+		t.Fatal(err)
+	}
+	return m, l, st, func(d time.Duration) { mu.Lock(); defer mu.Unlock(); at = at.Add(d) }
+}
+
+// full is a verifier's whole answer about this leg.
+func full(l store.Leg, s store.State, words string) []byte {
+	return []byte(fmt.Sprintf(`{"verdict":"verified","reason":null,"evidenceHash":%q,"actionKey":{"chainId":"1","kernel":%q,"kind":1,"legIndex":0,"txHash":%q},
+		"outcome":{"status":%q,"reason":null,"leaf":%q,"authorization":%q,"transaction":%q,"block":{"hash":%q,"number":"7","timestamp":"8"}},
+		"effects":{"declaration":null,"verdict":%q,"which":[],"why":null},"blocks":[{"role":"a","number":"7","hash":"0x03"}],%s}`,
+		s.Evidence, l.Kernel, l.TxHash, s.Status, s.Leaf, s.Authorization, s.Tx, s.BlockHash, s.Effect, words))
+}
+
+// AR-5. A worker that ends between the verdict and the names leaves a question without an answer, and the next worker asks again, by the store alone.
+func TestAfterACrashTheNextWorkerAsksAgain(t *testing.T) {
+	m, l, st, on := crash(t)
+	dead := owesOn(m)
+	dead.f.set(true, nil)
+	file, _ := m.File(ctx, st.File)
+	if _, err := dead.Rests(ctx, verifier(func([]byte) ([]byte, error) { return full(l, st, `"approvers":`+byWhom), nil }), file, l, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Approvers(ctx, st.File); !errors.Is(err, store.ErrAbsent) {
+		t.Fatal(err)
+	}
+
+	next := owesOn(m)
+	var mu sync.Mutex
+	asked := 0
+	times := func() int { mu.Lock(); defer mu.Unlock(); return asked }
+	silent := false
+	v := verifier(func([]byte) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if asked++; silent {
+			return nil, errors.New("it crashed")
+		}
+		return full(l, st, `"approvers":`+byWhom), nil
+	})
+	turn := func() { // of a minute
+		t.Helper()
+		if err := next.askAgain(ctx, v); err != nil && !silent {
+			t.Fatal(err)
+		}
+	}
+	turn()
+	if times() != 0 {
+		t.Fatal("a question that another worker may still wait for was asked at once")
+	}
+	silent = true
+	on(15 * time.Minute)
+	turn()
+	turn()
+	if times() != 1 {
+		t.Fatalf("%d times: what fails waits longer each time", times())
+	}
+	silent = false
+	on(30 * time.Minute)
+	running, stop := context.WithCancel(ctx)
+	ended := make(chan struct{})
+	go func() { defer close(ended); next.keep(running, v, time.Millisecond) }()
+	until(t, "the names are here", func() bool { a, err := m.Approvers(ctx, st.File); return err == nil && a.Checked })
+	for range 5 {
+		on(24 * time.Hour)
+		next.on(24 * time.Hour)
+		time.Sleep(10 * time.Millisecond)
+	}
+	stop()
+	<-ended
+	if times() != 2 {
+		t.Fatalf("asked %d times", times())
+	}
+}
+
+// The outcome of a corrected leg is asked about by its own line, and one file in a minute.
+func TestTheFilesOfACorrectedLegAreAskedOneInAMinute(t *testing.T) {
+	m, l, st, on := crash(t)
+	now := st
+	now.Evidence, now.File, now.BlockHash = evidence.Hash([]byte("another core")), evidence.Hash([]byte("another file")), "0x06"
+	if err := errors.Join(m.PutFile(ctx, now.File, []byte("another file")),
+		m.Correct(ctx, store.Correction{Key: l.Key, About: store.Replaced, Number: 7, Hash: st.BlockHash, Found: now.BlockHash}),
+		m.Correct(ctx, store.Correction{Key: l.Key, About: store.Outcome, Number: 7, Hash: now.BlockHash, State: &now, Blocks: []store.Block{{Hash: now.BlockHash, Number: "7", Role: "a"}}})); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{st.File, now.File} {
+		if _, err := m.AskApprovers(ctx, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	on(time.Hour)
+	o := owesOn(m)
+	var mu sync.Mutex
+	asked := 0
+	v := verifier(func(file []byte) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked++
+		if string(file) == "another file" {
+			return full(l, now, `"approvers":`+byWhom), nil
+		}
+		return full(l, st, `"approvers":`+byWhom), nil
+	})
+	running, stop := context.WithCancel(ctx)
+	ended := make(chan struct{})
+	go func() { defer close(ended); o.keep(running, v, time.Millisecond) }()
+	defer func() { stop(); <-ended }()
+	times := func() int { mu.Lock(); defer mu.Unlock(); return asked }
+	until(t, "the first", func() bool { return times() == 1 })
+	time.Sleep(20 * time.Millisecond)
+	if times() != 1 {
+		t.Fatal("two files in one minute")
+	}
+	o.on(time.Minute)
+	for _, f := range []string{st.File, now.File} {
+		until(t, "both have their names", func() bool { a, err := m.Approvers(ctx, f); return err == nil && a.Checked })
+	}
+}
+
+// Today's verifier says nothing of approvers. It is not asked about files that have no answer, and about a question that a crash left open it is asked once.
+func TestAVerifierThatKnowsNoApproversIsNotAskedWithoutEnd(t *testing.T) {
+	m, l, st, on := crash(t)
+	o, asked := owesOn(m), 0
+	v := verifier(func([]byte) ([]byte, error) {
+		asked++
+		return full(l, st, `"approvers":"not_shown","checks":[],"notShown":[]`), nil
+	})
+	days := func() {
+		for range 50 {
+			on(24 * time.Hour)
+			if err := o.askAgain(ctx, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if days(); asked != 0 {
+		t.Fatalf("asked %d times about a file that has no answer", asked)
+	}
+	if _, err := m.AskApprovers(ctx, st.File); err != nil {
+		t.Fatal(err)
+	}
+	if days(); asked != 1 {
+		t.Fatalf("asked %d times", asked)
+	}
+}
+
+// numberless cannot note that the verifier is asked.
+type numberless struct{ store.Store }
+
+func (numberless) AskApprovers(context.Context, string) (int64, error) {
+	return 0, errors.New("no room")
+}
+
+// A question that cannot be noted holds nothing up. Its answer has no place among the others and is not kept, but it takes back what was checked.
+func TestAQuestionThatIsNotNotedHoldsNothingUp(t *testing.T) {
+	m, l, st, _ := crash(t)
+	o := owesOn(m)
+	o.says("verified", byWhom)
+	o.Store = numberless{m}
+	file, _ := m.File(ctx, st.File)
+	if _, err := o.Rests(ctx, verifier(func([]byte) ([]byte, error) { return full(l, st, `"approvers":`+byWhom), nil }), file, l, st); err != nil || !strings.Contains(o.log(), "is not noted") {
+		t.Fatal(err, o.log())
+	}
+	if _, err := m.Approvers(ctx, st.File); !errors.Is(err, store.ErrAbsent) {
+		t.Fatal(err)
+	}
+	o.says("refused", byWhom)
+	o.gives(t, byWhom+" false state")
+	if a, err := m.Approvers(ctx, ownFile); err != nil || !a.Checked {
+		t.Fatalf("an answer without a place was kept: %+v %v", a, err)
+	}
 }

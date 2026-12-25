@@ -194,14 +194,18 @@ func TestTheApproversOfThatVeryFile(t *testing.T) {
 		}
 	}
 	gives(old, "1", "")
+	answer := func(file string, a *store.Approvers) error {
+		n, err := m.AskApprovers(ctx, file)
+		return errors.Join(err, m.SetApprovers(ctx, file, n, "a build", a))
+	}
 	names := `{"authorities":[{"authority":"acc://a.acme/book","version":1}]}`
-	ok(m.SetApprovers(ctx, old, &store.Approvers{Said: []byte(names), Checked: true}))
+	ok(answer(old, &store.Approvers{Said: []byte(names), Checked: true}))
 	gives(old, "1", `,"approvers":`+names+`,"approversChecked":true`)
-	ok(m.SetApprovers(ctx, old, &store.Approvers{Said: []byte(names), Reason: "block_not_trusted"}))
+	ok(answer(old, &store.Approvers{Said: []byte(names), Reason: "block_not_trusted"}))
 	gives(old, "1", `,"approvers":`+names+`,"approversChecked":false,"approversReason":"block_not_trusted"`)
 	ok(m.SetFinality(ctx, store.Finality{Core: core, Level: 3, File: final, By: "x"}))
 	gives(final, "3", "") // the names are those of the older file
-	ok(m.SetApprovers(ctx, final, &store.Approvers{Said: []byte(store.NotShown), Reason: "authority_not_given"}))
+	ok(answer(final, &store.Approvers{Said: []byte(store.NotShown), Reason: "authority_not_given"}))
 	gives(final, "3", `,"approvers":"not_shown","approversChecked":false,"approversReason":"authority_not_given"`)
 
 	from = lost{m} // a fault is never "nothing was said"

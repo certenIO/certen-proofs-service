@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -71,10 +72,11 @@ func approvers(line []byte, checked bool) (*store.Approvers, error) {
 
 // owed is an answer about a file that is not in the store yet.
 type owed struct {
-	leg  store.Key
-	is   *store.Approvers // nil: nothing is said
-	wait time.Duration
-	next time.Time
+	leg    store.Key
+	number int64            // of the question; 0: it could not be noted, so nobody knows whether this answer is the newest, and it is never kept
+	is     *store.Approvers // nil: nothing is said
+	wait   time.Duration
+	next   time.Time
 }
 
 // How long an answer that could not be kept waits. It waits longer each time.
@@ -83,22 +85,51 @@ const (
 	seldom = time.Hour
 )
 
-// approved keeps with a file what the separate verifier says of its approvers. An answer about another leg or outcome than ours is none about these approvers. Whatever goes
-// wrong here is said in the log, and the leg goes on: names in a form that is not read count as nothing said, and what cannot be kept now is kept later (see keep).
-func (w *Worker) approved(ctx context.Context, file string, leg store.Leg, s store.State, line []byte, a verdict) {
+// moment is how long the store may take for one line about approvers.
+const moment = 10 * time.Second
+
+func (w *Worker) tell(format string, args ...any) {
+	if w.Log != nil {
+		w.Log(format, args...)
+	}
+}
+
+// ask notes in the store that the verifier is about to be asked about a file, and gives the number of the question, or 0. The leg goes on either way.
+func (w *Worker) ask(ctx context.Context, file string, leg store.Key) (number int64) {
+	if w.Store == nil {
+		return 0
+	}
+	short, stop := context.WithTimeout(ctx, moment)
+	defer stop()
+	err := w.safely(func() (err error) { number, err = w.Store.AskApprovers(short, file); return err })
+	if err != nil && ctx.Err() == nil {
+		w.tell("%s: that the verifier is asked who approved it, by the file %s, is not noted, so its answer to that is not kept: %v", subject(leg), file, err)
+	}
+	if err != nil {
+		return 0
+	}
+	return number
+}
+
+// approved keeps with a file what the separate verifier says of its approvers, in answer to the question with this number (see ask). An answer about another leg or outcome than
+// ours is none about these approvers. Whatever goes wrong here is said in the log, and the leg goes on: names in a form that is not read count as nothing said, and what cannot
+// be kept now is kept later (see keep).
+func (w *Worker) approved(ctx context.Context, file string, number int64, leg store.Leg, s store.State, line []byte, a verdict) {
 	checked := a.Verdict == "verified"
 	if w.Store == nil || checked && !a.says(leg, s) {
 		return
 	}
 	is, err := approvers(line, checked)
 	if err != nil {
-		w.Log("%s: who approved it, by the file %s, is not kept, and counts as not said: %v", subject(leg.Key), file, err)
+		w.tell("%s: who approved it, by the file %s, is not kept, and counts as not said: %v", subject(leg.Key), file, err)
 	}
 	w.owing.Lock()
 	if w.owes == nil {
 		w.owes = map[string]*owed{}
 	}
-	w.owes[file] = &owed{leg: leg.Key, is: is, next: w.now()} // in place of an older answer
+	if was := w.owes[file]; was == nil || number == 0 || number > was.number {
+		w.owes[file] = &owed{leg: leg.Key, number: number, is: is, next: w.now()} // in place of an older answer
+	}
 	w.owing.Unlock()
 	if w.keeping.TryLock() { // else another answer is being kept, and this one is next: see keep
 		defer w.keeping.Unlock()
@@ -111,12 +142,12 @@ func (w *Worker) settle(ctx context.Context, file string) {
 	w.owing.Lock()
 	o := w.owes[file]
 	w.owing.Unlock()
-	if o == nil {
+	if o == nil || o.number == 0 {
 		return
 	}
-	short, stop := context.WithTimeout(ctx, 10*time.Second)
+	short, stop := context.WithTimeout(ctx, moment)
 	defer stop()
-	err := w.safely(func() error { return w.Store.SetApprovers(short, file, o.is) })
+	err := w.safely(func() error { return w.Store.SetApprovers(short, file, o.number, w.Build, o.is) })
 	w.owing.Lock()
 	defer w.owing.Unlock()
 	newest := w.owes[file] == o
@@ -126,17 +157,18 @@ func (w *Worker) settle(ctx context.Context, file string) {
 			delete(w.owes, file)
 		}
 		if o.wait > 0 {
-			w.Log("%s: who approved it, by the file %s, is kept now", subject(o.leg), file)
+			w.tell("%s: who approved it, by the file %s, is kept now, unless somebody has asked again since", subject(o.leg), file)
 		}
 	case ctx.Err() == nil && newest:
 		o.wait = min(max(2*o.wait, soon), seldom)
 		o.next = w.now().Add(o.wait)
-		w.Log("%s: who approved it, by the file %s, is not kept yet, and is tried again in %s: %v", subject(o.leg), file, o.wait, err)
+		w.tell("%s: who approved it, by the file %s, is not kept yet, and is tried again in %s: %v", subject(o.leg), file, o.wait, err)
 	}
 }
 
-// keep tries the answers again that are owed, until ctx ends, and then each of them a last time. It runs beside the gate, so no leg waits for it.
-func (w *Worker) keep(ctx context.Context, every time.Duration) {
+// keep tries the answers again that are owed, until ctx ends, and then each of them a last time. What nobody has in memory any more, after a crash, it finds in the store and asks
+// the verifier again: one file a minute at most. It runs beside the gate, so no leg waits for it but for the one file that the verifier has.
+func (w *Worker) keep(ctx context.Context, v Verifier, every time.Duration) {
 	due := func(all bool) (files []string) {
 		w.owing.Lock()
 		defer w.owing.Unlock()
@@ -157,8 +189,15 @@ func (w *Worker) keep(ctx context.Context, every time.Duration) {
 			w.keeping.Unlock()
 		}
 	}
+	var asked time.Time
 	for ctx.Err() == nil {
 		pass(ctx, false)
+		if v != nil && w.now().Sub(asked) >= soon && ctx.Err() == nil {
+			asked = w.now()
+			if err := w.safely(func() error { return w.askAgain(ctx, v) }); err != nil && ctx.Err() == nil {
+				w.tell("who approved a payment, asked again: %v", err)
+			}
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(every):
@@ -168,8 +207,67 @@ func (w *Worker) keep(ctx context.Context, every time.Duration) {
 	defer stop()
 	pass(last, true)
 	for _, file := range due(true) {
-		w.Log("who approved the payment, by the file %s, is not kept: the worker ends", file)
+		w.tell("who approved the payment, by the file %s, is not kept: the worker ends, and the next one asks again", file)
 	}
+}
+
+// askAgain asks the separate verifier about the file that waits the longest for an answer about its approvers, if there is one. The answer goes the way of every other.
+func (w *Worker) askAgain(ctx context.Context, v Verifier) error {
+	const some = 100 // of which this worker may hold the answers itself
+	files, err := w.Store.UnansweredApprovers(ctx, w.Build, some)
+	if err != nil {
+		return err
+	}
+	for _, x := range files {
+		w.owing.Lock()
+		o := w.owes[x.File]
+		w.owing.Unlock()
+		if o != nil && o.number != 0 {
+			continue // it is here, and only the store has not taken it yet
+		}
+		number := w.ask(ctx, x.File, x.Key) // first of all, so that a file about which something fails waits longer each time
+		if number == 0 {
+			return nil // said by ask
+		}
+		leg, s, err := w.given(ctx, x)
+		if err != nil {
+			return fmt.Errorf("%s: %w", subject(x.Key), err)
+		}
+		file, err := w.Store.File(ctx, x.File)
+		if err != nil {
+			return fmt.Errorf("%s: the file %s: %w", subject(x.Key), x.File, err)
+		}
+		if _, err := w.rests(ctx, v, file, number, leg, s); err != nil {
+			return fmt.Errorf("%s: the file %s: %w", subject(x.Key), x.File, err)
+		}
+		return nil
+	}
+	return nil
+}
+
+// given is the leg, and that outcome of it, for which a file is given.
+func (w *Worker) given(ctx context.Context, x store.Unanswered) (leg store.Leg, s store.State, err error) {
+	legs, err := w.Store.All(ctx)
+	if err != nil {
+		return leg, s, err
+	}
+	i := slices.IndexFunc(legs, func(l store.Leg) bool { return l.Key == x.Key })
+	if i < 0 {
+		return leg, s, store.ErrAbsent
+	}
+	if s, err = w.Store.State(ctx, x.Key); err != nil || s.Evidence == x.Core {
+		return legs[i], s, err
+	}
+	lines, err := w.Store.Corrections(ctx)
+	if err != nil {
+		return leg, s, err
+	}
+	for _, c := range slices.Backward(lines) {
+		if c.Key == x.Key && c.State != nil && c.State.Evidence == x.Core {
+			return legs[i], *c.State, nil
+		}
+	}
+	return leg, s, store.ErrAbsent
 }
 
 // Approvers gives what is said of the approvers in a file, for the evidence server. While a newer answer is owed that does not call them checked, that one is given and not the

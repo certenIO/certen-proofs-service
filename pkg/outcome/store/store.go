@@ -210,7 +210,9 @@ type Store interface {
 	Captures() finality.CaptureStore
 
 	// Of who approved a payment, by the file that shows it: see approvers.go.
-	SetApprovers(ctx context.Context, file string, a *Approvers) error
+	AskApprovers(ctx context.Context, file string) (question int64, err error)
+	SetApprovers(ctx context.Context, file string, question int64, by string, a *Approvers) error
+	UnansweredApprovers(ctx context.Context, by string, most int) ([]Unanswered, error)
 	Approvers(ctx context.Context, file string) (Approvers, error)
 
 	// Of what is said of finished legs afterwards: see corrections.go. Lines are only ever added.
@@ -238,6 +240,9 @@ type progress struct {
 
 // Memory is a store without a disk, for one leg at a time and for tests.
 type Memory struct {
+	// Now is the clock of the questions about approvers; nil is the real one.
+	Now func() time.Time
+
 	mu        sync.Mutex
 	legs      []Leg
 	states    map[Key]State
@@ -251,7 +256,7 @@ type Memory struct {
 	finality  map[string]Finality
 	accepted  map[string]string // every file with finality that was accepted -> its core
 	proofs    map[string][]byte
-	approvers map[string]Approvers // by file
+	approvers map[string]*question // by file
 	captures  *finality.MemCaptureStore
 
 	corrections []Correction
@@ -263,7 +268,7 @@ type trouble struct{ since, alarmed time.Time }
 // NewMemory is an empty one.
 func NewMemory() *Memory {
 	return &Memory{accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
-		finality: map[string]Finality{}, proofs: map[string][]byte{}, approvers: map[string]Approvers{}, captures: finality.NewMemCaptureStore()}
+		finality: map[string]Finality{}, proofs: map[string][]byte{}, approvers: map[string]*question{}, captures: finality.NewMemCaptureStore()}
 }
 
 func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }
