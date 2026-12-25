@@ -19,6 +19,8 @@ COPY . .
 # Build the binary
 RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o proof-service ./cmd/proof-service
 RUN CGO_ENABLED=0 GOOS=linux go build -o schemamigrate ./cmd/schemamigrate
+# The block-proof monitor: its own service (compose profile `monitor`), it proves every new finalized block of each settlement chain before a payment depends on one.
+RUN CGO_ENABLED=0 GOOS=linux go build -o blockproofcheck ./cmd/blockproofcheck
 
 # Stage 2: Create minimal production image
 FROM alpine:3.19
@@ -29,7 +31,7 @@ WORKDIR /app
 RUN apk add --no-cache ca-certificates tzdata
 
 # Copy binary from builder
-COPY --from=builder /app/proof-service /app/schemamigrate ./
+COPY --from=builder /app/proof-service /app/schemamigrate /app/blockproofcheck ./
 
 # Create non-root user
 RUN adduser -D -g '' appuser
