@@ -145,6 +145,9 @@ func TestLeg(t *testing.T) {
 			p := c["chains"].([]any)[0].(map[string]any)
 			p["providers"] = p["providers"].([]any)[:1]
 		}, nil, "operators"},
+		"a rate of nothing": {func(c map[string]any) {
+			c["chains"].([]any)[0].(map[string]any)["requestsPerSecond"] = 0
+		}, nil, "requestsPerSecond is from 0.1"},
 		"a word too many": {func(c map[string]any) { c["secret"] = 1 }, nil, "unknown field"},
 		"another pin": {func(c map[string]any) {
 			c["chains"].([]any)[0].(map[string]any)["pin"] = map[string]any{"number": 2, "hash": s.BlockHash(1)}

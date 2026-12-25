@@ -946,19 +946,17 @@ func TestCursorOnAdiri(t *testing.T) {
 // report does not grow old.
 func TestASlowRateLosesNoLeg(t *testing.T) {
 	w := start(t)
-	w.s.Finish()
+	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
 	x := w.worker(nil)
 	w.onAccumulate(x)
 	if err := x.Store.AddLeg(ctx, w.leg(cfdc, cfdcTime)); err != nil {
 		t.Fatal(err)
 	}
-	const rate, whole = 8, 4 * time.Second
+	const rate, whole = 8, 2 * time.Second
 	if err := x.Chains[base].Rate(rate); err != nil {
 		t.Fatal(err)
 	}
-	beats := 0
-	x.Now = func() time.Time { beats++; return after }
 	began := time.Now()
 	if err := x.round(ctx, x.Chains[base], whole); err != nil {
 		t.Fatal(err)
