@@ -156,7 +156,9 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 	name, detail := crashed, ""
 	var a verdict
 	if err == nil {
-		err = a.read(line)
+		if err = a.read(line); err == nil {
+			w.approved(ctx, evidence.Hash(file), leg, s, line, a)
+		}
 	}
 	switch {
 	case err != nil:
@@ -225,6 +227,7 @@ func (w *Worker) Reread(ctx context.Context, v Verifier, leg store.Leg, file []b
 			BlockHash: o.Block.Hash, Tx: text(o.Transaction), Leaf: o.Leaf, Evidence: evidence.Hash(f.Core), Size: len(f.Core),
 			Declaration: text(e.Declaration), Unmet: store.Numbers(e.Which), Why: text(e.Why)}
 		if a.says(leg, s) {
+			w.approved(ctx, evidence.Hash(file), leg, s, line, a)
 			return s, nil
 		}
 	}
@@ -242,6 +245,7 @@ var ErrOther = errors.New("the separate verifier does not confirm the file")
 func (w *Worker) Rests(ctx context.Context, v Verifier, file []byte, leg store.Leg, s store.State) ([]Rests, error) {
 	w.gate.Lock() // one verifier at a time, whoever asks
 	defer w.gate.Unlock()
+	hash := evidence.Hash(file) // before a stranger has the bytes
 	line, err := v.Verify(ctx, file)
 	if err != nil {
 		return nil, err
@@ -250,6 +254,7 @@ func (w *Worker) Rests(ctx context.Context, v Verifier, file []byte, leg store.L
 	if err := a.read(line); err != nil {
 		return nil, err
 	}
+	w.approved(ctx, hash, leg, s, line, a)
 	if a.Verdict != "verified" || !a.says(leg, s) || len(a.Blocks) == 0 {
 		why := ""
 		if a.Reason != nil {
