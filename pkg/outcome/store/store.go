@@ -211,7 +211,7 @@ type Store interface {
 
 	// Of the storage slots that were asked about, by core: see slots.go.
 	SlotProof(ctx context.Context, core string) ([]byte, error)
-	PutSlotProof(ctx context.Context, core string, raw []byte) error
+	PutSlotProof(ctx context.Context, core, was string, raw []byte) error
 	SlotProofs(ctx context.Context) (map[string]string, error)
 
 	// Of who approved a payment, by the file that shows it: see approvers.go.
@@ -230,7 +230,7 @@ type Store interface {
 	Fixes(context.Context) ([]WriteBack, error)
 }
 
-// ErrMoved: another writer has moved the cursor, or has added a line under the leg.
+// ErrMoved: another writer has moved the cursor, or has added a line under the leg, or has kept other storage slots of the core.
 var ErrMoved = errors.New("another writer was faster")
 
 type place struct {

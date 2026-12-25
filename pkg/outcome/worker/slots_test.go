@@ -52,11 +52,19 @@ func TestWhatSlotsHeldAfterTheBlockOfALeg(t *testing.T) {
 			t.Errorf("%s: %v %v", name, got, err)
 		}
 	}
-	forget := func() { // the proof that is kept: without it the nodes are asked
+	keep := func(raw []byte) { // in place of whatever is kept
 		t.Helper()
-		if err := x.Store.PutSlotProof(ctx, core, []byte("{}")); err != nil {
+		was := ""
+		if old, err := x.Store.SlotProof(ctx, core); err == nil {
+			was = evidence.Hash(old)
+		}
+		if err := x.Store.PutSlotProof(ctx, core, was, raw); err != nil {
 			t.Fatal(err)
 		}
+	}
+	forget := func() { // the proof that is kept: without it the nodes are asked
+		t.Helper()
+		keep([]byte("{}"))
 	}
 	truth("honest nodes")
 	kept := func() []byte {
@@ -152,9 +160,7 @@ func TestWhatSlotsHeldAfterTheBlockOfALeg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := x.Store.PutSlotProof(ctx, core, raw); err != nil {
-		t.Fatal(err)
-	}
+	keep(raw)
 	nothing("a node of the kept proof is lost", false)
 	pruned(nil)
 	truth("and it is made again")
@@ -172,16 +178,12 @@ func TestWhatSlotsHeldAfterTheBlockOfALeg(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := x.Store.PutSlotProof(ctx, core, raw); err != nil {
-			t.Fatal(err)
-		}
+		keep(raw)
 		if _, got, err := x.Slots(ctx, core, k, map[common.Address][]common.Hash{nobody: {never}}); err != nil || len(got[nobody]) != 1 || got[nobody][never] != (common.Hash{}) {
 			t.Fatalf("node %d of the kept proof is lost, and another slot is asked: %v %v", i, got, err)
 		}
 	}
-	if err := x.Store.PutSlotProof(ctx, core, whole); err != nil {
-		t.Fatal(err)
-	}
+	keep(whole)
 	pruned(gone)
 	want = map[common.Address][]common.Hash{at: {{31: 9}, slot, slot}} // the nodes that are kept show this one too, and then the file has to name it
 	if _, got, err := x.Slots(ctx, core, k, want); err != nil || got[at][slot] != (common.Hash{31: 5}) {

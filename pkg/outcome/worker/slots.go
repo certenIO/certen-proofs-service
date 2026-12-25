@@ -47,7 +47,7 @@ func (w *Worker) Slots(ctx context.Context, core string, k store.Key, want map[c
 		return b, nil, fmt.Errorf("block %d of chain %d is %s now, and the evidence has %s", s.Block, k.ChainID, h.Hash(), s.BlockHash)
 	}
 	b = store.Block{Number: fmt.Sprint(s.Block), Hash: s.BlockHash}
-	named, kept, err := w.kept(ctx, core, h)
+	named, kept, _, err := w.kept(ctx, core, h)
 	if err != nil {
 		return b, nil, err
 	}
@@ -81,19 +81,21 @@ func covers(named, want map[common.Address][]common.Hash) bool {
 const mostSlots, mostNodes = 1024, 8192
 
 // kept gives the slots of the kept addition of a core, and the nodes with which it proves them; both are empty when there is none. An addition that does not hold is none.
-func (w *Worker) kept(ctx context.Context, core string, h *types.Header) (map[common.Address][]common.Hash, chain.State, error) {
-	of, state := map[common.Address][]common.Hash{}, chain.State{Header: h}
+// `was` is the hash of what is kept, also of one that does not hold.
+func (w *Worker) kept(ctx context.Context, core string, h *types.Header) (of map[common.Address][]common.Hash, state chain.State, was string, err error) {
+	of, state = map[common.Address][]common.Hash{}, chain.State{Header: h}
 	raw, err := w.Store.SlotProof(ctx, core)
 	if errors.Is(err, store.ErrAbsent) {
-		return of, state, nil
+		return of, state, "", nil
 	}
 	if err != nil {
-		return nil, state, err
+		return nil, state, "", err
 	}
 	var x evidence.Slots
 	if err := json.Unmarshal(raw, &x); err != nil {
-		return nil, state, err
+		return nil, state, "", err
 	}
+	was = evidence.Hash(raw)
 	for _, a := range x.Accounts {
 		for _, s := range a.Slots {
 			of[common.HexToAddress(a.Address)] = append(of[common.HexToAddress(a.Address)], common.HexToHash(s))
@@ -104,16 +106,25 @@ func (w *Worker) kept(ctx context.Context, core string, h *types.Header) (map[co
 	}
 	if _, err := state.Slots(of); err != nil {
 		w.Log("the kept proof of the storage slots of %s does not hold, and is made again: %v", core, err)
-		return map[common.Address][]common.Hash{}, chain.State{Header: h}, nil
+		return map[common.Address][]common.Hash{}, chain.State{Header: h}, was, nil
 	}
-	return of, state, nil
+	return of, state, was, nil
 }
 
-// keepSlots puts these slots into the addition of the core, beside those that it has.
+// keepSlots puts these slots into the addition of the core, beside those that it has. Another worker on the same store can do so at the same moment: then this one takes what that one
+// has kept, and joins again.
 func (w *Worker) keepSlots(ctx context.Context, core string, h *types.Header, want map[common.Address][]common.Hash, nodes [][]byte) error {
 	w.proving.Lock()
 	defer w.proving.Unlock()
-	of, state, err := w.kept(ctx, core, h)
+	for again := 0; ; again++ {
+		if err := w.joinSlots(ctx, core, h, want, nodes); !errors.Is(err, store.ErrMoved) || again == 20 {
+			return err
+		}
+	}
+}
+
+func (w *Worker) joinSlots(ctx context.Context, core string, h *types.Header, want map[common.Address][]common.Hash, nodes [][]byte) error {
+	of, state, was, err := w.kept(ctx, core, h)
 	if err != nil {
 		return err
 	}
@@ -129,7 +140,7 @@ func (w *Worker) keepSlots(ctx context.Context, core string, h *types.Header, wa
 	if err != nil {
 		return err
 	}
-	return w.Store.PutSlotProof(ctx, core, raw)
+	return w.Store.PutSlotProof(ctx, core, was, raw)
 }
 
 var errManySlots = errors.New("more slots or nodes than one file takes")

@@ -70,7 +70,11 @@ func (w *world) holds(level uint8) string {
 func (w *world) put(slot int) string {
 	w.t.Helper()
 	raw := slotsOf(w.t, w.is.Evidence, slot)
-	if err := w.store.PutSlotProof(ctx, w.is.Evidence, raw); err != nil {
+	was := ""
+	if old, err := w.store.SlotProof(ctx, w.is.Evidence); err == nil {
+		was = evidence.Hash(old)
+	}
+	if err := w.store.PutSlotProof(ctx, w.is.Evidence, was, raw); err != nil {
 		w.t.Fatal(err)
 	}
 	return string(raw)

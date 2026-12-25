@@ -21,11 +21,19 @@ func slotProofs(t *testing.T, s store.Store) {
 		}
 	}
 	has(one, "")
-	for _, x := range [][2]string{{one, "first"}, {two, "other"}, {one, "newer"}} {
-		if err := s.PutSlotProof(ctx, x[0], []byte(x[1])); err != nil {
-			t.Fatal(err)
+	for _, x := range []struct{ core, was, raw, then string }{
+		{one, hashed("first"), "of nothing", ""},
+		{one, "", "first", "first"},
+		{one, "", "of one who saw none", "first"},
+		{two, "", "other", "other"},
+		{one, hashed("other"), "of one who saw another", "first"},
+		{one, hashed("first"), "newer", "newer"},
+		{one, hashed("first"), "of one who was slower", "newer"},
+	} {
+		if err := s.PutSlotProof(ctx, x.core, x.was, []byte(x.raw)); x.raw == x.then && err != nil || x.raw != x.then && !errors.Is(err, store.ErrMoved) {
+			t.Fatal(x, err)
 		}
-		has(x[0], x[1])
+		has(x.core, x.then)
 	}
 	if all, err := s.SlotProofs(ctx); err != nil || !maps.Equal(all, map[string]string{one: hashed("newer"), two: hashed("other")}) {
 		t.Fatal(all, err)

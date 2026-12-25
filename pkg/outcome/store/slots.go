@@ -22,10 +22,13 @@ func (m *Memory) SlotProof(_ context.Context, core string) ([]byte, error) {
 	return nil, ErrAbsent
 }
 
-// PutSlotProof keeps it, in place of an older one.
-func (m *Memory) PutSlotProof(_ context.Context, core string, raw []byte) error {
+// PutSlotProof keeps it, in place of the one with the hash `was`; that is empty when there was none. ErrMoved: there is another one by now, and nothing is written.
+func (m *Memory) PutSlotProof(_ context.Context, core, was string, raw []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if old, ok := m.slots[core]; ok != (was != "") || ok && sum(old) != was {
+		return ErrMoved
+	}
 	m.slots[core] = slices.Clone(raw)
 	return nil
 }
@@ -47,9 +50,19 @@ func (p *Postgres) SlotProof(ctx context.Context, core string) ([]byte, error) {
 }
 
 // PutSlotProof is that of Memory.
-func (p *Postgres) PutSlotProof(ctx context.Context, core string, raw []byte) error {
-	return p.exec(ctx, `INSERT INTO kernel_slot_proofs (evidence_sha256, sha256, addition) VALUES ($1, $2, $3)
-		ON CONFLICT (evidence_sha256) DO UPDATE SET sha256 = excluded.sha256, addition = excluded.addition, updated_at = now()`, core, sum(raw), raw)
+func (p *Postgres) PutSlotProof(ctx context.Context, core, was string, raw []byte) error {
+	query, args := `INSERT INTO kernel_slot_proofs (evidence_sha256, sha256, addition) VALUES ($1, $2, $3) ON CONFLICT (evidence_sha256) DO NOTHING`, []any{core, sum(raw), raw}
+	if was != "" {
+		query, args = `UPDATE kernel_slot_proofs SET sha256 = $2, addition = $3, updated_at = now() WHERE evidence_sha256 = $1 AND sha256 = $4`, append(args, was)
+	}
+	res, err := p.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if c, err := res.RowsAffected(); err != nil || c == 1 {
+		return err
+	}
+	return ErrMoved
 }
 
 // SlotProofs is that of Memory.
