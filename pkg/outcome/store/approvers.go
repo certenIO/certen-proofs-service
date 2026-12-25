@@ -7,6 +7,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"unicode/utf8"
 )
 
 // Approvers is what the separate verifier says of one file with evidence about who approved the payment. It belongs to those bytes and to no other: another file with the
@@ -29,7 +30,7 @@ var AReason = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 func (a Approvers) check() error {
 	none := string(a.Said) == NotShown
 	switch {
-	case len(a.Said) == 0 || len(a.Said) > MostSaid || !json.Valid(a.Said) || !none && a.Said[0] != '{':
+	case len(a.Said) == 0 || len(a.Said) > MostSaid || !json.Valid(a.Said) || !utf8.Valid(a.Said) || !none && a.Said[0] != '{':
 		return errors.New("what is said of the approvers has no form that is kept")
 	case a.Reason != "" && !AReason.MatchString(a.Reason) || a.Checked && a.Reason != "" || none && (a.Checked || a.Reason == ""):
 		return errors.New("the approvers and the reason why they are not shown do not fit")
@@ -54,7 +55,8 @@ func (m *Memory) SetApprovers(_ context.Context, file string, a *Approvers) erro
 	return nil
 }
 
-// Approvers gives the answer about a file, or ErrAbsent when nothing was said.
+// Approvers gives the answer about a file, or ErrAbsent when nothing was said. The names are checked only while the verdict about that file holds: when it is the own file of a
+// leg whose evidence the gate has refused since, or has not judged yet, they are given as not checked, whatever was kept.
 func (m *Memory) Approvers(_ context.Context, file string) (Approvers, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -63,6 +65,9 @@ func (m *Memory) Approvers(_ context.Context, file string) (Approvers, error) {
 		return Approvers{}, ErrAbsent
 	}
 	a.Said = slices.Clone(a.Said)
+	for _, s := range m.states {
+		a.Checked = a.Checked && !(s.File == file && (s.Refused != "" || s.Phase == Built))
+	}
 	return a, nil
 }
 
@@ -82,7 +87,9 @@ func (p *Postgres) SetApprovers(ctx context.Context, file string, a *Approvers) 
 // Approvers is that of Memory.
 func (p *Postgres) Approvers(ctx context.Context, file string) (a Approvers, err error) {
 	var said string
-	err = p.db.QueryRowContext(ctx, `SELECT approvers, checked, coalesce(reason, '') FROM kernel_file_approvers WHERE file_sha256 = $1`, file).Scan(&said, &a.Checked, &a.Reason)
+	err = p.db.QueryRowContext(ctx, `SELECT approvers, checked AND NOT EXISTS (SELECT 1 FROM kernel_leg_outcomes o
+			WHERE o.file_sha256 = a.file_sha256 AND (o.refused_by IS NOT NULL OR o.phase = 'evidence_built')), coalesce(reason, '')
+		FROM kernel_file_approvers a WHERE file_sha256 = $1`, file).Scan(&said, &a.Checked, &a.Reason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Approvers{}, ErrAbsent
 	}

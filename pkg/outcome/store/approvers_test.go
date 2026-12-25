@@ -52,6 +52,32 @@ func said(t *testing.T, s store.Store) {
 		}
 	}
 	is(file, names)
+	if s.SetApprovers(ctx, file, &store.Approvers{Said: []byte("{\"a\":\"" + string([]byte{0xff}) + "\"}"), Checked: true}) == nil {
+		t.Error("text that is no UTF-8 was kept")
+	}
+
+	// The names in a leg's own file are checked only while the gate's verdict about it holds, whatever was kept of them.
+	if err := s.PutFile(ctx, file, []byte("shown")); err != nil {
+		t.Fatal(err)
+	}
+	l := store.Leg{Key: store.Key{ChainID: 4712, Kernel: "0x" + evidence.Hash([]byte("k"))[26:], Kind: 1, TxHash: evidence.Hash([]byte("tx"))}, Operators: 2}
+	if err := s.AddLeg(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	not := *names
+	not.Checked = false
+	for _, x := range []struct {
+		phase, hold, refused string
+		want                 *store.Approvers
+	}{{store.Built, "", "", &not}, {store.Verified, "", "", names}, {store.Held, "evidence_refused:state", "a build", &not}, {store.Held, "verifier_crashed", "a build", &not},
+		{store.Held, "verifier_crashed", "", names}, {store.Verified, "", "", names}} {
+		if err := s.SetState(ctx, l.Key, store.State{Phase: x.phase, Hold: x.hold, Refused: x.refused, Status: "executed", Block: 7, Time: 8, BlockHash: evidence.Hash([]byte("b")),
+			Evidence: evidence.Hash([]byte("core")), Size: 6, File: file}); err != nil {
+			t.Fatal(err)
+		}
+		is(file, x.want)
+		is(other, most)
+	}
 	keep(file, nil)
 	is(other, most)
 	keep(other, nil)
