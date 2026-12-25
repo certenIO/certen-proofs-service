@@ -15,6 +15,7 @@ const (
 	additions = "-- What the writer of the permanent entries keeps"
 	finals    = "-- What the finality of finished legs needs"
 	afterward = "-- What is said of finished legs afterwards"
+	given     = "-- Which files with finality are given"
 )
 
 // Migrate gives a database the worker's tables, or those that it does not have yet. It changes no row, and does nothing a second time. The owner of the
@@ -33,12 +34,13 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	}()
 	before, after, ok := strings.Cut(Schema, additions)
 	writer, rest, more := strings.Cut(after, finals)
-	final, corrections, last := strings.Cut(rest, afterward)
-	if !ok || !more || !last {
+	final, rest, lines := strings.Cut(rest, afterward)
+	corrections, files, last := strings.Cut(rest, given)
+	if !ok || !more || !lines || !last {
 		return errors.New("schema.sql has lost a line at which its additions begin")
 	}
 	for _, x := range []struct{ table, sql string }{{"kernel_leg_outcomes", before}, {"kernel_write_backs", "--" + writer}, {"kernel_leg_finality", "--" + final},
-		{"kernel_outcome_corrections", "--" + corrections}} {
+		{"kernel_outcome_corrections", "--" + corrections}, {"kernel_accepted_files", "--" + files}} {
 		var there bool
 		if err := c.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, x.table).Scan(&there); err != nil {
 			return err

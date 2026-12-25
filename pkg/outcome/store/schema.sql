@@ -394,3 +394,28 @@ BEGIN
 END $$;
 
 COMMIT;
+
+-- Which files with finality are given to whoever asks. Everything from here on is run alone on a database that has the tables above already: Migrate does that,
+-- and changes no row.
+BEGIN;
+
+-- Every file with finality that the separate verifier has accepted, by the core that it holds. The row of a core names the newest one only, and somebody may have kept
+-- the hash of an older one. The worker takes a file out only when the separate verifier refuses it afterwards.
+CREATE TABLE kernel_accepted_files (
+    file_sha256     text PRIMARY KEY REFERENCES kernel_evidence (sha256),
+    evidence_sha256 text NOT NULL CHECK (evidence_sha256 ~ '^0x[0-9a-f]{64}$'),
+    accepted_at     timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO kernel_accepted_files (file_sha256, evidence_sha256) SELECT file_sha256, evidence_sha256 FROM kernel_leg_finality WHERE file_sha256 IS NOT NULL ON CONFLICT DO NOTHING;
+
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON kernel_accepted_files TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;

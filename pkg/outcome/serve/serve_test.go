@@ -126,7 +126,7 @@ func TestStart(t *testing.T) {
 	}
 }
 
-// A file that stands in the store and that no leg rests on, such as one that the separate verifier has refused or that finality has replaced, is not given.
+// A file that stands in the store and that no leg rests on, such as one that the separate verifier has refused, is not given. One that has risen since is.
 func TestOnlyAcceptedFilesAreGiven(t *testing.T) {
 	ctx, m := context.Background(), store.NewMemory()
 	hash := func(s string) string { return evidence.Hash([]byte(s)) }
@@ -147,7 +147,7 @@ func TestOnlyAcceptedFilesAreGiven(t *testing.T) {
 		m.SetFinality(ctx, store.Finality{Core: hash("core2"), Level: 3, File: hash("early"), By: "x"})); err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]int{"own": 200, "final3": 200, "final2": 404, "made": 404, "refused": 404, "early": 404} {
+	for name, want := range map[string]int{"own": 200, "final3": 200, "final2": 200, "made": 404, "refused": 404, "early": 404} {
 		w := httptest.NewRecorder()
 		Handler(m, t.Logf).ServeHTTP(w, httptest.NewRequest("GET", "http://x/v1/evidence/"+hash(name)[2:], nil))
 		if w.Code != want || (w.Body.String() == name) != (want == 200) {

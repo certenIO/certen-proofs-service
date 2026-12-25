@@ -69,6 +69,25 @@ func corrections(t *testing.T, s store.Store) {
 			t.Fatalf("%s %v", raw, err)
 		}
 	}
+	// A block on which that file rests is replaced: it is not the newest any more, for its finality is that of a block that is gone. It is still given by its hash.
+	rests := store.Finality{Core: is.Evidence, Level: 2, File: evidence.Hash(final), By: "x", Blocks: []store.Block{{Hash: hash("b9"), Number: "9"}, {Hash: hash("b10"), Number: "10"}}}
+	ok(s.SetFinality(ctx, rests))
+	whole := func(want string) {
+		t.Helper()
+		if file, err := serves.Whole(ctx, is.Evidence); err != nil || file != want {
+			t.Fatal(file, err)
+		}
+		if raw, err := serves.Accepted(ctx, evidence.Hash(final)); err != nil || string(raw) != string(final) {
+			t.Fatalf("%s %v", raw, err)
+		}
+	}
+	whole(evidence.Hash(final))
+	away := store.Correction{Key: key, About: store.Replaced, Number: 10, Hash: hash("b10"), Found: hash("other")}
+	ok(s.Correct(ctx, away))
+	whole(is.File)
+	back := store.Correction{Key: key, About: store.Restored, Number: 10, Hash: hash("b10")}
+	ok(s.Correct(ctx, back))
+	whole(evidence.Hash(final))
 	unknown, same, half, unverified := replaced, replaced, outcome, outcome
 	unknown.TxHash, same.Found, half.State = hash("no leg"), same.Hash, nil
 	built := is
@@ -79,8 +98,8 @@ func corrections(t *testing.T, s store.Store) {
 			t.Errorf("%d was taken", i)
 		}
 	}
-	ruled, one, two, three := outcome, 1, 2, 3
-	ruled.Found, ruled.Operator, ruled.Reason, ruled.After = ruled.Hash, "eva", "a node lied", &three
+	ruled, one, two, five := outcome, 1, 2, 5
+	ruled.Found, ruled.Operator, ruled.Reason, ruled.After = ruled.Hash, "eva", "a node lied", &five
 	nobody, silent, elsewhere, plain, late, lone := ruled, ruled, ruled, outcome, ruled, restored
 	nobody.Operator, silent.Reason, elsewhere.Found, plain.Operator, late.After = "", "", hash("other"), "eva", &two
 	lone.Operator, lone.Reason, lone.Found = "eva", "x", lone.Hash
@@ -105,10 +124,10 @@ func corrections(t *testing.T, s store.Store) {
 	}
 	got = slices.DeleteFunc(got, func(c store.Correction) bool { return c.Key != key })
 	ruled.After = nil
-	if len(got) != 4 {
+	if len(got) != 6 {
 		t.Fatalf("%+v", got)
 	}
-	for i, want := range []store.Correction{replaced, outcome, restored, ruled} {
+	for i, want := range []store.Correction{replaced, outcome, restored, away, back, ruled} {
 		x := got[i]
 		if i > 0 && x.ID <= got[i-1].ID || x.At.IsZero() {
 			t.Errorf("%+v", x)

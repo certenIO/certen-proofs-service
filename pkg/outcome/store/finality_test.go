@@ -78,8 +78,22 @@ func finals(t *testing.T, s store.Store) {
 			t.Fatalf("taken: %+v", bad)
 		}
 	}
+	// A newer one takes its place, or none: it is not the newest any more, and is still given to him who asks for it by its hash.
+	best := []byte("the same with more finality")
+	ok(s.PutFile(ctx, evidence.Hash(best), best))
+	accepted(best, false)
+	f.File = evidence.Hash(best)
+	ok(s.SetFinality(ctx, f))
+	accepted(best, true)
+	accepted(better, true)
 	f.Level, f.File, f.By = 1, "", ""
 	ok(s.SetFinality(ctx, f))
+	accepted(better, true)
+	// The separate verifier refuses both afterwards.
+	ok(s.Disown(ctx, evidence.Hash(better)))
+	accepted(better, false)
+	accepted(best, true)
+	ok(s.Disown(ctx, evidence.Hash(best)))
 	serves(file)
 
 	if _, err := s.Addition(ctx, 4711, hash("b"), 3); !errors.Is(err, store.ErrAbsent) {

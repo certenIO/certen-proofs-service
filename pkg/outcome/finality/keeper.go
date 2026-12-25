@@ -253,6 +253,9 @@ func (k *Keeper) prepare(ctx context.Context, w *want) error {
 		}
 		if wrong != nil {
 			k.Log("finality of %s: the kept file is not what the store says, and is made again: %v", worker.Subject(w.leg.Key), wrong)
+			if err := k.Store.Disown(ctx, row.File); err != nil {
+				return err
+			}
 			row = store.Finality{Core: core, Level: 1}
 		} else {
 			row.By = k.Build

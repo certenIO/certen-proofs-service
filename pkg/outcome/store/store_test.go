@@ -124,6 +124,17 @@ func TestPostgres(t *testing.T) {
 		t.Fatal("the old row is not what it was: ", phase, err)
 	}
 	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 77")
+	// A database that has all but the list of the files that are given: those with finality that it has are put on it.
+	do("DROP TABLE kernel_accepted_files")
+	do(`INSERT INTO kernel_evidence (sha256, bytes, size) VALUES ('0x' || encode(sha256('final'), 'hex'), 'final', 5)`)
+	do(`INSERT INTO kernel_leg_finality (evidence_sha256, blocks, level, file_sha256, checked_by) VALUES ('0x' || repeat('ab', 32), '[]', 3, '0x' || encode(sha256('final'), 'hex'), 'x')`)
+	if err := store.Migrate(ctx, as); err != nil {
+		t.Fatal(err)
+	}
+	if err := one.QueryRowContext(ctx, "SELECT file_sha256 FROM kernel_accepted_files WHERE evidence_sha256 = '0x' || repeat('ab', 32)").Scan(&phase); err != nil || phase != evidence.Hash([]byte("final")) {
+		t.Fatal("a file that was given before is not given any more: ", phase, err)
+	}
+	do("DELETE FROM kernel_accepted_files; DELETE FROM kernel_leg_finality")
 	// Whoever could read the legs can read what is said of them afterwards, and write nothing of it.
 	for _, table := range []string{"kernel_outcome_corrections", "kernel_correction_entries"} {
 		var reads, writes bool

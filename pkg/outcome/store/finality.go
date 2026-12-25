@@ -65,7 +65,17 @@ func (m *Memory) SetFinality(_ context.Context, f Finality) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	f.Blocks = slices.Clone(f.Blocks)
-	m.finality[f.Core] = f
+	if m.finality[f.Core] = f; f.File != "" {
+		m.accepted[f.File] = f.Core
+	}
+	return nil
+}
+
+// Disown takes a file out of those that are given.
+func (m *Memory) Disown(_ context.Context, file string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.accepted, file)
 	return nil
 }
 
@@ -114,10 +124,21 @@ func (p *Postgres) SetFinality(ctx context.Context, f Finality) error {
 	if err != nil {
 		return err
 	}
-	return p.exec(ctx, `INSERT INTO kernel_leg_finality (evidence_sha256, blocks, level, file_sha256, checked_by, waits, updated_at)
+	return p.within(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO kernel_leg_finality (evidence_sha256, blocks, level, file_sha256, checked_by, waits, updated_at)
 		VALUES ($1, $2, $3, nullif($4, ''), nullif($5, ''), nullif($6, ''), $7)
 		ON CONFLICT (evidence_sha256) DO UPDATE SET blocks = excluded.blocks, level = excluded.level, file_sha256 = excluded.file_sha256,
-			checked_by = excluded.checked_by, waits = excluded.waits, updated_at = excluded.updated_at`, f.Core, string(blocks), f.Level, f.File, f.By, f.Waits, now())
+			checked_by = excluded.checked_by, waits = excluded.waits, updated_at = excluded.updated_at`, f.Core, string(blocks), f.Level, f.File, f.By, f.Waits, now()); err != nil || f.File == "" {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO kernel_accepted_files (file_sha256, evidence_sha256) VALUES ($1, $2) ON CONFLICT DO NOTHING`, f.File, f.Core)
+		return err
+	})
+}
+
+// Disown is that of Memory.
+func (p *Postgres) Disown(ctx context.Context, file string) error {
+	return p.exec(ctx, `DELETE FROM kernel_accepted_files WHERE file_sha256 = $1`, file)
 }
 
 // Addition is that of Memory.

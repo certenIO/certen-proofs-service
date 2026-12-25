@@ -203,6 +203,8 @@ type Store interface {
 	// Of the finality of finished legs: see finality.go.
 	Finality(ctx context.Context, core string) (Finality, error)
 	SetFinality(context.Context, Finality) error
+	// Disown says that the separate verifier has refused a file with finality that it had accepted. Every other one is given for ever: see Accepted.
+	Disown(ctx context.Context, file string) error
 	Addition(ctx context.Context, chainID uint64, block string, level uint8) ([]byte, error)
 	PutAddition(ctx context.Context, chainID, number uint64, block string, level uint8, raw []byte) error
 	Captures() finality.CaptureStore
@@ -243,6 +245,7 @@ type Memory struct {
 	rulings  []Ruling
 	closed   map[string]bool // subjects that never have a trouble again
 	finality map[string]Finality
+	accepted map[string]string // every file with finality that was accepted -> its core
 	proofs   map[string][]byte
 	captures *finality.MemCaptureStore
 
@@ -254,7 +257,7 @@ type trouble struct{ since, alarmed time.Time }
 
 // NewMemory is an empty one.
 func NewMemory() *Memory {
-	return &Memory{states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
+	return &Memory{accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
 		finality: map[string]Finality{}, proofs: map[string][]byte{}, captures: finality.NewMemCaptureStore()}
 }
 

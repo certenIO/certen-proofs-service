@@ -314,14 +314,21 @@ func TestAnotherBuildAsksAgain(t *testing.T) {
 	asked := w.asked
 	k := w.keeper("two")
 	w.pass(k)
-	if row := w.has(3); w.asked <= asked || row.By != "two" {
+	row := w.has(3)
+	if w.asked <= asked || row.By != "two" {
 		t.Fatalf("%+v", row)
 	}
 	w.refuse = true
+	if _, err := w.store.Accepted(ctx, row.File); err != nil {
+		t.Fatal(err)
+	}
 	k = w.keeper("three")
 	w.pass(k)
 	w.refuse = false
 	w.has(1)
+	if _, err := w.store.Accepted(ctx, row.File); !errors.Is(err, store.ErrAbsent) {
+		t.Fatalf("a file that the separate verifier refuses is given: %v", err)
+	}
 }
 
 func TestUnfinishedLegsAreLeftAlone(t *testing.T) {
