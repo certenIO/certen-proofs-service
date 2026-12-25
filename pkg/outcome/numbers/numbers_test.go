@@ -93,7 +93,7 @@ func TestTheNumbers(t *testing.T) {
 	leg := func(chain uint64, tx, phase string, hours int, level uint8) store.Count {
 		return store.Count{Key: key(chain, tx), Phase: phase, Found: ago(hours), Decided: uint64(ago(hours).Unix()), Evidence: "core " + tx, Level: level}
 	}
-	s := &table{wrote: ago(2), finality: map[string]uint8{"core new": 1}, states: map[store.Key]store.State{}, counts: []store.Count{
+	s := &table{wrote: ago(2), finality: map[string]uint8{"core new": 1, "core f": 2}, states: map[store.Key]store.State{}, counts: []store.Count{
 		leg(base, "a", "", 5, 0), leg(base, "b", "", 9, 0), leg(base, "c", store.Held, 30, 0), leg(base, "d", store.Built, 3, 0),
 		leg(base, "e", store.Verified, 40, 0), leg(base, "f", store.Written, 50, 2), leg(base, "g", store.Written, 99, 3),
 		leg(arb, "h", store.Verified, 70, 0), leg(adiri, "i", store.Built, 80, 0), leg(77, "j", "", 1, 0)}}

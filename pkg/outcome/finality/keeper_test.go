@@ -246,7 +246,14 @@ func TestALookWithoutAFault(t *testing.T) {
 	k.Header = func(context.Context, uint64, uint64) (*types.Header, error) { return nil, errors.New("away") }
 	look("the chain is away", 10*time.Minute, 421614)
 	look("and nothing is due", time.Second, 421614)
-	k.Header, w.refuse, w.open[2], w.open[3] = was, true, true, true
+	k.Header, w.open[2], w.open[3] = was, true, true
+	rests := k.Rests
+	k.Rests = func(context.Context, []byte, store.Leg, store.State) ([]worker.Rests, error) {
+		return nil, errors.New("away")
+	}
+	look("the verifier is away", 10*time.Minute, 421614)
+	look("and nothing is asked", time.Second, 421614)
+	k.Rests, w.refuse = rests, true
 	look("the verifier refuses the file", 10*time.Minute, 421614)
 	look("and is not asked again yet", time.Second, 421614)
 	w.refuse = false
