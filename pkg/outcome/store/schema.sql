@@ -419,3 +419,31 @@ BEGIN
 END $$;
 
 COMMIT;
+
+-- Who approved a payment, by what the separate verifier says of one file (C08 WP1). Everything from here on is run alone on a database that has the tables above
+-- already: Migrate does that, and changes no row.
+BEGIN;
+
+-- The verifier's answer about these very bytes. A file without a row is one of which it said nothing. The answer comes before the file is kept, so no file need be there.
+CREATE TABLE kernel_file_approvers (
+    file_sha256 text PRIMARY KEY CHECK (file_sha256 ~ '^0x[0-9a-f]{64}$'),
+    -- JSON as it was written: the object with the names, or "not_shown"
+    approvers   text NOT NULL CHECK (octet_length(approvers) <= 65536 AND (approvers = '"not_shown"' OR approvers LIKE '{%')),
+    checked     boolean NOT NULL,
+    reason      text CHECK (reason ~ '^[a-z][a-z0-9_]{0,63}$'),
+    updated_at  timestamptz NOT NULL DEFAULT now(),
+    CHECK (NOT checked OR reason IS NULL),
+    CHECK (approvers <> '"not_shown"' OR NOT checked AND reason IS NOT NULL)
+);
+
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON kernel_file_approvers TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;

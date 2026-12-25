@@ -209,6 +209,10 @@ type Store interface {
 	PutAddition(ctx context.Context, chainID, number uint64, block string, level uint8, raw []byte) error
 	Captures() finality.CaptureStore
 
+	// Of who approved a payment, by the file that shows it: see approvers.go.
+	SetApprovers(ctx context.Context, file string, a *Approvers) error
+	Approvers(ctx context.Context, file string) (Approvers, error)
+
 	// Of what is said of finished legs afterwards: see corrections.go. Lines are only ever added.
 	Correct(ctx context.Context, c Correction, pushes ...[]byte) error
 	Corrections(context.Context) ([]Correction, error)
@@ -234,20 +238,21 @@ type progress struct {
 
 // Memory is a store without a disk, for one leg at a time and for tests.
 type Memory struct {
-	mu       sync.Mutex
-	legs     []Leg
-	states   map[Key]State
-	pushes   []Push
-	files    map[string][]byte // files, hops and transactions, by a name with their kind
-	progress map[place]progress
-	troubles map[[2]string]*trouble
-	claims   []WriteBack
-	rulings  []Ruling
-	closed   map[string]bool // subjects that never have a trouble again
-	finality map[string]Finality
-	accepted map[string]string // every file with finality that was accepted -> its core
-	proofs   map[string][]byte
-	captures *finality.MemCaptureStore
+	mu        sync.Mutex
+	legs      []Leg
+	states    map[Key]State
+	pushes    []Push
+	files     map[string][]byte // files, hops and transactions, by a name with their kind
+	progress  map[place]progress
+	troubles  map[[2]string]*trouble
+	claims    []WriteBack
+	rulings   []Ruling
+	closed    map[string]bool // subjects that never have a trouble again
+	finality  map[string]Finality
+	accepted  map[string]string // every file with finality that was accepted -> its core
+	proofs    map[string][]byte
+	approvers map[string]Approvers // by file
+	captures  *finality.MemCaptureStore
 
 	corrections []Correction
 	fixes       []WriteBack // of corrections, on the account
@@ -258,7 +263,7 @@ type trouble struct{ since, alarmed time.Time }
 // NewMemory is an empty one.
 func NewMemory() *Memory {
 	return &Memory{accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
-		finality: map[string]Finality{}, proofs: map[string][]byte{}, captures: finality.NewMemCaptureStore()}
+		finality: map[string]Finality{}, proofs: map[string][]byte{}, approvers: map[string]Approvers{}, captures: finality.NewMemCaptureStore()}
 }
 
 func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }
