@@ -570,6 +570,9 @@ func (c *Chain) SlotsAt(ctx context.Context, h *types.Header, want map[common.Ad
 	return got, err
 }
 
+// Alone says that this chain is read through one node, so that what "every node" says is the word of one.
+func (c *Chain) Alone() bool { return len(c.nodes) == 1 }
+
 // lost are the words with which the programs of the nodes say that they have dropped the state of a block: geth and its kin, reth, Erigon. waits are those of one that
 // may have it later. Every other answer is a fault of the moment, for after ErrStateGone nobody asks again.
 var (

@@ -126,6 +126,7 @@ type Worker struct {
 	details sync.Map
 
 	probes  sync.Map         // uint64, the chain: Probe
+	losing  sync.Map         // block hash: when its state was first said to be gone, see confirmed
 	proving sync.Mutex       // one proof of slots is kept at a time
 	keeping sync.Mutex       // one answer about approvers is kept at a time
 	owing   sync.Mutex       // of owes, and never held for long

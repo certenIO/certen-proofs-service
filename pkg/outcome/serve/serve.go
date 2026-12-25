@@ -17,7 +17,8 @@
 //
 // The third question is about the leg of kind EXECUTE that ran and that this core is about: what 1 to 16 storage slots held after the block in which it ran, in the order asked, each
 // by a Merkle proof from the state root of that block (T-213). Zero is an answer by proof as well. When no node gives the proofs, that is 503: ask again. 410: every
-// node of the chain said that it has not the state of that block any more, so nobody can prove it later either.
+// node of the chain said that it has not the state of that block any more, so nobody can prove it later either;
+// where a chain is read through a single node, it has said so twice, half an hour apart.
 // The proofs of all slots that were asked about come into the newest file as its addition `slots`, once that file has a finality level of 2 or 3: then it is another file.
 //
 //	GET /metrics                                  numbers for Prometheus (package numbers)
