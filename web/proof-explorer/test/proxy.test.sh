@@ -54,8 +54,9 @@ rm -f "${TMPDIR:-/tmp}/$name"
 is "of 150 questions at once $passed pass, $held are held back" "$([ $((passed + held)) = 150 ] && [ "$passed" -ge 20 ] && [ "$held" -ge 50 ] && echo right)" right
 is 'what it is told' "$told" 3
 is 'the pages, for the same client' "$(code http://localhost/kernel/$h)" 200
-other=$(docker run --rm --name "$name-other" --network "$net" node:18-alpine wget -S -O /dev/null --header "Authorization: $secret" "http://$name-web/api/v1/kernel/evidence/$h/0/level" 2>&1 || true)
-is 'another client meanwhile' "$(grep -c 'HTTP/1.1 200' <<<"$other")" 1
+docker exec -d "$name-web" sh -c "while :; do curl -s -o /dev/null $at/kernel/evidence/$h/0/level; done" # the first one goes on
+other=$(docker run --rm --name "$name-other" --network "$net" node:18-alpine sh -c "for i in 1 2 3 4 5; do wget -S -O /dev/null --header 'Authorization: $secret' http://$name-web/api/v1/kernel/evidence/$h/0/level; done" 2>&1 || true)
+is 'another client meanwhile' "$(grep -c 'HTTP/1.1 200' <<<"$other")" 5
 is 'the token in the log' "$(docker logs "$name-web" 2>&1 | grep -c 't0ken' || true)" 0
 is 'the questions in the log' "$(docker logs "$name-web" 2>&1 | grep -c "\"GET /api/v1/intent/kernel:$h/lifecycle HTTP/1.1\" 200" || true)" 1
 exit "$bad"
