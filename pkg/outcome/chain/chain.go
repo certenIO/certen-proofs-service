@@ -58,6 +58,7 @@ type node struct {
 	url      string
 	span     uint64 // how many blocks of logs it gives at once, as far as it has refused more; 0: nobody knows
 	learned  time.Time
+	pace     *pace
 }
 
 func (c *Chain) node(r *rpc.Client) *node {
@@ -117,7 +118,7 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 		if err != nil {
 			return nil, err
 		}
-		c.nodes = append(c.nodes, node{operator: p.Operator, rpc: r, url: p.URL})
+		c.nodes = append(c.nodes, node{operator: p.Operator, rpc: r, url: p.URL, pace: paceOf(id, u)})
 	}
 	if len(c.nodes) < c.need {
 		return nil, fmt.Errorf("chain %d: %d operators, %d needed", id, len(c.nodes), c.need)
@@ -166,15 +167,15 @@ func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Conte
 		v   T
 		err error
 	}
-	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	ch := make(chan answer, len(c.nodes))
+	ch, begun := make(chan answer, len(c.nodes)), make(chan struct{}, len(c.nodes))
 	asked, first := 0, int(c.turn.Load())
 	more := func(n int) {
 		for ; n > 0 && asked < len(c.nodes); n-- {
 			i := (first + asked) % len(c.nodes)
 			asked++
-			go func() {
+			go func(ctx context.Context) {
 				a := answer{i: i}
 				defer func() {
 					if x := recover(); x != nil { // in a goroutine of its own it would end the program
@@ -182,18 +183,31 @@ func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Conte
 					}
 					ch <- a
 				}()
+				if ctx, a.err = c.nodes[i].pace.begin(ctx); a.err != nil {
+					return
+				}
+				begun <- struct{}{}
+				ctx, stop := context.WithTimeout(ctx, readTimeout) // it has its turn, and from now on its time counts
+				defer stop()
 				a.v, a.err = read(ctx, c.nodes[i].rpc)
-			}()
+			}(ctx)
 		}
 	}
 	more(need)
 	slow := time.NewTimer(patience)
+	slow.Stop() // it runs from the last question that was sent, for one that waits for its turn is not slow
 	defer slow.Stop()
+	all := false
 	var got []T
 	errs, told := []error{}, map[int]bool{}
 	for len(got) < need && len(got)+len(errs) < asked && len(c.nodes)-len(errs) >= need { // else the nodes that are left are too few
 		select {
+		case <-begun:
+			if !all {
+				slow.Reset(patience)
+			}
 		case <-slow.C:
+			all = true
 			for n := range asked {
 				if i := (first + n) % len(c.nodes); !told[i] {
 					c.turn.Store(uint32(i + 1))
@@ -291,17 +305,18 @@ func (c *Chain) Header(ctx context.Context, number uint64) (*types.Header, error
 func (c *Chain) Headers(ctx context.Context, from, to uint64) ([]*types.Header, error) {
 	return agree(ctx, c, fmt.Sprintf("blocks %d to %d", from, to), func(ctx context.Context, r *rpc.Client) ([]*types.Header, error) {
 		raw := make([]json.RawMessage, to-from+1)
-		batch := make([]rpc.BatchElem, len(raw))
-		for i := range batch {
-			batch[i] = rpc.BatchElem{Method: "eth_getBlockByNumber", Args: []any{hexutil.Uint64(from + uint64(i)), false}, Result: &raw[i]}
+		list := make([]rpc.BatchElem, len(raw))
+		for i := range list {
+			list[i] = rpc.BatchElem{Method: "eth_getBlockByNumber", Args: []any{hexutil.Uint64(from + uint64(i)), false}, Result: &raw[i]}
 		}
-		if err := r.BatchCallContext(ctx, batch); err != nil {
+		batch(ctx, len(list))
+		if err := r.BatchCallContext(ctx, list); err != nil {
 			return nil, err
 		}
 		out := make([]*types.Header, len(raw))
-		for i := range batch {
+		for i := range list {
 			h, err := decodeHeader(raw[i])
-			if err = errors.Join(batch[i].Error, err); err != nil {
+			if err = errors.Join(list[i].Error, err); err != nil {
 				return nil, fmt.Errorf("block %d: %w", from+uint64(i), err)
 			}
 			out[i] = h
@@ -322,11 +337,15 @@ func (c *Chain) Final(ctx context.Context) (*types.Header, error) {
 		return low, err
 	}
 	all, done := make([]uint64, len(c.nodes)), sync.WaitGroup{}
-	short, cancel := context.WithTimeout(ctx, patience)
-	defer cancel()
 	for i := range c.nodes {
 		done.Go(func() {
 			defer func() { _ = recover() }() // an answer that cannot be read is none; here it would end the program
+			ctx, err := c.nodes[i].pace.begin(ctx)
+			if err != nil {
+				return
+			}
+			short, cancel := context.WithTimeout(ctx, patience)
+			defer cancel()
 			if h, err := header(short, c.nodes[i].rpc, "eth_getBlockByNumber", "finalized"); err == nil {
 				all[i] = h.Number.Uint64()
 			}

@@ -72,6 +72,8 @@ type Writer struct {
 	stamp    uint64                  // of the last signature
 	said     map[string]string
 	turn     int
+	mute     []store.Key // the legs of this pass that the nodes did not give, for they did not answer
+	muteWhy  error
 }
 
 // New makes the start-up checks of DESIGN 4. Any error ends the start.
@@ -200,12 +202,16 @@ func (w *Writer) Pass(ctx context.Context) (err error) {
 	if err := w.settleFixes(ctx, *v, fixes, lines); err != nil {
 		return err
 	}
+	w.mute, w.muteWhy = nil, nil
 	made, err := w.claim(ctx, *v, due, rulings)
 	if err != nil {
 		return err
 	}
 	corrected, err := w.correct(ctx, *v, amends)
 	if err != nil {
+		return err
+	}
+	if err := w.heard(ctx); err != nil {
 		return err
 	}
 	if whole {
@@ -579,7 +585,10 @@ func (w *Writer) claim(ctx context.Context, v view, due []task, rulings []store.
 		if !open && none { // the gate of the worker says `verified` without us
 			continue
 		}
-		if !w.given(ctx, t.leg) {
+		if ok, err := w.given(ctx, t.leg); err != nil {
+			w.unread(t.leg, err)
+			continue
+		} else if !ok {
 			if err := w.trouble(ctx, subject(k), "too_few_operators", "no entry for a leg that the nodes of two operators have not given"); err != nil {
 				return made, err
 			}

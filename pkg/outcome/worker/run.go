@@ -187,7 +187,7 @@ func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) (e
 		return err
 	}
 	legs = slices.DeleteFunc(legs, func(l store.Leg) bool { return w.Chains[l.ChainID] != c })
-	ctx, stop := context.WithTimeout(all, budget)
+	ctx, stop := chain.Within(all, budget, func() { w.beats.Store(c, w.now()) }) // a round that waits for its turn at the nodes does not hang
 	defer stop()
 	if c != nil {
 		if answers, err := w.follow(ctx, c); err != nil {

@@ -63,7 +63,7 @@ func TestMain(m *testing.M) {
 // chainAway gives a config one chain whose nodes do not answer.
 func chainAway(t *testing.T, c *Config) {
 	t.Helper()
-	chains, _ := json.Marshal([]any{map[string]any{"chainId": 84532, "from": 1, "pin": chain.Pin{Number: 1, Hash: common.Hash{1}},
+	chains, _ := json.Marshal([]any{map[string]any{"chainId": 84532, "requestsPerSecond": 1000, "from": 1, "pin": chain.Pin{Number: 1, Hash: common.Hash{1}},
 		"providers": []chain.Provider{{Operator: "x", URL: "http://127.0.0.1:1"}, {Operator: "y", URL: "http://127.0.0.2:1"}}}})
 	if err := json.Unmarshal(chains, &c.Chains); err != nil {
 		t.Fatal(err)

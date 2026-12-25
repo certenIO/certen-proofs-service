@@ -76,6 +76,10 @@ type Config struct {
 		// Pin is a final block that the operator of this service knows to be on the chain. Where the code pins the genesis, that counts.
 		Pin       *chain.Pin       `json:"pin"`
 		Providers []chain.Provider `json:"providers"`
+		// RequestsPerSecond is how many requests a second go to each of the providers for this chain, from 0.1 to 1000. Free nodes count them for all that runs at this
+		// address, so what is taken here the relayer does not have. A slow rate makes outcomes late and loses none. Missing: 2, and 10 on Adiri. The proofs of finality
+		// have a rate of their own.
+		RequestsPerSecond *float64 `json:"requestsPerSecond"`
 		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
 		Salts map[common.Address]common.Hash `json:"salts"`
 		// FinalityHours after its block a verified leg must have evidence of finality level 3, or a person is called. Missing: the measured bound of the
@@ -815,6 +819,13 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 			return nil, err
 		}
 		context.AfterFunc(ctx, to.Close)
+		rate := chain.DefaultRate(x.ID)
+		if x.RequestsPerSecond != nil {
+			rate = *x.RequestsPerSecond
+		}
+		if err := to.Rate(rate); err != nil {
+			return nil, fmt.Errorf("the config: %w", err)
+		}
 		// For one leg a wrong chain is the end. Else it is found in each round, and a chain that is away keeps no other waiting.
 		if only != 0 {
 			if err := to.CheckPin(ctx); err != nil {

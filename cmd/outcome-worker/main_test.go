@@ -86,7 +86,7 @@ func TestLeg(t *testing.T) {
 		return map[string]any{"operator": name, "api": url + "/v3", "comet": []string{url}}
 	}
 	config := func(edit func(map[string]any)) string {
-		c := map[string]any{"releaseList": list, "accumulate": []any{operator("a"), operator("b")}, "chains": []any{map[string]any{"chainId": 84532, "from": 1,
+		c := map[string]any{"releaseList": list, "accumulate": []any{operator("a"), operator("b")}, "chains": []any{map[string]any{"chainId": 84532, "requestsPerSecond": 1000, "from": 1,
 			"pin":       map[string]any{"number": 1, "hash": s.BlockHash(1)},
 			"providers": []any{map[string]any{"operator": "x", "url": s.Provider(1).URL}, map[string]any{"operator": "y", "url": s.Provider(2).URL}}}}}
 		if edit != nil {
@@ -220,9 +220,9 @@ func TestRunStartsAnyway(t *testing.T) {
 	one, two := node(t, "127.0.0.1"), node(t, "127.0.0.2")
 	c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: one + "/v3", Comet: []string{one}}, {Operator: "b", API: two + "/v3", Comet: []string{two}}}}
 	raw, _ := json.Marshal([]any{
-		map[string]any{"chainId": 84532, "from": 1, "salts": map[string]any{s.Kernel.Hex(): common.Hash{7}}, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(1).URL}, {Operator: "y", URL: s.Provider(2).URL}}},
+		map[string]any{"chainId": 84532, "requestsPerSecond": 1000, "from": 1, "salts": map[string]any{s.Kernel.Hex(): common.Hash{7}}, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(1).URL}, {Operator: "y", URL: s.Provider(2).URL}}},
 		map[string]any{"chainId": 421614, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: "http://127.0.0.1:1"}, {Operator: "y", URL: "http://127.0.0.2:1"}}},
-		map[string]any{"chainId": 11155111, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(3).URL}, {Operator: "y", URL: s.Provider(4).URL}}}})
+		map[string]any{"chainId": 11155111, "requestsPerSecond": 1000, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(3).URL}, {Operator: "y", URL: s.Provider(4).URL}}}})
 	if err := json.Unmarshal(raw, &c.Chains); err != nil {
 		t.Fatal(err)
 	}

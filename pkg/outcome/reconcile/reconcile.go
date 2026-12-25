@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/certen/proofs-service/lift/pkg/ethrpc"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -374,7 +375,7 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 			err = fmt.Errorf("a fault of this program: %v", x)
 		}
 	}()
-	ctx, stop := context.WithTimeout(all, budget)
+	ctx, stop := chain.Within(all, budget, r.beat)
 	defer stop()
 	is, file, err := r.Again(ctx, l.Leg, nil)
 	if err != nil {

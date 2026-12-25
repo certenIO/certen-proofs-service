@@ -4,6 +4,9 @@
 #   OUTCOME_IMAGE=... OUTCOME_CONFIG=... OUTCOME_VERIFIER_DIR=... docker compose -f docker-compose.outcome-worker.yml up -d
 #
 # In the config: "verifier": "/verifier/certen-verify.js", "verifierSocket": "/run/verifier/socket", "releaseList": "/lists/release-list.json".
+# How hard the free nodes are used is set for each chain, in requests a second to each provider (2 when it is missing, 10 on Adiri):
+#   "chains": [{"chainId": 11155111, "from": 1, "requestsPerSecond": 2, "providers": [{"operator": "...", "url": "..."}, {"operator": "...", "url": "..."}]}]
+# The proofs of finality have their own: "finality": {"requestsPerSecond": 1}. A slow rate makes outcomes late and loses none.
 services:
   outcome-verifier:
     image: ${OUTCOME_IMAGE:?the image of Dockerfile.outcome-worker}

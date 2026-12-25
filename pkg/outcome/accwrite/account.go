@@ -184,27 +184,53 @@ func (w *Writer) oneOperator(ctx context.Context) error {
 }
 
 // given is whether two witnesses have given the leg. On a network of one operator the store cannot say so, for it counts operators: there every node is
-// asked for the transaction again, and enough of them must give just what the store has.
-func (w *Writer) given(ctx context.Context, l store.Leg) bool {
+// asked for the transaction again, and enough of them must give just what the store has. A node that does not answer has said nothing against the leg: that is an error,
+// and it is the nodes' trouble and not the leg's (unread).
+func (w *Writer) given(ctx context.Context, l store.Leg) (bool, error) {
 	if l.Operators >= 2 || w.OneOperatorNetwork == "" {
-		return l.Operators >= 2
+		return l.Operators >= 2, nil
 	}
 	hash, err := hex.DecodeString(strings.TrimPrefix(l.TxHash, "0x"))
 	if err != nil || len(hash) != 32 {
-		return false
+		return false, nil
 	}
-	same := 0
+	same, silent := 0, []error{}
 	for _, n := range w.Nodes {
 		r, err := w.Read(ctx, n, [32]byte(hash))
 		if err != nil {
-			continue // it says nothing
+			silent = append(silent, fmt.Errorf("%s: %w", n.Operator, err))
+			continue
 		}
 		if !bytes.Equal(r.Transaction, l.Record.Transaction) || r.Block != l.Record.Block || r.Time != l.Record.Time {
-			return false
+			return false, nil
 		}
 		same++
 	}
-	return same >= w.need()
+	if same < w.need() && len(silent) > 0 {
+		return false, errors.Join(silent...)
+	}
+	return same >= w.need(), nil
+}
+
+// silence is the subject of the one alarm for nodes that do not give the transactions of legs.
+const silence = "the transactions of legs at the Accumulate nodes"
+
+// unread notes a leg of which the nodes did not say whether they have it. It waits, and nothing is held against it.
+func (w *Writer) unread(l store.Leg, err error) {
+	if w.mute = append(w.mute, l.Key); len(w.mute) == 1 {
+		w.muteWhy = err
+	}
+}
+
+// heard ends a pass over the legs: one trouble for all that could not be read, however many they are, and its end when all could.
+func (w *Writer) heard(ctx context.Context) error {
+	if len(w.mute) == 0 {
+		delete(w.said, silence)
+		return w.Store.TroubleOver(ctx, silence)
+	}
+	detail := fmt.Sprintf("they do not answer, so whether two witnesses give a leg is not known, and %d wait, the first is %s: %v", len(w.mute), subject(w.mute[0]), w.muteWhy)
+	w.once(silence, detail)
+	return w.trouble(ctx, silence, noAnswer, detail)
 }
 
 func (w *Writer) rulesOn(ctx context.Context, n accumulate.Node) (p page, err error) {

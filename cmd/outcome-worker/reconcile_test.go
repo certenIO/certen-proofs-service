@@ -50,7 +50,7 @@ func TestAWrittenLegIsJudgedAgain(t *testing.T) {
 	if err := os.WriteFile(list, simchain.Releases, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(map[string]any{"releaseList": list, "chains": []any{map[string]any{"chainId": 84532, "from": 1, "pin": chain.Pin{Hash: d.s.BlockHash(0)},
+	raw, _ := json.Marshal(map[string]any{"releaseList": list, "chains": []any{map[string]any{"chainId": 84532, "requestsPerSecond": 1000, "from": 1, "pin": chain.Pin{Hash: d.s.BlockHash(0)},
 		"providers": []chain.Provider{{Operator: "a", URL: d.nodes[0].URL}, {Operator: "b", URL: d.nodes[1].URL}}}}})
 	var c Config
 	if err := json.Unmarshal(raw, &c); err != nil {

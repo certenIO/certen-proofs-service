@@ -1,9 +1,13 @@
 package accwrite
 
 import (
+	"context"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -80,11 +84,15 @@ func TestOneOperatorNetwork(t *testing.T) {
 		}
 	}
 
-	// one of the two nodes must not be silent about the leg, nor say something else of it
+	// one of the two nodes must not be silent about the leg, nor say something else of it; only the second says something against the leg
 	for name, second := range map[string]func(l store.Leg) (accumulate.Record, error){
 		"silent":       func(store.Leg) (accumulate.Record, error) { return accumulate.Record{}, errDead },
 		"another time": func(l store.Leg) (accumulate.Record, error) { l.Record.Time++; return l.Record, nil },
 	} {
+		against := 1
+		if name == "silent" {
+			against = 0
+		}
 		w := on("DevNet")
 		l := leg(w)
 		w.read = func(n accumulate.Node) (accumulate.Record, error) {
@@ -94,7 +102,7 @@ func TestOneOperatorNetwork(t *testing.T) {
 			return l.Record, nil
 		}
 		w.passes(w.start(), 3)
-		if w.l.submitted != 0 || w.alarms("too_few_operators") != 1 {
+		if w.l.submitted != 0 || w.alarms("too_few_operators") != against {
 			t.Errorf("%s: written on the word of one node", name)
 		}
 	}
@@ -112,5 +120,54 @@ func TestOneOperatorNetwork(t *testing.T) {
 	})
 	if w.passes(x, 3); w.l.submitted != 0 {
 		t.Error("written though one node only shows the account")
+	}
+}
+
+// The Accumulate nodes are silent for some hours. That is one trouble with its own name, however many legs wait, and nothing is said against any of them. When the nodes are
+// there again the trouble is over and the legs are written.
+func TestSilentNodesAreOneTrouble(t *testing.T) {
+	w := newWorld(t)
+	w.l.network, w.one = "DevNet", "DevNet"
+	records := map[string]accumulate.Record{}
+	var legs []store.Leg
+	for i := range 3 {
+		l := w.leg(store.NewMemory(), base, byte(i+1), "")
+		l.Operators = 1
+		s := w.outcome[l.Key]
+		raw := []byte(`{"additions":[{"core":"` + s.Evidence + `","kind":"state"}],"core":{"leg":` + fmt.Sprint(i+1) + `},"format":"zkev-file/1","segments":[]}`)
+		if err := errors.Join(w.store.AddLeg(ctx, l), w.store.PutFile(ctx, s.File, raw), w.store.SetState(ctx, l.Key, s)); err != nil {
+			t.Fatal(err)
+		}
+		legs, records[l.TxHash] = append(legs, l), l.Record
+	}
+	silent := true
+	x := w.start()
+	x.Read = func(_ context.Context, _ accumulate.Node, hash [32]byte) (accumulate.Record, error) {
+		if silent {
+			return accumulate.Record{}, errDead
+		}
+		return records["0x"+hex.EncodeToString(hash[:])], nil
+	}
+	w.passes(x, 2)
+	if w.alarms(noAnswer) != 0 {
+		t.Fatalf("a person is called at once: %q", w.heard)
+	}
+	for range 4 {
+		w.l.block(50 * time.Minute)
+		w.passes(x, 2)
+	}
+	if w.alarms("too_few_operators") != 0 || w.alarms(noAnswer) != 1 || w.l.submitted != 0 {
+		t.Fatalf("%d legs are blamed, and the outage is told %d times: %s", w.alarms("too_few_operators"), w.alarms(noAnswer), strings.Join(w.heard, "\n"))
+	}
+	if all := strings.Join(w.heard, "\n"); !strings.Contains(all, silence+": "+noAnswer+": they do not answer") || !strings.Contains(all, "and 3 wait") || !strings.Contains(all, errDead.Error()) {
+		t.Fatal(all)
+	}
+	silent = false
+	w.passes(x, 3)
+	for _, l := range legs {
+		w.written(l)
+	}
+	if list, _ := w.store.Troubles(ctx); len(list) != 0 {
+		t.Fatalf("%+v", list)
 	}
 }

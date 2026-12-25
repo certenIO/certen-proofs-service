@@ -14,7 +14,7 @@ RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X main.commit=$C
 # node runs the separate verifier (certen-verify wants 22 or later), which is not in the image: the config names its file. schemamigrate is for the owner
 # of the database, before a new version starts: docker run --entrypoint schemamigrate -e DATABASE_URL <image> -outcome
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates nodejs && adduser -D -H worker && node -e 'process.exit(+process.versions.node.split(".")[0] < 22)'
+RUN apk add --no-cache ca-certificates nodejs && adduser -D -H worker && node -e 'process.exit(+process.versions.node.split(".")[0] < 22 ? 1 : 0)'
 COPY --from=builder /outcome-worker /schemamigrate /usr/local/bin/
 # the folder of the verifier's socket: a new volume there takes over its owner
 RUN mkdir /run/verifier && chown worker /run/verifier
