@@ -354,9 +354,23 @@ func TestAnAnswerThatHangsHoldsNoLegUp(t *testing.T) {
 	o.gives(t, byWhom+" false state") // the first came into the store after the second was known
 	running, stop := context.WithCancel(ctx)
 	stop()
-	o.keep(running, time.Hour) // what is owed at the end is tried a last time
+	o.keep(running, time.Hour)
 	if a, err := o.Store.Approvers(ctx, ownFile); err != nil || a.Checked {
 		t.Fatalf("%+v %v", a, err)
+	}
+}
+
+// What is owed when the worker ends is tried a last time, also when its time has not come, and the log says what is lost.
+func TestWhatIsOwedAtTheEndIsNotKeptWithoutALine(t *testing.T) {
+	o := owes(t)
+	running, stop := context.WithCancel(ctx)
+	stop()
+	o.f.set(true, nil)
+	o.says("refused", byWhom)
+	o.f.set(false, nil)
+	o.keep(running, time.Hour)
+	if _, err := o.Store.Approvers(ctx, ownFile); err != nil {
+		t.Fatal(err)
 	}
 	o.f.set(true, nil)
 	o.says("refused", `[1]`)
