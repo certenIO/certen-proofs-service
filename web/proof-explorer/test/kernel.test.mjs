@@ -66,6 +66,8 @@ test('the page gives each leg, the way to check it, and says that it proves noth
   assert.ok(html.includes('cd'.repeat(32)));
   assert.equal(html.split('Download the evidence file').length, 2, 'only a leg with accepted evidence has a file');
   assert.ok(html.includes(`npx --package @certen.io/proof-verify@0.7.0 certen-verify certen-evidence-${hash.slice(0, 16)}-leg0.json`));
+  assert.match(html, /needs version 0\.7\.0 or newer of @certen\.io\/proof-verify\. An older one, such as 0\.6\.0, does not know this kind of file/);
+  assert.match(html, /no version 0\.7\.0, it is not published yet/);
   assert.match(show([]), /names no legs/);
 });
 

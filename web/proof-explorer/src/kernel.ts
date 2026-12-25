@@ -124,7 +124,10 @@ export function fileName(hash: string, leg: number): string {
   return `certen-evidence-${hash.slice(0, 16)}-leg${leg}.json`;
 }
 
-export const checkCommand = (hash: string, leg: number) => `npx --package @certen.io/proof-verify@0.7.0 certen-verify ${fileName(hash, leg)}`;
+/** The first version of @certen.io/proof-verify that knows such a file. */
+export const verifierVersion = '0.7.0';
+
+export const checkCommand = (hash: string, leg: number) => `npx --package @certen.io/proof-verify@${verifierVersion} certen-verify ${fileName(hash, leg)}`;
 
 /** Reads an answer of the service, or says plainly why there is none. */
 export async function answered(response: Response): Promise<unknown> {

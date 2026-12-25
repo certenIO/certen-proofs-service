@@ -6,7 +6,7 @@ import { RiDownloadLine, RiHomeLine } from 'react-icons/ri';
 
 import { useAsync } from '../hooks';
 import proofApi from '../api/proofApi';
-import { KernelLeg, KernelLevel, KernelPayment as Payment, chainName, checkCommand, effectsOf, fileName, levelOf, outcomeOf, paymentHash, stateOf } from '../kernel';
+import { KernelLeg, KernelLevel, KernelPayment as Payment, chainName, checkCommand, effectsOf, fileName, levelOf, outcomeOf, paymentHash, stateOf, verifierVersion } from '../kernel';
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -41,6 +41,11 @@ export function LegCard({ hash, leg, level, onDownload }: LegProps) {
             Check it on your own computer, with Node.js. After the program is installed it needs no network and does not ask CERTEN:
           </Paragraph>
           <pre>{checkCommand(hash, leg.leg_index)}</pre>
+          <Paragraph>
+            This needs version {verifierVersion} or newer of @certen.io/proof-verify. An older one, such as 0.6.0, does not know this kind of file and does not have
+            the program certen-verify: that says nothing about the payment. If npm answers that there is no version {verifierVersion}, it is not published yet. Keep
+            the file, it can be checked later just as well.
+          </Paragraph>
           <Text type="secondary">
             It ends with 0 when the evidence is verified, with 1 when it is refused, and with another number when it could not establish everything. It prints the
             transaction, the outcome and the finality level that the file shows. Compare them with the payment that you mean.
