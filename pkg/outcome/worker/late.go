@@ -307,9 +307,14 @@ func Against(told []store.State, now, is store.State, has func(store.State) (boo
 	if is.Evidence == now.Evidence { // it holds already, maybe by a person's word against one that the same block gave
 		return nil, nil
 	}
-	for _, s := range slices.Backward(told) { // the same block needs no look at the chain. A person may have ruled which one holds, and that is the last
-		if s.Block == is.Block && s.BlockHash == is.BlockHash && s.Evidence != is.Evidence {
-			return &s, nil
+	// The same block needs no look at the chain. The last outcome that was told of it decides, for a person may have ruled which one holds. When it is this one, those before
+	// it have no say any more, also when the block was gone meanwhile.
+	for _, s := range slices.Backward(told) {
+		if s.Block == is.Block && s.BlockHash == is.BlockHash {
+			if s.Evidence != is.Evidence {
+				return &s, nil
+			}
+			break
 		}
 	}
 	if still, err := has(is); err != nil {

@@ -2,6 +2,7 @@ package accwrite
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
 	again "github.com/certen/proofs-service/pkg/outcome/reconcile"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
@@ -39,9 +41,14 @@ func (w *told) at(n uint64) *types.Header {
 // D decides the leg, and W is the later block whose state stands beside the core.
 const D, W = 1001, 1050
 
-func tell(t *testing.T, corrections bool) *told {
+func tell(t *testing.T, corrections bool) *told { return tellIn(t, corrections, nil) }
+
+// tellIn is tell with this store in the place of one in memory.
+func tellIn(t *testing.T, corrections bool, in store.Store) *told {
 	w := &told{world: newWorld(t), chain: map[uint64]string{}, rests: map[string]uint64{}, hash: map[string]string{}}
-	w.fix = corrections
+	if w.fix = corrections; in != nil {
+		w.store = in
+	}
 	w.leg = w.world.leg(store.NewMemory(), base, 1, "") // only for the leg and its outcome
 	if err := w.store.AddLeg(ctx, w.leg); err != nil {
 		t.Fatal(err)
@@ -148,6 +155,111 @@ func (w *told) rule(is store.State, _ []byte) {
 	}
 }
 
+// ruledBack: the leg has run, by block D, and is written. The same block gives also that it has not, and a person rules which one holds. Then D is replaced, by which another
+// outcome holds, and D comes back: the chain gives last there.
+func (w *told) ruledBack(holds, last func() (store.State, []byte)) {
+	w.t.Helper()
+	w.note(w.ran())
+	w.passes(w.x, 4)
+	w.chain[W], w.gives = "b", w.not
+	w.look()
+	w.rule(holds())
+	w.look()
+	w.passes(w.x, 4)
+	w.block("b", w.ran)
+	w.block("", last)
+}
+
+// block puts another block in the place of D, by which the leg is judged so, and lets everybody work on it.
+func (w *told) block(branch string, gives func() (store.State, []byte)) {
+	w.t.Helper()
+	w.chain[D], w.gives = branch, gives
+	w.look()
+	w.look()
+	w.passes(w.x, 4)
+}
+
+// A person's word stands for as long as the chain has the block of which he has said it, also when that block was gone meanwhile, and whichever of the two judgements the
+// chain gives then. Everybody says the same: the store, the account, the gateway's last message and the lifecycle.
+func TestARulingOutlivesItsBlock(t *testing.T) {
+	first, second := func(w *told) (store.State, []byte) { return w.ran() }, func(w *told) (store.State, []byte) { return w.not() }
+	for _, c := range []struct {
+		name        string
+		holds, last func(*told) (store.State, []byte)
+		away        []string // the blocks in the place of D, before it comes back
+	}{
+		{"the second, and it is given again", second, second, []string{"b"}},
+		{"the second, and the first is given", second, first, []string{"b"}},
+		{"the first, and it is given again", first, first, []string{"b"}},
+		{"the first, and the second is given", first, second, []string{"b"}},
+		{"the second, after two replacements in a row", second, second, []string{"b", "c"}},
+		{"the first, after two replacements in a row", first, second, []string{"b", "c"}},
+		{"the second, and it goes and comes back twice", second, second, []string{"b", "", "b"}},
+	} {
+		for _, where := range []string{"memory", "postgres"} {
+			t.Run(c.name+", "+where, func(t *testing.T) {
+				var in store.Store
+				var admin *sql.DB
+				if where == "postgres" {
+					var open func() *store.Postgres
+					if open, admin = database(t); open == nil {
+						t.Log("CERTEN_TEST_DB is not set: the lifecycle is read in CI")
+						return
+					}
+					in = open()
+				}
+				w := tellIn(t, true, in)
+				ran, _ := w.ran()
+				not, _ := w.not()
+				holds, _ := c.holds(w)
+				w.note(w.ran())
+				w.passes(w.x, 4)
+				w.chain[W], w.gives = "b", w.not
+				w.look()
+				w.rule(c.holds(w))
+				w.look()
+				w.passes(w.x, 4)
+				want := []string{ran.Evidence}
+				if holds.Evidence == not.Evidence {
+					want = append(want, ran.Evidence+">"+not.Evidence)
+				}
+				at := holds.Evidence
+				for _, branch := range append(c.away, "") {
+					is := holds
+					gives := func() (store.State, []byte) { return c.last(w) }
+					if branch != "" {
+						gives = w.ran
+						w.chain[D] = branch
+						is, _ = w.ran()
+					}
+					w.block(branch, gives)
+					want, at = append(want, at+">"+is.Evidence), is.Evidence
+				}
+				w.says(w.leg, append(want, "= "+holds.Evidence)...)
+				lines, err := w.store.Corrections(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := store.Stand(w.state(w.leg), store.ByLeg(lines)[w.leg.Key])
+				if now.Now.Evidence != holds.Evidence || !now.Stands || now.Old {
+					t.Fatalf("the store: %+v", now)
+				}
+				all, _ := w.store.Pushes(ctx, w.leg.Key)
+				if last := string(all[len(all)-1].Body); !strings.Contains(last, `"evidenceSha256":"`+holds.Evidence[2:]+`","entryTx"`) || !strings.Contains(last, fmt.Sprintf(`"correction":%d,`, len(now.Changes))) {
+					t.Fatalf("the gateway: %s", last)
+				}
+				if in == nil {
+					return
+				}
+				legs, err := (&lifecycle.Reader{DB: admin}).Legs(ctx, w.leg.TxHash[2:])
+				if err != nil || len(legs) != 1 || legs[0].CoreSHA256 != holds.Evidence || legs[0].Status != holds.Status || legs[0].WriteBackTx == "" || legs[0].Unsettled {
+					t.Fatalf("the lifecycle: %+v %v", legs, err)
+				}
+			})
+		}
+	}
+}
+
 // said is one leg for the replay: every message, and what the gateway has to show in the end.
 type said struct {
 	Name     string            `json:"name"`
@@ -188,6 +300,14 @@ func TestMessagesForTheGateway(t *testing.T) {
 				w.look()
 				w.passes(w.x, 4)
 			}, "seen observed evidence_built verified writing written corrected: not_executed verified 1", "seen observed evidence_built verified writing written corrected corrected: not_executed written 1"},
+			{"a ruling, the second holds, and its block comes back", func(w *told) {
+				w.ruledBack(w.not, w.not)
+			}, "seen observed evidence_built verified writing written corrected corrected corrected: not_executed verified 3",
+				"seen observed evidence_built verified writing written corrected corrected corrected corrected corrected corrected: not_executed written 3"},
+			{"a ruling, the first holds, and its block comes back", func(w *told) {
+				w.ruledBack(w.ran, w.not)
+			}, "seen observed evidence_built verified writing written corrected corrected: executed verified 2",
+				"seen observed evidence_built verified writing written corrected corrected corrected corrected: executed written 2"},
 			{"A, B, A, B", func(w *told) {
 				w.note(w.ran())
 				w.passes(w.x, 4)
