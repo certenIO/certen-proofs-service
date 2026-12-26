@@ -282,6 +282,8 @@ func TestNoIntent(t *testing.T) {
 	say := map[string]string{
 		"none":   `{"error":{"code":-33404,"message":"not found"}}`,
 		"broken": `{"error":{"code":-32000,"message":"busy"}}`,
+		"tokens": `{"result":{"message":{"transaction":{"header":{"principal":"acc://a.acme/t","hashLock":{"hash":"00"}},"body":{"type":"sendTokens"}}},"status":"delivered"}}`,
+		"locked": `{"result":{"message":{"transaction":{"header":{"principal":"acc://a.acme/kernel","hashLock":{"hash":"00"}},"body":{"type":"writeData","entry":{"type":"doubleHash","data":["00"]}}}},"status":"delivered"}}`,
 	}
 	node := func(operator, what string) Node {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, say[what]) }))
@@ -295,6 +297,8 @@ func TestNoIntent(t *testing.T) {
 		"two operators":            {[]Node{node("a", "none"), node("b", "none")}, 2},
 		"one operator, two nodes":  {[]Node{node("a", "none"), node("a", "none")}, 1},
 		"a node that says nothing": {[]Node{node("a", "none"), node("b", "broken")}, 1},
+		"another kind":             {[]Node{node("a", "none"), node("b", "tokens")}, 2},
+		"a write with a lock":      {[]Node{node("a", "none"), node("b", "locked")}, 1}, // it may be a payment
 	} {
 		if n, err := NoIntent(context.Background(), x.nodes, [32]byte{1}); n != x.want || err != nil {
 			t.Errorf("%s: %d %v", name, n, err)
