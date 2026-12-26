@@ -17,10 +17,13 @@ STATEMENT_4 = sha256(b"ZKLC/P_intent/v4")
 OLD_STATEMENTS = {sha256(b"ZKLC/P_intent/v%d" % i) for i in (1, 2, 3)}
 STEP_3, AGG_1 = sha256(b"ZKLC/P_step/v3"), sha256(b"ZKLC/P_agg/v1")
 KNOWN_FLAGS, KERNEL_FLAGS = 29, 12
+STATEMENT_5 = sha256(b"ZKLC/P_intent/v5")
+RESULTS, UNKNOWN_FIELDS = 1, 32  # version 5
 NO_CODE = keccak(b"")
 ZERO = bytes(32)
 T_PROVEN = keccak(b"IntentProven(bytes32,bytes32,bytes32,uint64,uint64,uint32,uint32)")
 T_LEDGER = keccak(b"IntentLedgerHeaders(bytes32,uint64,bytes32,uint64,bytes32)")
+T_LEDGER_5 = keccak(b"IntentLedgerHeader(bytes32,uint64,bytes32,bool)")
 T_EXECUTED = keccak(b"Executed(bytes32,bytes32,address)")
 T_CONTROL = keccak(b"ControlApplied(bytes32,bytes32,address,bytes32)")
 T_CREATED = keccak(b"KernelCreated(string,string,bytes32,bytes32)")
@@ -621,29 +624,37 @@ def run_of(event, where, kernel, topic0, tx_hash, reason, chain, S):
 
 def check_records(v, auth, tx_hash, chain, rows, S):
     """6.5: the first row of the kernel's set whose anchor held a record at D. A record made after D is shown as such"""
-    left = list(v["later"]["proofs"])
+    left, shown = list(v["later"]["proofs"]), []
     for r in rows:
         if r["adapter"] == auth["adapter"]:
             break  # check_anchored compares it
         got = read_record(v["state"], r, tx_hash, get=lambda f: look(v, S, "anchor_state", f))
         if not got["exists"]:
             continue
+        if "rules" in r:  # two adapters, one anchor: one event, for the first of them
+            need(all(x["adapter"] != auth["adapter"] or x["anchor"] != r["anchor"] for x in rows), "canonical_choice", "an adapter before this one has the same anchor")
+            if r["anchor"] in shown:
+                continue
+            shown.append(r["anchor"])
         need(left and left[0]["adapter"] == r["adapter"], "proof_event_missing", "an anchor holds a record, and its first event is not shown")
-        first_proof(left.pop(0)["event"], unhex(r["anchor"]), tx_hash, chain, "state_events", S)
+        nxt = first_proof(left.pop(0)["event"], r, tx_hash, chain, "state_events", S)[3]
+        need("rules" not in r or nxt["data"][64:] == word(1), "state_events", "not the first proof")
     need(not v["whole"] or not left, "state_events", "a proof that no record asks for")
 
 
-def first_proof(event, anchor, tx_hash, chain, reason, S):
-    """-> header, transaction, log, log after it: the first IntentProven of this anchor for this hash"""
+def first_proof(event, row, tx_hash, chain, reason, S):
+    """-> header, transaction, log, log after it: the first IntentProven of this anchor for this hash. In version 5: one that made or changed the record; the last word of the log after it says whether it was the first"""
+    anchor, new = unhex(row["anchor"]), "rules" in row
     h, tx, logs = inclusion(event, "proof")
     i = event["logIndex"]
     log = logs[i]
     need(log["address"] == anchor and log["topics"][:1] == [T_PROVEN] and len(log["topics"]) == 3 and len(log["data"]) == 160, reason, "event")
     need(log["topics"][1] == tx_hash, reason, "transaction hash")
     nxt = logs[i + 1] if i + 1 < len(logs) else {"address": b"", "topics": [], "data": b""}
-    need(nxt["address"] == anchor and nxt["topics"] == [T_LEDGER, tx_hash] and len(nxt["data"]) == 128, reason, "not the first proof")
+    need(nxt["address"] == anchor and nxt["topics"] == [T_LEDGER_5 if new else T_LEDGER, tx_hash] and len(nxt["data"]) == (96 if new else 128), reason, "not the first proof")
+    need(not new or nxt["data"][64:] in (ZERO, word(1)), reason, "neither the first proof nor a later one")
     need(tx["chainId"] in (None, chain), "transaction_chain", "proof")
-    S.rests_on("the first proof", h)
+    S.rests_on("the proof" if new else "the first proof", h)
     return h, tx, log, nxt
 
 
@@ -651,11 +662,13 @@ def check_proven(run, auth, leg, born, ran, row, tx_hash, entry_hash, account_id
     """-> what the records of the anchor and the light client must hold"""
     anchor = unhex(row["anchor"])
     # ---- 9 the event of the first proof
-    h, tx, log, nxt = first_proof(auth["event"], anchor, tx_hash, chain, "intent_proven_log", S)
+    h, tx, log, nxt = first_proof(auth["event"], row, tx_hash, chain, "intent_proven_log", S)
     need(is_by(h, D), "intent_proven_log", "after the deciding block")
     if ran and h["hash"] == D["hash"]:
         need((auth["event"]["index"], auth["event"]["logIndex"]) < (run["index"], run["logIndex"]), "intent_proven_log", "after the leg ran")
     d, g = words(log["data"]), words(nxt["data"])
+    if "rules" in row:
+        return check_proven_5(tx, log, d, g, auth, leg, born, ran, row, tx_hash, entry_hash, account_id, principal, S)
     call = direct_args(tx, anchor, (SEL_PROVE,), 608)
     heights = [int.from_bytes(x, "big") for x in (d[1], g[0], g[2])]
     if call is not None:
@@ -678,15 +691,92 @@ def check_proven(run, auth, leg, born, ran, row, tx_hash, entry_hash, account_id
     return pv, heights, check_headers(auth["steps"], row, heights, (pv[4], pv[15], pv[17]), leg, born, ran, S)
 
 
+def check_proven_5(tx, log, d, g, auth, leg, born, ran, row, tx_hash, entry_hash, account_id, principal, S):
+    """steps 9 to 11 for P_intent version 5 (6.1a, 6.5a)"""
+    call = direct_args_5(tx, unhex(row["anchor"]), 544)
+    first = g[2] == word(1)
+    need(ran or first, "intent_proven_log", "not the first proof")
+    record = int.from_bytes(d[3], "big"), int.from_bytes(d[4], "big")  # flags and rules that the anchor holds after this proof
+    if call is None:  # words 4, 5 and 14 are in no event
+        pv = [STATEMENT_5, word(5), unhex(row["chainIdHash"]), d[1], None, None, word(unhex(row["anchor"])), log["topics"][2], log["topics"][1], d[0], d[2], d[4], d[3], ZERO, None, g[1], g[0]]
+        S.trust.append("proof_checked_by_contract")
+    else:
+        pv = words(call[0])
+        need(all(pv[k] == v for k, v in ((3, d[1]), (7, log["topics"][2]), (9, d[0]), (10, d[2]), (15, g[1]), (16, g[0]))), "intent_proven_log", "the event differs from the statement")
+        said = int.from_bytes(pv[12], "big"), int.from_bytes(pv[11], "big")
+        need(made_by(said, record), "intent_proven_log", "no anchor makes this record of the statement")
+        need(said == record or not first, "intent_proven_log", "the first proof makes the record that it says")
+        S.trust += ["proof_checked_by_contract"] if said != record else []
+    S.ok("authorization", "wrapped" if call is None else "direct")
+    check_statement_5(pv, call and call[3], row, principal, account_id, tx_hash, entry_hash, ran)
+    # ---- 6.5a the rule of the adapter, on the record
+    flags, rules = record
+    listed = any(rules == x["version"] + 65536 * x["level"] for x in row["rules"])
+    normal = listed and flags & (RESULTS | UNKNOWN_FIELDS) == RESULTS
+    S.trust += [] if normal else ["rules_not_examined"]
+    if ran and row["role"] == "payments":
+        need(listed, "executor_version", str(rules))
+        need(flags & UNKNOWN_FIELDS == 0, "unknown_fields")
+        need(flags & RESULTS, "flags_required", str(flags))
+    elif ran:
+        need(leg["kind"] == 2 and not normal, "adapter_role", "a payment, or a record that the other adapter takes")
+    S.ok("statement", "P_intent version 5")
+    if call is not None:
+        both_stacks(unhex(row["intentProgramA"]), unhex(row["intentProgramB"]), call[0], call[1], call[2], "intent")
+        S.ok("groth16", "both stacks")
+    heights = [int.from_bytes(pv[3], "big"), int.from_bytes(pv[16], "big")]
+    return pv, heights, check_headers(auth["steps"], row, heights, (pv[4], pv[15]), leg, born, ran, S), record
+
+
+def anchor_records(old, p):
+    """what `_record` of CertenAnchorZKV5 holds after a proof that says p = (flags, rules), or None when it reverts or changes nothing"""
+    if old is None:
+        return p
+    rules = p[1]
+    if old[1] != rules:
+        if (old[0] ^ p[0]) & UNKNOWN_FIELDS == 0:
+            return None
+        rules = old[1] if p[0] & UNKNOWN_FIELDS else rules
+    now = ((old[0] | p[0]) & ~UNKNOWN_FIELDS) | (old[0] & p[0] & UNKNOWN_FIELDS), rules
+    return None if now == old else now
+
+
+def sayings(*records):
+    """every pair of flags and rules that a proof beside these records can have, as far as it matters: their other flags have to be the same"""
+    rest = {r[0] & ~(RESULTS | UNKNOWN_FIELDS) for r in records}
+    return [(f | rest.copy().pop(), rules) for f in (0, 1, 32, 33) for rules in {r[1] for r in records}] if len(rest) == 1 else []
+
+
+def made_by(said, record):
+    """whether some record before it, or none, and this proof make this record"""
+    return any(anchor_records(old, said) == record for old in [None, *sayings(said, record)]) if sayings(said, record) else False
+
+
+def becomes(was, now):
+    """whether later proofs can make `now` of the record `was`"""
+    seen, left = {was}, [was]
+    while left:
+        old = left.pop()
+        for p in sayings(was, now):
+            x = anchor_records(old, p)
+            if x is not None and x not in seen:
+                seen.add(x)
+                left.append(x)
+    return now in seen
+
+
 def check_anchored(v, facts, row, tx_hash, account_id, S):
     """6.4, 6.5 in the state of W: the anchor's record is the statement, and the light client holds the headers that the steps lead to"""
-    pv, heights, known = facts  # known is empty when a segment file is missing: the state is read all the same
+    pv, heights, known = facts[:3]  # known is empty when a segment file is missing: the state is read all the same
     rec = read_record(v["state"], row, tx_hash, True, lambda f: look(v, S, "anchor_state", f))
     need(rec["code"] in (None, row["anchorCodeHash"]), "anchor_code")
     n = [None if x is None else int.from_bytes(x, "big") for x in pv]
     need(rec["exists"] is not False, "anchor_record", "none")
     need(all(x in (None, y) for x, y in ((rec["account"], pv[7]), (rec["commitment"], pv[9]), (rec["accountId"], account_id))), "anchor_record", "account or commitment")
-    if rec["exists"]:
+    if rec["exists"] and len(facts) == 4:
+        need((rec["height"], rec["index"]) == (n[3], n[10]), "anchor_record", "height or index")
+        need(becomes(facts[3], (rec["flags"], rec["executor"])), "anchor_record", "flags or rules")
+    elif rec["exists"]:
         need((rec["height"], rec["index"], rec["executor"]) == (n[3], n[10], n[11]), "anchor_record", "height, index or executor")
         need(rec["flags"] & n[12] == n[12] and (rec["flags"] ^ n[12]) & ~17 == 0, "anchor_record", "flags")
     lc = read_headers(v["state"], row, heights, lambda f: look(v, S, "header_state", f))
@@ -901,6 +991,30 @@ def check_statement(pv, row, chain, principal, account_id, tx_hash, entry_hash, 
     need(n[16] <= U64 and n[18] <= U64, "header_height", "ledger headers")
 
 
+def check_statement_5(pv, chains, row, principal, account_id, tx_hash, entry_hash, ran):
+    """6.1a. chains: the list in a direct call, or None"""
+    n = [None if x is None else int.from_bytes(x, "big") for x in pv]
+    need(pv[0] not in OLD_STATEMENTS | {STATEMENT_4}, "statement_version")
+    need(pv[0] == STATEMENT_5, "statement_id")
+    need(n[1] == 5, "guest_version", str(n[1]))
+    need(tohex(pv[2]) == row["chainIdHash"], "chain_id_hash")
+    need((int(row["minHeaderHeight"]) if ran else 1) <= n[3] <= U64, "header_height", str(n[3]))
+    if chains is not None:
+        need(0 < len(chains) < 33 and sorted(set(chains)) == chains and int(row["chainId"]) in chains and sha256(abi_chains(chains)) == pv[5], "statement_chain", str(chains))
+    need(pv[6] == word(unhex(row["anchor"])), "statement_anchor")
+    need(pv[7] == sha256(principal.encode()), "statement_account", "word 7")
+    need(pv[8] == tx_hash, "statement_tx")
+    need(pv[9] == entry_hash, "leaf_mismatch", "entry hash")
+    need(n[10] <= U64, "statement_range", "word 10")
+    lowest = row["rules"][0]
+    need(n[11] < 1 << 32 and (n[11] == 0 or (n[11] & 65535, n[11] >> 16) >= (lowest["version"], lowest["level"])), "executor_version", str(n[11]))
+    need(n[12] & ~(RESULTS | KERNEL_FLAGS | UNKNOWN_FIELDS) == 0, "flags_unknown", str(n[12]))
+    need(not ran or n[12] & KERNEL_FLAGS == KERNEL_FLAGS, "flags_required", str(n[12]))
+    need(n[13] == 0, "statement_range", "word 13")
+    need(pv[14] in (None, account_id), "statement_account", "word 14")
+    need(n[16] <= U64, "header_height", "ledger header")
+
+
 def check_step(s, row, start, backfill, S):
     raw = unhex(s["publicValues"])
     agg = len(raw) == 480 and row["aggProgramA"] is not None and not backfill
@@ -1041,6 +1155,8 @@ TRUST = {
     "checked_by_contract": "What the contracts checked when the leg ran is not checked again here: that the leg ran once only, and that the account's verifier accepted it. "
                            "Which other verifiers the account accepts is not shown.",
     "kernel_other_verifiers": "The account also accepts a verifier that is not in the release list. That party can move it too.",
+    "rules_not_examined": "The rules by which Accumulate ran this transaction are not shown to be ones that the release list names: the proof found others, or none, or left out the block's "
+                          "results, or the ledger held a part that it did not read. What it says of the execution then rests on those rules giving the parts it read the same meaning.",
     "proof_checked_by_contract": "The zero-knowledge proof of the intent is not in a form that can be checked here. The anchor contract checked it.",
 }
 NOT_SHOWN = {

@@ -20,7 +20,7 @@ import (
 )
 
 // So many different files must a run of all the tests give the reference, and so many beside them on Adiri.
-const fewest, fewestOnAdiri = 20, 5
+const fewest, fewestOnAdiri = 40, 5
 
 var dump string
 

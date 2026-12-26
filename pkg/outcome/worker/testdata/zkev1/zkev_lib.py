@@ -436,8 +436,30 @@ def constructor_args(principal, control, verifiers, hashes):
 
 
 SEL_PROVE = keccak(b"proveIntent(bytes,bytes,bytes)")[:4]
+SEL_PROVE_5 = keccak(b"proveIntent(bytes,uint256[],bytes,bytes)")[:4]
 SEL_UPDATE = keccak(b"update(bytes,bytes,bytes)")[:4]
 SEL_BACKFILL = keccak(b"backfill(bytes,bytes,bytes)")[:4]
+
+
+def direct_args_5(tx, to, length):
+    """6.2 for version 5: (publicValues, proofA, proofB, chains) if the transaction is a direct call, else None"""
+    b = tx["input"][4:]
+    if tx["type"] not in (0, 1, 2, 4) or tx["to"] != to or tx["input"][:4] != SEL_PROVE_5:
+        return None
+    at = 128 + 32 + length  # the length is a multiple of 32
+    pv, n = b[160:at], int.from_bytes(b[at:at + 32], "big")
+    if 32 * n > len(b):
+        return None
+    chains = [int.from_bytes(b[at + 32 + 32 * i:at + 64 + 32 * i], "big") for i in range(n)]
+    at += 32 + 32 * n
+    a = b[at + 32:at + 388]
+    c = b[at + 32 + 384 + 32:at + 32 + 384 + 292]
+    return (pv, a, c, chains) if abi_tuple([abi_bytes(pv), abi_chains(chains)[32:], abi_bytes(a), abi_bytes(c)]) == b else None
+
+
+def abi_chains(chains):
+    """abi.encode(uint256[])"""
+    return b"".join(x.to_bytes(32, "big") for x in [32, len(chains), *chains])
 
 
 def direct_args(tx, to, selectors, length):

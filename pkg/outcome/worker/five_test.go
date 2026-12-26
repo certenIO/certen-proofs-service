@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -74,6 +72,7 @@ func (f *five) release(two []release.Row) {
 	f.t.Helper()
 	var file struct {
 		Format   string           `json:"format"`
+		ReadAt   string           `json:"readAt"`
 		Releases []map[string]any `json:"releases"`
 	}
 	if err := json.Unmarshal(simchain.Releases, &file); err != nil {
@@ -144,24 +143,18 @@ func (f *five) adapter() {
 	}
 }
 
-// file requires finished evidence whose proof stands in the block given, and gives its state addition, if it has one. OUTCOME_DUMP_V5 keeps the file, with
-// the release list, for the verifier of zkev/1.
+// file requires finished evidence whose proof stands in the block given, and gives its state addition, if it has one. The reference verifier of
+// zkev/1 judges the file too, by the release list of the test.
 func (f *five) file(x *Worker, s store.State, status string, proof uint64) *evidence.State {
 	f.t.Helper()
 	if s.Phase != store.Built || s.Status != status || s.Authorization != rules.ProvenOnChain && proof != 0 {
 		f.t.Fatalf("%+v", s)
 	}
 	raw := fileOf(f.t, x, s)
-	if dir := os.Getenv("OUTCOME_DUMP_V5"); dir != "" {
-		name := filepath.Join(dir, keptAs(f.t, s))
-		err := os.WriteFile(name+".list", f.said, 0o600)
-		if err == nil {
-			err = os.WriteFile(name+".json", raw, 0o600)
-		}
-		if err != nil {
-			f.t.Fatal(err)
-		}
+	if err := keepFor(keptAs(f.t, s), raw, s); err != nil {
+		f.t.Fatal(err)
 	}
+	keepList(f.t, s, f.said)
 	var v struct {
 		Core      evidence.Core
 		Additions []json.RawMessage
