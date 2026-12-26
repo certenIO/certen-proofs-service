@@ -1060,14 +1060,18 @@ func TestTheLooksWaitForTheirShare(t *testing.T) {
 	n := start(t).naming(nil)
 	n.s.Until(simchain.RunCfdc, false)
 	n.run(0)
-	const rate, payments = 100, 60 // a fifth is 20 a second, and one look sends some 40
+	const rate, payments = 20, 3 // a fifth is 4 a second, and one look sends 18, with a proof of 16 accounts
 	if err := n.x.Chains[base].Rate(rate); err != nil {
 		t.Fatal(err)
+	}
+	want := map[common.Address][]common.Hash{}
+	for a := range 16 {
+		want[common.Address{18: 1, 19: byte(a)}] = []common.Hash{{}}
 	}
 	for i := range payments {
 		l := n.l
 		l.TxHash = common.Hash{31: byte(i + 1)}.Hex()
-		if err := errors.Join(n.x.Store.AddLeg(ctx, l), n.x.Store.NameSlots(ctx, l.Key, cfdcEnd, map[common.Address][]common.Hash{{19: 1}: {{}}})); err != nil {
+		if err := errors.Join(n.x.Store.AddLeg(ctx, l), n.x.Store.NameSlots(ctx, l.Key, cfdcEnd, want)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1107,6 +1111,96 @@ func TestTheLooksWaitForTheirShare(t *testing.T) {
 	defer mu.Unlock()
 	if pause := again.Sub(proven); proven.IsZero() || again.IsZero() || pause < time.Second {
 		t.Errorf("the next look came %s after one that sent twice what is allowed in a second", pause)
+	}
+}
+
+// One customer names as many slots as he may in several payments of one block. Another one's payment runs a second after that was seen, and its proof has to be had within the 34 seconds for which
+// nodes of Arbitrum keep a state, at the default rate of two requests a second.
+func TestAnotherCustomersProofDoesNotWaitLong(t *testing.T) {
+	t.Parallel()
+	const share, rhythm, keep = 0.4, 5 * time.Second, 34 * time.Second
+	for _, flood := range []int{0, 1, 3, 6} {
+		n := start(t).naming(nil)
+		n.s.Until(simchain.RunCfdc, false)
+		ran := n.run(0)
+		x := n.worker(nil)
+		key := func(i int) store.Leg {
+			l := n.l
+			l.TxHash = common.Hash{31: byte(i + 1)}.Hex()
+			return l
+		}
+		for i := range flood + 1 { // the last one is the other customer's
+			want := map[common.Address][]common.Hash{{19: 1}: {{}}}
+			for a := range 15 {
+				if i < flood {
+					want[common.Address{18: 1, 19: byte(a)}] = []common.Hash{{}}
+				}
+			}
+			if err := errors.Join(x.Store.AddLeg(ctx, key(i)), x.Store.NameSlots(ctx, key(i).Key, cfdcEnd, want)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var over atomic.Int64 // since the first look
+		var later atomic.Uint64
+		n.nodes(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+			var number hexutil.Uint64
+			if m == "eth_getProof" && json.Unmarshal(p[2], &number) == nil {
+				seen := time.Duration(0)
+				if uint64(number) != ran {
+					seen = time.Second
+				}
+				if time.Duration(over.Load())-seen > keep {
+					return nil, errors.New(window)
+				}
+			}
+			var all, out []map[string]any
+			if m != "eth_getLogs" || json.Unmarshal(r, &all) != nil || len(all) == 0 {
+				return r, nil
+			}
+			for i := range flood + 1 {
+				l := maps.Clone(all[len(all)-1])
+				l["topics"] = []any{l["topics"].([]any)[0], common.Hash{31: byte(i + 1)}.Hex()}
+				if i == flood {
+					if later.Load() == 0 {
+						continue
+					}
+					l["blockNumber"], l["blockHash"] = hexutil.Uint64(later.Load()), n.s.BlockHash(later.Load())
+				}
+				out = append(out, l)
+			}
+			return json.Marshal(out)
+		})
+		begun, m := x.now(), &looks{}
+		proven := map[string]time.Duration{}
+		for time.Duration(over.Load()) < 3*time.Minute {
+			at := time.Duration(over.Load())
+			x.Now = func() time.Time { return begun.Add(at) }
+			_, _ = x.look(ctx, x.Chains[base], m)
+			legs, err := x.Store.NamedSlots(ctx, base, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, l := range legs {
+				if _, ok := proven[l.TxHash]; !ok && len(l.Kept) > 0 {
+					proven[l.TxHash] = at
+				}
+			}
+			if later.Load() == 0 {
+				later.Store(n.s.Mine(n.s.Time()+1, 0))
+			}
+			over.Add(int64(max(m.pay(share, x.now()), rhythm)))
+		}
+		at, ok := proven[key(flood).TxHash]
+		if ok {
+			delete(proven, key(flood).TxHash)
+		}
+		t.Logf("%d payments of 16 accounts: the other one's proof is there %s after it ran; of them %d are proven: %v", flood, at-time.Second, len(proven), slices.Sorted(maps.Values(proven)))
+		if !ok || at-time.Second > 25*time.Second {
+			t.Errorf("%d payments of 16 accounts beside it: proven %v, after %s", flood, ok, at-time.Second)
+		}
+		if flood > 0 && len(proven) == 0 {
+			t.Errorf("none of the %d payments of 16 accounts is proven", flood)
+		}
 	}
 }
 
@@ -1273,6 +1367,51 @@ func TestBothProbesAreMade(t *testing.T) {
 	}
 }
 
+// Far back some nodes time out and never say that the state is gone. While the probe of final blocks is red, a question that they do not answer is counted all the same. A single failure
+// beside a green probe is none: the gateway asks again.
+func TestAQuestionThatNobodyAnswersCounts(t *testing.T) {
+	t.Parallel()
+	for _, red := range []bool{false, true} {
+		w := start(t)
+		w.s.Until(simchain.RunCfdc, true)
+		w.s.Finish()
+		x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+		s := judge(t, x, l)
+		s.Phase = store.Verified
+		if err := x.Store.SetState(ctx, l.Key, s); err != nil {
+			t.Fatal(err)
+		}
+		w.s.Do(nil, "anvil_mine", "0xfa0", "0x1") // the probe asks 3000 blocks back
+		x.Now = func() time.Time { return time.Unix(int64(s.Time)+7200, 0) }
+		if red {
+			for _, p := range w.nodes {
+				p.Set(says("timeout"))
+			}
+		}
+		x.probe(ctx, x.Chains[base])
+		x.probe(ctx, x.Chains[base])
+		if failures, _ := x.Probed(base); red != (failures == 2) || !red && failures != 0 {
+			t.Fatalf("red %v: %d probes have failed", red, failures)
+		}
+		for _, p := range w.nodes {
+			p.Set(says("timeout"))
+		}
+		if _, _, err := x.Slots(ctx, s.Evidence, l.Key, map[common.Address][]common.Hash{w.s.Kernel: {{31: 1}}}); err == nil || errors.Is(err, chain.ErrStateGone) {
+			t.Fatal(err)
+		}
+		got, err := x.Store.Unproven(ctx, 0)
+		if err != nil || red != (len(got) == 1 && got[0].Reason == store.NotNamed) || !red && len(got) != 0 {
+			t.Errorf("the probe is red %v: %+v %v", red, got, err)
+		}
+		if _, err := x.needed(ctx, x.Chains[base]); err != nil {
+			t.Error(err)
+		}
+		if alarms := raised(t, x); red != slices.Equal(alarms, []string{"the storage slots in final blocks of chain 84532: " + finalUnproven}) || !red && len(alarms) != 0 {
+			t.Errorf("the probe is red %v: alarms %q", red, alarms)
+		}
+	}
+}
+
 func raised(t *testing.T, x *Worker) (out []string) {
 	t.Helper()
 	all, err := x.Store.Alarms(ctx)
@@ -1303,7 +1442,10 @@ func TestTheAlarmOfTheStateProofs(t *testing.T) {
 		"named, and all is well":                {0, 9, func(x *Worker, k store.Key) error { return x.Store.NameSlots(ctx, k, at, want) }, 0, nil},
 		"named, and the first probe has failed": {1, 9, func(x *Worker, k store.Key) error { return x.Store.NameSlots(ctx, k, at, want) }, time.Minute, nil},
 		"named, and two have":                   {2, 0, func(x *Worker, k store.Key) error { return x.Store.NameSlots(ctx, k, at, want) }, 10 * time.Minute, []string{was[true]}},
-		"named, and its window is long over":    {2, 0, func(x *Worker, k store.Key) error { return x.Store.NameSlots(ctx, k, at-overdue-1, want) }, 0, nil},
+		"named, and its proof waits for the final block": {2, 0, func(x *Worker, k store.Key) error {
+			return errors.Join(x.Store.NameSlots(ctx, k, at, want), x.Store.KeepEarly(ctx, k, store.Early{Hash: common.Hash{5}, Operator: "a"}))
+		}, 0, nil},
+		"named, and its window is long over": {2, 0, func(x *Worker, k store.Key) error { return x.Store.NameSlots(ctx, k, at-overdue-1, want) }, 0, nil},
 		"it ran, and nothing was proven": {2, 2, func(x *Worker, k store.Key) error {
 			return errors.Join(x.Store.NameSlots(ctx, k, at, want), x.Store.SetState(ctx, k, ran))
 		}, 10 * time.Minute, []string{was[false]}},

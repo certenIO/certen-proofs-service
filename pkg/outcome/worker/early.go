@@ -31,10 +31,11 @@ const (
 	overdue = 600
 	// mostForks is of how many blocks, as the node of one operator showed them, the proofs are kept for one leg. Each operator has a room of his own, so that none can fill that of another.
 	mostForks = 8
-	// What one look sends at most, and after how many proofs that failed it asks for no other. What is left over has its turn in the next one.
-	mostAsked, mostFailed = 40, 2
 	// credit is how many requests may be sent at once when nothing was for a while.
 	credit = 10
+	// After so many requests, and after so many proofs that failed, a look asks for no other proof. What is left over has its turn in the next one. More than the credit would be a debt, and whoever
+	// comes meanwhile waits until it is paid: nodes of Arbitrum keep a state for 34 seconds, and 40 requests take 100 at the default rate. The last proof may go beyond it, by its 16 accounts.
+	mostAsked, mostFailed = credit, 2
 )
 
 // looks is what the looks at one chain remember. It is lost with the process, and that costs a few requests.

@@ -101,6 +101,7 @@ func (w *Worker) needed(ctx context.Context, c *Chain) (soon time.Duration, err 
 	if err != nil {
 		return 0, err
 	}
+	waits := slices.ContainsFunc(named, func(x store.Named) bool { return len(x.Kept) == 0 }) // the others have their proof, and wait for the final block
 	open := slices.ContainsFunc(missed, func(x store.Unproven) bool {
 		return x.ChainID == c.ID && !x.Served && x.Time+uint64(openQuestion/time.Second) >= at
 	})
@@ -108,7 +109,7 @@ func (w *Worker) needed(ctx context.Context, c *Chain) (soon time.Duration, err 
 		of           probeOf
 		payment      bool
 		blocks, kind string
-	}{{probeOf{c.ID, true}, len(named) > 0, "new", newestUnproven}, {probeOf{c.ID, false}, open, "final", finalUnproven}} {
+	}{{probeOf{c.ID, true}, waits, "new", newestUnproven}, {probeOf{c.ID, false}, open, "final", finalUnproven}} {
 		subject := fmt.Sprintf("the storage slots in %s blocks of chain %d", x.blocks, c.ID)
 		failures, _ := w.probed(x.of)
 		if !x.payment || failures == 0 {
