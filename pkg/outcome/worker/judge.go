@@ -516,13 +516,11 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 			return fmt.Errorf("%w: its release does not have the verifier %s", ErrCore, d.Adapter)
 		}
 		row = rows[of]
-		i := slices.IndexFunc(p.events, func(e logged) bool {
-			return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor && e.log.BlockNumber <= at.Number.Uint64()
-		})
+		i := p.proofOf(row, at.Number.Uint64(), notRun)
 		if i < 0 {
 			return p.doubt(ctx, common.HexToAddress(row.Anchor), "log_gap", "the adapter took a proof that no log of its anchor shows")
 		}
-		if way, err = p.proven(ctx, &core.Authorization, row, p.events[i].log); err != nil {
+		if way, err = p.proven(ctx, &core.Authorization, row, p.events[i].log, notRun); err != nil {
 			return err
 		}
 	} else {
@@ -579,7 +577,7 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 		}
 	}
 	if way != nil && notRun {
-		if err := way.checkRecord(shown[common.HexToAddress(row.Anchor)], p.leg.TxHash, p.account); err != nil {
+		if err := way.checkRecord(row, shown[common.HexToAddress(row.Anchor)], p.leg.TxHash, p.account); err != nil {
 			return err
 		}
 	}
@@ -776,7 +774,7 @@ func (p *pass) early(ctx context.Context) {
 			if i < 0 {
 				continue
 			}
-			way, err := p.proven(ctx, &evidence.Authorization{}, row, p.events[i].log)
+			way, err := p.proven(ctx, &evidence.Authorization{}, row, p.events[i].log, true)
 			if err != nil {
 				continue // a proof of no use, so its headers are not asked for
 			}
@@ -906,7 +904,7 @@ func (p *pass) showState(ctx context.Context, name string, c rules.Core, marks [
 		if a.CodeHash.Hex() != r.AnchorCodeHash {
 			return held("evidence_refused:anchor_code", "the code of %s is not the release's", r.Anchor)
 		}
-		if a.Slots[recordSlots(common.HexToHash(p.leg.TxHash), 0, 4)[3]][7] == 1 {
+		if a.Slots[recordSlots(common.HexToHash(p.leg.TxHash), 0, 4)[3]][7] == 1 && !slices.Contains(s.Records, r.Anchor) { // two adapters may share an anchor
 			s.Records = append(s.Records, r.Anchor)
 		}
 	}

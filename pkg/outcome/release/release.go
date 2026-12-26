@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strconv"
 
@@ -49,6 +50,69 @@ type Row struct {
 		TimeSeconds  string `json:"timeSeconds"`
 		TimeNanos    string `json:"timeNanos"`
 	} `json:"checkpoint"`
+	// Of a deployment for P_intent version 5 (zkev/1, 5.1), and empty in any other.
+	StatementVersion int     `json:"statementVersion,omitempty"`
+	Role             string  `json:"role,omitempty"`
+	Examined         []Rules `json:"rules,omitempty"`
+	// Of version 4. Only their absence in version 5 matters here; the separate verifier reads them.
+	Executors json.RawMessage `json:"allowedExecutorVersions,omitempty"`
+	Flags     json.RawMessage `json:"requiredFlags,omitempty"`
+}
+
+// Rules is a version of Accumulate's executor with its KourouPatch level.
+type Rules struct {
+	Version uint32 `json:"version"`
+	Level   uint32 `json:"level"`
+}
+
+// The adapters for version 5: Payments answers under examined rules only, ControlOnly where the other one does not, and for a CONTROL only.
+const (
+	Payments    = "payments"
+	ControlOnly = "control"
+)
+
+// V5 says whether the row's anchor takes P_intent version 5.
+func (d Row) V5() bool { return d.StatementVersion == 5 }
+
+// Listed says whether the pair, version + 65536 * level, is one that the row's anchor lists as examined.
+func (d Row) Listed(pair uint32) bool {
+	for _, r := range d.Examined {
+		if r.Version+65536*r.Level == pair {
+			return true
+		}
+	}
+	return false
+}
+
+// checkVersion holds a row to its version: what the constructor of the anchor for version 5 takes, and nothing of it in a row for version 4.
+func (d Row) checkVersion(all []Row, own int) error {
+	if d.StatementVersion == 0 && d.Role == "" && d.Examined == nil {
+		return nil
+	}
+	if !d.V5() || d.Role != Payments && d.Role != ControlOnly || len(d.Examined) == 0 || len(d.Examined) > 4 || d.Executors != nil || d.Flags != nil {
+		return fmt.Errorf("adapter %s: its statement version, role, rules or fields of another version do not go together", d.Adapter)
+	}
+	last := uint64(9)<<32 | 1 // the tagged state tree begins with version 9 at level 2
+	for _, r := range d.Examined {
+		at := uint64(r.Version)<<32 | uint64(r.Level)
+		if at <= last || r.Version >= 65535 || r.Level >= 65535 {
+			return fmt.Errorf("adapter %s: its rules do not rise from version 9 at level 2, or name 65535", d.Adapter)
+		}
+		last = at
+	}
+	for i, x := range all {
+		if i == own || x.ChainID != d.ChainID || x.Anchor != d.Anchor {
+			continue
+		}
+		if x.Adapter == d.Adapter || x.Role == d.Role {
+			return fmt.Errorf("adapter %s: its anchor has it, or its role, twice", d.Adapter)
+		}
+		x.Adapter, x.AdapterCodeHash, x.Role = d.Adapter, d.AdapterCodeHash, d.Role
+		if !reflect.DeepEqual(x, d) {
+			return fmt.Errorf("adapter %s: another row says something else of its anchor", d.Adapter)
+		}
+	}
+	return nil
 }
 
 // Build is a kernel's creation code and where it is deployed from. The salt is each kernel's own (zkev/1 draft 9): a list that names one is older.
@@ -139,8 +203,11 @@ func parse(raw []byte, draft bool) (List, error) {
 		}
 		sum := sha256.Sum256(bytes)
 		r.SHA256 = "0x" + hex.EncodeToString(sum[:])
-		for _, d := range r.Deployments {
+		for i, d := range r.Deployments {
 			if _, err := d.Light(); err != nil {
+				return nil, fmt.Errorf("release %q: %w", r.ID, err)
+			}
+			if err := d.checkVersion(r.Deployments, i); err != nil {
 				return nil, fmt.Errorf("release %q: %w", r.ID, err)
 			}
 		}

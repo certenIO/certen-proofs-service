@@ -85,11 +85,27 @@ type ReceiptLog struct {
 	TxHash  string `json:"txHash"`
 }
 
-// FirstProof says whether log i of a receipt is the first IntentProven of a hash on an anchor: the log directly after it is
-// IntentLedgerHeaders for the same hash, from the same anchor. The anchor writes that one only then.
+// The event after an IntentProven, by its name in a ReceiptLog. An anchor for P_intent version 4 writes IntentLedgerHeaders after the first one only.
+// One for version 5 writes IntentLedgerHeader after every one, and says in it whether that proof made the record: FirstLedgerHeader, else LaterLedgerHeader.
+const (
+	FirstLedgerHeader = "IntentLedgerHeader:first"
+	LaterLedgerHeader = "IntentLedgerHeader:later"
+)
+
+// FirstProof says whether log i of a receipt is the first IntentProven of a hash on an anchor: the log directly after it is, for the same
+// hash and from the same anchor, IntentLedgerHeaders or a FirstLedgerHeader. The anchor writes that one only then.
 func FirstProof(logs []ReceiptLog, i int, anchor, txHash string) bool {
-	return i >= 0 && i+1 < len(logs) &&
-		logs[i] == ReceiptLog{anchor, "IntentProven", txHash} && logs[i+1] == ReceiptLog{anchor, "IntentLedgerHeaders", txHash}
+	return proofLogs(logs, i, anchor, txHash, "IntentLedgerHeaders", FirstLedgerHeader)
+}
+
+// AnyProof says whether log i of a receipt is an IntentProven of a hash on an anchor for version 5, the first or one that changed the record.
+func AnyProof(logs []ReceiptLog, i int, anchor, txHash string) bool {
+	return proofLogs(logs, i, anchor, txHash, FirstLedgerHeader, LaterLedgerHeader)
+}
+
+func proofLogs(logs []ReceiptLog, i int, anchor, txHash string, next ...string) bool {
+	return i >= 0 && i+1 < len(logs) && logs[i] == ReceiptLog{anchor, "IntentProven", txHash} &&
+		logs[i+1].Address == anchor && logs[i+1].TxHash == txHash && slices.Contains(next, logs[i+1].Event)
 }
 
 func newKernel() *kernel {
@@ -191,11 +207,12 @@ func StateOf(f Facts, c Core, w uint64) State {
 	}
 	// The first proofs that the records of the verifiers at D ask for, in the order of the release's rows, up to the one that the core holds.
 	for _, row := range inForce(f.Releases, c.Time).Rows {
-		p, ok := proofs[row.Anchor]
+		p, ok := proofs[row.Anchor] // once: two adapters may share an anchor (version 5)
 		if c.Proof != nil && c.Proof.Event.Proof != nil && c.Proof.Event.Proof.Anchor == row.Anchor {
 			break
 		}
 		if ok && set.Has(row) {
+			delete(proofs, row.Anchor)
 			s.Later = append(s.Later, p)
 		}
 	}
@@ -509,6 +526,7 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 	if !had {
 		set = atD.set
 	}
+	asked := map[string]bool{} // anchors: two adapters may share one (version 5), and its first proof is shown once
 	for _, row := range rel.Rows {
 		in, record := false, false
 		for _, v := range set {
@@ -517,9 +535,10 @@ func CheckState(l Leg, releases []Release, c Core, s State, src StateSources) st
 		for _, a := range s.Records {
 			record = record || a == row.Anchor
 		}
-		if !in || !record {
+		if !in || !record || asked[row.Anchor] {
 			continue // no record at W: there was none at D
 		}
+		asked[row.Anchor] = true
 		if c.Proof != nil && c.Proof.First && c.Proof.Event.Proof != nil && *c.Proof.Event.Proof == (Proof{row.Anchor, l.TxHash}) && c.Proof.Number <= c.Number {
 			if c.Proof.Number == c.Number && c.Proof.Hash != c.Hash {
 				return badProofLog
