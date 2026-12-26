@@ -54,7 +54,7 @@ type Library struct {
 	log     func(string, ...any)
 	off     map[uint64]*lift.StateError
 	noPosts bool
-	forget  func() // the headers of Base and Arbitrum that are kept
+	forget  func(prover any) // the headers of Base and Arbitrum that are kept
 	bodies  func(ctx context.Context, chainID uint64, h *types.Header) (*ethproof.Block, error)
 }
 
@@ -147,10 +147,14 @@ func (l *Library) Levels(id uint64) []lift.Level {
 	return out
 }
 
-// unread: the error is of a node or of the time, and says nothing about what was read.
-func unread(ctx context.Context, err error) bool {
+// spoiled: a proof of level 3, the only one with a chain of headers, was judged no, so what was read for it may be of blocks that were replaced. An error of a
+// node or of the time says nothing about what was read.
+func spoiled(ctx context.Context, level lift.Level, err error) bool {
+	if err == nil || level != lift.LevelFinalized || ctx.Err() != nil {
+		return false
+	}
 	named, ok := lift.AsNamed(err)
-	return ctx.Err() != nil || ok && strings.HasSuffix(named.Code, "_unavailable")
+	return !ok || !strings.HasSuffix(named.Code, "_unavailable")
 }
 
 // Judge is Maker's: the library's own verifier under the same pins.
@@ -206,8 +210,8 @@ func (l *Library) Make(ctx context.Context, h *types.Header, b lift.BlockRef, le
 			}
 			a, waits, err = p.Build(ctx, s, have, level)
 		}
-		if err != nil && l.forget != nil && !unread(ctx, err) {
-			l.forget() // the prover judges what it made: its headers can be of blocks that were replaced
+		if l.forget != nil && spoiled(ctx, level, err) {
+			l.forget(p) // the prover judges what it made: its headers can be of blocks that were replaced
 		}
 		if err != nil || waits != nil {
 			return nil, waits, err
@@ -217,8 +221,8 @@ func (l *Library) Make(ctx context.Context, h *types.Header, b lift.BlockRef, le
 				return nil, nil, errors.New("the library made another proof than it was asked for")
 			}
 			err := l.Judge(b, level, a.Evidence)
-			if err != nil && l.forget != nil {
-				l.forget()
+			if l.forget != nil && spoiled(ctx, level, err) {
+				l.forget(p)
 			}
 			return a.Evidence, nil, err
 		}

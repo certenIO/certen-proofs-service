@@ -90,7 +90,7 @@ func TestHeadersReadBeforeTheTimeRanOutAreNotReadAgain(t *testing.T) {
 			t.Fatalf("Arbitrum: header %d is %q", i+1, h)
 		}
 	}
-	if node.asked != 1000+1500-800 { // of the first attempt two chunks came whole
+	if node.asked != 1000+1500-1000 { // every chunk that came is kept
 		t.Fatalf("Arbitrum: %d headers were asked for", node.asked)
 	}
 	node.asked = 0
@@ -99,7 +99,7 @@ func TestHeadersReadBeforeTheTimeRanOutAreNotReadAgain(t *testing.T) {
 	}
 
 	// Another chain of blocks: what is kept does not outlive a judgement that says no, nor its age.
-	for i, end := range []func(){forget, func() { now = now.Add(headerAge + time.Second) }} {
+	for i, end := range []func(){func() { forget(base) }, func() { now = now.Add(headerAge + time.Second) }} {
 		node.fork++
 		node.left, node.asked = 10_000, 0
 		end()
@@ -113,32 +113,40 @@ func TestOnlyAJudgementEndsTheMemory(t *testing.T) {
 	over, stop := context.WithCancel(context.Background())
 	stop()
 	for _, x := range []struct {
-		ctx  context.Context
-		err  error
-		want bool
+		ctx   context.Context
+		level lift.Level
+		err   error
+		want  bool
 	}{
-		{context.Background(), lift.NewState("l2_header_unavailable", "block", 7), true},
-		{context.Background(), lift.NewState("l2_headers_unavailable"), true},
-		{over, errors.New("anything"), true},
-		{context.Background(), errors.New("header chain broken"), false},
-		{context.Background(), lift.NewState("game_not_resolved"), false},
+		{context.Background(), lift.LevelFinalized, lift.NewState("l2_header_unavailable", "block", 7), false},
+		{context.Background(), lift.LevelFinalized, lift.NewState("l2_headers_unavailable"), false},
+		{over, lift.LevelFinalized, errors.New("anything"), false},
+		{context.Background(), lift.LevelFinalized, errors.New("header chain broken"), true},
+		{context.Background(), lift.LevelL1Posted, errors.New("header chain broken"), false},
+		{context.Background(), lift.LevelFinalized, nil, false},
+		{context.Background(), lift.LevelFinalized, lift.NewState("game_not_resolved"), true},
 	} {
-		if got := unread(x.ctx, x.err); got != x.want {
-			t.Errorf("%v: %v", x.err, got)
+		if got := spoiled(x.ctx, x.level, x.err); got != x.want {
+			t.Errorf("level %d, %v: %v", x.level, x.err, got)
 		}
 	}
 }
 
 func TestTheHeadersKeptAreBounded(t *testing.T) {
 	c := newHeaderCache[[]byte](time.Now)
+	at := time.Unix(0, 0)
+	c.now = func() time.Time { return at }
 	for n := uint64(0); n < headersKept+500; n++ {
+		at = at.Add(time.Millisecond)
 		c.put(n, []byte{1})
 	}
 	if len(c.have) > headersKept {
 		t.Fatalf("%d headers are kept", len(c.have))
 	}
-	if _, ok := c.get(headersKept + 499); !ok {
-		t.Fatal("the newest is not kept")
+	for n := uint64(headersKept / 2); n < headersKept+500; n++ { // what an attempt has just read stays whole
+		if _, ok := c.get(n); !ok {
+			t.Fatalf("header %d is gone, and older ones were there", n)
+		}
 	}
 }
 
@@ -161,5 +169,30 @@ func TestTheLibraryKeepsHeaders(t *testing.T) {
 	}
 	if found != 2 {
 		t.Fatalf("%d provers of level 3 keep the headers they read, not 2", found)
+	}
+}
+
+// Errors of another chain, and of level 2, leave the headers of Base alone; so do those of a node.
+func TestOnlyItsOwnProofEndsAChainsMemory(t *testing.T) {
+	node := &slowL2{left: 10}
+	base, arb := &basefinal.Builder{L2: node}, &arbbuild.Prover{L2: node}
+	forget := remember([]any{base, arb}, time.Now)
+	ctx := context.Background()
+	read := func() int {
+		node.left, node.asked = 10, 0
+		if _, err := base.L2.L2HeaderByNumber(ctx, 5); err != nil {
+			t.Fatal(err)
+		}
+		return node.asked
+	}
+	read()
+	forget(arb)
+	forget("a prover without a memory")
+	if read() != 0 {
+		t.Fatal("the headers of Base went with those of Arbitrum")
+	}
+	forget(base)
+	if read() != 1 {
+		t.Fatal("the headers of Base are still there")
 	}
 }

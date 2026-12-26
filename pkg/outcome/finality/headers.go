@@ -2,6 +2,8 @@ package finality
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,11 +13,11 @@ import (
 
 // A proof of level 3 holds each header of Base or Arbitrum from the leg's block to the one that Ethereum speaks of: up to some thousands, one after the
 // other, from public nodes that give a few in a second. What was read before the time of one attempt ran out is kept for the next one (T-273). A header is
-// no evidence by itself: the proof is judged whole, and Forget drops all of them when the judgement is no.
+// no evidence by itself: the proof is judged whole, and a chain's headers are dropped when the judgement of its proof is no.
 const (
-	headersKept = 40_000 // about 40 MB
+	headersKept = 40_000 // of each of the two chains, about 40 MB
 	headerAge   = 12 * time.Hour
-	headerChunk = 400
+	headerChunk = 40 // as many as the library asks for in one call
 )
 
 type headerCache[H any] struct {
@@ -44,15 +46,9 @@ func (c *headerCache[H]) put(n uint64, h H) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.have) >= headersKept {
-		for k, v := range c.have {
-			if c.now().Sub(v.at) > headerAge {
-				delete(c.have, k)
-			}
-		}
-		for k := range c.have { // still too many: any of them can be read again. A quarter at once, so that not every new one looks through all
-			if len(c.have) < headersKept*3/4 {
-				break
-			}
+		// The oldest quarter goes at once, so that not every new one looks through all. What an attempt has just read is the newest.
+		order := slices.SortedFunc(maps.Keys(c.have), func(a, b uint64) int { return c.have[a].at.Compare(c.have[b].at) })
+		for _, k := range order[:len(order)/4] {
 			delete(c.have, k)
 		}
 	}
@@ -126,23 +122,23 @@ func (a *arbHeaders) Headers(ctx context.Context, from, to uint64) ([][]byte, er
 	return out, nil
 }
 
-// remember gives the provers of Base and Arbitrum a memory for headers, and returns what empties it.
-func remember(provers []any, now func() time.Time) (forget func()) {
-	var all []func()
+// remember gives the provers of Base and Arbitrum a memory for headers, and returns what empties that of one prover.
+func remember(provers []any, now func() time.Time) (forget func(prover any)) {
+	all := map[any]func(){}
 	for _, p := range provers {
 		switch p := p.(type) {
 		case *basefinal.Builder:
 			c := newHeaderCache[basefinal.HeaderInfo](now)
 			p.L2 = &baseHeaders{p.L2, c}
-			all = append(all, c.forget)
+			all[p] = c.forget
 		case *arbbuild.Prover:
 			c := newHeaderCache[[]byte](now)
 			p.L2 = &arbHeaders{p.L2, c}
-			all = append(all, c.forget)
+			all[p] = c.forget
 		}
 	}
-	return func() {
-		for _, f := range all {
+	return func(p any) {
+		if f := all[p]; f != nil {
 			f()
 		}
 	}
