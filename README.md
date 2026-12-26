@@ -172,6 +172,9 @@ values come from `.env`; then `docker compose up -d proof-service`.
 | `IDENTITY_ACCUMULATE_NODES` | `'[{"operator":"one","api":"https://one.example/v3"},{"operator":"two","api":"https://two.example/v3"}]'` | The nodes that say whether a key is on an identity's page, of two operators at least. Set together with `IDENTITY_DATABASE_URL` or not at all. In `.env` in single quotes |
 | `IDENTITY_ONE_OPERATOR_NETWORK` | `DevNet` | Only on a test network that one operator runs: the name that its nodes give (Kermit gives `DevNet`). Then nodes of one operator are enough. Refused for the main network |
 
+| `ACCUM_GENESIS` | `5cd146ba4ba40712ab002936d29ef213a7e2ff4ebc0b5ec4183b1ae8af00d5ff` | The Accumulate network of this service: the first entry of the chain `bpt` of `acc://dn.acme/ledger`, 64 hex digits. Empty is Kermit. The service does not start when a node of `IDENTITY_ACCUMULATE_NODES` is of another network, or when that network knows none of the newest records of a database |
+| `DATABASE_FROM_BEFORE_RESET` | the value of `ACCUM_GENESIS` | Only after a reset of the network, when the databases with the records of before are kept: then the service does not ask the new network for them |
+
 The host names of the examples have to be known on the network of this service, `certen-validators_certen-net`. The outcome worker has to be on it too, by that name.
 
 ### The block-proof monitor
