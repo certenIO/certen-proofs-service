@@ -49,8 +49,8 @@ func (c *headerCache[H]) put(n uint64, h H) {
 				delete(c.have, k)
 			}
 		}
-		for k := range c.have { // still too many: any of them can be read again
-			if len(c.have) < headersKept {
+		for k := range c.have { // still too many: any of them can be read again. A quarter at once, so that not every new one looks through all
+			if len(c.have) < headersKept*3/4 {
 				break
 			}
 			delete(c.have, k)
