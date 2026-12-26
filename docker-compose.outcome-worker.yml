@@ -6,6 +6,8 @@
 # In the config: "verifier": "/verifier/certen-verify.js", "verifierSocket": "/run/verifier/socket", "releaseList": "/lists/release-list.json".
 # How hard the free nodes are used is set for each chain, in requests a second to each provider (2 when it is missing, 10 on Adiri):
 #   "chains": [{"chainId": 11155111, "from": 1, "requestsPerSecond": 2, "providers": [{"operator": "...", "url": "..."}, {"operator": "...", "url": "..."}]}]
+# Arbitrum gets 5: {"chainId": 421614, "requestsPerSecond": 5, ...}. Its nodes keep a state for about 34 seconds, and that is all the time there is for the proof of named slots (below). At 2 the proof for a payment that
+# names 16 accounts takes the share of these proofs for 40 seconds, and at 5 for 16. Its nodes have to allow that many.
 # The proofs of finality have their own: "finality": {"requestsPerSecond": 1}. A slow rate makes outcomes late and loses none.
 # When the log says that requestsPerSecond is low for the work, raise it. Adiri takes no less than 2.
 #

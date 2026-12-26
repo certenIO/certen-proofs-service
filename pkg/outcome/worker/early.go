@@ -50,7 +50,7 @@ type looks struct {
 	legs  map[store.Key]bool  // for which that is so
 	time  uint64              // of the newest block that was seen
 	again map[early]retry
-	there map[early]bool // kept blocks that the operators have on their chain, while they are asked about all of them
+	been  map[early]bool // kept blocks about which the operators were asked, until they were asked about all of them
 	said  said
 }
 
@@ -128,7 +128,7 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 		return false, err
 	}
 	if len(legs) == 0 {
-		m.tips, m.legs, m.again, m.there = nil, nil, nil, nil
+		m.tips, m.legs, m.again, m.been = nil, nil, nil, nil
 		return true, nil
 	}
 	if slices.ContainsFunc(legs, func(l store.Named) bool { return !m.legs[l.Key] }) || m.legs == nil {
@@ -164,9 +164,10 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 			runs = append(runs, run{l, x.BlockNumber, x.BlockHash})
 		}
 	}
-	// Those that have failed least come first, so that none that cannot be proven keeps the others out; and of these the newest ones, for where a state is gone, those before it are too.
+	// Those that have failed least come first, so that none that cannot be proven keeps the others out. Of these the ones with the fewest accounts, for each account is a request:
+	// a payment with 16 takes 40 seconds of the share at the default rate, and those of one account that came meanwhile would lose their state. Then the newest ones, for where a state is gone, those before it are too.
 	slices.SortStableFunc(runs, func(a, b run) int {
-		return cmp.Or(cmp.Compare(m.again[a.key()].tried, m.again[b.key()].tried), cmp.Compare(b.block, a.block))
+		return cmp.Or(cmp.Compare(m.again[a.key()].tried, m.again[b.key()].tried), cmp.Compare(len(a.leg.Want), len(b.leg.Want)), cmp.Compare(b.block, a.block))
 	})
 	var bad error
 	done, failed, gone := true, 0, uint64(0)
@@ -230,8 +231,8 @@ func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, o
 		if m.again == nil {
 			m.again = map[early]retry{}
 		}
-		if m.there == nil {
-			m.there = map[early]bool{}
+		if m.been == nil {
+			m.been = map[early]bool{}
 		}
 		his := func(e store.Early) int {
 			if e.Operator == operator {
@@ -246,7 +247,7 @@ func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, o
 		over := true
 		for _, e := range kept {
 			this := early{l.Key, e.Hash}
-			if m.there[this] {
+			if m.been[this] {
 				continue
 			}
 			if asked.Load() >= mostAsked { // the next look goes on with the others
@@ -254,11 +255,9 @@ func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, o
 				break
 			}
 			gone, bad := c.Gone(ctx, e.Block, e.Hash)
-			if err = bad; bad != nil {
-				break
-			}
-			if !gone {
-				m.there[this] = true
+			err = errors.Join(err, bad) // no answer about this one says nothing of the others, and it has its turn again with the next question
+			if bad != nil || !gone {
+				m.been[this] = true
 				continue
 			}
 			w.Log("%s: block %d (%s) is not on the chain, so the proof of its storage slots there is thrown away", subject(l.Key), e.Block, e.Hash)
@@ -268,7 +267,7 @@ func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, o
 			l.Kept = slices.DeleteFunc(l.Kept, func(x store.Early) bool { return x.Hash == e.Hash })
 		}
 		if over || !full() { // the next question is about all of them again, for the chain may have changed
-			maps.DeleteFunc(m.there, func(k early, _ bool) bool { return k.leg == l.Key })
+			maps.DeleteFunc(m.been, func(k early, _ bool) bool { return k.leg == l.Key })
 			m.again[at] = retry{before.tried + 1, w.now().Add(c.Rhythm(perLook) << min(before.tried, 8)), ""}
 		}
 	}
