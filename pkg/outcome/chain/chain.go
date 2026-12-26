@@ -524,12 +524,40 @@ func (c *Chain) Accepts(ctx context.Context, to common.Address, input []byte) (b
 	return agree(ctx, c, "a call to "+to.Hex(), func(ctx context.Context, r *rpc.Client) (bool, error) {
 		var out hexutil.Bytes
 		err := r.CallContext(ctx, &out, "eth_call", map[string]any{"to": to, "data": hexutil.Bytes(input)}, "finalized")
-		var refused rpc.Error
-		if errors.As(err, &refused) && (refused.ErrorCode() == 3 || strings.Contains(strings.ToLower(refused.Error()), "revert")) {
+		if reverted(err) {
 			return false, nil
 		}
 		return err == nil, err
 	})
+}
+
+// Word is what a contract answers to a question without arguments, as one word, in the state of the newest final block. ok is false when it answers something else:
+// it has no such function, or there is no contract.
+func (c *Chain) Word(ctx context.Context, to common.Address, question string) (word common.Hash, ok bool, err error) {
+	raw, err := agree(ctx, c, question+" of "+to.Hex(), func(ctx context.Context, r *rpc.Client) (hexutil.Bytes, error) {
+		var out *hexutil.Bytes
+		err := r.CallContext(ctx, &out, "eth_call", map[string]any{"to": to, "data": hexutil.Bytes(crypto.Keccak256([]byte(question))[:4])}, "finalized")
+		if reverted(err) {
+			return hexutil.Bytes{}, nil
+		}
+		if err == nil && out == nil {
+			err = errors.New("no answer to a call")
+		}
+		if err != nil {
+			return nil, err
+		}
+		return *out, nil
+	})
+	if err != nil || len(raw) != 32 {
+		return common.Hash{}, false, err
+	}
+	return common.BytesToHash(raw), true, nil
+}
+
+// reverted: the call ran, and the contract refused it.
+func reverted(err error) bool {
+	var refused rpc.Error
+	return errors.As(err, &refused) && (refused.ErrorCode() == 3 || strings.Contains(strings.ToLower(refused.Error()), "revert"))
 }
 
 // State is a header with nodes of its state trie and of storage tries below it.

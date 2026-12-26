@@ -32,6 +32,8 @@ const (
 type Row struct {
 	ChainID             string  `json:"chainId"`
 	ChainIDHash         string  `json:"chainIdHash"`
+	Partition           string  `json:"partition,omitempty"`       // the name of the Accumulate network that the row is for: ChainIDHash is its hash
+	MinHeaderHeight     string  `json:"minHeaderHeight,omitempty"` // the lowest header whose proofs the adapter takes
 	Adapter             string  `json:"adapter"`
 	AdapterCodeHash     string  `json:"adapterCodeHash"`
 	Anchor              string  `json:"anchor"`
@@ -85,7 +87,8 @@ func (d Row) Listed(pair uint32) bool {
 	return false
 }
 
-// checkVersion holds a row to its version: what the constructor of the anchor for version 5 takes, and nothing of it in a row for version 4.
+// checkVersion holds a row to its version: what the constructor of the anchor for version 5 takes, a partition that is the one of its id and a lowest height, and
+// nothing of version 5 in a row for version 4.
 func (d Row) checkVersion() error {
 	if d.StatementVersion == 0 && d.Role == "" && d.Examined == nil {
 		return nil
@@ -100,6 +103,12 @@ func (d Row) checkVersion() error {
 			return fmt.Errorf("adapter %s: its rules do not rise from version 9 at level 2, or name 65535", d.Adapter)
 		}
 		last = at
+	}
+	if sum := sha256.Sum256([]byte(d.Partition)); !partition.MatchString(d.Partition) || d.ChainIDHash != "0x"+hex.EncodeToString(sum[:]) {
+		return fmt.Errorf("adapter %s: its partition %.40q is none, or not the one of its chainIdHash %.70q", d.Adapter, d.Partition, d.ChainIDHash)
+	}
+	if n, err := strconv.ParseUint(d.MinHeaderHeight, 10, 64); err != nil || n == 0 || strconv.FormatUint(n, 10) != d.MinHeaderHeight {
+		return fmt.Errorf("adapter %s: its minHeaderHeight %.40q is no height above 0", d.Adapter, d.MinHeaderHeight)
 	}
 	return nil
 }
@@ -276,6 +285,8 @@ func canonical(raw []byte) ([]byte, error) {
 var (
 	address = regexp.MustCompile(`^0x[0-9a-f]{40}$`)
 	hash    = regexp.MustCompile(`^0x[0-9a-f]{64}$`)
+	// The id of a partition with accounts, as its CometBFT headers have it.
+	partition = regexp.MustCompile(`^[0-9A-Za-z-]+\.BVN[1-9][0-9]*$`)
 )
 
 func (r Release) readAsserters() ([]Asserter, error) {

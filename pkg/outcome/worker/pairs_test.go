@@ -27,6 +27,7 @@ func TestFiveSecondPairHiddenOnce(t *testing.T) {
 		second := common.HexToAddress("0x7411000000000000000000000000000000000005")
 		old.Anchor = hx(second[:])
 		old.AnchorCodeHash = f.s.Five(second, common.HexToAddress(now.LightClient), common.HexToAddress(now.VerifierA), common.HexToAddress(now.VerifierB), level2).Hex()
+		f.says(old)
 		f.release([]release.Row{old, now})
 		f.prove(at, level3, 32)
 		f.run(at+5, simchain.ControlCff7)

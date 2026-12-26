@@ -452,5 +452,33 @@ func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error)
 			}
 		}
 	}
-	return true, nil
+	return true, w.rows(ctx, c, name)
+}
+
+// rows compares the release list's rows for version 5 with the chain, so that an operator hears of a wrong one before a leg needs it. Nothing waits for it.
+func (w *Worker) rows(ctx context.Context, c *Chain, name string) error {
+	after := context.WithoutCancel(ctx)
+	for _, r := range w.Releases {
+		for _, d := range r.On(c.ID) {
+			if !d.V5() {
+				continue
+			}
+			row := fmt.Sprintf("verifier %s on %s in release %s", d.Adapter, name, r.ID)
+			against, err := c.stated(ctx, d)
+			switch {
+			case err != nil: // nor are the others asked about in this round: the legs want its time
+				w.sayOnce(c, row, err)
+				return w.trouble(after, row, noAnswer, err.Error())
+			case against != "":
+				err = w.trouble(after, row, rowContradicted, against)
+			default:
+				delete(c.said, row)
+				err = w.Store.TroubleOver(after, row)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
