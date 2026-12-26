@@ -319,8 +319,9 @@ func (f *follower) checkAll(ctx context.Context, numbers []uint64) []result {
 // proven. A provider whose bodies fail where the agreed bodies prove is logged by name and the block counts as proven.
 func (f *follower) checkOne(ctx context.Context, n uint64) result {
 	var last result
+	turn := int(n / max(1, f.every)) // the checked blocks take turns: their heights are all multiples of every
 	for k := 0; k < len(f.one); k++ {
-		c := f.one[(int(n)+k)%len(f.one)]
+		c := f.one[(turn+k)%len(f.one)]
 		chk, err := ethproof.CheckBlockFromOne(ctx, c, n)
 		last = result{number: n, check: chk, err: err}
 		if err == nil {
@@ -350,7 +351,10 @@ func endpoints(chainID int64, flagged string) []string {
 	return ethrpc.EndpointsForChainID(chainID, "")
 }
 
-// parseEvery reads "84532=20,421614=20": chains of the list, each once, each with a whole number from 1 on.
+// maxEvery: with more, a chain would count as watched and hardly a block of it would be checked (Base: one in about three minutes).
+const maxEvery = 1000
+
+// parseEvery reads "84532=20,421614=20": chains of the list, each once, each with a whole number from 1 to maxEvery.
 func parseEvery(s string, chains map[int64]bool) (map[int64]uint64, error) {
 	out := map[int64]uint64{}
 	for _, part := range strings.Split(s, ",") {
@@ -360,8 +364,8 @@ func parseEvery(s string, chains map[int64]bool) (map[int64]uint64, error) {
 		c, n, _ := strings.Cut(part, "=")
 		id, err := strconv.ParseInt(c, 10, 64)
 		every, err2 := strconv.ParseUint(n, 10, 32)
-		if err != nil || err2 != nil || every == 0 {
-			return nil, fmt.Errorf("-every: %q is not <chain id>=<number from 1 on>", part)
+		if err != nil || err2 != nil || every == 0 || every > maxEvery {
+			return nil, fmt.Errorf("-every: %q is not <chain id>=<number from 1 to %d>", part, maxEvery)
 		}
 		if _, twice := out[id]; twice || !chains[id] {
 			return nil, fmt.Errorf("-every: chain %d stands twice, or is not in -chains", id)
@@ -416,6 +420,10 @@ func main() {
 
 	if *follow {
 		os.Exit(runFollow(ctx, logger, *chains, *every, *workers, *attempts, *timeout, *poll, *maxBatch, *metricsAddr))
+	}
+	if *every != "" {
+		logger.Print("-every goes with -follow")
+		os.Exit(exitUsage)
 	}
 	os.Exit(runRange(ctx, logger, *chainID, *rpcs, *from, *to, *blocks, *workers, *attempts, *timeout))
 }

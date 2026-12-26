@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -173,6 +175,40 @@ func TestFollowBySampleCountsWhatItPassesOver(t *testing.T) {
 	}
 }
 
+// The heights of a sample are all multiples of -every: the checks still go round the providers, one as often as the other.
+func TestSampleGoesRoundTheProviders(t *testing.T) {
+	for providers := 2; providers <= 5; providers++ {
+		var first int
+		asked := make([]int, providers)
+		var one []*rpc.Client
+		for i := 0; i < providers; i++ {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if first < 0 {
+					first = i
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+			c, err := rpc.Dial(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			one = append(one, c)
+		}
+		f := &follower{chainID: 84532, one: one, attempts: 1, backoff: time.Millisecond, every: 20, logf: t.Logf}
+		for k := uint64(1); k <= 60; k++ {
+			first = -1
+			f.checkOne(context.Background(), 20*k)
+			asked[first]++
+		}
+		for i, n := range asked {
+			if n != 60/providers {
+				t.Errorf("%d providers: %v checks begin at each, provider %d has %d of 60", providers, asked, i, n)
+			}
+		}
+	}
+}
+
 func TestEveryNamesChainsOfTheListOnce(t *testing.T) {
 	listed := map[int64]bool{84532: true, 421614: true}
 	got, err := parseEvery(" 84532=20, 421614=1,", listed)
@@ -182,7 +218,7 @@ func TestEveryNamesChainsOfTheListOnce(t *testing.T) {
 	if got, err := parseEvery("", listed); err != nil || len(got) != 0 {
 		t.Fatal(got, err)
 	}
-	for _, bad := range []string{"84532", "84532=", "84532=0", "84532=-1", "84532=1.5", "x=2", "2017=5", "84532=2,84532=3", "20"} {
+	for _, bad := range []string{"84532", "84532=", "84532=0", "84532=-1", "84532=1.5", "x=2", "2017=5", "84532=2,84532=3", "20", "84532=1001", "84532=4294967295"} {
 		if _, err := parseEvery(bad, listed); err == nil {
 			t.Errorf("%q was taken", bad)
 		}
