@@ -68,6 +68,9 @@ type Config struct {
 	// separate verifier must know both formats, or it lets no leg through. Missing: off, and a list that names an asserter is refused.
 	DraftEffects string            `json:"draftEffects"`
 	Accumulate   []accumulate.Node `json:"accumulate"`
+	// AccumulateGenesis is the network that all of it is for: the first entry of the chain `bpt` of acc://dn.acme/ledger, 64 hex digits. Missing: Kermit. A node of
+	// another network ends the start (startChecks).
+	AccumulateGenesis string `json:"accumulateGenesis"`
 	// AccumulateOperators is how many operators' nodes must give the same transaction and time before a leg goes into the database. Missing: 2.
 	// 1 is for a network whose nodes all belong to one party, where a second address of the same party shows nothing more.
 	AccumulateOperators *int `json:"accumulateOperators"`
@@ -285,7 +288,11 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		if err := p.Alone(ctx); err != nil {
 			return err
 		}
-		return run(ctx, c, p, out, every)
+		checks, err := startChecks(c, p, os.Getenv("OUTCOME_SERVICE_TOKEN_SECRET"))
+		if err != nil {
+			return err
+		}
+		return begin(ctx, checks, log.New(out, "", log.LstdFlags|log.LUTC).Printf, func(ctx context.Context) error { return run(ctx, c, p, out, every) })
 	}
 
 	l, err := find(ctx, c, k)
