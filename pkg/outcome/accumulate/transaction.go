@@ -24,6 +24,9 @@ type Intent struct {
 
 var errForm = errors.New("not a WriteData of a double hash entry in its own encoding")
 
+// errLock: Accumulate executes such a data write like any other (only a transfer of tokens reads the lock), so it is no answer to whether there is a payment.
+var errLock = errors.New("a data write whose header has a hash lock, which cannot be read here")
+
 // Open reads the bytes of an intent.
 func Open(raw []byte) (Intent, error) {
 	in, items, err := open(raw)
@@ -196,8 +199,11 @@ func encode(raw json.RawMessage) ([]byte, error) {
 	if err := json.Unmarshal(raw, &t); err != nil {
 		return nil, err
 	}
-	if t.Body.Type != "writeData" || t.Body.Entry.Type != "doubleHash" || t.Header.HashLock != nil {
+	if t.Body.Type != "writeData" || t.Body.Entry.Type != "doubleHash" {
 		return nil, errForm
+	}
+	if t.Header.HashLock != nil {
+		return nil, errLock
 	}
 	head, bad := t.Header.bytes()
 	unhex := func(s string) []byte {

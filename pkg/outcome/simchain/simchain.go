@@ -36,6 +36,9 @@ var history []byte
 //go:embed testdata/release-list.json
 var Releases []byte
 
+//go:embed testdata/anchor-v5.json
+var anchorV5 []byte
+
 // Transactions of the history, by what they do.
 const (
 	ProveCfdc     = "0xfc1d83a3" // the proof of the intent cfdc0555

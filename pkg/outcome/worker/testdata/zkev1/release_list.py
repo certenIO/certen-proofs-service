@@ -23,12 +23,16 @@ PUBLISHED = {"book": text, "data": hexstr(), "mainChain": boolean, "position": N
 LIST = {"account": text, "book": text, "entries": [PUBLISHED], "format": oneof("certen-release-list-published/1"), "readAt": num(64)}
 
 ADDR, HEX = hexstr(20), hexstr()
-ROW = {**{k: ADDR for k in ("adapter", "anchor", "lightClient", "verifierA", "verifierB")},
+ROW_4 = {**{k: ADDR for k in ("adapter", "anchor", "lightClient", "verifierA", "verifierB")},
        **{k: H32 for k in ("adapterCodeHash", "anchorCodeHash", "lightClientCodeHash", "verifierACodeHash", "verifierBCodeHash", "chainIdHash",
                            "intentProgramA", "intentProgramB", "stepProgramA", "stepProgramB")},
        "aggProgramA": Null(H32), "aggProgramB": Null(H32), "chainId": num(256), "partition": text, "minHeaderHeight": num(64), "requiredFlags": small(0, 29),
        "allowedExecutorVersions": [small(1, 255)],
        "checkpoint": {"height": num(64), "headerHash": H32, "nextValsHash": H32, "timeSeconds": num(64), "timeNanos": num(64)}}
+# 5.1: a deployment for P_intent version 5
+ROW_5 = {**{k: x for k, x in ROW_4.items() if k not in ("requiredFlags", "allowedExecutorVersions")}, "statementVersion": small(5, 5), "role": oneof("payments", "control"),
+         "rules": [{"version": small(9, 65534), "level": small(0, 65534)}]}
+ROW = Either(ROW_4, ROW_5)
 # release.schema.json. An asserter has a void reason of its own
 RELEASE = {"id": text, "validFrom": num(64), "deployments": [ROW], "effectAsserter": lambda v: True,
            "kernels": [{"creationCode": HEX, "creationHash": H32, "runtimeCode": HEX, "deployer": ADDR, "principalHashOffsets": [small(0, 24576)],
@@ -36,12 +40,34 @@ RELEASE = {"id": text, "validFrom": num(64), "deployments": [ROW], "effectAssert
 USED = {"format": oneof("certen-release-list/1"), "readAt": num(64), "releases": [RELEASE]}
 
 
+def usable(r):
+    """rows, kernel builds, no build twice, and 5.1 for the deployments of version 5"""
+    builds, rows = [k["creationHash"] for k in r["kernels"]], r["deployments"]
+    if not rows or not builds or len(set(builds)) != len(builds):
+        return False
+    of_anchor = lambda x: {k: y for k, y in x.items() if k not in ("adapter", "adapterCodeHash", "minHeaderHeight", "role")}
+    for i, x in enumerate(rows):
+        if "rules" not in x:
+            continue
+        pairs = [(p["version"], p["level"]) for p in x["rules"]]
+        if not 1 <= len(pairs) <= 4 or pairs[0] < (9, 2) or any(a >= b for a, b in zip(pairs, pairs[1:])):
+            return False
+        if x["intentProgramA"] == x["intentProgramB"] or int(x["minHeaderHeight"]) == 0 or x["anchor"] == x["lightClient"]:
+            return False
+        for j, y in enumerate(rows):
+            if "rules" not in y and {y["intentProgramA"], y["intentProgramB"]} & {x["intentProgramA"], x["intentProgramB"]}:
+                return False
+            if i != j and y["chainId"] == x["chainId"] and (y["adapter"] == x["adapter"] or (y["anchor"] == x["anchor"] and of_anchor(y) != of_anchor(x))):
+                return False
+    return True
+
+
 def check_list(v):
     """the list that a verifier works with (release.schema.json). Raises when it is none: then there is no answer"""
     shape(v, USED)
-    once = [[r["id"] for r in v["releases"]], [r["validFrom"] for r in v["releases"]]] + [[k["creationHash"] for k in r["kernels"]] for r in v["releases"]]
-    if not v["releases"] or not all(r["deployments"] and r["kernels"] for r in v["releases"]) or any(len(set(x)) != len(x) for x in once):
-        raise ValueError("the release list is empty somewhere, or has an id, a validFrom or a creationHash twice")
+    once = [[r["id"] for r in v["releases"]], [r["validFrom"] for r in v["releases"]]]
+    if not v["releases"] or not all(usable(r) for r in v["releases"]) or any(len(set(x)) != len(x) for x in once):
+        raise ValueError("the release list is empty somewhere, or has an id, a validFrom or a creationHash twice, or has a deployment for version 5 that no anchor can be")
 
 
 def release_of(e):
@@ -61,8 +87,7 @@ def release_of(e):
         shape(r, RELEASE)
     except Refused:
         return None
-    builds = [k["creationHash"] for k in r["kernels"]]
-    return r if r["deployments"] and builds and len(set(builds)) == len(builds) and (r["id"], r["validFrom"]) == (x["id"], x["validFrom"]) else None
+    return r if usable(r) and (r["id"], r["validFrom"]) == (x["id"], x["validFrom"]) else None
 
 
 def read(v):

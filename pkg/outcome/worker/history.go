@@ -31,6 +31,7 @@ var (
 	verifierRemoved = topic("VerifierRemoved(address)")
 	intentProven    = topic("IntentProven(bytes32,bytes32,bytes32,uint64,uint64,uint32,uint32)")
 	intentHeaders   = topic("IntentLedgerHeaders(bytes32,uint64,bytes32,uint64,bytes32)")
+	intentHeader    = topic("IntentLedgerHeader(bytes32,uint64,bytes32,bool)") // version 5
 )
 
 func topic(s string) common.Hash { return crypto.Keccak256Hash([]byte(s)) }
@@ -365,6 +366,15 @@ func receiptLogs(logs []*types.Log) []rules.ReceiptLog {
 				out[i].Event = "IntentProven"
 			case intentHeaders:
 				out[i].Event = "IntentLedgerHeaders"
+			case intentHeader: // a third word that is neither yes nor no is not one of our anchor's
+				if len(l.Data) == 96 {
+					switch common.BytesToHash(l.Data[64:]) {
+					case common.BigToHash(common.Big1):
+						out[i].Event = rules.FirstLedgerHeader
+					case common.Hash{}:
+						out[i].Event = rules.LaterLedgerHeader
+					}
+				}
 			}
 		}
 	}

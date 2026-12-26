@@ -1,12 +1,12 @@
 {
- "commit": "4d44f4ebf4bd0e571dd347b88d5d628f9a57a9fa",
+ "commit": "bdece88ac60bf172f9aba37fa690869dc0a65f84",
  "from": "certen-sdk packages/verify/tools/zkev",
  "files": {
-  "zkev_ref.py": "0x1cf35dd9d8b2700fd02eb7c619c00cfa5cf2a48c55dffdbd734e998c69c0359f",
-  "zkev_lib.py": "0x8a8ee8face882f0673dac54ac5e8c438d8787fa5dadfc29029143f706423c19a",
+  "zkev_ref.py": "0xd10c8e28190c34d43db956a448e880396bda589565b7abd63c4ebd10fa54df40",
+  "zkev_lib.py": "0xec1df27e9eabc679fe2a1b2438aecb543cef3c7ef48853376b19c3499cc20534",
   "bn254.py": "0xd1b27f9b1878789cc73fb586490b8d0410aed6330818fa98928c4c57cc2dfd23",
   "keys.json": "0x53facd94039c22ee739c672a9e67987199efcb6a2dae51b6f0f0bf18fe042009",
-  "release_list.py": "0x86a68889ea11fd4223d9aafec76de5523559cf7a6307a54fe4ebe88362d497b8"
+  "release_list.py": "0xfa48793a14b4b0e17b9a2a460fdbb1f8f2c4b36242f8b66a3c34fb75dc0ad1eb"
  },
  "ours": {
   "judge.py": "runs the reference over the files of the tests",

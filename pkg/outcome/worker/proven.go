@@ -24,29 +24,33 @@ import (
 type path struct {
 	steps    rules.Steps
 	segments map[string][]byte
-	named    []uint64                // the three heights of the statement, the first being N+1
+	named    []uint64                // the heights of the statement (three, in version 5 two), the first being N+1
 	wrapped  []uint64                // the ends of the wrapped steps
 	headers  map[uint64]rules.Header // what the light client's events say
 	proof    types.Log               // the first IntentProven, whose words the anchor's record holds
 }
 
 // checkRecord says whether the anchor's record of the leg at W holds what its first proof said (zkev/1, rule 17 of a leg that did not run). Later
-// proofs of the same hash may add the flags 1 and 16 to it, nothing else.
-func (x *path) checkRecord(anchor chain.Account, txHash string, account [32]byte) error {
+// proofs of the same hash may add the flags 1 and 16 to it, nothing else. In version 5 they may add the flag 1, and one that read the ledger whole takes
+// the flag 32 away and settles the rules.
+func (x *path) checkRecord(row release.Row, anchor chain.Account, txHash string, account [32]byte) error {
 	s := recordSlots(common.HexToHash(txHash), 0, 4)
 	word := func(i int) common.Hash { return common.BytesToHash(x.proof.Data[32*i : 32*i+32]) }
 	r := anchor.Slots[s[3]]
-	flags, said := binary.BigEndian.Uint32(r[12:16]), word(3)
+	now, was := record{binary.BigEndian.Uint32(r[12:16]), binary.BigEndian.Uint32(r[8:12])}, recordIn(x.proof)
+	may := was.flags&^now.flags == 0 && (was.flags^now.flags)&^17 == 0 && was.rules == now.rules
+	if row.V5() {
+		may = was.mayBecome(now)
+	}
 	switch {
 	case r[7] != 1:
 		return held("evidence_refused:anchor_record", "the anchor holds no record of the leg")
 	case anchor.Slots[s[0]] != x.proof.Topics[2] || anchor.Slots[s[1]] != word(0) || anchor.Slots[s[2]] != account:
 		return held("evidence_refused:anchor_record", "the account or the commitment of the anchor's record is not the one of the proof")
-	case common.BytesToHash(r[24:32]) != word(1) || common.BytesToHash(r[16:24]) != word(2) || common.BytesToHash(r[8:12]) != word(4):
-		return held("evidence_refused:anchor_record", "the height, the index or the executor of the anchor's record is not the one of the proof")
-	case common.BytesToHash(said[28:]) != said || flags&binary.BigEndian.Uint32(said[28:]) != binary.BigEndian.Uint32(said[28:]) ||
-		(flags^binary.BigEndian.Uint32(said[28:]))&^17 != 0:
-		return held("evidence_refused:anchor_record", "the flags of the anchor's record are not the ones of the proof")
+	case common.BytesToHash(r[24:32]) != word(1) || common.BytesToHash(r[16:24]) != word(2):
+		return held("evidence_refused:anchor_record", "the height or the index of the anchor's record is not the one of the proof")
+	case word(3).Big().BitLen() > 32 || word(4).Big().BitLen() > 32 || !may:
+		return held("evidence_refused:anchor_record", "the flags or the executor of the anchor's record cannot come from the ones of the proof")
 	}
 	return nil
 }
@@ -59,22 +63,131 @@ func headerSlots(heights []uint64) []common.Hash {
 	return out
 }
 
+// record is what an anchor holds of flags and rules after a proof. In version 4 the rules are the executor's version alone.
+type record struct{ flags, rules uint32 }
+
+const (
+	hasResults    = 1  // the block's results corroborate the execution
+	unknownFields = 32 // the ledger of Accumulate held something that the program did not read
+)
+
+func recordIn(proof types.Log) record {
+	return record{binary.BigEndian.Uint32(proof.Data[124:128]), binary.BigEndian.Uint32(proof.Data[156:160])}
+}
+
+// normal is what the adapter for payments asks of a record beside the flags that both adapters ask for.
+func (r record) normal(row release.Row) bool {
+	return r.complete() && row.Listed(r.rules)
+}
+
+func (r record) complete() bool { return r.flags&hasResults != 0 && r.flags&unknownFields == 0 }
+
+// mayBecome says whether later proofs can have made `now` of r (zkev/1, 9.2).
+func (r record) mayBecome(now record) bool {
+	changed := r.flags ^ now.flags
+	return changed&^(hasResults|unknownFields) == 0 && r.flags&hasResults&^now.flags == 0 && now.flags&unknownFields&^r.flags == 0 &&
+		(r.rules == now.rules || changed&unknownFields != 0)
+}
+
+// proofOf is the place of the IntentProven that shows why the leg could run through the row's adapter, or, for a leg that did not run, of the first one
+// at or before block D. In version 5 a record may have been changed before the run: the adapter for payments took it from the first normal one on, and
+// the one for CONTROL as it stood, which the last one before the run says.
+func (p *pass) proofOf(row release.Row, D uint64, notRun bool) int {
+	of := func(e logged) bool {
+		return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor && e.log.BlockNumber <= D
+	}
+	ran := p.ran()
+	if !row.V5() || notRun || ran < 0 {
+		return slices.IndexFunc(p.events, of)
+	}
+	found := -1
+	for i, e := range p.events {
+		if !of(e) || !e.before(p.kernelLog[ran].log) || len(e.log.Data) < 160 {
+			continue
+		}
+		if row.Role == release.Payments {
+			if recordIn(e.log).normal(row) {
+				return i
+			}
+			continue
+		}
+		found = i
+	}
+	return found
+}
+
+// anchors adds the logs of the kernel's anchors for version 5 on a chain with one operator. There the record can change, and of a run through the adapter
+// for CONTROL nothing but the logs says how it stood. So they are read by the header walk, which a node cannot leave a log out of, as far as the committee
+// has signed. What comes after that is as the node says, and no leg that ran there is finished with it (build).
+func (p *pass) anchors(ctx context.Context) ([]types.Log, error) {
+	var all []common.Address
+	for _, r := range p.w.Releases {
+		for _, row := range r.On(p.leg.ChainID) {
+			if a := common.HexToAddress(row.Anchor); row.V5() && p.knows(row.Adapter) && !slices.Contains(all, a) {
+				all = append(all, a)
+			}
+		}
+	}
+	if p.chain.Agreed() || len(all) == 0 {
+		return nil, nil
+	}
+	p.sources = append(p.sources, all...)
+	sure, err := p.w.signed(ctx, p.chain, p.final)
+	if err != nil {
+		return nil, err
+	}
+	var logs []types.Log
+	from := p.chain.start(lights.Cursor{}).Number + 1
+	if sure != nil {
+		if logs, err = p.w.read(ctx, p.chain, sure, true, all...); err != nil {
+			return nil, err
+		}
+		p.walked, from = sure.Number.Uint64(), sure.Number.Uint64()+1
+	}
+	return logs, p.w.fetch(ctx, p.chain, from, p.final, all, func(_ lights.Cursor, more []types.Log) error {
+		logs = append(logs, more...)
+		return nil
+	})
+}
+
 // firstProof includes an IntentProven and requires it to be the first for its hash on its anchor.
-func (p *pass) firstProof(ctx context.Context, l types.Log, anchor string) (*evidence.Inclusion, evidence.Receipt, error) {
+func (p *pass) firstProof(ctx context.Context, l types.Log, row release.Row) (*evidence.Inclusion, evidence.Receipt, error) {
+	return p.proofLog(ctx, l, row, true)
+}
+
+// unlisted: a proof before the run made the record complete, by rules that the release does not list. No later proof changes such a record, so no log is
+// missing: the release is wrong.
+func (p *pass) unlisted(row release.Row) bool {
+	ran := p.ran()
+	return ran >= 0 && row.Role == release.Payments && slices.ContainsFunc(p.events, func(e logged) bool {
+		return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor && e.before(p.kernelLog[ran].log) && len(e.log.Data) >= 160 && recordIn(e.log).complete() && !recordIn(e.log).normal(row)
+	})
+}
+
+// proofLog includes an IntentProven, and requires it to be the first or, on an anchor for version 5, any that its anchor wrote.
+func (p *pass) proofLog(ctx context.Context, l types.Log, row release.Row, first bool) (*evidence.Inclusion, evidence.Receipt, error) {
 	in, r, err := p.included(ctx, l)
 	if err != nil {
 		return nil, r, err
 	}
 	p.rests = append(p.rests, p.headers[l.BlockNumber])
-	if !rules.FirstProof(receiptLogs(r.Logs), r.At, anchor, p.leg.TxHash) {
-		return nil, r, p.doubt(ctx, common.HexToAddress(anchor), "log_gap", "the proof in block %d is not the first on its anchor", l.BlockNumber)
+	is, what := rules.AnyProof, "followed by its ledger header"
+	if first {
+		is, what = rules.FirstProof, "the first on its anchor"
+	}
+	if r.At+1 < len(r.Logs) && len(r.Logs[r.At+1].Topics) > 0 && (r.Logs[r.At+1].Topics[0] == intentHeader) != row.V5() {
+		return nil, r, held("evidence_refused:statement_version", "the anchor %s is not for the statement that its release says", row.Anchor)
+	}
+	if !is(receiptLogs(r.Logs), r.At, row.Anchor, p.leg.TxHash) {
+		return nil, r, p.doubt(ctx, common.HexToAddress(row.Anchor), "log_gap", "the proof in block %d is not %s", l.BlockNumber, what)
 	}
 	return in, r, nil
 }
 
 // proven fills in the authorisation of a leg whose proof the row's anchor has recorded, and finds the header steps below it.
-func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row release.Row, l types.Log) (*path, error) {
-	in, r, err := p.firstProof(ctx, l, row.Anchor)
+// notRun: the leg did not run, or it is not known yet; then the proof must be the first.
+func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row release.Row, l types.Log, notRun bool) (*path, error) {
+	in, r, err := p.proofLog(ctx, l, row, notRun || !row.V5())
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +197,11 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 		return nil, errLogs
 	}
 	height := func(data []byte, i int) uint64 { return binary.BigEndian.Uint64(data[32*i+24 : 32*i+32]) }
-	x := path{named: []uint64{height(l.Data, 1), height(next.Data, 0), height(next.Data, 2)}, headers: map[uint64]rules.Header{}, proof: l}
+	ledger := []uint64{height(next.Data, 0)}
+	if !row.V5() {
+		ledger = append(ledger, height(next.Data, 2))
+	}
+	x := path{named: append([]uint64{height(l.Data, 1)}, ledger...), headers: map[uint64]rules.Header{}, proof: l}
 
 	lc, err := row.Light()
 	if err != nil {
