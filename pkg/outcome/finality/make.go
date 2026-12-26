@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
@@ -53,6 +54,7 @@ type Library struct {
 	log     func(string, ...any)
 	off     map[uint64]*lift.StateError
 	noPosts bool
+	forget  func() // the headers of Base and Arbitrum that are kept
 	bodies  func(ctx context.Context, chainID uint64, h *types.Header) (*ethproof.Block, error)
 }
 
@@ -108,7 +110,14 @@ func NewLibrary(c Config, nodes map[uint64][]string, seen lift.CaptureStore, bod
 			return nil, fmt.Errorf("the finality of chain %d: %w", id, st)
 		}
 	}
-	return &Library{reg: reg, pins: pins, memory: w.Upgrader.Memory, log: log, off: w.Disabled, noPosts: c.NoLevel2, bodies: bodies}, nil
+	var provers []any
+	for id := range nodes {
+		for _, p := range reg.Provers(id) {
+			provers = append(provers, p)
+		}
+	}
+	forget := remember(provers, time.Now)
+	return &Library{reg: reg, forget: forget, pins: pins, memory: w.Upgrader.Memory, log: log, off: w.Disabled, noPosts: c.NoLevel2, bodies: bodies}, nil
 }
 
 // Watch looks at Ethereum Sepolia until ctx ends, and gives a function that waits for its end. Only level 2 needs what it sees.
@@ -136,6 +145,12 @@ func (l *Library) Levels(id uint64) []lift.Level {
 		}
 	}
 	return out
+}
+
+// unread: the error is of a node or of the time, and says nothing about what was read.
+func unread(ctx context.Context, err error) bool {
+	named, ok := lift.AsNamed(err)
+	return ctx.Err() != nil || ok && strings.HasSuffix(named.Code, "_unavailable")
 }
 
 // Judge is Maker's: the library's own verifier under the same pins.
@@ -191,6 +206,9 @@ func (l *Library) Make(ctx context.Context, h *types.Header, b lift.BlockRef, le
 			}
 			a, waits, err = p.Build(ctx, s, have, level)
 		}
+		if err != nil && l.forget != nil && !unread(ctx, err) {
+			l.forget() // the prover judges what it made: its headers can be of blocks that were replaced
+		}
 		if err != nil || waits != nil {
 			return nil, waits, err
 		}
@@ -198,7 +216,11 @@ func (l *Library) Make(ctx context.Context, h *types.Header, b lift.BlockRef, le
 			if a.Chain != b.Chain || a.Level != level {
 				return nil, nil, errors.New("the library made another proof than it was asked for")
 			}
-			return a.Evidence, nil, l.Judge(b, level, a.Evidence)
+			err := l.Judge(b, level, a.Evidence)
+			if err != nil && l.forget != nil {
+				l.forget()
+			}
+			return a.Evidence, nil, err
 		}
 	}
 	return nil, nil, fmt.Errorf("nothing makes level %d of chain %d", level, b.Chain)
