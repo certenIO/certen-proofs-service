@@ -66,16 +66,16 @@ func (e *PriceRefusedError) Error() string { return "price: " + e.Reason }
 // than maxMicroUSD at usdMicro per native token. A bid above the limit is lowered to it while the network asks less.
 func newCeiling(maxWei *big.Int, usdMicro, maxMicroUSD int64) feeCeiling {
 	return func(network, bid *big.Int, gas uint64) (*big.Int, error) {
-		limit := new(big.Int).Set(maxWei)
+		limit, by := new(big.Int).Set(maxWei), ""
 		if gas > 0 { // wei per gas = maxMicroUSD * 1e18 / usdMicro / gas
 			w := new(big.Int).Mul(big.NewInt(maxMicroUSD), big.NewInt(1e18))
 			w.Quo(w, big.NewInt(usdMicro)).Quo(w, new(big.Int).SetUint64(gas))
 			if w.Cmp(limit) < 0 {
-				limit = w
+				limit, by = w, fmt.Sprintf(", by the cap of $%g for one transaction", float64(maxMicroUSD)/1e6)
 			}
 		}
 		if network.Cmp(limit) > 0 {
-			return nil, &PriceRefusedError{Reason: fmt.Sprintf("the network asks more than the limit of %s wei per gas for %d gas", limit, gas)}
+			return nil, &PriceRefusedError{Reason: fmt.Sprintf("the network asks more than the limit of %s wei per gas for %d gas%s", limit, gas, by)}
 		}
 		if bid.Cmp(limit) > 0 {
 			return limit, nil
