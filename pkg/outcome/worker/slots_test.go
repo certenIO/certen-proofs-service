@@ -17,6 +17,7 @@ import (
 
 // C07-A9, T-213: what storage slots held after the block in which a leg ran. Only a proof from the state root of that block gives a value.
 func TestWhatSlotsHeldAfterTheBlockOfALeg(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.DeployKernel, true)
 	at, slot, never, nobody := w.s.Kernel, common.Hash{30: 7, 31: 1}, common.Hash{30: 7, 31: 2}, common.Address{19: 0x77}

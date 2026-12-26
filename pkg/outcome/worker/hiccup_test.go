@@ -25,6 +25,7 @@ import (
 
 // A leg that can still run ends a doubt as an answer does. So the second hiccup of a leg that waits for weeks is over as fast as the first.
 func TestDoubtEndsWhileTheLegIsOpen(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.HeaderCfdc, true)
 	w.s.Finish()
@@ -68,6 +69,7 @@ func TestDoubtEndsWhileTheLegIsOpen(t *testing.T) {
 
 // The doubt of one leg is not ended by another leg of the same kernel that has none: it may last, and would else read the chain again in every pass.
 func TestDoubtOfAnotherLegStays(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.HeaderCfdc, true)
 	w.s.Finish()
@@ -104,6 +106,7 @@ func (d *dropping) DropLogs(c context.Context, id uint64, a common.Address) erro
 
 // The logs give an answer in every look, and the state never fits it. That does not end the doubt, and the chain is not read again each time.
 func TestDoubtOfAnAnswerStays(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	w.s.Mine(cfdcEnd+1, 0)
@@ -125,6 +128,7 @@ func TestDoubtOfAnAnswerStays(t *testing.T) {
 // The same for two troubles that are told in other ways: a log of the light client with a transaction that no node has, and a proof that the state
 // shows and no log.
 func TestTheseDoubtsStayToo(t *testing.T) {
+	t.Parallel()
 	five := func(w *world, lie simchain.Edit, part string, a common.Address) {
 		t.Helper()
 		d := &dropping{Store: store.NewMemory(), of: a}
@@ -165,6 +169,7 @@ func TestTheseDoubtsStayToo(t *testing.T) {
 // Anybody can write a leg for a kernel that is not there yet. What was doubted for it ends when it is held as a leg of another account: a doubt of weeks
 // ago would let the logs of the kernel wait for hours after a hiccup.
 func TestDoubtOfAStrangerEnds(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.HeaderCfdc, true)
 	w.s.Finish()
@@ -187,6 +192,7 @@ func TestDoubtOfAStrangerEnds(t *testing.T) {
 
 // Money can be sent to an address before anything is there. That is no code, and no log is missing.
 func TestMoneyIsNoCode(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.DeployKernel, false)
 	w.s.Finish()
@@ -207,6 +213,7 @@ func TestMoneyIsNoCode(t *testing.T) {
 
 // Its window is over and no final block says so, and in every second look the nodes contradict each other. Neither name lasts, and an operator must hear.
 func TestOpenAndHeldInTurn(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	w.s.Mine(cfdcEnd, 0)
@@ -240,6 +247,7 @@ func TestOpenAndHeldInTurn(t *testing.T) {
 // The only node of Adiri shows another block than the committee has signed for. That is one fault of one chain, however many legs stand on it. When it
 // lasts, the legs are called by their names.
 func TestOneAlarmForOneFalseAnswer(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
 	heard := alarms(x)
 	w.com.to = w.s.Head() - 3 // a final block
@@ -280,6 +288,7 @@ func TestOneAlarmForOneFalseAnswer(t *testing.T) {
 
 // What is final on Adiri has a certificate, also when the node stands behind the committee, and an error is no certificate.
 func TestNoCertificateNoBlock(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiri(t, when{1, T + 5}, when{1, over + 5}, when{1, over + 6}, when{2, over + 4000})
 	c := x.Chains[chain.Adiri]
 	final := mustFinal(t, c)
@@ -304,6 +313,7 @@ func TestNoCertificateNoBlock(t *testing.T) {
 // The leg ran, and what the committee says is an error. The customer hears that it ran, and no outcome. Once the committee has signed for the block of the run the
 // state is final, though no answer comes for another block, and the customer hears nothing new before the evidence is built.
 func TestFinalIsToldWhenItIsKnown(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
 	x.Chains[base] = x.Chains[chain.Adiri]
 	run, l := w.blockOf(simchain.RunCfdc), w.leg(cfdc, cfdcTime)
@@ -352,6 +362,7 @@ func TestFinalIsToldWhenItIsKnown(t *testing.T) {
 
 // A transaction with a payload too few is like one with a payload too many: no verifier takes its evidence.
 func TestPayloadTooFew(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -373,6 +384,7 @@ func TestPayloadTooFew(t *testing.T) {
 
 // Only a round whose time was over leaves its headers to the next one. After any other error all of it is read again.
 func TestErrorLeavesNothingBegun(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -400,6 +412,7 @@ func TestErrorLeavesNothingBegun(t *testing.T) {
 
 // The certificate that the worker sees may be an older one than the last time. Logs that it has kept are not read and counted a second time.
 func TestLogsAreCountedOnce(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
 	c := x.Chains[chain.Adiri]
 	final := mustFinal(t, c)
@@ -416,6 +429,7 @@ func TestLogsAreCountedOnce(t *testing.T) {
 
 // A state that waits for its block to become final stays when no node answers for that block: where all have pruned the older ones it cannot be read again.
 func TestWaitingStateStaysInAnOutage(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
 	c := x.Chains[base]
@@ -439,6 +453,7 @@ func TestWaitingStateStaysInAnOutage(t *testing.T) {
 
 // A node that names a newest block more than three hours of blocks after the final one makes it up.
 func TestNewestBlockIsNear(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.HeaderCfdc, true)
 	c := w.worker(nil).Chains[base]

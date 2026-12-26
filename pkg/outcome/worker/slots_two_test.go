@@ -95,6 +95,7 @@ func (m *meets) PutSlotProof(ctx context.Context, core, was string, raw []byte) 
 
 // Two workers on one store, asked at the same moment about different slots of one leg: the file has to name them all (review T210, P-2).
 func TestTwoWorkersKeepTheSlotsOfOneLeg(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.DeployKernel, true)
 	ran := w.s.Mine(w.s.Time()+10, 0)

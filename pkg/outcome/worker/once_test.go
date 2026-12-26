@@ -43,6 +43,7 @@ func leaveOut(hits *int, which func(shownLog) bool) simchain.Edit {
 
 // Two nodes leave out the proof that made the record normal, for one look only.
 func TestFiveNormalHiddenOnce(t *testing.T) {
+	t.Parallel()
 	const at = 1796881705
 	f := startFive(t, simchain.ProveCfdc, release.Payments)
 	f.prove(at, level3, 32)
@@ -68,6 +69,7 @@ func TestFiveNormalHiddenOnce(t *testing.T) {
 
 // The only node leaves out the CONTROLs before the leg, one of which gave the kernel its adapter, for one look only.
 func TestFiveControlHiddenOnce(t *testing.T) {
+	t.Parallel()
 	const at = 1796885683
 	f := startFive(t, proveCff7, release.ControlOnly)
 	f.prove(at, level3, 32)

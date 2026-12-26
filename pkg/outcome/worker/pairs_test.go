@@ -17,6 +17,7 @@ import (
 
 // The kernel had an adapter for version 5 with another anchor before. The only node leaves out, once, the CONTROL that added the one that ran.
 func TestFiveSecondPairHiddenOnce(t *testing.T) {
+	t.Parallel()
 	for _, hide := range []bool{false, true} {
 		const at = 1796885683
 		f := startFive(t, proveCff7, release.ControlOnly)
@@ -61,6 +62,7 @@ func TestFiveSecondPairHiddenOnce(t *testing.T) {
 }
 
 func TestFiveKnows(t *testing.T) {
+	t.Parallel()
 	a, b := rules.Verifier{Address: "a"}, rules.Verifier{Address: "b"}
 	born := func(v ...rules.Verifier) logged { return logged{event: rules.Event{Create: &rules.Create{Set: v}}} }
 	control := func(c ...rules.Change) logged { return logged{event: rules.Event{Control: &rules.Control{Changes: c}}} }
@@ -82,6 +84,7 @@ func TestFiveKnows(t *testing.T) {
 
 // Every history of up to three proofs, as _record keeps it, a run that the adapter for payments takes, and every choice of logs that are missing.
 func TestFiveUnlisted(t *testing.T) {
+	t.Parallel()
 	const level4 = 9 + 4*65536
 	next := func(q, p record) (record, bool) {
 		unread := q.flags & p.flags & 32

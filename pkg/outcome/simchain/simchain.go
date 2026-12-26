@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -70,7 +71,8 @@ type Sim struct {
 	History []Tx
 	Intents [][]byte // binary Accumulate transactions
 	Kernel  common.Address
-	next    int // the first transaction that was not sent yet
+	next    int    // the first transaction that was not sent yet
+	fresh   uint64 // the chain id, as long as nothing was done to the chain since Start; then 0
 }
 
 // listen starts an anvil, which takes a free port itself, and gives that port. One that ends before it listens is replaced.
@@ -132,7 +134,7 @@ func Start(t testing.TB, chainID uint64) *Sim {
 		s.History = append(s.History, v)
 	}
 	port := listen(t, "--chain-id", fmt.Sprint(chainID), "--timestamp", fmt.Sprint(s.History[0].Time-10),
-		"--block-base-fee-per-gas", "0", "--gas-limit", "100000000", "--hardfork", "prague", "--slots-in-an-epoch", "1")
+		"--block-base-fee-per-gas", "0", "--gas-limit", "100000000", "--hardfork", "prague", "--slots-in-an-epoch", "1", "--no-request-size-limit")
 	s.URL = "http://127.0.0.1:" + port
 	var err error
 	if s.RPC, err = rpc.Dial(s.URL); err != nil {
@@ -141,6 +143,7 @@ func Start(t testing.TB, chainID uint64) *Sim {
 	t.Cleanup(s.RPC.Close)
 	s.Do(nil, "evm_setAutomine", false)
 	s.Do(nil, "anvil_setBalance", s.Kernel, "0x64") // two early legs of the history send 1 wei each
+	s.fresh = chainID
 	return s
 }
 
@@ -149,6 +152,7 @@ func Start(t testing.TB, chainID uint64) *Sim {
 // chain shows none was made, and anything else ends the test as before.
 func (s *Sim) Do(out any, method string, args ...any) {
 	s.t.Helper()
+	s.fresh = 0
 	var raw json.RawMessage
 	var err error
 	if method == "evm_mine" {
@@ -255,6 +259,9 @@ func (s *Sim) Find(prefix string) Tx {
 func (s *Sim) Until(prefix string, with bool) uint64 {
 	s.t.Helper()
 	end := s.Find(prefix)
+	if s.fresh != 0 && s.next == 0 {
+		return s.saved(s.fresh, prefix, with)
+	}
 	for s.next < len(s.History) {
 		first := s.History[s.next]
 		var group []Tx
@@ -279,6 +286,42 @@ func (s *Sim) Until(prefix string, with bool) uint64 {
 		}
 	}
 	return s.Head()
+}
+
+// state is a chain as anvil gives it out: every block with its transactions and logs, and the state after each.
+type state struct {
+	sync.Mutex
+	dump json.RawMessage
+	next int
+	tip  common.Hash
+}
+
+var states sync.Map // of those that a test of this process has replayed, by where they end
+
+// saved is Until on a new chain. The first test that comes to an end replays the history, and the others load what it had then: the same blocks with the same hashes.
+func (s *Sim) saved(chainID uint64, prefix string, with bool) uint64 {
+	s.t.Helper()
+	x, _ := states.LoadOrStore(fmt.Sprint(chainID, prefix, with), &state{})
+	at := x.(*state)
+	at.Lock()
+	defer at.Unlock()
+	if at.dump == nil {
+		s.fresh = 0
+		n := s.Until(prefix, with)
+		tip := s.BlockHash(n)
+		var dump json.RawMessage
+		s.Do(&dump, "anvil_dumpState", true)
+		at.dump, at.next, at.tip = dump, s.next, tip
+		return n
+	}
+	s.Do(nil, "anvil_loadState", at.dump)
+	s.Do(nil, "evm_setAutomine", false)
+	s.next = at.next
+	n := s.Head()
+	if tip := s.BlockHash(n); tip != at.tip {
+		s.t.Fatalf("the saved chain ends with the block %s, and not with %s", tip, at.tip)
+	}
+	return n
 }
 
 // Skip leaves the next transaction of the history out.

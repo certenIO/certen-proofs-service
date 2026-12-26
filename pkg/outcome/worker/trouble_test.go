@@ -59,6 +59,7 @@ func (w *world) set(e ...simchain.Edit) {
 // The run is undone before its block is final, and then the window passes. Nothing that was seen before may stay, a state proof of a block that is
 // gone above all.
 func TestReorganisation(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	w.s.Finish()
@@ -98,6 +99,7 @@ func TestReorganisation(t *testing.T) {
 
 // Two workers that begin on different days write the same core to the byte, and each its own state addition.
 func TestTwoWorkers(t *testing.T) {
+	t.Parallel()
 	for name, i := range map[string]int{"did not run": cfdc, "epoch moved": old80b4} {
 		t.Run(name, func(t *testing.T) {
 			w := start(t)
@@ -182,6 +184,7 @@ func wrapped(t *testing.T) *world {
 
 // A worker that is stopped at any write, and one that goes on with its store, end with the same files. This leg needs every kind of file.
 func TestStopAnywhere(t *testing.T) {
+	t.Parallel()
 	w := wrapped(t)
 	l := w.leg(cfdc, cfdcTime)
 	whole := w.worker(nil)
@@ -234,6 +237,7 @@ func TestStopAnywhere(t *testing.T) {
 
 // Run goes through the store on its own and stops when told to.
 func TestRun(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -277,6 +281,7 @@ func (w *world) secondProof() {
 
 // Both operators tell the same lie. It may take time, and never becomes an answer.
 func TestLies(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.ProveCfdc, true)
 	proof := w.s.Find(simchain.ProveCfdc)
@@ -401,6 +406,7 @@ func TestLies(t *testing.T) {
 
 // Outages: one node down, behind, pruned or slow to prove. The answer is late or the same.
 func TestOutages(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	D := w.s.Mine(cfdcEnd+1, 0)
@@ -470,6 +476,7 @@ func TestOutages(t *testing.T) {
 
 // The reasons and authorisations that the history itself does not have, with legs made for them.
 func TestMadeLegs(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	control := w.s.Until(simchain.ControlCff7, true)
 	w.s.Until(simchain.LastLightDown, true)
@@ -543,6 +550,7 @@ func (w *world) epochOf(i int) [32]byte {
 
 // A wrapped step whose proofs nobody can find holds the leg and says which file is missing; the file ends the wait.
 func TestHopMissing(t *testing.T) {
+	t.Parallel()
 	w := wrapped(t)
 	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
 	w.set(down("debug_traceTransaction"))
@@ -604,6 +612,7 @@ func (s *flaky) AddLogs(c context.Context, id uint64, a []common.Address, from, 
 
 // Two legs, with ends and database errors at random places: the same files, and the gateway hears everything once.
 func TestRandomEnds(t *testing.T) {
+	t.Parallel()
 	w := wrapped(t)
 	legs := []store.Leg{w.leg(cfdc, cfdcTime), w.leg(old80b4, old80b4Time)}
 	plain := w.worker(nil)
@@ -640,6 +649,7 @@ func TestRandomEnds(t *testing.T) {
 
 // Two legs in one transaction, the first for a kernel that is not there.
 func TestTwoLegs(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	w.s.Mine(cfdcEnd+1, 0)
