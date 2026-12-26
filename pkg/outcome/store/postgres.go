@@ -56,9 +56,14 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 	}
 	if err != nil {
 		db.Close()
-		return nil, err
+		return nil, fmt.Errorf("OUTCOME_DATABASE_URL: %w", err)
 	}
 	return &Postgres{db: db}, nil
+}
+
+// Newest are the transaction hashes of the payments that came last, at most n.
+func (p *Postgres) Newest(ctx context.Context, n int) ([]string, error) {
+	return pgopen.Texts(ctx, p.db, `SELECT tx_hash FROM kernel_leg_outcomes GROUP BY tx_hash ORDER BY max(created_at) DESC LIMIT $1`, n)
 }
 
 // Close ends the connection.
