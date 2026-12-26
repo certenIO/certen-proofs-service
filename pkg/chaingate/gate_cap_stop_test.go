@@ -1,6 +1,7 @@
 package chaingate
 
 import (
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,19 @@ func TestALegAboveTheDollarCapIsNotSentAndSaysSo(t *testing.T) {
 	g, _ = r.open(nil)
 	finalWhileMining(t, n, g, "a")
 	once(t, n, 1)
+}
+
+// The cap is named only when it is the cap that holds: here the limit per gas is lower than what the cap allows.
+func TestTheLimitPerGasIsNotCalledTheCap(t *testing.T) {
+	t.Parallel()
+	gwei := func(n int64) *big.Int { return new(big.Int).Mul(big.NewInt(n), big.NewInt(1e9)) }
+	ceiling := newCeiling(gwei(2), 1_000_000_000, 5_000_000) // 5 dollars at 1000 dollars a token: 50 gwei for 100,000 gas
+	if _, err := ceiling(gwei(3), gwei(3), 100_000); err == nil || strings.Contains(err.Error(), "the cap of") {
+		t.Fatalf("held by the limit per gas: %v", err)
+	}
+	if _, err := newCeiling(gwei(200), 1_000_000_000, 5_000_000)(gwei(60), gwei(60), 100_000); err == nil || !strings.Contains(err.Error(), "the cap of $5 for one transaction") {
+		t.Fatalf("held by the cap: %v", err)
+	}
 }
 
 // VR C06-A10: the switch (the file stop-new) with work in hand. What was taken is finished, also by a gate that is started again while the switch
