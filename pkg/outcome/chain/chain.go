@@ -91,7 +91,7 @@ type Chain struct {
 
 // readTimeout bounds one question to one node, retries included. patience is how long the nodes that are asked first have for themselves.
 const (
-	readTimeout = 45 * time.Second
+	readTimeout = 45 * time.Second * slow
 	patience    = 3 * time.Second
 )
 
