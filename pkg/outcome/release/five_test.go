@@ -86,6 +86,9 @@ func TestVersionFive(t *testing.T) {
 		"one anchor, two partitions": func(a, c row) { c["partition"] = "acc://other" },
 		"one anchor, two verifiers":  func(a, c row) { c["verifierBCodeHash"] = c["verifierACodeHash"] },
 		"version 0 written out":      both("statementVersion", 0),
+		"version 0 and no more": func(a, c row) {
+			c["anchor"], c["statementVersion"], c["role"], c["rules"] = other, 0, "", nil
+		},
 		"an empty role of version 4": func(a, c row) {
 			c["anchor"], c["role"], c["rules"] = other, "", nil
 			delete(c, "statementVersion")

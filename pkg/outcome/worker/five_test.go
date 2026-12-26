@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -341,7 +342,11 @@ func TestFiveHiddenChange(t *testing.T) {
 		}
 		committee := w.com.to
 		w.com.to = second // it has not signed for the run yet
-		wantHold(t, judge(t, x, f.leg(cff7, cff7Time)), "awaiting_committee")
+		early := judge(t, x, f.leg(cff7, cff7Time))
+		wantHold(t, early, "awaiting_committee")
+		if !strings.Contains(early.Detail, "certain up to block") { // held for the logs, also where a signature for the run comes while it is judged
+			t.Fatal(early.Detail)
+		}
 		w.com.to = committee
 		said[i] = judge(t, x, f.leg(cff7, cff7Time))
 		f.file(x, said[i], rules.Executed, second)
