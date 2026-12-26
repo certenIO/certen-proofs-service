@@ -2,6 +2,7 @@ package worker
 
 import (
 	"encoding/binary"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -41,7 +42,7 @@ func TestFiveSecondPairHiddenOnce(t *testing.T) {
 		f.s.Epochs(w.node, chain.Adiri, func(h *types.Header) { h.Nonce = [8]byte{} })
 		x := w.worker2017(nil)
 		x.Chains[base] = x.Chains[chain.Adiri]
-		hits := 0
+		var hits atomic.Int64
 		if hide {
 			w.node.Also(leaveOut(&hits, func(l shownLog) bool { return l.Address == f.s.Kernel && l.BlockNumber == added[0].BlockNumber }))
 		}
@@ -52,8 +53,8 @@ func TestFiveSecondPairHiddenOnce(t *testing.T) {
 			f.s.Finish()
 			w.com.to = f.s.Head()
 		}
-		if hide != (hits > 0) {
-			t.Fatal("the case proves nothing: ", hits, " logs were left out")
+		if hide != (hits.Load() > 0) {
+			t.Fatal("the case proves nothing: ", hits.Load(), " logs were left out")
 		}
 		if s.Phase != store.Built {
 			t.Errorf("hide %v: held for ever: %+v", hide, s)
