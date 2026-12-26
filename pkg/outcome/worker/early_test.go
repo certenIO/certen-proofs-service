@@ -244,6 +244,22 @@ func TestTheEarlyQuestionIsAskedAgain(t *testing.T) {
 	n.proven("proven late", n.final())
 }
 
+// On a quiet chain no new block comes for a long time. A node that failed for the newest one is asked for it again all the same.
+func TestTheQuestionIsAskedAgainWithoutANewBlock(t *testing.T) {
+	n := start(t).naming(nil)
+	n.s.Until(simchain.RunCfdc, false)
+	ran := n.run(0)
+	n.nodes(says("internal error"))
+	for range 4 { // each node has shown its newest block, and has failed
+		if n.look() == nil {
+			t.Error("no question was asked, or it did not fail")
+		}
+	}
+	n.nodes(nil)
+	n.mustLook()
+	n.keeps("the nodes are well again, and there is no new block", n.s.BlockHash(ran))
+}
+
 // On Adiri a block is final as soon as it is there, and a round may see it before the look does. The proof is taken all the same.
 func TestTheRoundIsFasterThanTheLook(t *testing.T) {
 	eachStore(t, func(t *testing.T, first, _ store.Store) {
@@ -542,6 +558,27 @@ func TestOneNodeDoesNotThrowAProofAway(t *testing.T) {
 	n.keeps("one node says that the block is another one", n.s.BlockHash(ran))
 }
 
+// The slots of a payment may be named when it has run already, while another one is on its way and there is no new block.
+func TestALegThatIsNamedAfterItsBlockWasSeen(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, false)
+	n := &named{w, w.worker(nil), w.leg(cfdc, cfdcTime), map[common.Address][]common.Hash{w.s.Kernel: {{31: 1}}}, &looks{}}
+	other := n.l
+	other.TxHash = "0x" + strings.Repeat("cc", 32)
+	if err := errors.Join(n.x.Store.AddLeg(ctx, other), n.x.Store.NameSlots(ctx, other.Key, cfdcEnd, n.want)); err != nil {
+		t.Fatal(err)
+	}
+	ran := n.run(0)
+	n.mustLook()
+	n.mustLook()
+	n.keeps("nobody has named it")
+	if err := errors.Join(n.x.Store.AddLeg(ctx, n.l), n.x.Store.NameSlots(ctx, n.l.Key, cfdcEnd, n.want)); err != nil {
+		t.Fatal(err)
+	}
+	n.mustLook()
+	n.keeps("it is named now", n.s.BlockHash(ran))
+}
+
 // What the looks cost: nothing where nobody has named a slot, two requests a look, and one where there is no new block.
 func TestWhatTheLooksCost(t *testing.T) {
 	w := start(t)
@@ -651,6 +688,14 @@ func TestTheLooksGoOnBesideTheRounds(t *testing.T) {
 	}
 	end()
 	<-ended
+
+	idle, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	x := n.worker(nil)
+	x.EarlySlots(idle)
+	if at := x.Beats()["named slots"]; at.IsZero() {
+		t.Error("without a named slot nobody would see it stand still")
+	}
 }
 
 // The probe asks for a block that is as new as that of a payment when it is seen. So it is green with nodes that prove the newest block only, as long as payments are served, and red
