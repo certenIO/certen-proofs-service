@@ -481,11 +481,11 @@ END $$;
 COMMIT;
 
 -- What storage slots a customer has named, and their proof from before the block of the leg was final (T-278): nodes give none any more once it is. Everything from here on is run
--- alone on a database that has the tables above already: Migrate does that, and changes no row.
+-- alone on a database that has the tables above already: Migrate does that, and changes no row. So it is on one that has only some of these, from before the last of them were made.
 BEGIN;
 
 -- slots is {account: [slot]}, as the gateway's list of payments has named them. What value is expected stands nowhere here. not_after is the end of the leg's window.
-CREATE TABLE kernel_named_slots (
+CREATE TABLE IF NOT EXISTS kernel_named_slots (
     chain_id  numeric(20,0) NOT NULL CHECK (chain_id > 0),
     kernel    text NOT NULL CHECK (kernel ~ '^0x[0-9a-f]{40}$'),
     kind      smallint NOT NULL CHECK (kind = 1),
@@ -499,7 +499,7 @@ CREATE TABLE kernel_named_slots (
 -- The proof at each block in which the run of the leg was seen. It is no evidence: it counts only when that block, by hash and state root, is the final one that decided the leg,
 -- and the nodes are walked again then. operator is the one whose node showed the run there. A row goes only when there is no room for another one of his, and the operators say that the
 -- block is not on the chain: a chain may come back to a block that it has left.
-CREATE TABLE kernel_early_slots (
+CREATE TABLE IF NOT EXISTS kernel_early_slots (
     chain_id     numeric(20,0) NOT NULL,
     kernel       text NOT NULL,
     kind         smallint NOT NULL,
@@ -514,9 +514,13 @@ CREATE TABLE kernel_early_slots (
     FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_named_slots
 );
 
--- Why the last try to prove the named slots of a leg while its block was new came to nothing; not_named: the list named none in time, and no node had the state when they were asked for.
+-- Of a proof that was kept before the column was there nobody knows whose node showed the run.
+ALTER TABLE kernel_early_slots ADD COLUMN IF NOT EXISTS operator text NOT NULL DEFAULT 'not known' CHECK (operator <> '');
+ALTER TABLE kernel_early_slots ALTER COLUMN operator DROP DEFAULT;
+
+-- Why the last try to prove the named slots of a leg while its block was new came to nothing; not_named: the list named none in time, and no node gave the state when they were asked for.
 -- It counts only as long as the leg has no early proof of its deciding block.
-CREATE TABLE kernel_unproven_slots (
+CREATE TABLE IF NOT EXISTS kernel_unproven_slots (
     chain_id numeric(20,0) NOT NULL,
     kernel   text NOT NULL,
     kind     smallint NOT NULL,

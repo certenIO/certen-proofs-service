@@ -21,6 +21,10 @@ const (
 	early     = "-- What storage slots a customer has named"
 )
 
+// earlySlots is true for a database with all that the last part of schema.sql makes.
+const earlySlots = `(to_regclass('kernel_named_slots') IS NOT NULL AND to_regclass('kernel_unproven_slots') IS NOT NULL AND EXISTS (
+	SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('kernel_early_slots') AND attname = 'operator' AND NOT attisdropped))`
+
 // Migrate gives a database the worker's tables, or those that it does not have yet. It changes no row, and does nothing a second time. The owner of the
 // tables runs it, not the worker.
 func Migrate(ctx context.Context, db *sql.DB) error {
@@ -51,6 +55,11 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		var there bool
 		if err := c.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, x.table).Scan(&there); err != nil {
 			return err
+		}
+		if x.table == "kernel_named_slots" {
+			if err := c.QueryRowContext(ctx, `SELECT `+earlySlots).Scan(&there); err != nil {
+				return err
+			}
 		}
 		if there {
 			continue

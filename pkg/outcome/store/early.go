@@ -35,7 +35,7 @@ const (
 	StateGone     = "state_gone"
 	NoAnswer      = "no_answer"
 	TooManyBlocks = "too_many_blocks"
-	NotNamed      = "not_named" // a customer has asked for them, no node had the state any more, and the list of payments has never named them
+	NotNamed      = "not_named" // a customer has asked for them, no node gave the state any more, and the list of payments has never named them
 	NotSeen       = "not_seen"
 )
 
