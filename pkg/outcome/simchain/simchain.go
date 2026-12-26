@@ -71,8 +71,8 @@ type Sim struct {
 	History []Tx
 	Intents [][]byte // binary Accumulate transactions
 	Kernel  common.Address
-	next    int    // the first transaction that was not sent yet
-	fresh   uint64 // the chain id, as long as nothing was done to the chain since Start; then 0
+	next    int           // the first transaction that was not sent yet
+	fresh   atomic.Uint64 // the chain id, as long as nothing was done to the chain since Start; then 0
 }
 
 // listen starts an anvil, which takes a free port itself, and gives that port. One that ends before it listens is replaced.
@@ -143,7 +143,7 @@ func Start(t testing.TB, chainID uint64) *Sim {
 	t.Cleanup(s.RPC.Close)
 	s.Do(nil, "evm_setAutomine", false)
 	s.Do(nil, "anvil_setBalance", s.Kernel, "0x64") // two early legs of the history send 1 wei each
-	s.fresh = chainID
+	s.fresh.Store(chainID)
 	return s
 }
 
@@ -152,7 +152,7 @@ func Start(t testing.TB, chainID uint64) *Sim {
 // chain shows none was made, and anything else ends the test as before.
 func (s *Sim) Do(out any, method string, args ...any) {
 	s.t.Helper()
-	s.fresh = 0
+	s.fresh.Store(0)
 	var raw json.RawMessage
 	var err error
 	if method == "evm_mine" {
@@ -259,8 +259,8 @@ func (s *Sim) Find(prefix string) Tx {
 func (s *Sim) Until(prefix string, with bool) uint64 {
 	s.t.Helper()
 	end := s.Find(prefix)
-	if s.fresh != 0 && s.next == 0 {
-		return s.saved(s.fresh, prefix, with)
+	if id := s.fresh.Load(); id != 0 && s.next == 0 {
+		return s.saved(id, prefix, with)
 	}
 	for s.next < len(s.History) {
 		first := s.History[s.next]
@@ -306,7 +306,7 @@ func (s *Sim) saved(chainID uint64, prefix string, with bool) uint64 {
 	at.Lock()
 	defer at.Unlock()
 	if at.dump == nil {
-		s.fresh = 0
+		s.fresh.Store(0)
 		n := s.Until(prefix, with)
 		tip := s.BlockHash(n)
 		var dump json.RawMessage
