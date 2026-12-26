@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -192,7 +191,7 @@ func TestRefusalWaitsForAnotherVersion(t *testing.T) {
 	}
 	later(x, 25*time.Hour)
 	look(t, x, l)
-	if n := len(slices.DeleteFunc(slices.Clone(*heard), func(a string) bool { return !strings.Contains(a, "evidence_refused") })); n != 2 {
+	if refused, late := called(*heard); refused != 2 || late != 1 { // the refusal once a day, and once that the leg's outcome is late
 		t.Fatal("a day later:", *heard)
 	}
 	x.Build = "worker 1, verifier 2"
@@ -217,6 +216,18 @@ func TestRefusalWaitsForAnotherVersion(t *testing.T) {
 	if got := phases(t, x.Store, l.Key); !strings.HasSuffix(got, "held:evidence_refused:format held held:verifier_crashed") {
 		t.Fatal("told again in each pass:", got)
 	}
+}
+
+// called gives the alarms about what is refused, and those about an outcome that is late, which are for the same leg but not the same cause.
+func called(heard []string) (refused, late int) {
+	for _, a := range heard {
+		if strings.HasPrefix(a, "ALARM "+outcomeOf) && strings.Contains(a, ": "+outcomeLate+": ") {
+			late++
+		} else if strings.Contains(a, "evidence_refused") {
+			refused++
+		}
+	}
+	return refused, late
 }
 
 // What the verifier could not judge is asked about again after a while, with the same file: the customer hears of one hold, and an operator only when it
@@ -245,8 +256,11 @@ func TestUnverifiableIsAskedAgain(t *testing.T) {
 		t.Fatal("not asked again after an hour")
 	}
 	later(x, 3*time.Hour)
-	if s := look(t, x, l); s.Hold != "evidence_unverifiable:block_authentication" || len(*heard) != 2 { // and the final block that stands still
+	if s := look(t, x, l); s.Hold != "evidence_unverifiable:block_authentication" || len(*heard) != 3 { // and the final block that stands still, and the outcome that is late
 		t.Fatalf("%+v %v", s, *heard)
+	}
+	if refused, late := called(*heard); refused != 0 || late != 1 {
+		t.Fatal(*heard)
 	}
 	if got := phases(t, x.Store, l.Key); got != "seen observed evidence_built held:evidence_unverifiable:block_authentication" {
 		t.Fatal(got)

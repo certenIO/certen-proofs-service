@@ -1,0 +1,54 @@
+table	created_in	label	written_today_by	proofs_service_code_writes	note
+aggregated_attestations	00000	archive	validators (repository_unified.go:437)	yes	validator attestation aggregate; no writer after retirement; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+aggregated_bls_attestations	00000	archive	none live (write methods only)	yes	legacy BLS aggregate; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+anchor_batches	00000	archive	validators (repository_anchor_quorum.go:129)	yes	legacy batch anchoring; kernel path does not batch; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+anchor_records	00000	archive	validators (updates only)	yes	legacy anchor records; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+anchor_references	00000	archive	validators (anchor_reference_block.go:135)	no	legacy anchor references
+api_keys	00000	proofs-service	proofs-service (UpdateAPIKeyLastUsed, bundle_handlers.go:794)	yes	API keys of the proof API
+batch_attestations	00000	archive	validators (RecordAnchorQuorum, repository_consensus.go:168)	no	legacy batch quorum
+batch_outcome_leaves	00020	archive	validators (repository_batch_outcome.go:119)	no	legacy batch outcome trees
+batch_outcome_records	00020	archive	validators (repository_batch_outcome.go:119)	no	legacy batch outcome records
+batch_transactions	00000	archive	validators (repository_anchor_quorum.go:129)	yes	legacy batch members; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+bls_result_attestations	00000	archive	none live (write methods only)	yes	legacy BLS result attestations; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+bundle_downloads	00001	proofs-service	proofs-service (RecordBundleDownload, bundle_handlers.go:839)	yes	bundle download audit
+certen_anchor_proofs	00000	archive	validators (proof_levels.go:210)	yes	legacy anchor proofs; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+certen_intents	00000	archive	none (no writer, no reader in the validator)	no	pre-baseline intent table
+certen_schema_history	runner	proofs-service	validators' runner today (migrate up, schemamigrate); proofs-service schemamigrate after WP3	no	made by the runner itself, not by a migration file; written by proofs-service cmd/schemamigrate through lift/db
+chain_execution_results	00000	archive	validators (repository_unified.go:607)	no	legacy execution results
+chained_proof_layers	00000	archive	validators (proof_artifact_repository.go:741, proof_outcome_layer.go:23)	yes	legacy proof layers; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+consensus_entries	00000	archive	validators (PersistCommittedBlock)	no	CometBFT consensus record
+consensus_persistence_progress	00000	archive	validators (PersistCommittedBlock)	no	CometBFT persistence cursor
+custody_chain_events	00000	archive	none live (write methods only)	yes	legacy custody chain; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+evidence_corrections	00005	outcome-worker	repair commands (evidence_repair.go:124)	no	lifted writer pkg/database/evidence_repair.go
+external_chain_results	00000	archive	none live (write methods only)	yes	legacy external results; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+governance_proof_levels	00000	archive	validators (proof_artifact_repository.go:860)	yes	legacy governance levels; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+intent_chain_groups	00000	archive	none (no writer, no reader in the validator)	no	pre-baseline intent table
+intent_legs	00000	archive	none (no writer, no reader in the validator)	no	pre-baseline intent table
+intent_lifecycle	00000	outcome-worker	validators (legacy lifecycle) and kernel outcome repository.go:174	no	kernel rows by the worker; legacy rows stop with the validators
+intent_member_outcomes	00006	outcome-worker	validators (RecordMemberOutcome)	no	lifted writer pkg/database/intent_member_outcomes.go
+intent_quorum_certificates	00019	archive	validators (PersistCommittedBlock)	no	validator quorum certificates
+kernel_intent_candidates	00034	outcome-worker	kernel outcome repository (validator today)	no	lifted writer pkg/kernel/outcome/repository.go
+kernel_intent_legs	00032	outcome-worker	kernel outcome repository (validator today)	no	lifted writer pkg/kernel/outcome/repository.go
+kernel_leg_attempts	00032	outcome-worker	kernel outcome repository (validator today)	no	lifted writer pkg/kernel/outcome/repository.go
+leg_dependencies	00000	archive	none (no writer, no reader in the validator)	no	pre-baseline intent table
+member_write_backs	00016	outcome-worker	validators (ClaimMemberWriteBack)	no	lifted writer pkg/database/member_write_backs.go
+multi_leg_pending_state	00000	archive	none live (write methods only)	no	legacy multi-leg state
+proof_artifacts	00000	archive	validators (proof_artifact_repository.go, layer5_binding.go:249)	yes	legacy proof artifacts; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+proof_bundles	00000	archive	validators (CreateProofBundle)	yes	legacy bundles; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+proof_contract_identity	00031	outcome-worker	validators (contract_identity.go)	no	lifted writer pkg/database/contract_identity.go
+proof_cycle_completions	00004	archive	validators (SaveProofCycleCompletion)	yes	legacy proof cycle; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+proof_finality_addenda	00027	outcome-worker	validators (finality_addenda.go)	no	lifted writer; finality runner
+proof_finality_capture	00028	outcome-worker	validators (finality_capture.go)	no	lifted writer; finality runner
+proof_finality_status	00028	outcome-worker	validators (finality_status.go)	no	lifted writer; finality runner
+proof_identity_capture	00031	outcome-worker	validators (contract_identity.go)	no	lifted writer pkg/database/contract_identity.go
+proof_requests	00000	proofs-service	proofs-service creates rows (bundle_handlers.go:204); validator fulfiller changes status	yes	proof requests
+proof_v2_portable	00026	outcome-worker	validators (proof_v2_shadow.go)	no	lifted writer pkg/database/proof_v2_shadow.go
+proof_v2_shadow	00022	outcome-worker	validators (proof_v2_shadow.go)	no	lifted writer pkg/database/proof_v2_shadow.go
+proof_v2_spine	00022	outcome-worker	validators (proof_v2_shadow.go)	no	lifted writer pkg/database/proof_v2_shadow.go
+proof_v2_spine_json	00026	outcome-worker	validators (proof_v2_shadow.go)	no	lifted writer pkg/database/proof_v2_shadow.go
+result_hash_chain_links	00008	archive	validators (repository_unified.go:867)	no	legacy result hash chain
+schema_migrations	00000	archive	none (the pre-catalog runner; kept for adoption)	no	legacy migration table
+unified_attestations	00000	archive	validators (repository_unified.go:272)	no	legacy attestations
+validator_attestations	00000	archive	validators (proof_artifact_repository.go:951)	yes	validator attestations; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+validator_set_snapshots	00004	archive	validators (proof_records_repository.go:592)	yes	validator set snapshots; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)
+verification_history	00000	archive	validators (CreateVerificationRecord)	yes	legacy verification history; proofs-service pkg/database holds a write method for it whose callers a name scan found only inside pkg/database (C14 WP3 finding)

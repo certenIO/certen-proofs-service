@@ -1,12 +1,51 @@
 version: '3.8'
 
 services:
+  # The shared schema of certen_proofs is owned here (VR C14 WP3). This one-shot applies any pending migration of
+  # lift/db/migrations and exits; the API waits for it. The validators only verify the schema, so this runs first.
+  # Its DATABASE_URL must be a role that owns the tables (DDL), the same one the validators' schema-migrate used.
+  schema-migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: certen-proofs-schema-migrate
+    restart: "no" # a one-shot: a failure stays visible
+    # The image's ENTRYPOINT is ./proof-service: without this override compose would start a second API with these
+    # words as its arguments, and nothing would be migrated (C14 WP3 review 1). compose_test.go resolves the argv.
+    entrypoint: ["./schemamigrate"]
+    command: ["-applied-by", "proofs-service"]
+    healthcheck:
+      disable: true # the image's check probes the API port, which a one-shot never opens
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-certen}:${POSTGRES_PASSWORD:-certen_dev}@certen-postgres:5432/${POSTGRES_DB:-certen_proofs}?sslmode=disable
+    networks:
+      - certen-validators_certen-net
+
+  # The tables of IDENTITY_DATABASE_URL, a database of its own. Run by hand once (`docker compose run --rm identity-migrate`); again does no harm. `up` leaves it out.
+  identity-migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["setup"]
+    restart: "no"
+    entrypoint: ["./schemamigrate"]
+    command: ["-identity"]
+    healthcheck:
+      disable: true
+    environment:
+      DATABASE_URL: ${IDENTITY_DATABASE_URL:-}
+    networks:
+      - certen-validators_certen-net
+
   # Proof Artifact API Service
   proof-service:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: certen-proof-service
+    depends_on:
+      schema-migrate:
+        condition: service_completed_successfully
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-certen}:${POSTGRES_PASSWORD:-certen_dev}@certen-postgres:5432/${POSTGRES_DB:-certen_proofs}?sslmode=disable
       API_PORT: 8080
@@ -14,8 +53,21 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:3001}
       DEVELOPMENT_MODE: ${DEVELOPMENT_MODE:-false}
+      # The parts that need a setting of their own, from .env (README.md, "Kernel payments and identities"). Empty: the part is off, and the start says so in one line.
+      # settings_test.go fails when the program reads a setting that does not stand here.
+      OUTCOME_DATABASE_URL: ${OUTCOME_DATABASE_URL:-}
+      OUTCOME_EVIDENCE_URL: ${OUTCOME_EVIDENCE_URL:-}
+      PROOF_REQUESTS: ${PROOF_REQUESTS:-}
+      PROOF_REQUEST_ON_DEMAND_DEADLINE: ${PROOF_REQUEST_ON_DEMAND_DEADLINE:-}
+      PROOF_REQUEST_CADENCE_DEADLINE: ${PROOF_REQUEST_CADENCE_DEADLINE:-}
+      IDENTITY_DATABASE_URL: ${IDENTITY_DATABASE_URL:-}
+      IDENTITY_ACCUMULATE_NODES: ${IDENTITY_ACCUMULATE_NODES:-}
+      IDENTITY_ONE_OPERATOR_NETWORK: ${IDENTITY_ONE_OPERATOR_NETWORK:-}
+      CERTEN_PINNED_INCARNATION: ${CERTEN_PINNED_INCARNATION:-}
+      PROOF_V2_LARGE_SERVES_MAX: ${PROOF_V2_LARGE_SERVES_MAX:-}
     ports:
-      - "${API_PORT:-8080}:8080"
+      # Only this machine and the services on its network reach it. BIND_ADDR=0.0.0.0 opens it.
+      - "${BIND_ADDR:-127.0.0.1}:${API_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health"]
       interval: 30s
@@ -34,10 +86,12 @@ services:
     environment:
       VITE_API_URL: http://localhost:${API_PORT:-8080}
     ports:
-      - "${EXPLORER_PORT:-3000}:80"
+      - "${BIND_ADDR:-127.0.0.1}:${EXPLORER_PORT:-3000}:80"
     depends_on:
       - proof-service
     restart: unless-stopped
+    networks: # its nginx passes the questions of the page of a kernel payment on to proof-service
+      - certen-validators_certen-net
 
 networks:
   certen-validators_certen-net:

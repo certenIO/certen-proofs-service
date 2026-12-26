@@ -48,6 +48,7 @@ type Chain struct {
 
 	step, good uint64                    // how many blocks one request for logs spans, and how many such requests went well
 	taken      map[store.Key]taken       // state proofs for legs that are not finished
+	asserters  map[release.Asserter]bool // whose code was proven
 	begun      map[store.Key]begun       // what was agreed on for a leg when the time of a round was over
 	births     map[common.Address]*birth // the search for the creation of kernels of which there is no log yet
 	dropped    map[common.Address]doubts // whose logs were thrown away
@@ -57,6 +58,14 @@ type Chain struct {
 	said       map[string]said           // the troubles of the chain, its legs and light clients that are in the log
 	last       store.Key                 // the leg that was looked at last
 	final      uint64
+	finalTime  uint64
+	watched    time.Time            // when finality was looked at last
+	explained  map[store.Key]string // by which transaction a finished leg has run, or "" when it has not: see strange
+	odd        map[string]bool      // kernels with an execution that no leg explains
+	lookedBack bool                 // since the start
+
+	// FinalityWithin is how long after its block a leg may be without evidence of finality level 3. 0: nobody watches that.
+	FinalityWithin time.Duration
 }
 
 // said is a line in the log about a trouble that lasts, and when it was written.
@@ -87,6 +96,9 @@ type Worker struct {
 	Releases release.List
 	Store    store.Store
 	Log      func(format string, args ...any)
+	// DraftEffects lets the worker judge declared effects by certen-effects/1, which is a draft. Without it a leg whose batch calls an asserter of the
+	// release is held.
+	DraftEffects bool
 	// Payload gives the bytes of a transaction on Accumulate, where the salt of a CONTROL stands.
 	Payload func(ctx context.Context, txHash [32]byte) ([]byte, error)
 	// Operators is how many operators' Accumulate nodes must have given a leg. One with fewer is left alone, and an operator hears of it.
@@ -95,8 +107,30 @@ type Worker struct {
 	Build string
 	// Now is the clock; nil is the real one.
 	Now func() time.Time
+	// Ends is how far this worker brings the legs of a chain: store.Built, which is what it is without an entry here, Verified or Written.
+	Ends map[uint64]string
+	// Level3 is whether there is evidence of finality level 3 for a leg. nil: nobody here makes any, so no leg has it.
+	Level3 func(ctx context.Context, l store.Leg, s store.State) (bool, error)
+	// OneOperatorNetwork is the test network on which one operator's word is taken for two, for the report; "": none.
+	OneOperatorNetwork string
+	// Keep is a file with evidence whose core is to stay: what stands beside it is made anew, on the blocks that the chain has now. Such a worker judges the leg of that
+	// file and no other, with a store of its own (ErrCore). nil: the chain gives the core.
+	Keep []byte
+	// Others gives the legs that another writer serves, for the report; nil: nobody knows them.
+	Others func() []store.Elsewhere
 
-	beats sync.Map // *Chain: when its last round ended
+	beats  sync.Map // *Chain: when its last round ended
+	gate   sync.Mutex
+	waited int64 // how many had to wait for a connection until now
+	// details are what the report adds to some troubles, by subject and kind. After a start they come with the next look.
+	details sync.Map
+
+	probes  sync.Map         // uint64, the chain: Probe
+	losing  sync.Map         // block hash: when its state was first said to be gone, see confirmed
+	proving sync.Mutex       // one proof of slots is kept at a time
+	keeping sync.Mutex       // one answer about approvers is kept at a time
+	owing   sync.Mutex       // of owes, and never held for long
+	owes    map[string]*owed // by file: what is said of its approvers and is not in the store yet
 }
 
 func (w *Worker) now() time.Time {
@@ -190,6 +224,13 @@ func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) 
 		p.out = store.State{}
 	default:
 		p.out.Phase, p.out.Hold, p.out.Detail = store.Held, h.name, h.detail
+	}
+	was, err := w.Store.State(ctx, leg.Key)
+	if err != nil {
+		return store.State{}, err
+	}
+	if p.out, err = w.weigh(ctx, leg, was, p.out); err != nil {
+		return store.State{}, err
 	}
 	return p.out, w.note(ctx, leg, p.out)
 }
@@ -375,7 +416,11 @@ func (p *pass) judge(ctx context.Context) error {
 	}
 	// Whatever is still missing, the answer of the chain is known now. That a leg ran is told at once; that one did not run is certain only with the
 	// state that shows it.
-	effect, _ := rules.EntryEffects(d.Status == rules.Executed, false) // no release of this format names an asserter
+	effect, _ := rules.EntryEffects(d.Status == rules.Executed, false)
+	asserter, declares := p.w.Releases.InForce(p.leg.ChainID, at.Time).Asserter(p.leg.ChainID)
+	if declares = declares && d.Status == rules.Executed && p.leg.Kind == 1; declares {
+		effect.Verdict = "" // the receipt says it, below
+	}
 	p.out = store.State{Phase: store.Observed, Status: d.Status, Reason: d.Reason, Authorization: d.Authorization, Effect: effect.Verdict,
 		Block: at.Number.Uint64(), BlockHash: at.Hash().Hex(), Time: at.Time, Leaf: p.rule.Leaf}
 	if p.out.Final = p.chain.Committee == nil; !p.out.Final {
@@ -386,19 +431,29 @@ func (p *pass) judge(ctx context.Context) error {
 	var run *evidence.Inclusion
 	if d.Status == rules.Executed {
 		l := p.kernelLog[p.ran()].log
-		if run, _, err = p.included(ctx, l); err != nil {
+		var receipt evidence.Receipt
+		if run, receipt, err = p.included(ctx, l); err != nil {
 			return err
 		}
 		p.out.Tx = l.TxHash.Hex()
+		if declares {
+			if err := p.effects(ctx, asserter, receipt); err != nil {
+				return err
+			}
+		}
 	}
 	was, err := p.w.Store.State(ctx, p.leg.Key)
 	if err != nil {
 		return err
 	}
 	// No node may show the salt. That keeps the file back, and not the news that the leg ran. But until the address is proved to be a kernel's, any
-	// contract may have written these logs, so the news is not told as final: the gateway would take that for the outcome, for good.
+	// contract may have written these logs, so the state is not final.
 	launched := p.launch(ctx, created, kernel, args)
-	if p.out.Final = p.out.Final && launched == nil; was.Status == "" || p.out.Final && !was.Final {
+	told, err := p.w.toldCore(ctx, p.leg.Key)
+	if err != nil {
+		return err
+	}
+	if p.out.Final = p.out.Final && launched == nil; told == "" && was.Evidence == "" && (was.Status == "" || p.out.Final && !was.Final) {
 		if err := p.w.note(context.WithoutCancel(ctx), p.leg, p.out); err != nil {
 			return err
 		}
@@ -425,6 +480,15 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 	if err != nil {
 		return err
 	}
+	var stays *stays
+	if p.w.Keep != nil {
+		if stays, err = keeps(p.w.Keep); err == nil {
+			rel, err = stays.release(p.w.Releases)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	p.rests = append(p.rests, at)
 	core := evidence.Core{
 		Release: evidence.Release{ID: rel.ID, SHA256: rel.SHA256},
@@ -447,7 +511,11 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 	var way *path
 	if d.Authorization == rules.ProvenOnChain {
 		rows := rel.On(p.leg.ChainID)
-		row = rows[slices.IndexFunc(rows, func(r release.Row) bool { return r.Adapter == d.Adapter })]
+		of := slices.IndexFunc(rows, func(r release.Row) bool { return r.Adapter == d.Adapter })
+		if of < 0 { // of a core that stays: the release in force always has it
+			return fmt.Errorf("%w: its release does not have the verifier %s", ErrCore, d.Adapter)
+		}
+		row = rows[of]
 		i := slices.IndexFunc(p.events, func(e logged) bool {
 			return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor && e.log.BlockNumber <= at.Number.Uint64()
 		})
@@ -462,6 +530,9 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 	}
 
 	raw, err := evidence.Bytes(&core)
+	if err == nil && stays != nil {
+		raw, err = stays.instead(&core, way)
+	}
 	if err != nil {
 		return err
 	}

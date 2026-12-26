@@ -1,0 +1,32 @@
+# The block-proof monitor (cmd/blockproofcheck, before in the validators' repository): it proves every new final block of each settlement chain as a
+# payment in it would be proven, and counts the ones that cannot be, before a payment lands in one. Reads chains only: no database, no key, no Accumulate.
+#   BLOCK_MONITOR_IMAGE=<image of Dockerfile> BLOCK_MONITOR_NETWORK=<network of Prometheus> BLOCK_MONITOR_ENV=<file with the RPC addresses> docker compose -f docker-compose.block-monitor.yml up -d
+# The file with the RPC addresses has a line for each: for every chain its address, and further ones with commas between them. Two different hosts at least for each chain, or
+# the monitor stops at once and says for which.
+#   ETHEREUM_SEPOLIA_RPC_URL, ETHEREUM_SEPOLIA_URL_FALLBACKS    BASE_SEPOLIA_RPC_URL, BASE_SEPOLIA_URL_FALLBACKS
+#   ARBITRUM_SEPOLIA_RPC_URL, ARBITRUM_SEPOLIA_URL_FALLBACKS    TELCOIN_ADIRI_RPC_URL, TELCOIN_ADIRI_URL_FALLBACKS
+# Prometheus asks for it by its container name once its target is turned on. README.md, "The block-proof monitor", has every command.
+name: certen-block-monitor
+services:
+  block-proof-monitor:
+    image: ${BLOCK_MONITOR_IMAGE:?the image of Dockerfile}
+    container_name: certen-block-proof-monitor
+    entrypoint: ["./blockproofcheck"]
+    command: ["-follow", "-chains", "${BLOCK_MONITOR_CHAINS:-11155111,84532,421614,2017}", "-metrics-addr", ":9464"]
+    env_file: ["${BLOCK_MONITOR_ENV:?file with the RPC addresses of the chains, by the names at the head of this file}"]
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9464/metrics"] # the image's own check asks the API's port
+      interval: 60s
+      timeout: 10s
+      retries: 3
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: 20m, max-file: "3" } }
+    networks: [monitoring]
+networks:
+  monitoring:
+    external: true
+    name: ${BLOCK_MONITOR_NETWORK:?the network Prometheus is on}

@@ -44,6 +44,7 @@ type BulkHandlers struct {
 	exportMu        sync.RWMutex
 	maxExportSize   int
 	startTime       time.Time
+	kernelPayments  *Viewer // nil: not known here
 }
 
 // BulkHandlersConfig contains configuration for bulk handlers
@@ -126,6 +127,8 @@ type ExportJob struct {
 	CreatedAt      time.Time              `json:"created_at"`
 	CompletedAt    *time.Time             `json:"completed_at,omitempty"`
 	ExpiresAt      time.Time              `json:"expires_at"`
+
+	caller *Principal // who asked, and so what the job may read of the kernel payments; nil: not known
 }
 
 // BulkExportRequest represents a bulk export request
@@ -212,6 +215,13 @@ func (h *BulkHandlers) HandleBulkExport(w http.ResponseWriter, r *http.Request) 
 		h.writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to estimate export size")
 		return
 	}
+	kernel, err := h.kernelExports(ctx, &req)
+	if err != nil {
+		h.logger.Printf("Error reading the kernel payments: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
+	estimatedCount += len(kernel)
 
 	// Create export job
 	jobID := uuid.New()
@@ -223,6 +233,10 @@ func (h *BulkHandlers) HandleBulkExport(w http.ResponseWriter, r *http.Request) 
 		TotalCount: estimatedCount,
 		CreatedAt:  time.Now(),
 		ExpiresAt:  time.Now().Add(24 * time.Hour), // Expire after 24 hours
+	}
+
+	if p, ok := PrincipalFrom(ctx); ok {
+		job.caller = &p
 	}
 
 	h.exportMu.Lock()
@@ -238,6 +252,18 @@ func (h *BulkHandlers) HandleBulkExport(w http.ResponseWriter, r *http.Request) 
 		EstimatedCount: estimatedCount,
 		Message:        "Export job created and queued for processing",
 	})
+}
+
+// job is an export for whom may have it. It holds what its caller may see of the kernel payments, and its count tells of them, so for any other user there is none.
+func (h *BulkHandlers) job(ctx context.Context, id uuid.UUID) (*ExportJob, bool) {
+	h.exportMu.RLock()
+	defer h.exportMu.RUnlock()
+	job, ok := h.exportJobs[id]
+	if ok && !all(ctx) {
+		p, _ := PrincipalFrom(ctx)
+		ok = job.caller != nil && *job.caller == p
+	}
+	return job, ok
 }
 
 // HandleGetExportStatus handles GET /api/v1/proofs/bulk/export/{job_id}
@@ -257,9 +283,7 @@ func (h *BulkHandlers) HandleGetExportStatus(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	h.exportMu.RLock()
-	job, ok := h.exportJobs[jobID]
-	h.exportMu.RUnlock()
+	job, ok := h.job(r.Context(), jobID)
 
 	if !ok {
 		h.writeError(w, http.StatusNotFound, "JOB_NOT_FOUND", fmt.Sprintf("No export job found with ID: %s", jobID))
@@ -287,9 +311,7 @@ func (h *BulkHandlers) HandleDownloadExport(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	h.exportMu.RLock()
-	job, ok := h.exportJobs[jobID]
-	h.exportMu.RUnlock()
+	job, ok := h.job(r.Context(), jobID)
 
 	if !ok {
 		h.writeError(w, http.StatusNotFound, "JOB_NOT_FOUND", fmt.Sprintf("No export job found with ID: %s", jobID))
@@ -726,6 +748,9 @@ func (h *BulkHandlers) processExportJob(job *ExportJob) {
 	// with a timeout so a runaway export query can't hang the goroutine forever.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	if job.caller != nil {
+		ctx = WithPrincipal(ctx, *job.caller)
+	}
 
 	// Update status to processing
 	h.exportMu.Lock()
@@ -744,6 +769,17 @@ func (h *BulkHandlers) processExportJob(job *ExportJob) {
 		h.exportMu.Unlock()
 		return
 	}
+
+	kernel, err := h.kernelExports(ctx, job.Request)
+	if err != nil {
+		h.exportMu.Lock()
+		job.Status = "failed"
+		job.Error = kernelUnavailableText
+		h.exportMu.Unlock()
+		h.logger.Printf("Export job %s: %v", job.JobID, err)
+		return
+	}
+	proofs, kernel = newest(proofs, kernel, job.Request.Limit)
 
 	// When attestations are requested, fetch them for ALL proofs in one query
 	// (keyed by proof_id) instead of issuing one query per proof (N+1).
@@ -769,9 +805,9 @@ func (h *BulkHandlers) processExportJob(job *ExportJob) {
 
 	switch job.Format {
 	case "csv":
-		h.writeCSVExport(gzWriter, proofs, job, attByProof)
+		h.writeCSVExport(gzWriter, proofs, kernel, job, attByProof)
 	default:
-		h.writeJSONLinesExport(gzWriter, proofs, job, attByProof)
+		h.writeJSONLinesExport(gzWriter, proofs, kernel, job, attByProof)
 	}
 
 	gzWriter.Close()
@@ -780,7 +816,7 @@ func (h *BulkHandlers) processExportJob(job *ExportJob) {
 	h.exportMu.Lock()
 	job.FileData = buf.Bytes()
 	job.FileSizeBytes = int64(len(job.FileData))
-	job.ProcessedCount = len(proofs)
+	job.ProcessedCount = len(proofs) + len(kernel)
 	job.Status = "completed"
 	completedAt := time.Now()
 	job.CompletedAt = &completedAt
@@ -789,7 +825,7 @@ func (h *BulkHandlers) processExportJob(job *ExportJob) {
 	h.logger.Printf("Export job %s completed: %d proofs, %d bytes", job.JobID, len(proofs), job.FileSizeBytes)
 }
 
-func (h *BulkHandlers) writeJSONLinesExport(w io.Writer, proofs []database.ProofArtifact, job *ExportJob, attByProof map[uuid.UUID][]database.ProofAttestation) {
+func (h *BulkHandlers) writeJSONLinesExport(w io.Writer, proofs []database.ProofArtifact, kernel []kernelExport, job *ExportJob, attByProof map[uuid.UUID][]database.ProofAttestation) {
 	encoder := json.NewEncoder(w)
 
 	for _, proof := range proofs {
@@ -814,9 +850,12 @@ func (h *BulkHandlers) writeJSONLinesExport(w io.Writer, proofs []database.Proof
 
 		encoder.Encode(record)
 	}
+	for _, k := range kernel {
+		encoder.Encode(k.record())
+	}
 }
 
-func (h *BulkHandlers) writeCSVExport(w io.Writer, proofs []database.ProofArtifact, job *ExportJob, attByProof map[uuid.UUID][]database.ProofAttestation) {
+func (h *BulkHandlers) writeCSVExport(w io.Writer, proofs []database.ProofArtifact, kernel []kernelExport, job *ExportJob, attByProof map[uuid.UUID][]database.ProofAttestation) {
 	csvWriter := csv.NewWriter(w)
 	defer csvWriter.Flush()
 
@@ -828,6 +867,9 @@ func (h *BulkHandlers) writeCSVExport(w io.Writer, proofs []database.ProofArtifa
 	}
 	if job.Request.IncludeAttestations {
 		header = append(header, "attestation_count", "quorum_met")
+	}
+	if h.kernelPayments != nil {
+		header = append(header, kernelColumns...)
 	}
 	csvWriter.Write(header)
 
@@ -859,7 +901,13 @@ func (h *BulkHandlers) writeCSVExport(w io.Writer, proofs []database.ProofArtifa
 			record = append(record, strconv.FormatBool(validCount >= 3))
 		}
 
+		if h.kernelPayments != nil {
+			record = append(record, make([]string, len(kernelColumns))...)
+		}
 		csvWriter.Write(record)
+	}
+	for _, k := range kernel {
+		csvWriter.Write(k.csv(job.Request.IncludeAttestations))
 	}
 }
 

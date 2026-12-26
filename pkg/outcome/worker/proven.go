@@ -105,7 +105,14 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 	if t := x.headers[x.named[0]].Seconds; t != p.rule.Time {
 		return nil, held("providers_disagree", "the light client has time %d for the leg's header, Accumulate's nodes said %d", t, p.rule.Time)
 	}
-	err = x.each(func(s rules.Step) error {
+	a.Steps = &x.steps
+	return &x, x.wraps()
+}
+
+// wraps finds the ends of the wrapped steps.
+func (x *path) wraps() error {
+	x.wrapped = nil
+	return x.each(func(s rules.Step) error {
 		if s.Kind != "wrapped" {
 			return nil
 		}
@@ -113,8 +120,6 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 		x.wrapped = append(x.wrapped, to)
 		return err
 	})
-	a.Steps = &x.steps
-	return &x, err
 }
 
 // each goes over all steps of all paths, those in segment files too.

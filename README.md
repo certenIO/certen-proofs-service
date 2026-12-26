@@ -64,10 +64,10 @@ docker-compose up -d
 ### Manual Setup
 
 ```bash
-# Start PostgreSQL and apply the shared schema. It is owned by certen-validator
-# (db/migrations); this service never runs DDL and refuses to start without it.
+# Start PostgreSQL and apply the shared schema. It is owned by this repository
+# (lift/db/migrations); the service itself never runs DDL and refuses to start without it.
 psql -U postgres -c "CREATE DATABASE certen_proofs;"
-(cd ../certen-validator &&   DATABASE_URL="postgres://postgres@localhost:5432/certen_proofs?sslmode=disable"   go run ./cmd/schemamigrate)
+DATABASE_URL="postgres://postgres@localhost:5432/certen_proofs?sslmode=disable" go run ./cmd/schemamigrate
 
 # Build and run the API service
 go build -o proof-service ./cmd/proof-service
@@ -121,6 +121,16 @@ npm run dev
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/health` | Health check endpoint |
+| `GET` | `/metrics` | Requests by route and status, for Prometheus. Open without a login, by the same rule as `/health`; no label names a payment, an account or a caller |
+
+What an operator needs to know of the kernel payments stands at `/metrics` of the outcome worker, on its inner address `evidenceListen` (`:8092` in the examples), which is never
+published: `certen_outcome_*`, for legs by state and the age of the oldest open one, evidence files by finality level, the finality runner's last look at each chain, the days left of
+the finality pins, the writer's last entry, open claims and open corrections, and for each chain how its probe of the state proofs went, which is made at the start and then every six hours
+(`certen_outcome_state_proof_failures`, `certen_outcome_state_proof_checked_timestamp_seconds`). `certen_outcome_store_up 0` means that the numbers from the database are missing, and not that they
+are zero. Without `evidenceListen` the worker gives none.
+
+The proof explorer shows a kernel payment at `/kernel/<intent id or transaction hash>`. In compose its nginx passes only the three questions of that page on to the proofs service
+(`web/proof-explorer/nginx.conf`, tested by `web/proof-explorer/test/proxy.test.sh`); the pages of the old proofs need a service that is reached in another way.
 
 ## Configuration
 
@@ -138,13 +148,91 @@ npm run dev
 | `API_KEY_REQUIRED` | `false` | Require API keys for access |
 | `RATE_LIMIT_REQUESTS` | `100` | Requests per minute per client |
 | `DEVELOPMENT_MODE` | `false` | Enable relaxed validation |
+| `AUTH_REQUIRED` | - | `true` outside development, or the service does not start. In compose it is `PROOFS_AUTH_REQUIRED` of `.env` |
+| `PROOFS_SERVICE_TOKEN_SECRET_V1` | - | The secret that the gateway signs its requests with |
+| `FIREBASE_PROJECT_ID` | - | The project whose sign-in tokens are accepted |
+| `PROOF_V2_LARGE_SERVES_MAX` | _(built in)_ | How many large proof v2 documents are given at the same time, 1 at least |
+
+`docker-compose.yml` passes on only what stands there. The settings of the list above that it does not name (`API_HOST`, `API_KEY_REQUIRED`, `RATE_LIMIT_REQUESTS`) are for a
+service that is started without it. `cmd/proof-service/settings_test.go` fails when the program reads a setting that compose neither passes on nor is meant to leave out.
+
+#### Kernel payments and identities
+
+These parts are off until they are set. The service starts without them and says so in one line of its log, `Off: ...`, with the setting that each one wants. In compose the
+values come from `.env`; then `docker compose up -d proof-service`.
+
+| Variable | Example | Description |
+|----------|---------|-------------|
+| `OUTCOME_DATABASE_URL` | `postgres://outcome_reader:PASSWORD@certen-postgres:5432/certen_outcomes?sslmode=disable` | The outcome worker's database, with a login that only reads. Turns on kernel payments: their lifecycle, and whose they are |
+| `OUTCOME_EVIDENCE_URL` | `http://vr-outcome:8092` | The outcome worker's inner address (its `evidenceListen`), for the evidence files. Needs `OUTCOME_DATABASE_URL`; the service does not start with this one alone |
+| `PROOF_REQUESTS` | `on` | This service ends proof requests. Only when the validators' own fulfiller has stopped. Needs `OUTCOME_DATABASE_URL`. Every other word than `on` stops the start |
+| `PROOF_REQUEST_ON_DEMAND_DEADLINE` | `30m` | How long a request on demand may wait before it fails; empty is 30 minutes, 1 minute at least |
+| `PROOF_REQUEST_CADENCE_DEADLINE` | `24h` | The same for one on cadence; empty is 24 hours |
+| `IDENTITY_DATABASE_URL` | `postgres://identity:PASSWORD@certen-postgres:5432/certen_identity?sslmode=disable` | Where the proven identities are kept. The login owns the database. Once, before the first start: `docker compose run --rm identity-migrate`. Which identities a signed-in user has proven; without it a user sees no kernel payment, and only the gateway does |
+| `IDENTITY_ACCUMULATE_NODES` | `'[{"operator":"one","api":"https://one.example/v3"},{"operator":"two","api":"https://two.example/v3"}]'` | The nodes that say whether a key is on an identity's page, of two operators at least. Set together with `IDENTITY_DATABASE_URL` or not at all. In `.env` in single quotes |
+| `IDENTITY_ONE_OPERATOR_NETWORK` | `DevNet` | Only on a test network that one operator runs: the name that its nodes give (Kermit gives `DevNet`). Then nodes of one operator are enough. Refused for the main network |
+
+The host names of the examples have to be known on the network of this service, `certen-validators_certen-net`. The outcome worker has to be on it too, by that name.
+
+### The block-proof monitor
+
+It proves every new final block of each settlement chain as a payment in it would be proven, and says when one cannot be. It is off until these steps are taken, on the host:
+
+```
+# 1. In this repository: the image, and the file with the RPC addresses. Two different hosts at least for each chain; further ones stand after the first, with commas.
+docker build -t certen-block-monitor .
+install -m 600 /dev/null ../block-monitor.env
+#    Write into ../block-monitor.env, with the addresses of your providers:
+#      ETHEREUM_SEPOLIA_RPC_URL=https://...
+#      ETHEREUM_SEPOLIA_URL_FALLBACKS=https://...,https://...
+#      BASE_SEPOLIA_RPC_URL=https://...
+#      BASE_SEPOLIA_URL_FALLBACKS=https://...
+#      ARBITRUM_SEPOLIA_RPC_URL=https://...
+#      ARBITRUM_SEPOLIA_URL_FALLBACKS=https://...
+#      TELCOIN_ADIRI_RPC_URL=https://...
+#      TELCOIN_ADIRI_URL_FALLBACKS=https://...
+
+# 2. Start it. The older monitor of the validators' image has the same container name, and has to be stopped and removed before.
+BLOCK_MONITOR_IMAGE=certen-block-monitor BLOCK_MONITOR_NETWORK=certen-validators_certen-net BLOCK_MONITOR_ENV=../block-monitor.env \
+  docker compose -f docker-compose.block-monitor.yml up -d
+docker logs certen-block-proof-monitor    # "following chain 11155111 through [...]", and so for each chain
+
+# 3. In the gateway's repository: let Prometheus watch it. Without this step no alert speaks of it.
+install -m 644 monitoring/prometheus/targets/block-proof-monitor.yml.example monitoring/prometheus/targets/block-proof-monitor.yml
+```
 
 ### Database Schema
 
-This service owns no schema. `certen_proofs` is shared with the validators, and its one migration stream
-lives in `certen-validator` (`db/migrations`, applied by `schemamigrate` or `validator migrate up` during
-the validator deploy). At startup the service checks `certen_schema_history` for every migration in
+This repository owns the shared schema of `certen_proofs` (VR C14 WP3). Its one migration stream is
+`lift/db/migrations`, applied by `cmd/schemamigrate` (the `schema-migrate` one-shot in `docker-compose.yml`) before
+the API and before the validators roll. `certen-validator` keeps a byte-identical copy in `db/migrations` and only
+verifies it; `cmd/schemamigrate/owner_test.go` (with `CERTEN_VALIDATOR_DIR`) fails when the copy differs.
+`lift/db/OWNERS.tsv` names, for every table, its owner after the validators retire or the label `archive`.
+A new migration: add the file and its `owned` row in `lift/PROVENANCE.tsv`, update the approved fingerprint of each reviewed
+PostgreSQL major (`lift/db/schema.fingerprint` for 15, `lift/db/schema.pg16.fingerprint` for 16; any other major is refused by name),
+deploy and run schemamigrate, then copy the file to the validator. At startup the API service checks `certen_schema_history` for every migration in
 `database.RequiredSchema`, by version and SHA-256, and exits if any is missing or different.
+
+Messages to the gateway. `tools/gateway-replay/run.sh`, with `CERTEN_GATEWAY_DIR` (a checkout of the gateway, only read) and `GATEWAY_DATABASE_URL`
+(a PostgreSQL for a throwaway database), sends the outcome worker's real messages to the gateway's own route, twice. Without them it says
+`NOT RUN` and ends with 2.
+
+Roles. `schemamigrate -setup-roles`, run once as a superuser after the first apply, with `CERTEN_MIGRATOR_PASSWORD`
+and `CERTEN_RUNTIME_PASSWORD` set (sent to the server as SCRAM verifiers, never as text), creates `certen_migrator`
+(owns every relation, routine and type of schema `public`) and `certen_runtime` (rows of every table and its sequences,
+`certen_schema_history` read-only; no CREATE, ALTER, DROP, TRUNCATE, grant option, role or database attribute; for the
+validators and the API). Each step holds one object's lock, under `-lock-timeout` (0.5 s), and is tried again until
+`-lock-deadline`; views move after their tables. An apply refuses, before writing, the runtime login by name and any
+login that does not own the schema; a superuser is admitted and, once the migrator role exists, acts as it.
+`-remove-roles` is the way back. The runtime role's rights are declared state: rights are changed by a migration,
+never by hand; every apply as the migrator restores the declared grants ("certen_runtime's rights set on every relation
+of public (declared grants restored)"), with or without a pending migration. Roles belong to the server, ownership and
+grants to each database: in a database the migrator owns nothing in (a new one, or a restore taken without the roles)
+a superuser applies as itself and is told to run `-setup-roles` there (passwords may be left out); a database where
+setup stopped half way refuses every apply until `-setup-roles` completes.
+A hand-made membership of either role, or CREATE on schema public for the runtime role, makes every apply refuse by name; `-setup-roles` clears it. `cmd/schemamigrate/roles_pg_test.go` proves all of it on PostgreSQL 15 and 16 and plans
+every SQL statement of this service and of the validators under the runtime login. Until the owner switches the logins,
+the migrator is today's superuser.
 
 `TestRepositorySQLPreparesAgainstSharedSchema` prepares every SQL statement in this service against a
 database migrated to that point (`CERTEN_TEST_DB`). Raise `RequiredSchema` only together with a green run

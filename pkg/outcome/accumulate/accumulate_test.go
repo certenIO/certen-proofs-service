@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -92,6 +93,9 @@ func TestRead(t *testing.T) {
 		}
 		if raw, err := Transaction(context.Background(), []Node{{"none", "http://127.0.0.1:1", nil}, good}, hash); err != nil || !bytes.Equal(raw, r.Transaction) {
 			t.Errorf("the transaction alone: %v", err)
+		}
+		if _, err := NoIntent(context.Background(), []Node{{"none", "http://127.0.0.1:1", nil}, good}, hash); err == nil {
+			t.Error("an intent is called none")
 		}
 		if _, err := Transaction(context.Background(), []Node{good}, [32]byte{1}); err == nil {
 			t.Error("another transaction than asked for")
@@ -226,6 +230,20 @@ func TestOpen(t *testing.T) {
 }
 
 // The header fields that kernel intents seldom have, as protocol/types_gen.go of Accumulate writes them.
+// The payload of a leg is the item behind the index, in its place.
+func TestPayload(t *testing.T) {
+	field := func(n byte, b string) string { return string([]byte{n, byte(len(b))}) + b }
+	tx := []byte(field(1, field(1, "acc://a.acme/b")) + field(2, "\x01\x05"+field(2, "\x01\x03"+field(2, "index")+field(2, "first")+field(2, "second"))))
+	for leg, want := range map[int]string{-1: "", 0: "first", 1: "second", 2: ""} {
+		if got, err := Payload(tx, leg); string(got) != want || (err != nil) != (want == "") {
+			t.Errorf("leg %d: %q %v", leg, got, err)
+		}
+	}
+	if _, err := Payload(tx[1:], 0); err == nil {
+		t.Error("the payload of what is no transaction")
+	}
+}
+
 func TestRareHeaderFields(t *testing.T) {
 	raw, err := encode(json.RawMessage(`{"header":{"principal":"acc://a.acme/b","initiator":"` + strings.Repeat("11", 32) + `","metadata":"0102",
 		"expire":{"atTime":"1970-01-01T00:01:05Z"},"holdUntil":{"minorBlock":300},"authorities":["acc://x.acme"]},
@@ -238,6 +256,56 @@ func TestRareHeaderFields(t *testing.T) {
 	want := "01" + hex.EncodeToString([]byte{byte(len(head) / 2)}) + head + "02" + "0b" + "0105" + "0205" + "01030201aa" + "0401"
 	if hex.EncodeToString(raw) != want {
 		t.Fatalf("\n%x\n%s", raw, want)
+	}
+}
+
+// testdata/data-write-hashes.json is the file of the same name of certen-approval-console: transactions with the hash that Accumulate's own code gives them, some of
+// them from Kermit. Of those that this package reads, each has to open under its hash; what it does not read, it has to refuse.
+func TestHashesOfAccumulate(t *testing.T) {
+	b, err := os.ReadFile("testdata/data-write-hashes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Vectors []struct {
+			Name, Hash  string
+			Transaction json.RawMessage
+		}
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	read := 0
+	for _, v := range f.Vectors {
+		var form struct {
+			Body struct {
+				Type    string
+				Scratch bool
+				Entry   struct{ Type string }
+			}
+		}
+		if err := json.Unmarshal(v.Transaction, &form); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := encode(v.Transaction)
+		var in Intent
+		if err == nil {
+			in, _, err = open(raw)
+		}
+		same := err == nil && hex.EncodeToString(in.TxHash[:]) == v.Hash
+		if ours := form.Body.Type == "writeData" && form.Body.Entry.Type == "doubleHash" && !form.Body.Scratch; !ours {
+			if same {
+				t.Errorf("%s: taken for a kept double hash entry", v.Name)
+			}
+			continue
+		}
+		read++
+		if !same {
+			t.Errorf("%s: %x %v, want %s", v.Name, in.TxHash, err, v.Hash)
+		}
+	}
+	if read < 15 {
+		t.Fatalf("only %d of %d transactions are of the form that this package reads", read, len(f.Vectors))
 	}
 }
 

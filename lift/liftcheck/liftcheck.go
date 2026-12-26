@@ -20,7 +20,23 @@ const File = "PROVENANCE.tsv"
 const (
 	Copy    = "copy"    // the whole source file; only the module path prefix differs
 	Extract = "extract" // whole declarations of the source file, their text unchanged
+	// Owned is a file of the shared schema catalog, which this repository owns (VR C14 WP3). It is not lifted: tools/lift
+	// leaves it alone, and the validator's db/migrations is the copy, checked against it. Its bytes are pinned like any
+	// other row. The origin columns name the validator file it began as, or are all empty for a file that began here.
+	Owned = "owned"
 )
+
+// OwnedPath reports whether a path of the lift tree is part of the schema catalog: a migration file directly under
+// db/migrations, or one of the fingerprints of db/: the approved one of each reviewed PostgreSQL major (15, 16) and the
+// adoption baseline.
+func OwnedPath(p string) bool {
+	switch p {
+	case "db/schema.fingerprint", "db/schema.pg16.fingerprint", "db/baseline.fingerprint":
+		return true
+	}
+	name, ok := strings.CutPrefix(p, "db/migrations/")
+	return ok && !strings.Contains(name, "/") && strings.HasSuffix(name, ".sql")
+}
 
 const liftModule = "github.com/certen/proofs-service/lift/"
 

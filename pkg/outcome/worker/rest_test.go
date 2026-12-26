@@ -941,3 +941,38 @@ func TestCursorOnAdiri(t *testing.T) {
 		t.Errorf("%+v", s)
 	}
 }
+
+// At a rate at which a leg takes several times the time of a round it is late, and it is not lost: the round stands while it waits for its turn at the nodes, and the
+// report does not grow old.
+func TestASlowRateLosesNoLeg(t *testing.T) {
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x := w.worker(nil)
+	w.onAccumulate(x)
+	if err := x.Store.AddLeg(ctx, w.leg(cfdc, cfdcTime)); err != nil {
+		t.Fatal(err)
+	}
+	const rate, whole = 8, 2 * time.Second
+	if err := x.Chains[base].Rate(rate); err != nil {
+		t.Fatal(err)
+	}
+	var said []string
+	x.Log = func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }
+	began := time.Now()
+	if err := x.round(ctx, x.Chains[base], whole); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(began)
+	if all := strings.Join(said, "\n"); !strings.Contains(all, "chain 84532: requestsPerSecond is low for the work: this round has waited 2s") || !strings.Contains(all, "1 of its 1 legs are not looked at yet") {
+		t.Errorf("nobody hears that the rate is low: %s", all)
+	}
+	is, err := x.Store.State(ctx, w.leg(cfdc, cfdcTime).Key)
+	if err != nil || is.Phase != store.Built && is.Phase != store.Verified {
+		t.Fatalf("after %s: %+v %v", took, is, err)
+	}
+	if took <= whole {
+		t.Fatalf("the round took %s only, so this shows nothing", took)
+	}
+	t.Logf("one round of %s took %s", whole, took)
+}

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
 )
 
 // ProofType classifies the type of proof artifact
@@ -1169,6 +1171,12 @@ type IntentSummary struct {
 	// Timestamps
 	CreatedAt       time.Time  `json:"created_at" db:"created_at"`
 	CreatedAtClient *time.Time `json:"created_at_client,omitempty" db:"created_at_client"`
+
+	// KernelLegs are the legs of a kernel payment, each with its state, whether it is proven and, only then, the hash of its evidence.
+	KernelLegs []lifecycle.Leg `json:"kernel_legs,omitempty"`
+
+	// SortStatus is what a list by status is ordered by: the status before the lifecycle's word took its place.
+	SortStatus string `json:"-"`
 }
 
 // IntentProofDetails is the full proof detail for an intent

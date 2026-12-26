@@ -14,7 +14,6 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
-	"github.com/certen/proofs-service/pkg/outcome/rules"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
@@ -365,7 +364,7 @@ func TestPayloadTooMany(t *testing.T) {
 	}
 }
 
-// On Adiri the node alone says that a leg ran. The customer hears of it at once, and that it is final only when the committee has signed.
+// On Adiri the node alone says that a leg ran. The customer hears of it at once, and the outcome only when the committee has signed.
 func TestFinalOnlyWithTheCertificate(t *testing.T) {
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
 	x.Chains[base] = x.Chains[chain.Adiri]
@@ -384,7 +383,7 @@ func TestFinalOnlyWithTheCertificate(t *testing.T) {
 			if err := json.Unmarshal(p.Body, &m); err != nil {
 				t.Fatal(err)
 			}
-			if m.Phase == "seen" && (m.Outcome != rules.Executed || m.ExecuteTx == "") {
+			if m.Phase == "seen" && (m.Outcome != "" || m.Final || m.ExecuteTx == "") {
 				t.Errorf("%s", p.Body)
 			}
 			if out += " " + m.Phase + m.HoldReason; m.Final {
@@ -402,7 +401,7 @@ func TestFinalOnlyWithTheCertificate(t *testing.T) {
 	if s := judge(t, x, l); s.Phase != store.Built {
 		t.Fatalf("%+v", s)
 	}
-	if got := said(); got != "seen heldawaiting_committee seen! observed evidence_built" {
+	if got := said(); got != "seen heldawaiting_committee held observed evidence_built" {
 		t.Error("after it:", got)
 	}
 }

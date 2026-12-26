@@ -1,6 +1,7 @@
 package status
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -78,8 +79,8 @@ func TestNews(t *testing.T) {
 		"the same, and held":            {[]store.State{likelyHeld}, "held:state_pending"},
 		"held with a likely answer":     {[]store.State{held("state_pending")}, "seen held:state_pending"},
 		"the same hold in a row":        {[]store.State{held("log_gap"), held("log_gap")}, "seen held:log_gap"},
-		"its block is not certain yet":  {[]store.State{soon, soon, ran}, "seen held:awaiting_committee seen! observed evidence_built"},
-		"it was certain before":         {[]store.State{held("log_gap"), soon}, "seen! held:log_gap held:awaiting_committee"},
+		"its block is not certain yet":  {[]store.State{soon, soon, ran}, "seen held:awaiting_committee observed evidence_built"},
+		"it was certain before":         {[]store.State{held("log_gap"), soon}, "seen held:log_gap held:awaiting_committee"},
 		"a hold that ends":              {[]store.State{held("log_gap"), {}, {}, held("log_gap")}, "seen held:log_gap held: held:log_gap"},
 		"another hold between":          {[]store.State{held("log_gap"), held("state_pending"), held("log_gap")}, "seen held:log_gap held:state_pending held:log_gap"},
 		"held, then built":              {[]store.State{held("log_gap"), ran, ran, verified}, "seen held:log_gap observed evidence_built verified"},
@@ -103,8 +104,8 @@ func TestNews(t *testing.T) {
 				name, _ := m["holdReason"].(string)
 				phase += ":" + name
 			}
-			if m["final"] == true && strings.Contains(x.want, "!") {
-				phase += "!"
+			if phase == "seen" && (m["final"] != nil || m["outcome"] != nil || m["reason"] != nil || m["executeTx"] == nil) {
+				t.Errorf("%s: an outcome is told before its evidence is built: %s", name, p.Body)
 			}
 			got = append(got, phase)
 			if dir := os.Getenv("OUTCOME_DUMP"); dir != "" {
@@ -121,7 +122,7 @@ func TestNews(t *testing.T) {
 	all, _ := s.WaitingPushes(ctx)
 	whole := `"legIndex":1,"legCount":2,"chainId":84532,"kernel":"0x` + strings.Repeat("5a", 20) + `","kind":"EXECUTE","payloadHash":"0xab` + strings.Repeat("0", 62) + `","notAfter":1797811199,`
 	for i, want := range []string{
-		`{"txHash":"` + strings.Repeat("aa", 32) + `",` + whole + `"phase":"seen","final":true,"outcome":"executed","blockNumber":42,"blockHash":"` + hash("b1") + `","executeTx":"` + hash("c1") + `"}`,
+		`{"txHash":"` + strings.Repeat("aa", 32) + `",` + whole + `"phase":"seen","blockNumber":42,"blockHash":"` + hash("b1") + `","executeTx":"` + hash("c1") + `"}`,
 		`{"txHash":"` + strings.Repeat("aa", 32) + `",` + whole + `"phase":"observed","outcome":"executed","blockNumber":42,"blockHash":"` + hash("b1") + `","executeTx":"` + hash("c1") + `"}`,
 		`{"txHash":"` + strings.Repeat("aa", 32) + `",` + whole + `"phase":"evidence_built","outcome":"executed","blockNumber":42,"blockHash":"` + hash("b1") + `","executeTx":"` + hash("c1") +
 			`","evidenceSha256":"` + strings.Repeat("e1", 32) + `"}`,
@@ -134,6 +135,51 @@ func TestNews(t *testing.T) {
 }
 
 // The gateway reads the numbers of JSON as JavaScript does. It refuses a window that ends at 2^53 or later, so nothing is sent.
+// Phase 9 is told with the transaction of the entry, which is all of it that the gateway takes, and every message of before keeps its bytes.
+func TestNewsOfTheEntry(t *testing.T) {
+	at := func(phase string) store.State {
+		s := ran
+		if s.Phase = phase; phase == store.Written {
+			s.EntryHash, s.EntryTx, s.EntryPosition = hash("d1"), hash("d2"), 9
+		}
+		return s
+	}
+	waits := at(store.Held)
+	waits.Hold = store.SubmitUnknown
+	for name, x := range map[string]struct {
+		states []store.State
+		want   string
+	}{
+		"written":                {[]store.State{ran, at(store.Verified), at(store.Writing), at(store.Written)}, "seen observed evidence_built verified writing written"},
+		"it stood there already": {[]store.State{ran, at(store.Verified), at(store.Written)}, "seen observed evidence_built verified written"},
+		"it was sent a second time": {[]store.State{ran, at(store.Verified), at(store.Writing), waits, at(store.Verified), at(store.Writing), at(store.Written)},
+			"seen observed evidence_built verified writing held:submit_unknown held: written"},
+	} {
+		s := store.NewMemory()
+		put(t, s, leg("aa"), x.states...)
+		all, _ := s.Pushes(ctx, leg("aa").Key)
+		var got []string
+		for _, p := range all {
+			var m map[string]any
+			if err := json.Unmarshal(p.Body, &m); err != nil {
+				t.Fatal(err)
+			}
+			phase := m["phase"].(string)
+			if phase == store.Held {
+				name, _ := m["holdReason"].(string)
+				phase += ":" + name
+			}
+			if want := map[bool]any{true: strings.Repeat("d2", 32), false: nil}[phase == store.Written]; m["entryTx"] != want {
+				t.Errorf("%s: entryTx %v in %s", name, m["entryTx"], p.Body)
+			}
+			got = append(got, phase)
+		}
+		if strings.Join(got, " ") != x.want {
+			t.Errorf("%s: %s", name, strings.Join(got, " "))
+		}
+	}
+}
+
 func TestNoNumberThatTheGatewayCannotRead(t *testing.T) {
 	far := []derivation.Leg{{}, legs[1]}
 	for at, want := range map[uint64]int{MaxNumber: 3, MaxNumber + 1: 0} {
@@ -200,7 +246,7 @@ func TestSender(t *testing.T) {
 		alarms               int
 	}{
 		"all taken":                   {nil, a + "," + b, "", "", 0},
-		"a conflict is the end":       {map[string]int{"aa observed": 409}, "aa seen,aa observed," + b, "", "", 1},
+		"one that is refused":         {map[string]int{"aa observed": 409}, a + "," + b, "", "", 1},
 		"one that is not understood":  {map[string]int{"aa seen": 400}, "aa seen," + b, "", a, 1},
 		"one that breaks the gateway": {map[string]int{"aa observed": 500}, "aa seen,aa observed," + b, "", "aa observed,aa evidence_built", 0},
 		"the credential is not taken": {map[string]int{"aa seen": 401, "bb observed": 401}, "aa seen,bb observed", "", a + "," + b, 0},
@@ -232,7 +278,7 @@ func TestSender(t *testing.T) {
 					t.Fatalf("pass %d: %s, %d alarms", i+1, got, alarms)
 				}
 			}
-			if name == "a conflict is the end" {
+			if name == "one that is refused" {
 				if list, _ := s.Alarms(ctx); len(list) != 1 || list[0].Kind != "other_facts" {
 					t.Errorf("nobody is called for it any more: %v", list)
 				}
@@ -422,5 +468,56 @@ func TestPayments(t *testing.T) {
 		if _, err := Payments(x[0], x[1]); err == nil {
 			t.Error(x)
 		}
+	}
+}
+
+// Until its evidence is built the outcome of a leg may still be another one. So `seen` has none, and the gateway never holds one that a later message contradicts.
+func TestNoOutcomeBeforeItsEvidence(t *testing.T) {
+	at := func(tx, block string) store.State {
+		s := ran
+		s.Phase, s.Evidence, s.Tx, s.BlockHash = store.Observed, "", hash(tx), hash(block)
+		return s
+	}
+	for name, x := range map[string]struct {
+		states []store.State
+		want   string
+	}{
+		"and then it did not run":          {[]store.State{at("c1", "b1"), not}, "seen c1 b1, observed not_executed, evidence_built not_executed"},
+		"and then in another transaction":  {[]store.State{at("c1", "b1"), at("c2", "b3"), ran}, "seen c1 b1, seen c2 b3, seen c1 b1, observed executed, evidence_built executed"},
+		"to and fro between two blocks":    {[]store.State{at("c1", "b1"), at("c1", "b3"), at("c1", "b1"), at("c1", "b1")}, "seen c1 b1, seen c1 b3, seen c1 b1"},
+		"to and fro, and nothing is known": {[]store.State{at("c1", "b1"), {}, at("c1", "b1")}, "seen c1 b1"},
+	} {
+		s := store.NewMemory()
+		put(t, s, leg("aa"), x.states...)
+		all, _ := s.Pushes(ctx, leg("aa").Key)
+		var got []string
+		for _, p := range all {
+			var m struct{ Phase, Outcome, ExecuteTx, BlockHash string }
+			if err := json.Unmarshal(p.Body, &m); err != nil {
+				t.Fatal(err)
+			}
+			if m.Phase == "seen" {
+				if m.Outcome = m.ExecuteTx[2:4] + " " + m.BlockHash[2:4]; bytes.Contains(p.Body, []byte("final")) || bytes.Contains(p.Body, []byte("utcome")) {
+					t.Errorf("%s: %s", name, p.Body)
+				}
+			}
+			got = append(got, m.Phase+" "+m.Outcome)
+		}
+		if strings.Join(got, ", ") != x.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	// An older version has told an outcome with it. The same block is no news then.
+	s := store.NewMemory()
+	if err := s.AddLeg(ctx, leg("aa")); err != nil {
+		t.Fatal(err)
+	}
+	first := at("c1", "b1")
+	if err := s.SetState(ctx, leg("aa").Key, first, []byte(`{"phase":"seen","final":true,"outcome":"executed","blockNumber":42,"blockHash":"`+hash("b1")+`","executeTx":"`+hash("c1")+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := s.Pushes(ctx, leg("aa").Key)
+	if news, err := News(leg("aa"), legs, first, before); err != nil || len(news) != 0 {
+		t.Fatalf("%s %v", news, err)
 	}
 }

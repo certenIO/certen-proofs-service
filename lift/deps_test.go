@@ -137,15 +137,42 @@ func TestNothingTheWorkerIsMadeOfNeedsAValidator(t *testing.T) {
 	}
 }
 
+// anotherRepository says that a folder directly under the root holds the Go module of another repository: CI checks certen-validator out there (schema.yml).
+// The other modules of this repository (the simulator's tests, the genesis tool) are read like everything else in it.
+func anotherRepository(root, dir string) bool {
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || rel == "." || strings.ContainsRune(rel, filepath.Separator) {
+		return false
+	}
+	name := func(dir string) string {
+		b, _ := os.ReadFile(filepath.Join(dir, "go.mod"))
+		line, _, _ := strings.Cut(string(b), "\n")
+		return strings.TrimSpace(strings.TrimPrefix(line, "module "))
+	}
+	module := name(dir)
+	return module != "" && !strings.HasPrefix(module+"/", name(root)+"/")
+}
+
 // go list leaves out files behind a build tag; their own imports are read from the source.
 func TestNoFileBehindABuildTagNeedsAValidator(t *testing.T) {
-	files := 0
-	err := filepath.WalkDir("..", func(p string, d fs.DirEntry, err error) error {
+	files, bad := readImports(t, "..")
+	for _, b := range bad {
+		t.Error(b)
+	}
+	if files < 500 {
+		t.Fatalf("only %d files read", files)
+	}
+}
+
+// readImports gives how many Go files of the repository at root it read, and each import that breaks the rule.
+func readImports(t *testing.T, root string) (files int, bad []string) {
+	t.Helper()
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if n := d.Name(); n == "testdata" || n == "node_modules" || n == ".git" {
+			if n := d.Name(); n == "testdata" || n == "node_modules" || n == ".git" || anotherRepository(root, p) {
 				return fs.SkipDir
 			}
 			return nil
@@ -153,7 +180,7 @@ func TestNoFileBehindABuildTagNeedsAValidator(t *testing.T) {
 		if !strings.HasSuffix(p, ".go") {
 			return nil
 		}
-		rel, _ := filepath.Rel("..", filepath.Dir(p))
+		rel, _ := filepath.Rel(root, filepath.Dir(p))
 		pkg := goPackage{ImportPath: "github.com/certen/proofs-service/" + filepath.ToSlash(rel)}
 		if usesValidatorVerifier[pkg.ImportPath] {
 			return nil
@@ -168,15 +195,40 @@ func TestNoFileBehindABuildTagNeedsAValidator(t *testing.T) {
 			pkg.Imports = append(pkg.Imports, s)
 		}
 		for _, b := range forbidden([]goPackage{pkg}) {
-			t.Errorf("%s: %s", p, b)
+			bad = append(bad, p+": "+b)
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if files < 500 {
-		t.Fatalf("only %d files read", files)
+	return files, bad
+}
+
+// The checkout of another repository in the workspace is not read. Everything of this one is, also a module of its own below the root.
+func TestTheSourceScanReadsThisRepositoryWhole(t *testing.T) {
+	root := t.TempDir()
+	for name, text := range map[string]string{
+		"go.mod":                           "module github.com/certen/proofs-service\n",
+		"pkg/a/a.go":                       "//go:build planted\n\npackage a\n\nimport _ \"github.com/cometbft/cometbft/crypto/ed25519\"\n",
+		"pkg/b/simtest/go.mod":             "module github.com/certen/proofs-service/pkg/b/simtest\n",
+		"pkg/b/simtest/b.go":               "package b\n\nimport _ \"github.com/certen/independant-validator/pkg/x\"\n",
+		"own/go.mod":                       "module github.com/certen/proofs-service/own\n",
+		"own/c.go":                         "package c\n\nimport _ \"github.com/cometbft/cometbft/config\"\n",
+		"certen-validator/go.mod":          "module github.com/certen/independant-validator\n",
+		"certen-validator/pkg/d/d.go":      "package d\n\nimport _ \"github.com/cometbft/cometbft/config\"\n",
+		"certen-validator/lite/go.mod":     "module github.com/certen/independant-validator/lite\n",
+		"certen-validator/lite/pkg/e/e.go": "package e\n\nimport _ \"github.com/cometbft/cometbft/config\"\n",
+	} {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, []byte(text), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, bad := readImports(t, root)
+	got := strings.Join(bad, "\n")
+	if files != 3 || len(bad) != 3 || !strings.Contains(got, "a.go: ") || !strings.Contains(got, "b.go: ") || !strings.Contains(got, "c.go: ") {
+		t.Errorf("%d files read, want 3, and a breach in each:\n%s", files, got)
 	}
 }
 

@@ -1,0 +1,388 @@
+package finality
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/core/types"
+
+	lift "github.com/certen/proofs-service/lift/pkg/finality"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/outcome/worker"
+)
+
+// world is a chain of empty blocks, a library whose proofs are words, and a separate verifier that reads them.
+type world struct {
+	mu     sync.Mutex
+	t      *testing.T
+	store  *store.Memory
+	now    time.Time
+	levels []lift.Level
+	open   map[lift.Level]bool // what the chain allows by now
+	eta    time.Time
+	made   map[string]int
+	asked  int
+	blocks []uint64
+	refuse bool // the separate verifier does not believe the proofs
+	leg    store.Leg
+	is     store.State
+	own    []byte
+	row    *store.State // of the leg, when is and own are those of a corrected outcome
+}
+
+func header(n uint64) *types.Header {
+	return &types.Header{Number: new(big.Int).SetUint64(n), Difficulty: new(big.Int)}
+}
+
+func word(b lift.BlockRef, l lift.Level) []byte {
+	return fmt.Appendf(nil, "%d %x %d", b.Number, b.Hash, l)
+}
+
+func (w *world) Levels(uint64) []lift.Level { return w.levels }
+func (w *world) Judge(b lift.BlockRef, l lift.Level, raw []byte) error {
+	if !bytes.Equal(raw, word(b, l)) {
+		return errors.New("it proves another thing")
+	}
+	return nil
+}
+func (w *world) Make(_ context.Context, h *types.Header, b lift.BlockRef, l lift.Level) ([]byte, *lift.PendingState, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.made[fmt.Sprint(b.Number, "/", uint8(l))]++
+	if h.Hash() != b.Hash || len(b.HeaderRLP) == 0 {
+		w.t.Error("a block without its header")
+	}
+	if !w.open[l] {
+		return nil, &lift.PendingState{Chain: b.Chain, NextLevel: l, Reason: "not_yet", ETA: w.eta}, nil
+	}
+	return word(b, l), nil, nil
+}
+
+func (w *world) rests(_ context.Context, file []byte, l store.Leg, s store.State) ([]worker.Rests, error) {
+	w.asked++
+	_, _, final, err := open(file, s.Evidence)
+	if err != nil || l.Key != w.leg.Key {
+		w.t.Fatal(err, l)
+	}
+	var out []worker.Rests
+	for _, n := range w.blocks {
+		r := worker.Rests{Role: "a block", Number: fmt.Sprint(n), Hash: header(n).Hash().Hex(), Basis: "caller", Level: 1}
+		for _, a := range final {
+			if a.Block == r.Hash && !w.refuse {
+				r.Basis, r.Level = "finality", max(r.Level, a.Level)
+			}
+		}
+		out = append(out, r)
+	}
+	for _, a := range final {
+		if !slices.ContainsFunc(out, func(r worker.Rests) bool { return r.Hash == a.Block }) {
+			return nil, fmt.Errorf("%w: finality_invalid", worker.ErrOther)
+		}
+	}
+	return out, nil
+}
+
+func begin(t *testing.T) *world {
+	t.Helper()
+	w := &world{t: t, store: store.NewMemory(), now: time.Unix(1797990000, 0), levels: []lift.Level{2, 3}, open: map[lift.Level]bool{}, made: map[string]int{}, blocks: []uint64{9, 5}}
+	core := []byte(`{"a":1}`)
+	w.own = []byte(`{"additions":[{"event":null,"format":"zkev-add/1","kind":"control"},{"format":"zkev-add/1","from":"1","kind":"hop","steps":[],"to":"2"}],"core":` + string(core) +
+		`,"format":"zkev-file/1","segments":[]}`)
+	w.leg = store.Leg{Key: store.Key{ChainID: 84532, Kernel: "0xab", Kind: 1, TxHash: "0xcd"}}
+	w.is = store.State{Phase: store.Verified, Status: "executed", Block: 9, Evidence: evidence.Hash(core), File: evidence.Hash(w.own)}
+	for _, err := range []error{w.store.AddLeg(ctx, w.leg), w.store.PutFile(ctx, w.is.File, w.own), w.store.SetState(ctx, w.leg.Key, w.is)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return w
+}
+
+func (w *world) keeper(build string) *Keeper {
+	return &Keeper{Store: w.store, Maker: w, Rests: w.rests, Build: build, Builders: 2, Log: w.t.Logf, Now: func() time.Time { return w.now },
+		Replaced: (&worker.Worker{Store: w.store, Log: w.t.Logf, Now: func() time.Time { return w.now }}).Replaced,
+		Header:   func(_ context.Context, _, n uint64) (*types.Header, error) { return header(n), nil }}
+}
+
+func (w *world) pass(k *Keeper) {
+	w.t.Helper()
+	if err := k.Pass(ctx); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// has checks the level of the row, and that the served file has it, holds the same core, and has its additions in order.
+func (w *world) has(level uint8) store.Finality {
+	w.t.Helper()
+	row, err := w.store.Finality(ctx, w.is.Evidence)
+	if err != nil || row.Level != level {
+		w.t.Fatalf("level %d, want %d; %+v %v", row.Level, level, row, err)
+	}
+	hash, err := w.store.Whole(ctx, w.is.Evidence)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	file, err := w.store.File(ctx, hash)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if level == 1 {
+		if !bytes.Equal(file, w.own) {
+			w.t.Fatal("the leg's own file is not served")
+		}
+		return row
+	}
+	f, others, final, err := open(file, w.is.Evidence)
+	if err != nil || len(others) != 2 || len(f.Additions) != len(others)+len(final) {
+		w.t.Fatal(err, len(others), len(final))
+	}
+	var order []string
+	for _, a := range f.Additions {
+		var x struct {
+			Kind, Block string
+			Level       int
+		}
+		if err := json.Unmarshal(a, &x); err != nil {
+			w.t.Fatal(err)
+		}
+		order = append(order, fmt.Sprint(x.Kind, x.Block, x.Level))
+	}
+	if !slices.IsSorted(order) || order[0] != "control0" || !strings.HasPrefix(order[len(order)-1], "hop") {
+		w.t.Fatalf("the order of the additions: %v", order)
+	}
+	rests, _ := w.rests(ctx, file, w.leg, w.is)
+	if err := short(rests, level); err != nil {
+		w.t.Fatal(err)
+	}
+	want := w.is
+	if w.row != nil {
+		want = *w.row
+	}
+	if is, _ := w.store.State(ctx, w.leg.Key); is != want {
+		w.t.Fatal("the leg's state has changed")
+	}
+	return row
+}
+
+func TestRisesWithTheChain(t *testing.T) {
+	w := begin(t)
+	k := w.keeper("one")
+	w.eta = w.now.Add(20 * time.Minute)
+	w.pass(k)
+	if row := w.has(1); !strings.Contains(row.Waits, "not_yet") {
+		t.Fatalf("nobody says for what it waits: %+v", row)
+	}
+	for range 10 { // it does not ask before the time that the chain needs
+		w.now = w.now.Add(time.Minute)
+		w.pass(k)
+	}
+	if w.made["9/2"] != 1 || w.made["9/3"] != 1 || w.asked != 1 {
+		t.Fatalf("asked too often: %v, the verifier %d times", w.made, w.asked)
+	}
+	w.open[2], w.now = true, w.now.Add(11*time.Minute)
+	w.pass(k)
+	w.has(2)
+	w.open[3], w.now = true, w.now.Add(6*time.Minute)
+	w.pass(k)
+	if row := w.has(3); row.Waits != "" || row.By != "one" {
+		t.Fatalf("%+v", row)
+	}
+	made, asked := len(w.made), w.asked
+	w.now = w.now.Add(time.Hour)
+	w.pass(k)
+	if len(w.made) != made || w.asked != asked {
+		t.Fatal("a finished leg is worked on")
+	}
+	if ok, err := Level3(w.store)(ctx, w.leg, w.is); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+}
+
+func TestOneBlockShortIsNoLevel(t *testing.T) {
+	w := begin(t)
+	w.open[2], w.open[3] = true, true
+	k := w.keeper("one")
+	was := k.Header
+	k.Header = func(c context.Context, id, n uint64) (*types.Header, error) {
+		if n == 5 {
+			return header(6), nil // the chain has another block there
+		}
+		return was(c, id, n)
+	}
+	w.pass(k)
+	w.has(1)
+	if ok, _ := Level3(w.store)(ctx, w.leg, w.is); ok {
+		t.Fatal("a level that one block does not have")
+	}
+}
+
+// A look counts when nothing of the chain failed, also while a proof is waited for. What failed counts until it is made.
+func TestALookWithoutAFault(t *testing.T) {
+	w := begin(t)
+	k := w.keeper("one")
+	var seen []uint64
+	k.Chains, k.Looked = []uint64{84532, 421614}, func(id uint64) { seen = append(seen, id) }
+	look := func(name string, after time.Duration, want ...uint64) {
+		t.Helper()
+		seen, w.now = nil, w.now.Add(after)
+		w.pass(k)
+		if !slices.Equal(seen, want) {
+			t.Errorf("%s: %v, want %v", name, seen, want)
+		}
+	}
+	w.eta = w.now.Add(time.Minute)
+	look("it waits for the chain", 0, 84532, 421614)
+	was := k.Header
+	k.Header = func(context.Context, uint64, uint64) (*types.Header, error) { return nil, errors.New("away") }
+	look("the chain is away", 10*time.Minute, 421614)
+	look("and nothing is due", time.Second, 421614)
+	k.Header, w.open[2], w.open[3] = was, true, true
+	rests := k.Rests
+	k.Rests = func(context.Context, []byte, store.Leg, store.State) ([]worker.Rests, error) {
+		return nil, errors.New("away")
+	}
+	look("the verifier is away", 10*time.Minute, 421614)
+	look("and nothing is asked", time.Second, 421614)
+	k.Rests, w.refuse = rests, true
+	look("the verifier refuses the file", 10*time.Minute, 421614)
+	look("and is not asked again yet", time.Second, 421614)
+	w.refuse = false
+	look("it is made", 10*time.Minute, 84532, 421614)
+	w.has(3)
+}
+
+func TestOnlyWhatTheSeparateVerifierConfirms(t *testing.T) {
+	w := begin(t)
+	w.open[2], w.open[3], w.refuse = true, true, true
+	k := w.keeper("one")
+	w.pass(k)
+	w.has(1)
+	if w.refuse = false; w.now.IsZero() {
+		t.Fatal()
+	}
+	w.pass(k)
+	w.has(1) // it is not asked again at once
+	w.now = w.now.Add(2 * time.Minute)
+	w.pass(k)
+	w.has(3)
+}
+
+func TestFoundAgainAfterACrash(t *testing.T) {
+	w := begin(t)
+	w.open[2] = true
+	w.pass(w.keeper("one"))
+	w.has(2)
+	w.open[3] = true
+	w.pass(w.keeper("one")) // nothing but the store is left
+	w.has(3)
+	if w.made["9/2"] != 1 {
+		t.Fatalf("a kept proof was made again: %v", w.made)
+	}
+}
+
+func TestWrongRowsAreFound(t *testing.T) {
+	for name, spoil := range map[string]func(w *world, row *store.Finality){
+		"level 3 without a file with it": func(w *world, r *store.Finality) { r.File = w.is.File },
+		"a file that is not there":       func(w *world, r *store.Finality) { r.File = evidence.Hash([]byte("no")) },
+		"another leg's file": func(w *world, r *store.Finality) {
+			f := []byte(`{"additions":[],"core":{},"format":"zkev-file/1","segments":[]}`)
+			_ = w.store.PutFile(ctx, evidence.Hash(f), f)
+			r.File = evidence.Hash(f)
+		},
+		"a list without blocks": func(w *world, r *store.Finality) { r.Blocks = nil },
+		"a level too high": func(w *world, r *store.Finality) {
+			own := bytes.Clone(w.own)
+			b := lift.BlockRef{Number: 9, Hash: header(9).Hash()}
+			f, _ := with(own, w.is.Evidence, []proof{{header(9).Hash().Hex(), 3, word(b, 3)}})
+			_ = w.store.PutFile(ctx, evidence.Hash(f), f)
+			r.File = evidence.Hash(f)
+		},
+		"a wrong list": func(w *world, r *store.Finality) {
+			*r = store.Finality{Core: r.Core, Level: 1, Blocks: []store.Block{{Hash: header(4).Hash().Hex(), Number: "4"}}}
+		},
+	} {
+		w := begin(t)
+		w.open[2], w.open[3] = true, true
+		w.pass(w.keeper("one"))
+		row := w.has(3)
+		spoil(w, &row)
+		if err := w.store.SetFinality(ctx, row); err != nil {
+			t.Fatal(name, err)
+		}
+		k := w.keeper("one")
+		for range 3 {
+			w.pass(k)
+			w.now = w.now.Add(3 * time.Minute)
+		}
+		t.Log(name)
+		w.has(3)
+	}
+}
+
+func TestAWrongKeptProofIsMadeAgain(t *testing.T) {
+	w := begin(t)
+	w.open[3], w.levels = true, []lift.Level{3}
+	if err := w.store.PutAddition(ctx, 84532, 9, header(9).Hash().Hex(), 3, []byte("nonsense")); err != nil {
+		t.Fatal(err)
+	}
+	w.pass(w.keeper("one"))
+	w.has(3)
+	if raw, _ := w.store.Addition(ctx, 84532, header(9).Hash().Hex(), 3); string(raw) == "nonsense" || w.made["9/3"] != 1 {
+		t.Fatal("a proof that does not hold was kept")
+	}
+}
+
+func TestAnotherBuildAsksAgain(t *testing.T) {
+	w := begin(t)
+	w.open[2], w.open[3] = true, true
+	w.pass(w.keeper("one"))
+	asked := w.asked
+	k := w.keeper("two")
+	w.pass(k)
+	row := w.has(3)
+	if w.asked <= asked || row.By != "two" {
+		t.Fatalf("%+v", row)
+	}
+	w.refuse = true
+	if _, err := w.store.Accepted(ctx, row.File); err != nil {
+		t.Fatal(err)
+	}
+	k = w.keeper("three")
+	w.pass(k)
+	w.refuse = false
+	w.has(1)
+	if _, err := w.store.Accepted(ctx, row.File); !errors.Is(err, store.ErrAbsent) {
+		t.Fatalf("a file that the separate verifier refuses is given: %v", err)
+	}
+}
+
+func TestUnfinishedLegsAreLeftAlone(t *testing.T) {
+	w := begin(t)
+	other := w.leg
+	other.TxHash = "0xee"
+	if err := errors.Join(w.store.AddLeg(ctx, other), w.store.SetState(ctx, other.Key, store.State{Phase: store.Built, Evidence: "0x1", File: "0x2"})); err != nil {
+		t.Fatal(err)
+	}
+	w.pass(w.keeper("one"))
+	if _, err := w.store.Finality(ctx, "0x1"); !errors.Is(err, store.ErrAbsent) {
+		t.Fatal("evidence that nobody has verified")
+	}
+}
+
+func TestTooLargeLeavesTheLowerLevelOut(t *testing.T) {
+	w := begin(t)
+	big := make([]byte, 16<<20)
+	if _, err := with(w.own, w.is.Evidence, []proof{{"0x01", 2, big}, {"0x01", 3, big}}); !errors.Is(err, errLarge) {
+		t.Fatal(err)
+	}
+}

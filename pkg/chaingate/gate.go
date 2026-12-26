@@ -148,7 +148,7 @@ func Open(ctx context.Context, c *Config) (*Gate, error) {
 		never: map[string]bool{}, lock: lock,
 		logf: func(f string, a ...interface{}) { log.Print(ethrpc.RedactText(fmt.Sprintf(f, a...))) }}
 	if err := g.open(ctx, c); err != nil {
-		lock.Close()
+		_ = unlock(lock)
 		return nil, err
 	}
 	return g, nil
@@ -272,7 +272,7 @@ func (g *Gate) Run(ctx context.Context) {
 	}
 	<-ctx.Done()
 	wg.Wait()
-	g.lock.Close()
+	_ = unlock(g.lock)
 }
 
 // RefusedError is an order the gate does not take, with a name for it.

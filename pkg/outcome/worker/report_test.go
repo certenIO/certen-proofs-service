@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
@@ -41,6 +42,13 @@ func TestReport(t *testing.T) {
 	one, two := new(Chain), new(Chain)
 	w.beats.Store(one, now.Add(-time.Minute))
 	w.beats.Store(two, now.Add(-time.Hour))
+	named := &Worker{Now: w.Now}
+	named.Beat("gate")
+	named.beats.Store((*Chain)(nil), now)
+	named.beats.Store(&Chain{Chain: &chain.Chain{ID: 84532}}, now.Add(-time.Minute))
+	if b := named.Beats(); !reflect.DeepEqual(b, map[string]time.Time{"gate": now, "legs of no chain": now, "chain 84532": now.Add(-time.Minute)}) {
+		t.Error(b)
+	}
 	began := now
 	now = now.Add(25 * time.Hour)
 	for _, x := range [][2]string{{"a", "log_gap"}, {"b", "kernel_not_deployed"}, {"c", stillHeld}, {"d", stillFinal + ":77"}} {

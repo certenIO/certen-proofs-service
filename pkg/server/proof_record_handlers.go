@@ -9,6 +9,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -26,6 +27,29 @@ type ProofRecordHandlers struct {
 	repos  *database.Repositories
 	logger *log.Logger
 	api    *ProofHandlers // for its JSON and error writers
+
+	kernelPayments *Viewer // nil: not known here
+}
+
+// WithKernelPayments lets the requests for kernel payments be given to those who may see the payment.
+func (h *ProofRecordHandlers) WithKernelPayments(p KernelPayments) *ProofRecordHandlers {
+	h.kernelPayments = viewer(p)
+	return h
+}
+
+// shown is the request as the caller may know it (Viewer.tells).
+func (h *ProofRecordHandlers) shown(ctx context.Context, r *database.ProofRequest) (*database.ProofRequest, error) {
+	x, err := h.kernelPayments.tells(ctx, asked{r.AccumTxHash.String, string(r.RequestType), r.RequestedAt, r.ProofID.Valid, string(r.Status), r.ErrorMessage.String})
+	if err != nil || x == nil {
+		return r, err
+	}
+	y := *r
+	y.Status, y.ErrorMessage, y.RetryCount = database.RequestStatus(x.status), sql.NullString{String: x.why, Valid: x.why != ""}, 0
+	y.BatchID, y.ProcessedAt, y.CompletedAt = uuid.NullUUID{}, sql.NullTime{}, sql.NullTime{Time: x.at, Valid: !x.at.IsZero()}
+	if x.why != "" {
+		y.RetryCount = 1 // a failure is counted
+	}
+	return &y, nil
 }
 
 // NewProofRecordHandlers creates the proof record handlers.
@@ -284,6 +308,13 @@ func (h *ProofRecordHandlers) HandleGetProofRequest(w http.ResponseWriter, r *ht
 			h.fail(w, "proof requests", err)
 			return
 		}
+		for i, x := range requests {
+			if requests[i], err = h.shown(ctx, x); err != nil {
+				h.logger.Printf("Error reading the kernel payment of a request: %v", err)
+				unavailable(h.api.writeError, w)
+				return
+			}
+		}
 		h.api.writeJSON(w, http.StatusOK, map[string]interface{}{"requester_id": requester, "requests": requests, "count": len(requests)})
 		return
 	}
@@ -292,6 +323,14 @@ func (h *ProofRecordHandlers) HandleGetProofRequest(w http.ResponseWriter, r *ht
 		return
 	}
 	request, err := h.repos.Requests.GetRequest(ctx, id)
+	if err == nil {
+		var unknown error
+		if request, unknown = h.shown(ctx, request); unknown != nil {
+			h.logger.Printf("Error reading the kernel payment of a request: %v", unknown)
+			unavailable(h.api.writeError, w)
+			return
+		}
+	}
 	if errors.Is(err, database.ErrRequestNotFound) {
 		h.api.writeError(w, http.StatusNotFound, "REQUEST_NOT_FOUND", fmt.Sprintf("No request found with ID: %s", id))
 		return

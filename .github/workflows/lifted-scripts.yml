@@ -1,0 +1,63 @@
+name: lifted scripts
+
+# lift/pr/* are byte-exact copies of the validator repository's scripts (lift/PROVENANCE.tsv). Nothing ran them here. The two reports for the operator need no
+# secret. The comparison of the finality pins reads certenIO/certen-contracts (private) with the read-only secret FINALITY_PINS_SYNC_TOKEN, and without
+# that secret it FAILS: nothing was compared then. finality-pins.yml compares this repository's own pins with the published ones; this job compares the copies
+# in certen-validator and certen-sdk, which is where the customers' verifier has them from.
+on:
+  pull_request:
+    paths: ['lift/pr/**', 'lift/db/migrations/**', '.github/workflows/lifted-scripts.yml', '.github/scripts/**']
+  push:
+    branches: [main]
+    paths: ['lift/pr/**', 'lift/db/migrations/**']
+  schedule:
+    - cron: '53 6 * * *' # the other repositories can change while this one stands still
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reports:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env: { POSTGRES_DB: certen_test, POSTGRES_USER: postgres, POSTGRES_PASSWORD: postgres }
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d certen_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PSQL_LOCAL_URL: postgres://postgres:postgres@localhost:5432/certen_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: The deploy check of the finality runner only reads
+        run: bash lift/pr/rb11-deploy-check.sh --selftest
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.26' }
+      - name: Apply the shared schema
+        run: DATABASE_URL="$PSQL_LOCAL_URL" go run ./cmd/schemamigrate -applied-by lifted-scripts-ci
+      - name: The report of the capture gaps tells a whole store from one with holes
+        run: bash .github/scripts/capture-gaps-test.sh
+
+  # This job stays red until the branches with the new pins are merged, in this order: certen-contracts, certen-validator, certen-sdk, and this repository.
+  # On main certen-sdk still has the pins of before, and certen-contracts has not published the light client links 1379 to 1445. That is what it is to say.
+  pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: The token that reads certen-contracts is there
+        env: { TOKEN: '${{ secrets.FINALITY_PINS_SYNC_TOKEN }}' }
+        run: test -n "$TOKEN" || { echo "::error::the repository secret FINALITY_PINS_SYNC_TOKEN (read-only contents of certenIO/certen-contracts) is missing; the pins were NOT compared"; exit 1; }
+      - uses: actions/checkout@v4
+        with: { repository: certenIO/certen-contracts, ref: main, path: contracts, token: '${{ secrets.FINALITY_PINS_SYNC_TOKEN }}', persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: certenIO/certen-validator, ref: main, path: validator, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: certenIO/certen-sdk, ref: main, path: sdk, persist-credentials: false }
+      - run: node lift/pr/finality-pins-sync.mjs --validator validator --sdk sdk --contracts contracts

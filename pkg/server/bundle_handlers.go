@@ -31,6 +31,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/certen/proofs-service/pkg/database"
+	"github.com/certen/proofs-service/pkg/proofrequests"
 )
 
 // BundleHandlers provides HTTP handlers for bundle operations
@@ -44,6 +45,14 @@ type BundleHandlers struct {
 	// governance is what HandleVerifyGovernance reads of a stored proof; pinnedIncarnation is the service-wide incarnation (hex32, may be empty).
 	governance        governanceStore
 	pinnedIncarnation string
+	// kernelPayments is nil when the service does not know the outcome worker's database.
+	kernelPayments *Viewer
+}
+
+// WithKernelPayments lets the status of a request name the evidence of a kernel payment, which has no proof artifact.
+func (h *BundleHandlers) WithKernelPayments(p KernelPayments) *BundleHandlers {
+	h.kernelPayments = viewer(p)
+	return h
 }
 
 // proofRequestStore is what HandleRequestProof needs of the database: the lookup of an existing proof and the insert of
@@ -251,6 +260,38 @@ func (h *BundleHandlers) HandleGetRequestStatus(w http.ResponseWriter, r *http.R
 
 	if request == nil {
 		h.writeError(w, http.StatusNotFound, "REQUEST_NOT_FOUND", fmt.Sprintf("No request found with ID: %s", requestID))
+		return
+	}
+	instead, err := h.kernelPayments.tells(ctx, asked{stringOrEmpty(request.AccumTxHash), request.ProofClass, request.CreatedAt, request.ProofID != nil, request.Status, stringOrEmpty(request.ErrorMessage)})
+	if err != nil {
+		h.logger.Printf("Error reading the kernel payment of a request: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
+	if instead != nil {
+		request.Status, request.ErrorMessage, request.RetryCount, request.ProcessedAt, request.CompletedAt = instead.status, nilIfEmpty(instead.why), 0, nil, nil
+		if instead.why != "" {
+			request.RetryCount = 1 // a failure is counted
+		}
+		if !instead.at.IsZero() {
+			request.CompletedAt = &instead.at
+		}
+		h.writeJSON(w, http.StatusOK, request)
+		return
+	}
+
+	// A completed request without a proof is one for a kernel payment: its proof is the evidence of its legs, by the SHA-256 of the files.
+	if h.kernelPayments != nil && request.Status == "completed" && request.ProofID == nil && request.AccumTxHash != nil {
+		legs, err := h.kernelPayments.Legs(ctx, *request.AccumTxHash)
+		if err != nil {
+			h.logger.Printf("Error getting the evidence of a kernel payment: %v", err)
+			h.writeError(w, http.StatusServiceUnavailable, "EVIDENCE_UNAVAILABLE", "The request is completed; its evidence cannot be read now")
+			return
+		}
+		h.writeJSON(w, http.StatusOK, struct {
+			*database.BundleProofRequest
+			KernelLegs []proofrequests.Leg `json:"kernel_legs"`
+		}{request, legs})
 		return
 	}
 

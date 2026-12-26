@@ -36,7 +36,6 @@ type message struct {
 	PayloadHash    string `json:"payloadHash"`
 	NotAfter       uint64 `json:"notAfter"`
 	Phase          string `json:"phase"`
-	Final          bool   `json:"final,omitempty"`
 	Outcome        string `json:"outcome,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 	HoldReason     string `json:"holdReason,omitempty"`
@@ -44,30 +43,39 @@ type message struct {
 	BlockHash      string `json:"blockHash,omitempty"`
 	ExecuteTx      string `json:"executeTx,omitempty"`
 	EvidenceSHA256 string `json:"evidenceSha256,omitempty"`
+	EntryTx        string `json:"entryTx,omitempty"` // of phase 9. The gateway takes no hash and no position of the entry; both stand in the store
+}
+
+// about names the leg.
+func (m *message) about(leg store.Leg, legs []derivation.Leg) {
+	g := legs[leg.Index]
+	m.TxHash, m.LegIndex, m.LegCount, m.ChainID, m.Kernel = leg.TxHash[2:], leg.Index, len(legs), leg.ChainID, leg.Kernel
+	m.Kind, m.PayloadHash, m.NotAfter = "EXECUTE", "0x"+hex.EncodeToString(g.PayloadHash[:]), g.NotAfter
+	if leg.Kind == 2 {
+		m.Kind = "CONTROL"
+	}
 }
 
 // MaxNumber is the greatest number that the gateway can read. Nothing can be told of a leg whose window ends later.
 const MaxNumber = 1<<53 - 1
 
 // News are the messages that a state adds to those made before for the leg. `observed` settles what the customer pays, so it waits until the
-// evidence is built. That a leg ran is told before that, as `seen`, which charges nothing; with `final` once its block is certain. Of a leg that
-// seems not to have run nothing is told before the evidence: the state at W may still show that a node has hidden the run. After the outcome itself
-// `seen` is not told any more, in whatever block.
+// evidence is built, and only from then on the customer hears an outcome. That a leg ran is told before that, as `seen`, with the transaction and its block and without
+// an outcome, however certain the block is: the gateway takes the word `final` for the outcome for good, and it may still be another one until its evidence is built. A leg
+// that is seen in another block is told again. Of a leg that seems not to have run nothing is told before the evidence: the state at W may still show that a node has
+// hidden the run. After the outcome itself `seen` is not told any more, in whatever block.
 func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Push) ([][]byte, error) {
 	g := legs[leg.Index]
 	if g.NotAfter > MaxNumber {
 		return nil, nil
 	}
+	before = slices.DeleteFunc(slices.Clone(before), func(p store.Push) bool { return corrects(p.Body) }) // these say nothing of how far the leg is
 	said := [][]byte{}
 	for _, p := range before {
 		said = append(said, p.Body)
 	}
 	body := func(m message) []byte {
-		m.TxHash, m.LegIndex, m.LegCount, m.ChainID, m.Kernel = leg.TxHash[2:], leg.Index, len(legs), leg.ChainID, leg.Kernel
-		m.Kind, m.PayloadHash, m.NotAfter = "EXECUTE", "0x"+hex.EncodeToString(g.PayloadHash[:]), g.NotAfter
-		if leg.Kind == 2 {
-			m.Kind = "CONTROL"
-		}
+		m.about(leg, legs)
 		raw, _ := json.Marshal(m) // strings and numbers only
 		return raw
 	}
@@ -82,25 +90,33 @@ func News(leg store.Leg, legs []derivation.Leg, s store.State, before []store.Pu
 	} else {
 		m.Reason = s.Reason
 	}
-	done := s.Phase == store.Built || s.Phase == store.Verified
+	way := []string{store.Built, store.Verified, store.Writing, store.Written}
+	done := slices.Contains(way, s.Phase)
 	if s.Status == rules.Executed && s.Tx != "" && !slices.ContainsFunc(said, store.Decided) {
-		seen := m
-		seen.Phase = "seen"
-		now := body(seen)
-		seen.Final = true
-		if certain := body(seen); s.Final || has(certain) {
-			now = certain
+		seen := message{Phase: "seen", BlockNumber: m.BlockNumber, BlockHash: m.BlockHash, ExecuteTx: m.ExecuteTx}
+		var before message // the last that was told of it. An older version told an outcome as well, which counts for nothing here
+		for _, raw := range said {
+			var x message
+			if json.Unmarshal(raw, &x) == nil && x.Phase == seen.Phase {
+				before = message{Phase: x.Phase, BlockNumber: x.BlockNumber, BlockHash: x.BlockHash, ExecuteTx: x.ExecuteTx}
+			}
 		}
-		if !has(now) {
-			said = append(said, now)
+		if before != seen {
+			said = append(said, body(seen))
 		}
 	}
 	if done {
-		phases := []message{m, m, m}
-		phases[1].Phase, phases[1].EvidenceSHA256 = store.Built, strings.TrimPrefix(s.Evidence, "0x")
-		phases[2].Phase, phases[2].EvidenceSHA256 = store.Verified, phases[1].EvidenceSHA256
-		if s.Phase == store.Built {
-			phases = phases[:2]
+		phases := []message{m}
+		for _, name := range way[:slices.Index(way, s.Phase)+1] {
+			x := m
+			x.Phase, x.EvidenceSHA256 = name, strings.TrimPrefix(s.Evidence, "0x")
+			if name == store.Writing && s.Phase != name { // an entry that stood there already was not on its way
+				continue
+			}
+			if name == store.Written {
+				x.EntryTx = strings.TrimPrefix(s.EntryTx, "0x")
+			}
+			phases = append(phases, x)
 		}
 		for _, m := range phases { // a phase is news once
 			if raw := body(m); !has(raw) {
@@ -146,7 +162,8 @@ type wait struct {
 const (
 	firstWait = 30 * time.Second
 	longest   = time.Hour
-	patience  = time.Hour // before an operator is called
+	patience  = time.Hour      // before an operator is called
+	untold    = 24 * time.Hour // the same for a correction that the gateway does not understand: it may have version 1 only
 )
 
 // inRow: after so many the gateway is in trouble, and not the messages. Then one message in each pass is enough to find out.
@@ -205,19 +222,31 @@ func (s *Sender) Run(ctx context.Context, every time.Duration) {
 }
 
 // Pass sends every waiting message whose time has come, those of one leg in their order. One that is not taken keeps back the later ones of its leg
-// only, until its own time comes again.
+// only, until its own time comes again. The corrections of a leg have an order of their own: they wait for one of the others that got no answer, and not for one that the
+// gateway has refused, for they may be what it needs to hear. A message that is refused for good keeps nothing back. It stays in the store as refused, and a person is called.
 func (s *Sender) Pass(ctx context.Context) error {
 	waiting, err := s.store.WaitingPushes(ctx)
 	if err != nil {
 		return err
 	}
-	stuck := map[store.Key]bool{}
+	// The legs of which a message waits that is no correction, those of which one of them got no answer, and those of which a correction waits.
+	stuck, silent, untaken := map[store.Key]bool{}, map[store.Key]bool{}, map[store.Key]bool{}
 	for _, p := range waiting {
-		if stuck[p.Key] || s.now().Before(s.later[p.ID].until) {
-			stuck[p.Key] = true
+		subject, correction, behind := Subject(p.Key), corrects(p.Body), stuck
+		older := fmt.Sprintf("the status of leg %s on chain %d", p.TxHash, p.ChainID) // as versions before this one named it, for all kernels of the chain
+		if correction {
+			subject, behind = "the correction of "+named(p.Key), untaken
+			older = strings.Replace(older, "status", "correction", 1)
+		}
+		if behind[p.Key] || correction && silent[p.Key] {
+			behind[p.Key] = true
 			continue
 		}
-		subject := fmt.Sprintf("the status of leg %s on chain %d", p.TxHash, p.ChainID)
+		if w := s.later[p.ID]; s.now().Before(w.until) {
+			behind[p.Key] = true
+			silent[p.Key] = silent[p.Key] || !correction && !w.refused
+			continue
+		}
 		code, said, err := s.send(ctx, p.Body)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -228,23 +257,26 @@ func (s *Sender) Pass(ctx context.Context) error {
 				maps.DeleteFunc(s.later, func(_ int64, w wait) bool { return !w.refused })
 			}
 			s.failed = 0
-			if err := errors.Join(s.store.TroubleOver(ctx, subject), s.store.TroubleOver(ctx, "the gateway")); err != nil {
+			if err := errors.Join(s.store.TroubleOver(ctx, subject, otherFacts), s.store.TroubleOver(ctx, older, otherFacts), s.store.TroubleOver(ctx, "the gateway")); err != nil { // what was refused stays so
 				return err
 			}
 			end := store.Taken // also when it was known already
 			if code == http.StatusConflict {
-				// The gateway has another outcome for this leg. Saying it again changes nothing, and neither does what comes after it.
-				if err := s.trouble(ctx, subject, "other_facts", "the gateway has others than this worker, whose messages for this leg stop here: "+said, 0); err != nil {
+				// The gateway has another outcome for this leg. Saying it again changes nothing.
+				if _, err := s.store.Trouble(ctx, subject, otherFacts, s.now(), 0); err != nil {
 					return err
 				}
-				stuck[p.Key], end = true, store.Refused
+				s.log("ALARM %s: %s: the gateway has others than this worker, and has refused message %d (%s) for good: %s. When the evidence of the worker holds, `outcome-worker rule --ruling evidence_holds --holds` with its hash tells the gateway so",
+					subject, otherFacts, p.ID, word(p.Body), said)
+				end = store.Refused
 			}
 			if err := s.store.EndPush(ctx, p.ID, end); err != nil {
 				return err
 			}
 			continue
 		}
-		stuck[p.Key] = true
+		behind[p.Key] = true
+		silent[p.Key] = silent[p.Key] || !correction && !(err == nil && refused(code))
 		w := min(max(2*s.later[p.ID].last, firstWait), longest)
 		s.later[p.ID] = wait{s.now().Add(w), w, err == nil && refused(code)}
 		why := fmt.Sprintf("status %d: %s", code, said)
@@ -253,7 +285,11 @@ func (s *Sender) Pass(ctx context.Context) error {
 		}
 		if err == nil && refused(code) {
 			s.failed = 0
-			if err := s.trouble(ctx, subject, "not_understood", why, 0); err != nil {
+			name, limit := "not_understood", time.Duration(0)
+			if correction {
+				name, limit = "correction_untold", untold
+			}
+			if err := s.trouble(ctx, subject, name, why, limit); err != nil {
 				return err
 			}
 			continue
@@ -266,6 +302,17 @@ func (s *Sender) Pass(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// otherFacts is the trouble of a message that the gateway has refused for good. Only a person ends it.
+const otherFacts = "other_facts"
+
+// Subject names the messages of a leg, as the alarms do.
+func Subject(k store.Key) string { return "the status of " + named(k) }
+
+// named has the kernel too, for a payment may have legs to two kernels of one chain.
+func named(k store.Key) string {
+	return fmt.Sprintf("leg %s of kernel %s on chain %d, kind %d", k.TxHash, k.Kernel, k.ChainID, k.Kind)
 }
 
 // refused: the answer is about this message, and not about the gateway or the credential.

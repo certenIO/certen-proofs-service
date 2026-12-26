@@ -4,7 +4,7 @@ import { Input, Button, Space, Radio, Form } from 'antd';
 import { RiSearchLine } from 'react-icons/ri';
 import { useNavigate } from 'react-router-dom';
 
-type SearchType = 'tx' | 'account' | 'proof' | 'batch';
+type SearchType = 'kernel' | 'tx' | 'account' | 'proof' | 'batch';
 
 interface SearchFormProps {
   defaultType?: SearchType;
@@ -26,6 +26,9 @@ export function SearchForm({ defaultType = 'tx', onSearch }: SearchFormProps) {
 
     // Default navigation
     switch (searchType) {
+      case 'kernel':
+        navigate(`/kernel/${encodeURIComponent(searchValue.trim())}`);
+        break;
       case 'tx':
         navigate(`/proof/tx/${searchValue}`);
         break;
@@ -43,6 +46,8 @@ export function SearchForm({ defaultType = 'tx', onSearch }: SearchFormProps) {
 
   const getPlaceholder = () => {
     switch (searchType) {
+      case 'kernel':
+        return 'Enter intent ID (kernel:...) or Accumulate transaction hash of a kernel payment';
       case 'tx':
         return 'Enter Accumulate transaction hash (64 hex chars)';
       case 'account':
@@ -67,6 +72,7 @@ export function SearchForm({ defaultType = 'tx', onSearch }: SearchFormProps) {
           <Radio.Button value="account">Account</Radio.Button>
           <Radio.Button value="proof">Proof ID</Radio.Button>
           <Radio.Button value="batch">Batch ID</Radio.Button>
+          <Radio.Button value="kernel">Kernel payment</Radio.Button>
         </Radio.Group>
       </Form.Item>
       <Form.Item>

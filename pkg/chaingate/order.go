@@ -59,6 +59,7 @@ type Order struct {
 	Tries   []Try          `json:"tries,omitempty"` // everything ever signed for it, saved before it can leave this process
 	Frees   *uint64        `json:"frees,omitempty"` // the gate's own empty transfer: the nonce it uses up
 	For     string         `json:"for,omitempty"`   // and the order it does that for: the key of that order
+	Ended   bool           `json:"ended,omitempty"` // it was seen past its end time, and stays ended whatever the clock says later
 	Created time.Time      `json:"created"`
 	Updated time.Time      `json:"updated"`
 }
@@ -144,6 +145,11 @@ func (s *orderStore) file(key string) string {
 // write saves o. The caller holds mu.
 func (s *orderStore) write(o *Order) error {
 	o.Updated = time.Now().UTC()
+	return s.save(o)
+}
+
+// save is write for what is no change of where the order stands: whoever waits since its last change does not wait anew.
+func (s *orderStore) save(o *Order) error {
 	b, err := json.MarshalIndent(o, "", " ")
 	if err != nil {
 		return err
@@ -206,6 +212,19 @@ func (s *orderStore) change(key string, fn func(*Order)) (*Order, error) {
 		return nil, err
 	}
 	return c.clone(), nil
+}
+
+// end marks an order as past its end time, for good.
+func (s *orderStore) end(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.byKey[key]
+	if !ok {
+		return fmt.Errorf("no order %q", key)
+	}
+	c := o.clone()
+	c.Ended = true
+	return s.save(c)
 }
 
 // list is the matching orders, oldest first.

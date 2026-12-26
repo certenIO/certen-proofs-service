@@ -9,12 +9,15 @@ import (
 	"strings"
 
 	"github.com/certen/proofs-service/pkg/database"
+	"github.com/certen/proofs-service/pkg/outcome/lifecycle"
 )
 
 // IntentLifecycleHandlers provides HTTP handlers for intent lifecycle queries
 type IntentLifecycleHandlers struct {
 	repos  *database.Repositories
 	logger *log.Logger
+	// kernelPayments is nil when the service does not know the outcome worker's database.
+	kernelPayments *Viewer
 }
 
 // NewIntentLifecycleHandlers creates new intent lifecycle handlers
@@ -44,7 +47,13 @@ func (h *IntentLifecycleHandlers) HandleGetByIntentID(w http.ResponseWriter, r *
 	}
 
 	ctx := r.Context()
+	if h.kernelPayments != nil && strings.HasPrefix(intentID, lifecycle.IntentIDPrefix) && h.kernel(w, r, strings.TrimPrefix(intentID, lifecycle.IntentIDPrefix)) {
+		return
+	}
 	lc, err := h.repos.IntentLifecycle.GetByIntentID(ctx, intentID)
+	if err == nil && noSharedRow(ctx, lc.IntentID) {
+		err = database.ErrIntentLifecycleNotFound
+	}
 	if err != nil {
 		if errors.Is(err, database.ErrIntentLifecycleNotFound) {
 			h.writeError(w, http.StatusNotFound, "NOT_FOUND", "No lifecycle found for intent: "+intentID)
@@ -56,6 +65,22 @@ func (h *IntentLifecycleHandlers) HandleGetByIntentID(w http.ResponseWriter, r *
 	}
 
 	h.writeJSON(w, http.StatusOK, lc)
+}
+
+// kernel answers with the kernel payment of a transaction, or says why it cannot be read. It gives false, and no answer, when the worker has none that the
+// caller may see; what the shared table has of it then goes through noSharedRow.
+func (h *IntentLifecycleHandlers) kernel(w http.ResponseWriter, r *http.Request, tx string) bool {
+	p, err := h.kernelPayments.Payment(r.Context(), tx)
+	switch {
+	case err != nil:
+		h.logger.Printf("Error reading a kernel payment: %v", err)
+		unavailable(h.writeError, w)
+	case p == nil:
+		return false
+	default:
+		h.writeJSON(w, http.StatusOK, kernelLifecycle(*p).IntentLifecycle)
+	}
+	return true
 }
 
 // HandleGetByTxHash handles GET /api/v1/intent/tx/{tx_hash}/lifecycle
@@ -75,6 +100,14 @@ func (h *IntentLifecycleHandlers) HandleGetByTxHash(w http.ResponseWriter, r *ht
 
 	ctx := r.Context()
 	lc, err := h.repos.IntentLifecycle.GetByTxHash(ctx, txHash)
+	// Only what a legacy intent cannot be is asked of the worker, so that its database being away changes nothing for those.
+	legacy := err == nil && !strings.HasPrefix(lc.IntentID, lifecycle.IntentIDPrefix) || err != nil && !errors.Is(err, database.ErrIntentLifecycleNotFound)
+	if h.kernelPayments != nil && !legacy && h.kernel(w, r, txHash) {
+		return
+	}
+	if err == nil && noSharedRow(ctx, lc.IntentID) {
+		err = database.ErrIntentLifecycleNotFound
+	}
 	if err != nil {
 		if errors.Is(err, database.ErrIntentLifecycleNotFound) {
 			h.writeError(w, http.StatusNotFound, "NOT_FOUND", "No lifecycle found for tx hash: "+txHash)
@@ -111,7 +144,24 @@ func (h *IntentLifecycleHandlers) HandleListByUser(w http.ResponseWriter, r *htt
 	limit := h.parseIntParam(r, "limit", 50)
 
 	ctx := r.Context()
-	items, err := h.repos.IntentLifecycle.ListByUserEnriched(ctx, userID, limit)
+	theirs := func(lifecycle.Payment) bool { return false }
+	if h.kernelPayments != nil {
+		var err error
+		if theirs, err = h.kernelPayments.owned(ctx, userID); err != nil {
+			h.logger.Printf("Error reading the user's identities: %v", err)
+			unavailable(h.writeError, w)
+			return
+		}
+	}
+	items, err := h.lifecycles(ctx, limit, func(_ *database.IntentLifecycleEnriched, p lifecycle.Payment) bool { return theirs(p) },
+		func(limit int, except ...string) ([]*database.IntentLifecycleEnriched, error) {
+			return h.repos.IntentLifecycle.ListByUserEnriched(ctx, userID, limit, except...)
+		})
+	if errors.As(err, &errKernel{}) {
+		h.logger.Printf("Error reading the kernel payments: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
 	if err != nil {
 		h.logger.Printf("Error listing lifecycles by user: %v", err)
 		h.writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list lifecycles")
@@ -142,7 +192,15 @@ func (h *IntentLifecycleHandlers) HandleListByStatus(w http.ResponseWriter, r *h
 	limit := h.parseIntParam(r, "limit", 50)
 
 	ctx := r.Context()
-	items, err := h.repos.IntentLifecycle.ListByStatus(ctx, database.IntentLifecycleStatus(status), limit)
+	items, err := h.lifecycles(ctx, limit, func(row *database.IntentLifecycleEnriched, _ lifecycle.Payment) bool { return string(row.Status) == status },
+		func(limit int, except ...string) ([]*database.IntentLifecycleEnriched, error) {
+			return h.repos.IntentLifecycle.ListByStatus(ctx, database.IntentLifecycleStatus(status), limit, except...)
+		})
+	if errors.As(err, &errKernel{}) {
+		h.logger.Printf("Error reading the kernel payments: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
 	if err != nil {
 		h.logger.Printf("Error listing lifecycles by status: %v", err)
 		h.writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list lifecycles")
@@ -166,7 +224,15 @@ func (h *IntentLifecycleHandlers) HandleListRecent(w http.ResponseWriter, r *htt
 	limit := h.parseIntParam(r, "limit", 50)
 
 	ctx := r.Context()
-	items, err := h.repos.IntentLifecycle.ListRecentEnriched(ctx, limit)
+	items, err := h.lifecycles(ctx, limit, func(*database.IntentLifecycleEnriched, lifecycle.Payment) bool { return true },
+		func(limit int, except ...string) ([]*database.IntentLifecycleEnriched, error) {
+			return h.repos.IntentLifecycle.ListRecentEnriched(ctx, limit, except...)
+		})
+	if errors.As(err, &errKernel{}) {
+		h.logger.Printf("Error reading the kernel payments: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
 	if err != nil {
 		h.logger.Printf("Error listing recent lifecycles: %v", err)
 		h.writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to list lifecycles")

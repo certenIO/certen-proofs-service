@@ -14,6 +14,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -29,6 +30,7 @@ type TransactionCenterHandlers struct {
 	repos       *database.Repositories
 	validatorID string
 	logger      *log.Logger
+	kernelPayments *Viewer // nil: not known here
 }
 
 // NewTransactionCenterHandlers creates new Transaction Center handlers
@@ -226,7 +228,12 @@ func (h *TransactionCenterHandlers) HandleGetUserIntents(w http.ResponseWriter, 
 	}
 
 	ctx := r.Context()
-	intents, err := h.repos.ProofArtifacts.GetIntentsByUserID(ctx, userID, limit, offset)
+	intents, err := h.userIntents(ctx, userID, limit, offset)
+	if errors.As(err, &errKernel{}) {
+		h.logger.Printf("Error reading the kernel payments: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
 	if err != nil {
 		h.logger.Printf("Error getting user intents: %v", err)
 		h.writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to retrieve intents")
@@ -313,7 +320,12 @@ func (h *TransactionCenterHandlers) HandleSearchAuditTrail(w http.ResponseWriter
 	filter.SortOrder = r.URL.Query().Get("sort_order")
 
 	ctx := r.Context()
-	result, err := h.repos.ProofArtifacts.SearchAuditTrail(ctx, filter)
+	result, err := h.auditTrail(ctx, filter)
+	if errors.As(err, &errKernel{}) {
+		h.logger.Printf("Error reading the kernel payments: %v", err)
+		unavailable(h.writeError, w)
+		return
+	}
 	if err != nil {
 		h.logger.Printf("Error searching audit trail: %v", err)
 		h.writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to search audit trail")
@@ -331,6 +343,11 @@ func (h *TransactionCenterHandlers) HandleSearchAuditTrail(w http.ResponseWriter
 func (h *TransactionCenterHandlers) HandleIntentRouting(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 
+	if id, part, ok := strings.Cut(strings.TrimPrefix(path, "/api/v1/intents/"), "/"); ok && strings.HasPrefix(id, kernelIntentPrefix) {
+		h.handleKernelIntent(w, r, id, part)
+		return
+	}
+
 	switch {
 	case strings.HasSuffix(path, "/proof"):
 		h.HandleGetIntentProof(w, r)
@@ -340,6 +357,41 @@ func (h *TransactionCenterHandlers) HandleIntentRouting(w http.ResponseWriter, r
 		h.HandleGetIntentAttestations(w, r)
 	case strings.HasSuffix(path, "/legs"):
 		h.HandleGetIntentLegs(w, r)
+	default:
+		h.writeError(w, http.StatusNotFound, "NOT_FOUND", "Endpoint not found")
+	}
+}
+
+// kernelIntentPrefix is before the transaction hash in the intent_id of a kernel payment (intent_lifecycle).
+const kernelIntentPrefix = "kernel:"
+
+// WithKernelPayments lets the legs of a kernel payment be read, from the outcome worker's database.
+func (h *TransactionCenterHandlers) WithKernelPayments(p KernelPayments) *TransactionCenterHandlers {
+	h.kernelPayments = viewer(p)
+	return h
+}
+
+// handleKernelIntent answers for a kernel payment. It is in none of the tables that the other handlers read (batches, artifacts, attestations, legs),
+// and "no legs" or "no attestations" of a payment that ran would be a false answer. So it is given its legs, and a refusal by name for the rest.
+func (h *TransactionCenterHandlers) handleKernelIntent(w http.ResponseWriter, r *http.Request, id, part string) {
+	switch {
+	case r.Method != http.MethodGet:
+		h.writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Only GET is allowed")
+	case part == "legs" && h.kernelPayments != nil:
+		legs, err := h.kernelPayments.Legs(r.Context(), strings.TrimPrefix(id, kernelIntentPrefix))
+		if err != nil {
+			h.logger.Printf("Error getting the legs of a kernel payment: %v", err)
+			h.writeError(w, http.StatusServiceUnavailable, "KERNEL_LEGS_UNAVAILABLE", "The legs of this kernel payment cannot be read now")
+			return
+		}
+		if len(legs) == 0 {
+			h.writeError(w, http.StatusNotFound, "INTENT_NOT_FOUND", fmt.Sprintf("No kernel payment is known here as: %s", id))
+			return
+		}
+		h.writeJSON(w, http.StatusOK, map[string]interface{}{"intent_id": id, "legs": legs, "count": len(legs)})
+	case part == "legs" || part == "proof" || part == "timeline" || part == "attestations":
+		h.writeError(w, http.StatusNotFound, "KERNEL_INTENT",
+			"A kernel payment has no batch, no proof artifact and no validator attestations; its legs and its evidence are at the gateway: GET /v1/transaction/{id}")
 	default:
 		h.writeError(w, http.StatusNotFound, "NOT_FOUND", "Endpoint not found")
 	}

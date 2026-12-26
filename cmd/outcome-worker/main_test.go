@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -85,7 +87,7 @@ func TestLeg(t *testing.T) {
 		return map[string]any{"operator": name, "api": url + "/v3", "comet": []string{url}}
 	}
 	config := func(edit func(map[string]any)) string {
-		c := map[string]any{"releaseList": list, "accumulate": []any{operator("a"), operator("b")}, "chains": []any{map[string]any{"chainId": 84532, "from": 1,
+		c := map[string]any{"releaseList": list, "accumulate": []any{operator("a"), operator("b")}, "chains": []any{map[string]any{"chainId": 84532, "requestsPerSecond": 1000, "from": 1,
 			"pin":       map[string]any{"number": 1, "hash": s.BlockHash(1)},
 			"providers": []any{map[string]any{"operator": "x", "url": s.Provider(1).URL}, map[string]any{"operator": "y", "url": s.Provider(2).URL}}}}}
 		if edit != nil {
@@ -144,6 +146,9 @@ func TestLeg(t *testing.T) {
 			p := c["chains"].([]any)[0].(map[string]any)
 			p["providers"] = p["providers"].([]any)[:1]
 		}, nil, "operators"},
+		"a rate of nothing": {func(c map[string]any) {
+			c["chains"].([]any)[0].(map[string]any)["requestsPerSecond"] = 0
+		}, nil, "requestsPerSecond is from 0.1"},
 		"a word too many": {func(c map[string]any) { c["secret"] = 1 }, nil, "unknown field"},
 		"another pin": {func(c map[string]any) {
 			c["chains"].([]any)[0].(map[string]any)["pin"] = map[string]any{"number": 2, "hash": s.BlockHash(1)}
@@ -206,6 +211,40 @@ func TestLeg(t *testing.T) {
 	}
 }
 
+// The evidence server gives what the worker knows of the approvers, also when the store has not taken it yet.
+func TestTheServerAsksTheWorkerForTheApprovers(t *testing.T) {
+	ctx, m := context.Background(), store.NewMemory()
+	file, core := []byte("a file"), evidence.Hash([]byte("a core"))
+	l := store.Leg{Key: store.Key{ChainID: 1, Kernel: "0x01", Kind: 1, TxHash: "0x02"}}
+	if err := errors.Join(m.AddLeg(ctx, l), m.PutFile(ctx, evidence.Hash(file), file),
+		m.SetState(ctx, l.Key, store.State{Phase: store.Verified, Status: "executed", Evidence: core, File: evidence.Hash(file)})); err != nil {
+		t.Fatal(err)
+	}
+	for want, by := range map[int]*worker.Worker{http.StatusOK: {Store: m}, http.StatusServiceUnavailable: {Store: noNames{m}}} {
+		var out lockedBuffer
+		stop, err := give("127.0.0.1:0", m, by, nil, log.New(&out, "", 0).Printf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, at, _ := strings.Cut(out.String(), "evidence is served on ")
+		a, err := http.Get("http://" + strings.TrimSpace(at) + "/v1/evidence/" + core[2:] + "/files")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Body.Close()
+		stop()
+		if a.StatusCode != want || strings.Contains(out.String(), "asked by the worker") != (want != http.StatusOK) {
+			t.Errorf("%d, want %d: %s", a.StatusCode, want, out.String())
+		}
+	}
+}
+
+type noNames struct{ store.Store }
+
+func (noNames) Approvers(context.Context, string) (store.Approvers, error) {
+	return store.Approvers{}, errors.New("asked by the worker")
+}
+
 // A chain that is away when the program starts, and one with another pin, keep no other chain waiting. The wrong one is called by its name. What the
 // gate refuses waits for another commit or another release list.
 func TestRunStartsAnyway(t *testing.T) {
@@ -219,9 +258,9 @@ func TestRunStartsAnyway(t *testing.T) {
 	one, two := node(t, "127.0.0.1"), node(t, "127.0.0.2")
 	c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: one + "/v3", Comet: []string{one}}, {Operator: "b", API: two + "/v3", Comet: []string{two}}}}
 	raw, _ := json.Marshal([]any{
-		map[string]any{"chainId": 84532, "from": 1, "salts": map[string]any{s.Kernel.Hex(): common.Hash{7}}, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(1).URL}, {Operator: "y", URL: s.Provider(2).URL}}},
+		map[string]any{"chainId": 84532, "requestsPerSecond": 1000, "from": 1, "salts": map[string]any{s.Kernel.Hex(): common.Hash{7}}, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(1).URL}, {Operator: "y", URL: s.Provider(2).URL}}},
 		map[string]any{"chainId": 421614, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: "http://127.0.0.1:1"}, {Operator: "y", URL: "http://127.0.0.2:1"}}},
-		map[string]any{"chainId": 11155111, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(3).URL}, {Operator: "y", URL: s.Provider(4).URL}}}})
+		map[string]any{"chainId": 11155111, "requestsPerSecond": 1000, "from": 1, "pin": chain.Pin{Number: 1, Hash: s.BlockHash(1)}, "providers": []chain.Provider{{Operator: "x", URL: s.Provider(3).URL}, {Operator: "y", URL: s.Provider(4).URL}}}})
 	if err := json.Unmarshal(raw, &c.Chains); err != nil {
 		t.Fatal(err)
 	}
@@ -237,6 +276,16 @@ func TestRunStartsAnyway(t *testing.T) {
 		}
 	}))
 	defer gateway.Close()
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	c.Evidence = taken.Addr().String()
+	if err := run(context.Background(), c, m, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "evidenceListen: ") {
+		t.Fatalf("an address in use: %v", err)
+	}
+	c.Evidence = "127.0.0.1:0"
 	c.Gateway, c.Payments, c.Report = gateway.URL, []feed.List{{Name: "a", Gateway: true}}, filepath.Join(t.TempDir(), "report.json")
 	t.Setenv("OUTCOME_SERVICE_TOKEN_SECRET", "")
 	if err := run(context.Background(), c, m, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "SECRET is empty") {
@@ -269,6 +318,50 @@ func TestRunStartsAnyway(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "payment "+tx[2:]+": 1 legs taken") {
 		t.Errorf("the list of the gateway is not read:\n%s", out.String())
+	}
+	_, at, _ := strings.Cut(out.String(), "evidence is served on ")
+	at, _, _ = strings.Cut(at, "\n")
+	is, err := m.State(ctx, l.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{http.StatusNotFound, http.StatusOK} { // not before the separate verifier has accepted it
+		if a, err := http.Get("http://" + at + "/v1/evidence/" + is.File[2:]); err != nil || a.StatusCode != want {
+			t.Errorf("the evidence of a leg that is %s, on %q: %v %v", is.Phase, at, a, err)
+		} else {
+			a.Body.Close()
+		}
+		is.Phase = store.Verified
+		if err := m.SetState(ctx, l.Key, is); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a, err := http.Get("http://" + at + "/metrics"); err != nil || a.StatusCode != http.StatusOK {
+		t.Errorf("the numbers: %v %v", a, err)
+	} else {
+		raw, _ := io.ReadAll(a.Body)
+		a.Body.Close()
+		for _, want := range []string{"certen_outcome_store_up 1\n", `certen_outcome_legs{chain="84532",state="`, `certen_outcome_last_round_timestamp_seconds{part="chain 11155111"} `,
+			`certen_outcome_state_proof_checked_timestamp_seconds{chain_id="84532"} `} {
+			if !strings.Contains(string(raw), want) {
+				t.Errorf("there is no %s in the numbers:\n%s", want, raw)
+			}
+		}
+		for _, secret := range []string{tx, is.File[2:], s.Kernel.Hex()[2:], "acc://", "http"} {
+			if strings.Contains(strings.ToLower(string(raw)), strings.ToLower(secret)) {
+				t.Errorf("the numbers tell of %s", secret)
+			}
+		}
+	}
+	for probed := false; !probed && ctx.Err() == nil; time.Sleep(50 * time.Millisecond) { // the state proofs are probed at the start
+		if a, err := http.Get("http://" + at + "/metrics"); err == nil {
+			raw, _ := io.ReadAll(a.Body)
+			a.Body.Close()
+			probed = strings.Contains(string(raw), `certen_outcome_state_proof_failures{chain_id="84532"} `)
+		}
+	}
+	if ctx.Err() != nil {
+		t.Error("nobody probes the state proofs of Base")
 	}
 	stop()
 	if err := <-done; err != nil {
@@ -324,6 +417,53 @@ func TestRunStartsAnyway(t *testing.T) {
 	}
 	if _, err := legOf(l.Record, 2, worker.Key(in.Legs[0], in.TxHash)); err == nil || !strings.Contains(err.Error(), "window") {
 		t.Errorf("a window beyond numbers: %v", err)
+	}
+}
+
+// The running program gives the config's list to the feed, and what the feed finds to the report: a leg on a chain of another writer is named there, no
+// leg is taken and nobody is called for it. Without the list the same payment is refused by its chain.
+func TestRunNamesWhatIsServedElsewhere(t *testing.T) {
+	dir := t.TempDir()
+	list, names := filepath.Join(dir, "list.json"), filepath.Join(dir, "payments.json")
+	const tx = "cfdc0555a22ea4f6c6615fd1d315ea8344cd26a9f81b562b322ae0b6c7d3bcfe"
+	if err := errors.Join(os.WriteFile(list, simchain.Releases, 0o600), os.WriteFile(names, []byte(`{"payments":[{"tx":"`+tx+`"}]}`), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	one, two := node(t, "127.0.0.1"), node(t, "127.0.0.2")
+	for _, others := range [][]feed.Other{{{ChainID: 84532, By: "another"}}, nil} {
+		c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: one + "/v3", Comet: []string{one}}, {Operator: "b", API: two + "/v3", Comet: []string{two}}},
+			Payments: []feed.List{{Name: "file", From: names}}, Report: filepath.Join(t.TempDir(), "report.json"), ServedElsewhere: others}
+		if err := json.Unmarshal([]byte(`[{"chainId":421614,"from":1,"pin":{"number":1,"hash":"0x`+strings.Repeat("11", 32)+`"},"providers":[{"operator":"x","url":"http://127.0.0.1:1"},{"operator":"y","url":"http://127.0.0.2:1"}]}]`), &c.Chains); err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+		m, out, done := store.NewMemory(), &lockedBuffer{}, make(chan error, 1)
+		// It was refused two days ago, so a refusal now calls somebody at once.
+		if _, err := m.Trouble(ctx, "payment "+tx, "cannot_be_taken", time.Now().Add(-48*time.Hour), 72*time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		go func() { done <- run(ctx, c, m, out, 10*time.Millisecond) }()
+		want, named := `"servedElsewhere":[{"tx":"`+tx+`","leg":0,"chainId":84532,"by":"another"}]`, "payment "+tx+": 0 legs taken"
+		if others == nil {
+			want, named = `"servedElsewhere":[]`, "ALARM payment "+tx+": cannot_be_taken: its leg 0 is on chain 84532, which the config does not have"
+		}
+		for ctx.Err() == nil && !(strings.Contains(read(c.Report), want) && strings.Contains(out.String(), named)) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if ctx.Err() != nil {
+			t.Errorf("%v: the report is %s\n%s", others, read(c.Report), out.String())
+		}
+		stop()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		legs, err := m.All(context.Background())
+		if err != nil || len(legs) != 0 {
+			t.Errorf("%d legs, %v", len(legs), err)
+		}
+		if refused := strings.Contains(out.String(), "ALARM payment"); refused != (others == nil) {
+			t.Errorf("%v: refused %v\n%s", others, refused, out.String())
+		}
 	}
 }
 

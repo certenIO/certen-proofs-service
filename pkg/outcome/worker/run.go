@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -30,8 +31,12 @@ var patience = map[string]time.Duration{
 	"payloads_do_not_match": 24 * time.Hour, "kernel_salt_unknown": 24 * time.Hour,
 	// A certificate or another file beside the evidence may be what is missing.
 	"evidence_unverifiable": 3 * time.Hour,
+	// It lasts until the chain has been read once more.
+	"contradictory_entry": 3 * time.Hour,
 	// These are no holds, but standstills.
-	noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
+	pinsUnread: 24 * time.Hour, outcomeLate: 10 * time.Minute, poolWaits: 5 * time.Minute, lockWaits: 5 * time.Minute,
+	unexplained: time.Hour, // the payment may still be on its way
+	Unanswered:  3 * time.Hour, noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
 
 const (
@@ -62,12 +67,46 @@ func (w *Worker) safely(do func() error) (err error) {
 // trouble calls an operator when the subject has had this trouble for too long: once, and once a day after that.
 func (w *Worker) trouble(ctx context.Context, subject, kind, detail string) error {
 	name, _, _ := strings.Cut(kind, ":")
+	if name == outcomeLate || name == finalityOverdue || name == contradiction {
+		w.details.Store([2]string{subject, kind}, detail)
+	}
 	now, err := w.Store.Trouble(ctx, subject, kind, w.now(), patience[name])
 	if now {
 		w.Log("ALARM %s: %s: %s", subject, kind, detail)
 	}
 	return err
 }
+
+// Unanswered: the blocks of finished legs could not be read again. blockReplaced: the chain has another block than the one on which finished evidence rests;
+// it has no patience.
+const (
+	Unanswered    = "recheck_unanswered"
+	blockReplaced = "block_replaced"
+	// Corrected: another outcome of a finished leg holds now. It has no patience either, and only a person ends it.
+	Corrected = "corrected_outcome"
+)
+
+// Outcome is the name of a leg's outcome in troubles.
+func Outcome(k store.Key) string { return "the outcome of " + subject(k) }
+
+// Block is the name of a block in troubles. Its hash is in it, so that a second replacement in the same place is a trouble of its own.
+func Block(chain, number uint64, hash string) string {
+	return fmt.Sprintf("block %d (%s) on chain %d", number, hash, chain)
+}
+
+// Replaced calls a person at once: evidence that is finished, and may be written, rests on a block that the chain has replaced.
+func (w *Worker) Replaced(ctx context.Context, chain, number uint64, hash, found string) error {
+	return w.trouble(ctx, Block(chain, number, hash), fmt.Sprint(blockReplaced, ":", chain),
+		"finished evidence rests on it, and the chain has "+found+" there now. What was written stays; the table kernel_outcome_corrections says what holds")
+}
+
+// Trouble is for what works beside the rounds: see trouble.
+func (w *Worker) Trouble(ctx context.Context, subject, kind, detail string) error {
+	return w.trouble(ctx, subject, kind, detail)
+}
+
+// Subject is the name of a leg in troubles and in the log.
+func Subject(k store.Key) string { return subject(k) }
 
 func subject(k store.Key) string {
 	return fmt.Sprintf("leg %s of kernel %s on chain %d, kind %d", k.TxHash, k.Kernel, k.ChainID, k.Kind)
@@ -113,6 +152,19 @@ func (w *Worker) Run(ctx context.Context, every time.Duration) error {
 			}
 		})
 	}
+	w.Beat("database")
+	wait.Go(func() {
+		for ctx.Err() == nil {
+			if err := w.database(ctx); err != nil && ctx.Err() == nil {
+				w.Log("the database's waits: %v", err)
+			}
+			w.Beat("database")
+			select {
+			case <-ctx.Done():
+			case <-time.After(every):
+			}
+		}
+	})
 	wait.Wait()
 	return nil
 }
@@ -130,18 +182,30 @@ func (w *Worker) round(all context.Context, c *Chain, budget time.Duration) erro
 	return err
 }
 
-func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) error {
+func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) (err error) {
 	legs, err := w.Store.Legs(all)
 	if err != nil {
 		return err
 	}
 	legs = slices.DeleteFunc(legs, func(l store.Leg) bool { return w.Chains[l.ChainID] != c })
-	ctx, stop := context.WithTimeout(all, budget)
+	var left atomic.Int64
+	left.Store(int64(len(legs)))
+	slow := chain.Each(budget, func(waited time.Duration) {
+		w.Log("chain %d: requestsPerSecond is low for the work: this round has waited %s for its turn at the nodes, and %d of its %d legs are not looked at yet", c.ID, waited.Round(time.Second), left.Load(), len(legs))
+	})
+	ctx, stop := chain.Within(all, budget, func(waited time.Duration) { w.beats.Store(c, w.now()); slow(waited) }) // a round that waits for its turn at the nodes does not hang
 	defer stop()
 	if c != nil {
-		if answers, err := w.follow(ctx, c); err != nil || !answers {
+		if answers, err := w.follow(ctx, c); err != nil {
 			return err
+		} else if !answers { // the writer may have gone on, and what is late stays so
+			return w.late(context.WithoutCancel(all), c)
 		}
+		defer func() { // after the legs have been looked at
+			if after := context.WithoutCancel(all); all.Err() == nil {
+				err = errors.Join(err, w.late(after, c), w.finality(after, c), w.strange(after, c, legs))
+			}
+		}()
 		i := slices.IndexFunc(legs, func(l store.Leg) bool { return l.Key == c.last }) + 1
 		legs = slices.Concat(legs[i:], legs[:i])
 	}
@@ -157,7 +221,7 @@ func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) er
 		if err != nil {
 			return err
 		}
-		if c != nil {
+		if left.Add(-1); c != nil {
 			c.last = l.Key
 		}
 	}
@@ -176,8 +240,42 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	if was.Refused != "" && was.Refused == w.Build || was.Hold == crashed {
 		return false, w.trouble(after, subject(l.Key), was.Hold, was.Detail)
 	}
+	if was.Hold == Contradicted {
+		if open, err := w.contradicted(after, l); err != nil || open {
+			return false, err // a person was called, and he decides
+		}
+	}
+	if c := w.Chains[l.ChainID]; c != nil && was.Hold == blockReplaced {
+		is, on, err := w.settled(ctx, c, l, was)
+		if err != nil {
+			w.sayOnce(c, subject(l.Key), err)
+			return ctx.Err() != nil, w.trouble(after, subject(l.Key), noAnswer, err.Error())
+		}
+		if !on { // reconcile judges it
+			return false, w.Store.TroubleOver(after, subject(l.Key))
+		}
+		if err := w.note(after, l, is); err != nil && !errors.Is(err, store.ErrDecided) {
+			return false, err
+		}
+		return false, w.Store.TroubleOver(after, subject(l.Key))
+	}
+	if store.OfWriter(was.Hold) {
+		return false, nil // the evidence is good, and the writer goes on by itself
+	}
 	if l.Operators < w.Operators { // it was taken under another config; with more operators' word it goes on
 		return false, w.trouble(after, subject(l.Key), tooFew, fmt.Sprintf("the Accumulate nodes of %d operators gave it, and the config wants %d", l.Operators, w.Operators))
+	}
+	if c := w.Chains[l.ChainID]; c != nil && was.Hold == store.Checking {
+		// Another entry stands on the account. Before anybody is called, everything about the leg is read from the chain again.
+		all := []common.Address{common.HexToAddress(l.Kernel)}
+		for _, r := range w.Releases {
+			for _, row := range r.On(c.ID) {
+				all = append(all, common.HexToAddress(row.LightClient), common.HexToAddress(row.Anchor))
+			}
+		}
+		if err := w.doubt(after, c, l.Key, all...); err != nil {
+			return false, err
+		}
 	}
 	var is store.State
 	err = w.safely(func() (err error) { is, err = w.Judge(ctx, l); return err })
@@ -209,6 +307,9 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 	switch is.Phase {
 	case store.Held:
 		kind := is.Hold
+		if kind == Contradicted || kind == blockReplaced { // its alarm is there, under its own name
+			return false, w.Store.TroubleOver(after, subject(l.Key))
+		}
 		if kind == reset {
 			kind = legReset
 			if err := w.trouble(after, fmt.Sprintf("the legs of chain %d", l.ChainID), reset, is.Detail); err != nil {
@@ -235,6 +336,25 @@ func (w *Worker) one(ctx context.Context, l store.Leg) (late bool, err error) {
 		}
 	}
 	return false, w.Store.TroubleOver(after, subject(l.Key))
+}
+
+// settled says whether a leg that waits for a correction can go on: reconcile has found what holds now, or the chain has the block again that decided it.
+func (w *Worker) settled(ctx context.Context, c *Chain, l store.Leg, was store.State) (is store.State, on bool, err error) {
+	list, err := w.Store.Corrections(ctx)
+	if err != nil {
+		return is, false, err
+	}
+	now := store.Stand(was, store.ByLeg(list)[l.Key])
+	if !now.Stands {
+		return is, false, nil
+	}
+	if len(now.Blocks) == 0 { // the leg's own outcome: nobody has written down that its block was replaced, or it is there again
+		h, err := c.Header(ctx, was.Block)
+		if err != nil || h.Hash().Hex() != was.BlockHash {
+			return is, false, err
+		}
+	}
+	return goesOn(was), true, nil
 }
 
 var numbers = regexp.MustCompile(`0x[0-9a-f]+|-?[0-9][0-9.]*`)
@@ -295,7 +415,7 @@ func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error)
 			return false, err
 		}
 	}
-	c.final = at
+	c.final, c.finalTime = at, final.Time
 	if err := w.trouble(after, still, fmt.Sprint(stillFinal, ":", at), "it is the same since long"); err != nil {
 		return false, err
 	}
