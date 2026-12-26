@@ -214,6 +214,13 @@ type Store interface {
 	PutSlotProof(ctx context.Context, core, was string, raw []byte) error
 	SlotProofs(ctx context.Context) (map[string]string, error)
 
+	// Of the slots that a customer has named beforehand, and their proof while the block of the leg is not final yet: see early.go.
+	NameSlots(ctx context.Context, k Key, until uint64, want map[common.Address][]common.Hash) error
+	NamedSlots(ctx context.Context, chainID, since uint64) ([]Named, error)
+	KeepEarly(ctx context.Context, k Key, e Early) error
+	DropEarly(ctx context.Context, k Key, block common.Hash) error
+	EarlyAt(ctx context.Context, k Key, block common.Hash) (Early, error)
+
 	// Of who approved a payment, by the file that shows it: see approvers.go.
 	AskApprovers(ctx context.Context, file string) (question int64, err error)
 	SetApprovers(ctx context.Context, file string, question int64, by string, a *Approvers) error
@@ -263,6 +270,8 @@ type Memory struct {
 	proofs    map[string][]byte
 	slots     map[string][]byte    // by core
 	approvers map[string]*question // by file
+	wishes    map[Key]wish         // what slots were named
+	early     map[Key][]Early
 	captures  *finality.MemCaptureStore
 
 	corrections []Correction
@@ -277,7 +286,7 @@ type trouble struct{ since, alarmed time.Time }
 // NewMemory is an empty one.
 func NewMemory() *Memory {
 	return &Memory{found: map[Key]time.Time{}, accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
-		finality: map[string]Finality{}, proofs: map[string][]byte{}, slots: map[string][]byte{}, approvers: map[string]*question{}, captures: finality.NewMemCaptureStore()}
+		finality: map[string]Finality{}, proofs: map[string][]byte{}, slots: map[string][]byte{}, approvers: map[string]*question{}, wishes: map[Key]wish{}, early: map[Key][]Early{}, captures: finality.NewMemCaptureStore()}
 }
 
 func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }

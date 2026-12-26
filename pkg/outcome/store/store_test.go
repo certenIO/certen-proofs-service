@@ -127,6 +127,21 @@ func TestPostgres(t *testing.T) {
 	}
 	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 77")
 	// A database that has all but the list of the files that are given: those with finality that it has are put on it.
+	// A database of the version before this one: it takes the two newest tables, with the worker's grants, and keeps the row that it has.
+	do("DROP TABLE kernel_early_slots; DROP TABLE kernel_named_slots")
+	do("INSERT INTO kernel_slot_proofs (evidence_sha256, sha256, addition) VALUES ('0x' || repeat('ab', 32), '0x' || encode(sha256('old'), 'hex'), 'old')")
+	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
+		t.Fatalf("a database without the named slots: %v", err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx, as); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := one.QueryRowContext(ctx, "SELECT convert_from(addition, 'UTF8') FROM kernel_slot_proofs WHERE evidence_sha256 = '0x' || repeat('ab', 32)").Scan(&phase); err != nil || phase != "old" {
+		t.Fatal("the proof that was kept before is not what it was: ", phase, err)
+	}
+	do("DELETE FROM kernel_slot_proofs")
 	do("DROP TABLE kernel_slot_proofs")
 	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
 		t.Fatalf("a database without the newest table: %v", err)
@@ -160,6 +175,8 @@ func TestPostgres(t *testing.T) {
 	conformance(t, p)
 	finals(t, p)
 	slotProofs(t, p)
+	earlySlots(t, p)
+	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 79")
 	said(t, p)
 	do("DELETE FROM kernel_file_approvers")
 	unanswered(t, p, func(d time.Duration) {
