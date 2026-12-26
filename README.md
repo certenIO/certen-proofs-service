@@ -192,10 +192,14 @@ install -m 600 /dev/null ../block-monitor.env
 #      TELCOIN_ADIRI_RPC_URL=https://...
 #      TELCOIN_ADIRI_URL_FALLBACKS=https://...
 
+#    A chain with one provider only is left out: BLOCK_MONITOR_CHAINS=11155111,84532,421614 before the command below. Every block of Base Sepolia (about 5 a second)
+#    and Arbitrum Sepolia (about 4) is more than free providers carry beside the payments (measured 2026-12-26: 6 and 3.6 blocks a second were proven):
+#    BLOCK_MONITOR_EVERY=84532=20,421614=20 takes every 20th block and counts the others (certen_blockproof_passed_over_total).
+
 # 2. Start it. The older monitor of the validators' image has the same container name, and has to be stopped and removed before.
 BLOCK_MONITOR_IMAGE=certen-block-monitor BLOCK_MONITOR_NETWORK=certen-validators_certen-net BLOCK_MONITOR_ENV=../block-monitor.env \
   docker compose -f docker-compose.block-monitor.yml up -d
-docker logs certen-block-proof-monitor    # "following chain 11155111 through [...]", and so for each chain
+docker logs certen-block-proof-monitor    # "following chain 11155111 through [...], one block of every 1", and so for each chain
 
 # 3. In the gateway's repository: let Prometheus watch it. Without this step no alert speaks of it.
 install -m 644 monitoring/prometheus/targets/block-proof-monitor.yml.example monitoring/prometheus/targets/block-proof-monitor.yml

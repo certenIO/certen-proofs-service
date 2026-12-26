@@ -21,7 +21,8 @@
 //	        the production canary: proves every new finalized block of each chain as it finalizes, for ever, and
 //	        exports Prometheus metrics. A block that cannot be proven is logged with its error and counted
 //	        (certen_blockproof_refused_total); a block not yet read stays pending and is asked again, never skipped
-//	        (certen_blockproof_pending_blocks).
+//	        (certen_blockproof_pending_blocks). -every 84532=20 follows a fast chain by every 20th block, for providers that
+//	        cannot carry them all beside the payments; the others are counted (certen_blockproof_passed_over_total).
 //
 // Providers: -rpcs, or every provider configured for the chain (ethrpc.EndpointsForChainID). At least
 // ethrpc.MinAgreeingProviders independent hosts are required.
@@ -192,7 +193,9 @@ var (
 	mPending = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: "certen", Subsystem: "blockproof",
 		Name: "pending_blocks", Help: "Finalized blocks not yet proven or refused"}, []string{"chain_id"})
 	mProvenThrough = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: "certen", Subsystem: "blockproof",
-		Name: "proven_through_block", Help: "Every finalized block up to this height is proven or refused"}, []string{"chain_id"})
+		Name: "proven_through_block", Help: "Every finalized block up to this height is proven, refused or passed over (-every)"}, []string{"chain_id"})
+	mPassedOver = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "certen", Subsystem: "blockproof",
+		Name: "passed_over_total", Help: "Finalized blocks not checked, because the chain is followed by every n-th block (-every)"}, []string{"chain_id"})
 	mFinalized = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: "certen", Subsystem: "blockproof",
 		Name: "finalized_block", Help: "The agreed finalized height last read"}, []string{"chain_id"})
 	mLastCycle = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: "certen", Subsystem: "blockproof",
@@ -200,7 +203,7 @@ var (
 )
 
 func registerMetrics(reg prometheus.Registerer) {
-	reg.MustRegister(mBlocksProven, mEntriesProven, mRefused, mUnreadAttempts, mPending, mProvenThrough, mFinalized, mLastCycle)
+	reg.MustRegister(mBlocksProven, mEntriesProven, mRefused, mUnreadAttempts, mPending, mProvenThrough, mPassedOver, mFinalized, mLastCycle)
 }
 
 // follower proves every finalized block of one chain from start on.
@@ -216,6 +219,7 @@ type follower struct {
 	backoff  time.Duration
 	maxBatch int
 	logf     func(format string, args ...interface{})
+	every    uint64 // check the heights divisible by it and count the others as passed over; 0 and 1: every height
 
 	next    uint64          // the lowest height never yet handed to a check
 	pending map[uint64]bool // heights handed out and not yet proven or refused
@@ -247,8 +251,12 @@ func (f *follower) step(ctx context.Context) ([]result, error) {
 		f.next = fin
 	}
 	for n := f.next; n <= fin && len(f.pending) < f.maxBatch; n++ {
-		f.pending[n] = true
 		f.next = n + 1
+		if f.every > 1 && n%f.every != 0 {
+			mPassedOver.WithLabelValues(f.label()).Inc()
+			continue
+		}
+		f.pending[n] = true
 	}
 	numbers := make([]uint64, 0, len(f.pending))
 	for n := range f.pending {
@@ -342,6 +350,27 @@ func endpoints(chainID int64, flagged string) []string {
 	return ethrpc.EndpointsForChainID(chainID, "")
 }
 
+// parseEvery reads "84532=20,421614=20": chains of the list, each once, each with a whole number from 1 on.
+func parseEvery(s string, chains map[int64]bool) (map[int64]uint64, error) {
+	out := map[int64]uint64{}
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		c, n, _ := strings.Cut(part, "=")
+		id, err := strconv.ParseInt(c, 10, 64)
+		every, err2 := strconv.ParseUint(n, 10, 32)
+		if err != nil || err2 != nil || every == 0 {
+			return nil, fmt.Errorf("-every: %q is not <chain id>=<number from 1 on>", part)
+		}
+		if _, twice := out[id]; twice || !chains[id] {
+			return nil, fmt.Errorf("-every: chain %d stands twice, or is not in -chains", id)
+		}
+		out[id] = every
+	}
+	return out, nil
+}
+
 func readBlockList(path string) ([]uint64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -377,6 +406,7 @@ func main() {
 	timeout := flag.Duration("timeout", 30*time.Second, "per-provider read timeout")
 	poll := flag.Duration("poll", 30*time.Second, "follow mode: time between cycles")
 	maxBatch := flag.Int("max-batch", 2000, "follow mode: most blocks checked in one cycle")
+	every := flag.String("every", "", "follow mode: chains followed by every n-th block, such as 84532=20,421614=20 (default: every block)")
 	metricsAddr := flag.String("metrics-addr", ":9464", "follow mode: Prometheus /metrics listen address")
 	flag.Parse()
 
@@ -385,7 +415,7 @@ func main() {
 	logger := log.New(os.Stdout, "", log.LstdFlags|log.LUTC)
 
 	if *follow {
-		os.Exit(runFollow(ctx, logger, *chains, *workers, *attempts, *timeout, *poll, *maxBatch, *metricsAddr))
+		os.Exit(runFollow(ctx, logger, *chains, *every, *workers, *attempts, *timeout, *poll, *maxBatch, *metricsAddr))
 	}
 	os.Exit(runRange(ctx, logger, *chainID, *rpcs, *from, *to, *blocks, *workers, *attempts, *timeout))
 }
@@ -442,10 +472,21 @@ func runRange(ctx context.Context, logger *log.Logger, chainID int64, rpcs strin
 	return s.exitCode()
 }
 
-func runFollow(ctx context.Context, logger *log.Logger, chains string, workers, attempts int, timeout, poll time.Duration, maxBatch int,
+func runFollow(ctx context.Context, logger *log.Logger, chains, every string, workers, attempts int, timeout, poll time.Duration, maxBatch int,
 	metricsAddr string) int {
 	if chains == "" {
 		logger.Print("follow mode needs -chains")
+		return exitUsage
+	}
+	listed := map[int64]bool{}
+	for _, part := range strings.Split(chains, ",") {
+		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
+			listed[id] = true
+		}
+	}
+	sample, err := parseEvery(every, listed)
+	if err != nil {
+		logger.Print(err)
 		return exitUsage
 	}
 	registerMetrics(prometheus.DefaultRegisterer)
@@ -479,8 +520,8 @@ func runFollow(ctx context.Context, logger *log.Logger, chains string, workers, 
 			one = append(one, c)
 		}
 		f := &follower{chainID: id, src: src, one: one, workers: workers, attempts: attempts, backoff: 2 * time.Second, maxBatch: maxBatch,
-			logf: logger.Printf}
-		logger.Printf("following chain %d through %v", id, src.Hosts())
+			logf: logger.Printf, every: sample[id]}
+		logger.Printf("following chain %d through %v, one block of every %d", id, src.Hosts(), max(1, sample[id]))
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
