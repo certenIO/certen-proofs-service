@@ -127,8 +127,8 @@ func TestPostgres(t *testing.T) {
 	}
 	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 77")
 	// A database that has all but the list of the files that are given: those with finality that it has are put on it.
-	// A database of the version before this one: it takes the two newest tables, with the worker's grants, and keeps the row that it has.
-	do("DROP TABLE kernel_early_slots; DROP TABLE kernel_named_slots")
+	// A database of the version before this one: it takes the three newest tables, with the worker's grants, and keeps the row that it has.
+	do("DROP TABLE kernel_unproven_slots; DROP TABLE kernel_early_slots; DROP TABLE kernel_named_slots")
 	do("INSERT INTO kernel_slot_proofs (evidence_sha256, sha256, addition) VALUES ('0x' || repeat('ab', 32), '0x' || encode(sha256('old'), 'hex'), 'old')")
 	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
 		t.Fatalf("a database without the named slots: %v", err)

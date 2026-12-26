@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -15,11 +16,12 @@ import (
 
 // Recent is what one node says of its newest blocks. Nobody else was asked, so it is a hint where to look, and never an answer.
 type Recent struct {
-	Node int
-	Tip  *types.Header
-	From uint64 // the logs are those of the blocks from here to Tip
-	Logs []types.Log
-	Same bool // the node has given this tip before, so it was not asked for logs
+	Node     int
+	Operator string
+	Tip      *types.Header
+	From     uint64 // the logs are those of the blocks from here to Tip
+	Logs     []types.Log
+	Same     bool // the node has given this tip before, so it was not asked for logs
 }
 
 // back is how many blocks Recent looks through: those of five minutes, and no fewer than the 128 of which the nodes of Ethereum keep the state. What is older was looked at before,
@@ -36,7 +38,7 @@ func (c *Chain) Recent(ctx context.Context, turn int, seen map[int]common.Hash, 
 		if err != nil {
 			return out, err
 		}
-		out.Tip = h
+		out.Tip, out.Operator = h, n.operator
 		if out.Same = seen[out.Node] == h.Hash(); out.Same {
 			return out, nil
 		}
@@ -85,8 +87,27 @@ func (c *Chain) HeaderOf(ctx context.Context, hash common.Hash) (*types.Header, 
 	}, nil)
 }
 
-// Rhythm is the time between two looks of n requests each, so that they take a fifth of what the chain's rate allows a node, or less. Without a rate it is short.
-func (c *Chain) Rhythm(n int) time.Duration {
+// Gone says whether a block is not on the chain: as many operators as have to agree on a fact have another block with its number, or none, and none of those that were asked has it.
+func (c *Chain) Gone(ctx context.Context, number uint64, hash common.Hash) (bool, error) {
+	got, err := ask(ctx, c, c.need, func(ctx context.Context, r *rpc.Client) (bool, error) {
+		var raw json.RawMessage
+		if err := r.CallContext(ctx, &raw, "eth_getBlockByNumber", hexutil.Uint64(number), false); err != nil {
+			return false, err
+		}
+		if len(raw) == 0 || string(raw) == "null" {
+			return false, nil
+		}
+		h, err := decodeHeader(raw)
+		return err == nil && h.Hash() == hash, err
+	}, nil)
+	if len(got) < c.need {
+		return false, fmt.Errorf("%w: chain %d, whether block %d is still %s: %w", ErrTooFew, c.ID, number, hash, errors.Join(err))
+	}
+	return !slices.Contains(got, true), nil
+}
+
+// Share is how many requests a second a work beside the rounds may send to the nodes of the chain: a fifth of what its rate allows one of them. 0: there is no limit.
+func (c *Chain) Share() float64 {
 	rate := 0.0
 	for _, x := range c.nodes {
 		if x.pace != nil {
@@ -95,16 +116,22 @@ func (c *Chain) Rhythm(n int) time.Duration {
 			x.pace.mu.Unlock()
 		}
 	}
-	if rate == 0 {
-		return 100 * time.Millisecond
-	}
-	return max(100*time.Millisecond, time.Duration(float64(5*n)/rate*float64(time.Second)))
+	return rate / 5
 }
 
-// ProbeState proves one storage slot as the slots of a payment are proven: at a block that has come since the look before. It looks like Recent does, in the same rhythm, until there
+// Rhythm is the time between two looks of n requests each, so that they take no more than Share. Without a rate it is short.
+func (c *Chain) Rhythm(n int) time.Duration {
+	share := c.Share()
+	if share == 0 {
+		return 100 * time.Millisecond
+	}
+	return max(100*time.Millisecond, time.Duration(float64(n)/share*float64(time.Second)))
+}
+
+// ProbeNewest proves one storage slot as the slots that were named beforehand are proven: at a block that has come since the look before. It looks like Recent does, in the same rhythm, until there
 // is a new block, and asks for the oldest of them, which is as old as the block of a leg can be when it is seen. Where none comes the newest one is right: a leg would be in it.
 // A block on which the operators do not agree becomes final for nobody. It takes up to ten requests, and more only for nodes that fail.
-func (c *Chain) ProbeState(ctx context.Context, rhythm time.Duration, a common.Address, slot common.Hash) error {
+func (c *Chain) ProbeNewest(ctx context.Context, rhythm time.Duration, a common.Address, slot common.Hash) error {
 	first, err := c.Recent(ctx, 0, nil, []common.Address{a}, common.Hash{})
 	if err != nil {
 		return err

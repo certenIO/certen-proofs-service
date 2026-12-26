@@ -63,7 +63,11 @@ func (w *Worker) Slots(ctx context.Context, core string, k store.Key, want map[c
 			w.Log("%s: the nodes are asked for its storage slots at the final block %d: %v", subject(k), s.Block, why)
 			began := w.now()
 			read, err = c.SlotsAt(ctx, h, want)
-			err = w.confirmed(c, h.Hash(), began, err)
+			if err = w.confirmed(c, h.Hash(), began, err); errors.Is(err, chain.ErrStateGone) {
+				if bad := w.Store.MissSlots(ctx, k, store.NotNamed); bad != nil { // of one that was named the looks have said why
+					w.Log("%s: %v", subject(k), bad)
+				}
+			}
 		}
 	} else if covers(named, want) {
 		return b, read.Values, nil

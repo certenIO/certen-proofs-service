@@ -36,6 +36,7 @@ func TestANamedSlotIsProvenThoughNodesForgetAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	var head atomic.Uint64
+	head.Store(s.Head())
 	providers := []chain.Provider{}
 	for i := range 2 {
 		p := s.Provider(1 + i)
@@ -88,6 +89,22 @@ func TestANamedSlotIsProvenThoughNodesForgetAtOnce(t *testing.T) {
 		}
 	}
 	until("the payment is taken", func() bool { _, err := m.State(ctx, key); return err == nil })
+	ask := func(path string) string {
+		_, at, _ := strings.Cut(out.String(), "evidence is served on ")
+		at, _, _ = strings.Cut(at, "\n")
+		a, err := http.Get("http://" + at + path)
+		if err != nil {
+			return ""
+		}
+		defer a.Body.Close()
+		said, _ := io.ReadAll(a.Body)
+		return string(said)
+	}
+	// The probe of new blocks is green, for that is what this customer needs, and the one of final blocks is red.
+	until("the probes", func() bool {
+		said := ask("/metrics")
+		return strings.Contains(said, `certen_outcome_new_state_proof_failures{chain_id="84532"} 0`) && strings.Contains(said, `certen_outcome_state_proof_failures{chain_id="84532"} 1`)
+	})
 	head.Store(s.Head() + 1)
 	ran := s.Send(s.Find(simchain.RunCfdc).Time, s.Find(simchain.RunCfdc))
 	for range 300 { // three seconds, in which the block is the newest one

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -27,13 +29,20 @@ const (
 	restful = time.Second
 	// overdue is how long after the end of its window, by the time of the chain, a leg is still looked for: its run may have been in the last block of it.
 	overdue = 600
-	// mostForks is of how many blocks the proofs are kept for one leg. A chain that is replaced more often has other troubles.
+	// mostForks is of how many blocks, as the node of one operator showed them, the proofs are kept for one leg. Each operator has a room of his own, so that none can fill that of another.
 	mostForks = 8
+	// What one look sends at most, and after how many proofs that failed it asks for no other. What is left over has its turn in the next one.
+	mostAsked, mostFailed = 40, 2
+	// credit is how many requests may be sent at once when nothing was for a while.
+	credit = 10
 )
 
 // looks is what the looks at one chain remember. It is lost with the process, and that costs a few requests.
 type looks struct {
 	turn  int
+	asked int                 // requests of the last look
+	left  float64             // requests that may be sent now; below 0: more were sent than the share allows
+	since time.Time           // when left was so
 	tips  map[int]common.Hash // by node, the newest block up to which nothing is left to do
 	legs  map[store.Key]bool  // for which that is so
 	time  uint64              // of the newest block that was seen
@@ -47,8 +56,9 @@ type early struct {
 }
 
 type retry struct {
-	tried int
-	at    time.Time
+	tried  int
+	at     time.Time
+	reason string
 }
 
 // EarlySlots takes the proofs of named slots, for each chain beside its rounds, until ctx ends.
@@ -69,7 +79,7 @@ func (w *Worker) EarlySlots(ctx context.Context) {
 					}
 				}
 				w.Beat("named slots")
-				pause := c.Rhythm(perLook)
+				pause := max(m.pay(c.Share(), w.now()), c.Rhythm(perLook))
 				if idle {
 					pause = max(pause, restful)
 				}
@@ -83,8 +93,32 @@ func (w *Worker) EarlySlots(ctx context.Context) {
 	wait.Wait()
 }
 
+// pay takes what the last look has sent off the share of the looks, which is so many requests a second, and gives how long it is until the account is even.
+func (m *looks) pay(share float64, now time.Time) time.Duration {
+	if share == 0 {
+		return 0
+	}
+	if m.since.IsZero() {
+		m.left = credit
+	} else {
+		m.left = min(credit, m.left+now.Sub(m.since).Seconds()*share)
+	}
+	m.left, m.since = m.left-float64(m.asked), now
+	return time.Duration(max(0, -m.left) / share * float64(time.Second))
+}
+
+// run is a block in which a node shows the run of a leg.
+type run struct {
+	leg   *store.Named
+	block uint64
+	hash  common.Hash
+}
+
+func (x run) key() early { return early{x.leg.Key, x.hash} }
+
 // look looks once at the newest blocks of a chain, when a leg with named slots is on its way. idle: there is none, and no node was asked.
 func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err error) {
+	m.asked = 0
 	legs, err := w.Store.NamedSlots(all, c.ID, m.time-min(m.time, overdue))
 	if err != nil {
 		return false, err
@@ -101,6 +135,8 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 	}
 	ctx, stop := chain.Within(all, lookTime, func(time.Duration) { w.Beat("named slots") }) // who waits for his turn at the nodes does not stand still
 	defer stop()
+	ctx, asked := chain.Counting(ctx)
+	defer func() { m.asked = int(asked.Load()) }()
 	var kernels []common.Address
 	for _, l := range legs {
 		if a := common.HexToAddress(l.Kernel); !slices.Contains(kernels, a) {
@@ -113,53 +149,55 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 		return false, err
 	}
 	m.time = max(m.time, min(seen.Tip.Time, uint64(w.now().Unix()))) // a node that makes up a late time must not end the looks
-	var bad error
-	done := true
-	for _, l := range legs {
-		runs := map[common.Hash]bool{}
+	var runs []run
+	for i := range legs {
+		l := &legs[i]
 		for _, x := range seen.Logs {
-			if len(x.Topics) < 2 || x.Address != common.HexToAddress(l.Kernel) || x.Topics[1] != common.HexToHash(l.TxHash) || runs[x.BlockHash] {
+			if len(x.Topics) < 2 || x.Address != common.HexToAddress(l.Kernel) || x.Topics[1] != common.HexToHash(l.TxHash) ||
+				slices.ContainsFunc(l.Kept, func(e store.Early) bool { return e.Hash == x.BlockHash }) || slices.ContainsFunc(runs, func(r run) bool { return r.key() == early{l.Key, x.BlockHash} }) {
 				continue
 			}
-			runs[x.BlockHash] = true
-			if slices.ContainsFunc(l.Kept, func(e store.Early) bool { return e.Hash == x.BlockHash }) {
-				continue
-			}
-			if len(l.Kept) >= mostForks {
-				bad = errors.Join(bad, fmt.Errorf("%s was seen in more than %d blocks, and the slots at %s are not proven", subject(l.Key), mostForks, x.BlockHash))
-				continue
-			}
-			at := early{l.Key, x.BlockHash}
-			before := m.again[at]
-			if w.now().Before(before.at) {
-				done = false
-				continue
-			}
-			if err := w.takeEarly(ctx, c, l, seen, x.BlockNumber, x.BlockHash); err != nil {
-				// Asked again while the block is among the newest, less and less often: a node that has lost the state does not find it again.
-				if m.again == nil {
-					m.again = map[early]retry{}
-				}
-				m.again[at] = retry{before.tried + 1, w.now().Add(c.Rhythm(perLook) << min(before.tried, 8))}
-				done, bad = false, errors.Join(bad, fmt.Errorf("%s, in block %d: %w", subject(l.Key), x.BlockNumber, err))
-				continue
-			}
-			delete(m.again, at)
+			runs = append(runs, run{l, x.BlockNumber, x.BlockHash})
 		}
-		for _, e := range l.Kept {
-			if runs[e.Hash] || e.Block < seen.From || e.Block > seen.Tip.Number.Uint64() {
+	}
+	// Those that have failed least come first, so that none that cannot be proven keeps the others out; and of these the newest ones, for where a state is gone, those before it are too.
+	slices.SortStableFunc(runs, func(a, b run) int {
+		return cmp.Or(cmp.Compare(m.again[a.key()].tried, m.again[b.key()].tried), cmp.Compare(b.block, a.block))
+	})
+	var bad error
+	done, failed, gone := true, 0, uint64(0)
+	headers := map[common.Hash]*types.Header{seen.Tip.Hash(): seen.Tip}
+	for _, x := range runs {
+		before := m.again[x.key()]
+		if w.now().Before(before.at) || failed >= mostFailed || asked.Load() >= mostAsked {
+			done = false
+			continue
+		}
+		err, reason := error(nil), store.StateGone
+		if x.block > gone { // else no node has the state of a later block, and each has just said so
+			err = w.room(ctx, c, m, x.leg, seen.Operator)
+			if reason = store.TooManyBlocks; err == nil {
+				err, reason = w.takeEarly(ctx, c, x, seen.Operator, headers), store.NoAnswer
+			}
+			if err == nil {
+				delete(m.again, x.key())
 				continue
 			}
-			// This node does not have the run where it was seen. Only the operators together can say that the block is gone.
-			if h, err := c.Header(ctx, e.Block); err != nil {
-				done, bad = false, errors.Join(bad, err)
-			} else if h.Hash() != e.Hash {
-				w.Log("%s: block %d is %s now and not %s, so the proof of its storage slots there is thrown away", subject(l.Key), e.Block, h.Hash(), e.Hash)
-				if err := w.Store.DropEarly(ctx, l.Key, e.Hash); err != nil {
-					return false, err
-				}
+			if failed++; errors.Is(err, chain.ErrStateGone) {
+				gone, reason = x.block, store.StateGone
+			}
+			bad = errors.Join(bad, fmt.Errorf("%s, in block %d: %w", subject(x.leg.Key), x.block, err))
+		}
+		if before.reason != reason {
+			if err := w.Store.MissSlots(all, x.leg.Key, reason); err != nil {
+				return false, err
 			}
 		}
+		// Asked again while the block is among the newest, less and less often: a node that has lost the state does not find it again.
+		if m.again == nil {
+			m.again = map[early]retry{}
+		}
+		m.again[x.key()], done = retry{before.tried + 1, w.now().Add(c.Rhythm(perLook) << min(before.tried, 8)), reason}, false
 	}
 	if done {
 		m.tips[seen.Node] = seen.Tip.Hash()
@@ -167,24 +205,68 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 	return false, bad
 }
 
-func (w *Worker) takeEarly(ctx context.Context, c *Chain, l store.Named, seen chain.Recent, number uint64, hash common.Hash) (err error) {
-	h := seen.Tip
-	if h.Hash() != hash {
-		if h, err = c.HeaderOf(ctx, hash); err != nil {
-			return err
+// room makes room for one more block that this operator has shown. A block that is kept is thrown away only here, for a chain may come back to one that it has left. The operators are
+// asked about all of them, and what is not on the chain goes. What he has made up fills his own room and that of nobody else.
+func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, operator string) (err error) {
+	full := func() bool {
+		n := 0
+		for _, e := range l.Kept {
+			if e.Operator == operator {
+				n++
+			}
+		}
+		return n >= mostForks
+	}
+	if !full() {
+		return nil
+	}
+	at := early{leg: l.Key} // once for all blocks that he shows
+	before := m.again[at]
+	if !w.now().Before(before.at) {
+		if m.again == nil {
+			m.again = map[early]retry{}
+		}
+		m.again[at] = retry{before.tried + 1, w.now().Add(c.Rhythm(perLook) << min(before.tried, 8)), ""}
+		for _, e := range slices.Clone(l.Kept) {
+			gone, bad := c.Gone(ctx, e.Block, e.Hash)
+			if err = errors.Join(err, bad); !gone {
+				continue
+			}
+			w.Log("%s: block %d (%s) is not on the chain, so the proof of its storage slots there is thrown away", subject(l.Key), e.Block, e.Hash)
+			if err := w.Store.DropEarly(ctx, l.Key, e.Hash); err != nil {
+				return err
+			}
+			l.Kept = slices.DeleteFunc(l.Kept, func(x store.Early) bool { return x.Hash == e.Hash })
 		}
 	}
-	if h.Number.Uint64() != number {
-		return fmt.Errorf("the block %s has the number %s", hash, h.Number)
+	if !full() {
+		delete(m.again, at)
+		return nil
 	}
-	got, err := c.SlotsAt(ctx, h, l.Want) // walked from the state root of this block
+	return errors.Join(fmt.Errorf("%s has shown it in more than %d blocks", operator, mostForks), err)
+}
+
+func (w *Worker) takeEarly(ctx context.Context, c *Chain, x run, operator string, headers map[common.Hash]*types.Header) (err error) {
+	h := headers[x.hash]
+	if h == nil {
+		if h, err = c.HeaderOf(ctx, x.hash); err != nil {
+			return err
+		}
+		headers[x.hash] = h
+	}
+	if h.Number.Uint64() != x.block {
+		return fmt.Errorf("the block %s has the number %s", x.hash, h.Number)
+	}
+	got, err := c.SlotsAt(ctx, h, x.leg.Want) // walked from the state root of this block
 	if err != nil {
 		return err
 	}
-	if err := w.Store.KeepEarly(context.WithoutCancel(ctx), l.Key, store.Early{Block: number, Hash: hash, Root: h.Root, Nodes: got.Nodes}); err != nil {
+	e := store.Early{Block: x.block, Hash: x.hash, Root: h.Root, Nodes: got.Nodes, Operator: operator}
+	if err := w.Store.KeepEarly(context.WithoutCancel(ctx), x.leg.Key, e); err != nil {
 		return err
 	}
-	w.Log("%s: its storage slots are proven at block %d (%s), and wait until that is final", subject(l.Key), number, hash)
+	x.leg.Kept = append(x.leg.Kept, e)
+	w.Log("%s: its storage slots are proven at block %d (%s), and wait until that is final", subject(x.leg.Key), x.block, x.hash)
 	return nil
 }
 

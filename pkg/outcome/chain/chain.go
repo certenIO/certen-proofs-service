@@ -591,6 +591,24 @@ func forgotten(err error) bool {
 	return errors.As(err, &said) && lost.MatchString(said.Error()) && !waits.MatchString(said.Error())
 }
 
+// ProbeState proves one storage slot as Slots of a payment are proven, at a block that is as old as theirs can be when they are asked for: `behind` before the final one.
+// The operators have to agree on the block. It takes about seven requests, and no more than one more for each node that fails.
+func (c *Chain) ProbeState(ctx context.Context, behind time.Duration, a common.Address, slot common.Hash) error {
+	final, err := c.Final(ctx)
+	if err != nil {
+		return err
+	}
+	n := final.Number.Uint64()
+	h, err := c.Header(ctx, n-min(n, uint64(float64(ahead[c.ID])*behind.Hours()/3)))
+	if err != nil {
+		return err
+	}
+	if _, err = c.SlotsAt(ctx, h, map[common.Address][]common.Hash{a: {slot}}); err != nil {
+		return fmt.Errorf("block %s: %w", h.Number, err)
+	}
+	return nil
+}
+
 // stateOf is what one node gives as the proofs of these slots at the block h. Nothing of it is checked here.
 func stateOf(ctx context.Context, r *rpc.Client, h *types.Header, want map[common.Address][]common.Hash) (State, error) {
 	s := State{Header: h}

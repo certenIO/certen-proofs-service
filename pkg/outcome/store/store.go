@@ -151,6 +151,8 @@ type Store interface {
 	AddLeg(context.Context, Leg) error   // a leg without finished evidence takes the newer record, unless fewer operators gave it
 	Legs(context.Context) ([]Leg, error) // those without finished evidence, oldest first
 	All(context.Context) ([]Leg, error)  // every leg, oldest first
+	// LegsOf are those of these transactions, oldest first.
+	LegsOf(ctx context.Context, txs []string) ([]Leg, error)
 	State(context.Context, Key) (State, error)
 	SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error // all or nothing; never back, see ErrDecided
 	// PutStates puts rebuilt states into the rows of their legs, all or none, also back: see the package rebuild. No worker may run meanwhile.
@@ -220,6 +222,9 @@ type Store interface {
 	KeepEarly(ctx context.Context, k Key, e Early) error
 	DropEarly(ctx context.Context, k Key, block common.Hash) error
 	EarlyAt(ctx context.Context, k Key, block common.Hash) (Early, error)
+	// MissSlots says why the slots of a leg could not be proven early, and Unproven are the legs for which that stands.
+	MissSlots(ctx context.Context, k Key, reason string) error
+	Unproven(ctx context.Context, settled uint64) ([]Unproven, error)
 
 	// Of who approved a payment, by the file that shows it: see approvers.go.
 	AskApprovers(ctx context.Context, file string) (question int64, err error)
@@ -272,6 +277,7 @@ type Memory struct {
 	approvers map[string]*question // by file
 	wishes    map[Key]wish         // what slots were named
 	early     map[Key][]Early
+	missed    map[Key]string // why the slots of a leg could not be proven early
 	captures  *finality.MemCaptureStore
 
 	corrections []Correction
@@ -286,10 +292,22 @@ type trouble struct{ since, alarmed time.Time }
 // NewMemory is an empty one.
 func NewMemory() *Memory {
 	return &Memory{found: map[Key]time.Time{}, accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
-		finality: map[string]Finality{}, proofs: map[string][]byte{}, slots: map[string][]byte{}, approvers: map[string]*question{}, wishes: map[Key]wish{}, early: map[Key][]Early{}, captures: finality.NewMemCaptureStore()}
+		finality: map[string]Finality{}, proofs: map[string][]byte{}, slots: map[string][]byte{}, approvers: map[string]*question{}, wishes: map[Key]wish{}, early: map[Key][]Early{}, missed: map[Key]string{}, captures: finality.NewMemCaptureStore()}
 }
 
 func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }
+
+// LegsOf are the legs of these transactions, oldest first.
+func (m *Memory) LegsOf(_ context.Context, txs []string) (out []Leg, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, l := range m.legs {
+		if slices.Contains(txs, l.TxHash) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
 
 func (m *Memory) AddLeg(_ context.Context, l Leg) error {
 	m.mu.Lock()

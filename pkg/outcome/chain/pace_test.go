@@ -122,7 +122,8 @@ func TestWhatCountsForTheRate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if batch(ctx, 5); left(1) != burst-6 {
+	all, asked := Counting(ctx)
+	if batch(all, 5); left(1) != burst-6 || asked.Load() != 4 { // the list itself is counted when it goes out
 		t.Fatalf("%d are left after a list of 5", left(1))
 	}
 	c, _ = counted(t, &counter{}, &counter{})

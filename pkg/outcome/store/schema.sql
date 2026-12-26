@@ -497,7 +497,8 @@ CREATE TABLE kernel_named_slots (
 );
 
 -- The proof at each block in which the run of the leg was seen. It is no evidence: it counts only when that block, by hash and state root, is the final one that decided the leg,
--- and the nodes are walked again then. A row goes when the operators agree that the chain has another block in its place.
+-- and the nodes are walked again then. operator is the one whose node showed the run there. A row goes only when there is no room for another one of his, and the operators say that the
+-- block is not on the chain: a chain may come back to a block that it has left.
 CREATE TABLE kernel_early_slots (
     chain_id     numeric(20,0) NOT NULL,
     kernel       text NOT NULL,
@@ -507,9 +508,23 @@ CREATE TABLE kernel_early_slots (
     block_hash   text NOT NULL CHECK (block_hash ~ '^0x[0-9a-f]{64}$'),
     state_root   text NOT NULL CHECK (state_root ~ '^0x[0-9a-f]{64}$'),
     nodes        text NOT NULL,
+    operator     text NOT NULL CHECK (operator <> ''),
     taken_at     timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (chain_id, kernel, kind, tx_hash, block_hash),
     FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_named_slots
+);
+
+-- Why the last try to prove the named slots of a leg while its block was new came to nothing; not_named: the list named none in time, and no node had the state when they were asked for.
+-- It counts only as long as the leg has no early proof of its deciding block.
+CREATE TABLE kernel_unproven_slots (
+    chain_id numeric(20,0) NOT NULL,
+    kernel   text NOT NULL,
+    kind     smallint NOT NULL,
+    tx_hash  text NOT NULL,
+    reason   text NOT NULL CHECK (reason IN ('state_gone', 'no_answer', 'too_many_blocks', 'not_named')),
+    said_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain_id, kernel, kind, tx_hash),
+    FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes ON DELETE CASCADE
 );
 
 DO $$
@@ -520,6 +535,7 @@ BEGIN
     LOOP
         EXECUTE format('GRANT SELECT, INSERT ON kernel_named_slots TO %I', who);
         EXECUTE format('GRANT SELECT, INSERT, DELETE ON kernel_early_slots TO %I', who);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE ON kernel_unproven_slots TO %I', who);
     END LOOP;
 END $$;
 

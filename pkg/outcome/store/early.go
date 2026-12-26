@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -26,6 +27,27 @@ type Early struct {
 	Block      uint64
 	Hash, Root common.Hash
 	Nodes      [][]byte
+	Operator   string // whose node showed the run there
+}
+
+// Why the slots of a leg could not be proven while its block was new. NotSeen is for the case that nobody has tried: no look has shown the run in the block that decided the leg.
+const (
+	StateGone     = "state_gone"
+	NoAnswer      = "no_answer"
+	TooManyBlocks = "too_many_blocks"
+	NotNamed      = "not_named" // a customer has asked for them, no node had the state any more, and the list of payments has never named them
+	NotSeen       = "not_seen"
+)
+
+// Reasons are all of them.
+var Reasons = []string{StateGone, NoAnswer, TooManyBlocks, NotNamed, NotSeen}
+
+// Unproven is a leg that ran, and whose slots could not be proven while its block was new. Served: they were proven later all the same, with a node that had the state still.
+type Unproven struct {
+	Key
+	Reason string
+	Time   uint64 // of the block in which it ran
+	Served bool
 }
 
 type wish struct {
@@ -58,7 +80,7 @@ func (m *Memory) NamedSlots(_ context.Context, chainID, since uint64) ([]Named, 
 		}
 		one := Named{Key: l.Key, Want: maps.Clone(x.want)}
 		for _, e := range m.early[l.Key] {
-			one.Kept = append(one.Kept, Early{Block: e.Block, Hash: e.Hash, Root: e.Root})
+			one.Kept = append(one.Kept, Early{Block: e.Block, Hash: e.Hash, Root: e.Root, Operator: e.Operator})
 		}
 		out = append(out, one)
 	}
@@ -75,7 +97,7 @@ func (m *Memory) KeepEarly(_ context.Context, k Key, e Early) error {
 	return nil
 }
 
-// DropEarly throws the proof of one block away: the chain has replaced it.
+// DropEarly throws the proof of one block away: the chain has replaced it, and the room is needed.
 func (m *Memory) DropEarly(_ context.Context, k Key, block common.Hash) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -93,6 +115,37 @@ func (m *Memory) EarlyAt(_ context.Context, k Key, block common.Hash) (Early, er
 	return Early{}, ErrAbsent
 }
 
+// MissSlots keeps why the last try came to nothing. NotNamed is not said of a leg whose slots are named.
+func (m *Memory) MissSlots(_ context.Context, k Key, reason string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, named := m.wishes[k]; reason != NotNamed || !named {
+		m.missed[k] = reason
+	}
+	return nil
+}
+
+// Unproven are the legs that ran, whose slots were named or asked for, and of whose deciding block there is no early proof. One of which nobody has said why is among them when its block
+// is of before `settled`: a look may still come to it.
+func (m *Memory) Unproven(_ context.Context, settled uint64) (out []Unproven, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, l := range m.legs {
+		s, why := m.states[l.Key], m.missed[l.Key]
+		if _, named := m.wishes[l.Key]; s.Status != "executed" || !named && why == "" ||
+			slices.ContainsFunc(m.early[l.Key], func(e Early) bool { return e.Hash == common.HexToHash(s.BlockHash) }) {
+			continue
+		}
+		if why == "" {
+			if why = NotSeen; s.Time >= settled {
+				continue
+			}
+		}
+		out = append(out, Unproven{l.Key, why, s.Time, s.Evidence != "" && m.slots[s.Evidence] != nil})
+	}
+	return out, nil
+}
+
 // NameSlots is that of Memory.
 func (p *Postgres) NameSlots(ctx context.Context, k Key, until uint64, want map[common.Address][]common.Hash) error {
 	raw, err := json.Marshal(want)
@@ -106,7 +159,7 @@ func (p *Postgres) NameSlots(ctx context.Context, k Key, until uint64, want map[
 // NamedSlots is that of Memory.
 func (p *Postgres) NamedSlots(ctx context.Context, chainID, since uint64) ([]Named, error) {
 	rows, err := p.db.QueryContext(ctx, `SELECT s.kernel, s.kind, s.tx_hash, s.slots,
-			ARRAY(SELECT e.block_number || ' ' || e.block_hash || ' ' || e.state_root FROM kernel_early_slots e
+			ARRAY(SELECT e.block_number || ' ' || e.block_hash || ' ' || e.state_root || ' ' || e.operator FROM kernel_early_slots e
 				WHERE (e.chain_id, e.kernel, e.kind, e.tx_hash) = (s.chain_id, s.kernel, s.kind, s.tx_hash) ORDER BY e.taken_at, e.block_hash)
 		FROM kernel_named_slots s JOIN kernel_leg_outcomes l USING (chain_id, kernel, kind, tx_hash)
 		WHERE s.chain_id = $1 AND s.not_after >= $2 AND (l.status IS NULL OR l.status = 'executed' AND coalesce(l.deciding_block_time, 0) >= $2 AND NOT EXISTS (
@@ -133,10 +186,41 @@ func (p *Postgres) NamedSlots(ctx context.Context, chainID, since uint64) ([]Nam
 			if _, err := fmt.Sscan(x, &e.Block, &hash, &root); err != nil {
 				return nil, err
 			}
+			e.Operator = strings.SplitN(x, " ", 4)[3] // it may have spaces
 			e.Hash, e.Root = common.HexToHash(hash), common.HexToHash(root)
 			one.Kept = append(one.Kept, e)
 		}
 		out = append(out, one)
+	}
+	return out, rows.Err()
+}
+
+// MissSlots is that of Memory.
+func (p *Postgres) MissSlots(ctx context.Context, k Key, reason string) error {
+	return p.exec(ctx, `INSERT INTO kernel_unproven_slots AS u (chain_id, kernel, kind, tx_hash, reason) SELECT $1, $2, $3, $4, $5
+		WHERE $5 <> 'not_named' OR NOT EXISTS (SELECT 1 FROM kernel_named_slots s WHERE (s.chain_id, s.kernel, s.kind, s.tx_hash) = ($1, $2, $3, $4))
+		ON CONFLICT (chain_id, kernel, kind, tx_hash) DO UPDATE SET reason = excluded.reason, said_at = now() WHERE u.reason <> excluded.reason`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, reason)
+}
+
+// Unproven is that of Memory.
+func (p *Postgres) Unproven(ctx context.Context, settled uint64) (out []Unproven, err error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT chain_id, kernel, kind, tx_hash, coalesce(u.reason, 'not_seen'), coalesce(l.deciding_block_time, 0),
+			EXISTS (SELECT 1 FROM kernel_slot_proofs p WHERE p.evidence_sha256 = l.evidence_sha256)
+		FROM (SELECT chain_id, kernel, kind, tx_hash FROM kernel_named_slots UNION SELECT chain_id, kernel, kind, tx_hash FROM kernel_unproven_slots) w
+			JOIN kernel_leg_outcomes l USING (chain_id, kernel, kind, tx_hash) LEFT JOIN kernel_unproven_slots u USING (chain_id, kernel, kind, tx_hash)
+		WHERE l.status = 'executed' AND (u.reason IS NOT NULL OR coalesce(l.deciding_block_time, 0) < $1) AND NOT EXISTS (
+			SELECT 1 FROM kernel_early_slots e WHERE (e.chain_id, e.kernel, e.kind, e.tx_hash, e.block_hash) = (l.chain_id, l.kernel, l.kind, l.tx_hash, l.deciding_block_hash))
+		ORDER BY l.created_at, tx_hash, kernel, kind`, n(settled))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var x Unproven
+		if err := rows.Scan(&x.ChainID, &x.Kernel, &x.Kind, &x.TxHash, &x.Reason, &x.Time, &x.Served); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
 	}
 	return out, rows.Err()
 }
@@ -151,8 +235,8 @@ func (p *Postgres) KeepEarly(ctx context.Context, k Key, e Early) error {
 	if err != nil {
 		return err
 	}
-	return p.exec(ctx, `INSERT INTO kernel_early_slots (chain_id, kernel, kind, tx_hash, block_number, block_hash, state_root, nodes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT DO NOTHING`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, n(e.Block), e.Hash.Hex(), e.Root.Hex(), string(raw))
+	return p.exec(ctx, `INSERT INTO kernel_early_slots (chain_id, kernel, kind, tx_hash, block_number, block_hash, state_root, nodes, operator) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT DO NOTHING`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, n(e.Block), e.Hash.Hex(), e.Root.Hex(), string(raw), e.Operator)
 }
 
 // DropEarly is that of Memory.
@@ -164,7 +248,7 @@ func (p *Postgres) DropEarly(ctx context.Context, k Key, block common.Hash) erro
 // EarlyAt is that of Memory.
 func (p *Postgres) EarlyAt(ctx context.Context, k Key, block common.Hash) (Early, error) {
 	e := Early{Hash: block}
-	rows, err := p.db.QueryContext(ctx, `SELECT block_number, state_root, nodes FROM kernel_early_slots
+	rows, err := p.db.QueryContext(ctx, `SELECT block_number, state_root, nodes, operator FROM kernel_early_slots
 		WHERE chain_id = $1 AND kernel = $2 AND kind = $3 AND tx_hash = $4 AND block_hash = $5`, n(k.ChainID), k.Kernel, k.Kind, k.TxHash, block.Hex())
 	if err != nil {
 		return e, err
@@ -176,7 +260,7 @@ func (p *Postgres) EarlyAt(ctx context.Context, k Key, block common.Hash) (Early
 	var root string
 	var raw []byte
 	var nodes []hexutil.Bytes
-	if err := rows.Scan(&e.Block, &root, &raw); err != nil {
+	if err := rows.Scan(&e.Block, &root, &raw, &e.Operator); err != nil {
 		return e, err
 	}
 	if err := json.Unmarshal(raw, &nodes); err != nil {

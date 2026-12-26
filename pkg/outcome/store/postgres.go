@@ -47,10 +47,10 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 			'kernel_transactions', 'kernel_status_pushes', 'kernel_write_backs', 'kernel_outcome_rulings', 'kernel_alarm_closings',
 			'kernel_finality_additions', 'kernel_leg_finality', 'proof_finality_capture', 'kernel_outcome_corrections',
 			'kernel_correction_entries', 'kernel_accepted_files', 'kernel_file_approvers', 'kernel_slot_proofs',
-			'kernel_named_slots', 'kernel_early_slots']) t JOIN pg_class c ON c.oid = to_regclass(t)`).Scan(&strong, &tables)
+			'kernel_named_slots', 'kernel_early_slots', 'kernel_unproven_slots']) t JOIN pg_class c ON c.oid = to_regclass(t)`).Scan(&strong, &tables)
 	switch {
 	case err != nil:
-	case tables != 21:
+	case tables != 22:
 		err = errors.New("the database does not have the worker's tables, or not all: run schemamigrate -outcome")
 	case strong:
 		err = errors.New("the worker's login is a superuser or owns the tables")
@@ -109,9 +109,14 @@ func (p *Postgres) Legs(ctx context.Context) ([]Leg, error) {
 
 func (p *Postgres) All(ctx context.Context) ([]Leg, error) { return p.legs(ctx, "") }
 
-func (p *Postgres) legs(ctx context.Context, which string) ([]Leg, error) {
+// LegsOf is that of Memory.
+func (p *Postgres) LegsOf(ctx context.Context, txs []string) ([]Leg, error) {
+	return p.legs(ctx, "WHERE tx_hash = ANY($1)", pq.Array(txs))
+}
+
+func (p *Postgres) legs(ctx context.Context, which string, args ...any) ([]Leg, error) {
 	rows, err := p.db.QueryContext(ctx, `SELECT chain_id, kernel, kind, tx_hash, leg_index, accumulate_record, accumulate_operators FROM kernel_leg_outcomes
-		`+which+` ORDER BY created_at, tx_hash, chain_id, kernel, kind`)
+		`+which+` ORDER BY created_at, tx_hash, chain_id, kernel, kind`, args...)
 	if err != nil {
 		return nil, err
 	}

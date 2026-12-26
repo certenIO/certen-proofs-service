@@ -85,6 +85,7 @@ func (p *pace) pay(n float64) time.Duration {
 // begin waits for a turn at a node and pays for one request. The context that it gives pays for every further one that is sent with it.
 func (p *pace) begin(ctx context.Context) (context.Context, error) {
 	if p == nil {
+		count(ctx, 1)
 		return ctx, ctx.Err()
 	}
 	if c, ok := ctx.Value(clockKey{}).(*clock); ok {
@@ -107,9 +108,11 @@ func (p *pace) begin(ctx context.Context) (context.Context, error) {
 			return ctx, ctx.Err()
 		}
 	}
+	count(ctx, 1)
 	var sent atomic.Int64
 	return httptrace.WithClientTrace(context.WithValue(ctx, paceKey{}, p), &httptrace.ClientTrace{GetConn: func(string) {
 		if sent.Add(1) > 1 {
+			count(ctx, 1)
 			p.pay(1)
 		}
 	}}), nil
@@ -117,8 +120,23 @@ func (p *pace) begin(ctx context.Context) (context.Context, error) {
 
 type paceKey struct{}
 
+type countKey struct{}
+
+// Counting gives a context whose questions are counted, each as the nodes count it.
+func Counting(ctx context.Context) (context.Context, *atomic.Int64) {
+	n := new(atomic.Int64)
+	return context.WithValue(ctx, countKey{}, n), n
+}
+
+func count(ctx context.Context, n int) {
+	if c, ok := ctx.Value(countKey{}).(*atomic.Int64); ok {
+		c.Add(int64(n))
+	}
+}
+
 // batch pays for a list of n questions that goes out as one request. The nodes count each of them.
 func batch(ctx context.Context, n int) {
+	count(ctx, n-1)
 	if p, ok := ctx.Value(paceKey{}).(*pace); ok {
 		p.pay(float64(n - 1))
 	}
