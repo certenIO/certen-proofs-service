@@ -63,8 +63,16 @@ type node struct {
 	pace     *pace
 }
 
-func (c *Chain) node(r *rpc.Client) *node {
-	return &c.nodes[slices.IndexFunc(c.nodes, func(n node) bool { return n.rpc == r })]
+func (c *Chain) node(r *rpc.Client) *node { return &c.nodes[c.number(r)] }
+
+// number is its place among the nodes. None is copied for it: another question may just learn how many blocks of logs one gives.
+func (c *Chain) number(r *rpc.Client) int {
+	for i := range c.nodes {
+		if c.nodes[i].rpc == r {
+			return i
+		}
+	}
+	return -1
 }
 
 // ahead is how many blocks a chain makes in three hours: so far its newest block may lie before the final one. It stands here because a node that

@@ -33,7 +33,7 @@ func back(id uint64) uint64 { return max(128, ahead[id]/36) }
 func (c *Chain) Recent(ctx context.Context, turn int, seen map[int]common.Hash, addresses []common.Address, kind common.Hash) (Recent, error) {
 	got, err := askFrom(ctx, c, turn%len(c.nodes), 1, func(ctx context.Context, r *rpc.Client) (Recent, error) {
 		n := c.node(r)
-		out := Recent{Node: slices.IndexFunc(c.nodes, func(x node) bool { return x.rpc == r })}
+		out := Recent{Node: c.number(r)}
 		h, err := header(ctx, r, "eth_getBlockByNumber", "latest")
 		if err != nil {
 			return out, err
@@ -109,11 +109,11 @@ func (c *Chain) Gone(ctx context.Context, number uint64, hash common.Hash) (bool
 // Share is how many requests a second a work beside the rounds may send to the nodes of the chain: a fifth of what its rate allows one of them. 0: there is no limit.
 func (c *Chain) Share() float64 {
 	rate := 0.0
-	for _, x := range c.nodes {
-		if x.pace != nil {
-			x.pace.mu.Lock()
-			rate = x.pace.rate
-			x.pace.mu.Unlock()
+	for i := range c.nodes {
+		if p := c.nodes[i].pace; p != nil {
+			p.mu.Lock()
+			rate = p.rate
+			p.mu.Unlock()
 		}
 	}
 	return rate / 5
