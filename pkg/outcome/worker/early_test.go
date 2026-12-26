@@ -617,8 +617,11 @@ func TestMoreForksThanAreKept(t *testing.T) {
 		t.Error("it has not run yet, as far as the rounds know: ", missed, err)
 	}
 	n.nodes(nil)
-	if n.look(); !slices.Contains(n.blocks(), hash) || len(n.blocks()) != 1 {
+	if n.look(); !slices.Contains(n.blocks(), hash) || len(n.blocks()) >= 2*mostForks { // only so many go as one look may ask about
 		t.Errorf("the operators answer again: %v", n.blocks())
+	}
+	if n.m.asked > mostAsked+6 {
+		t.Errorf("a look at kept blocks has sent %d requests", n.m.asked)
 	}
 
 	// One that has room is not asked about, whatever another one has filled.
@@ -691,13 +694,15 @@ func TestOneOperatorKeepsNoProofOut(t *testing.T) {
 				gone++
 			}
 		}
-		for i := range 6 {
-			_ = n.look()
+		for i := range 16 {
+			if _ = n.look(); n.m.asked > mostAsked+6 {
+				t.Errorf("node %d: one look has sent %d requests", who, n.m.asked)
+			}
 			if i > 0 && !slices.Contains(n.blocks(), hash) { // each node was asked
 				t.Errorf("node %d keeps the right proof out: %v", who, n.blocks())
 			}
 		}
-		if gone < mostForks || gone%mostForks != 0 {
+		if gone == 0 {
 			t.Errorf("node %d: %d blocks were thrown away, and its room was not full", who, gone)
 		}
 		// He is honest again, and he alone has shown the run until now.
@@ -745,6 +750,43 @@ func TestANodeLiesAboutTheTime(t *testing.T) {
 }
 
 // One node on another branch does not throw a proof away: only the operators together do.
+func TestTheQuestionAboutKeptBlocksGoesOn(t *testing.T) {
+	t.Parallel()
+	n := start(t).naming(nil)
+	n.s.Until(simchain.RunCfdc, false)
+	first := n.s.Mine(n.s.Time()+1, 0)
+	for i := range uint64(2 * mostForks) { // all of them are on the chain, so none may go
+		at := first + i
+		if i > 0 {
+			at = n.s.Mine(n.s.Time()+1, 0)
+		}
+		if err := n.x.Store.KeepEarly(ctx, n.l.Key, store.Early{Block: at, Hash: n.s.BlockHash(at), Operator: string(rune('a' + i/mostForks))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legs, err := n.x.Store.NamedSlots(ctx, base, 0)
+	if err != nil || len(legs) != 1 || len(legs[0].Kept) != 2*mostForks {
+		t.Fatal(legs, err)
+	}
+	at, looks, sum := early{leg: n.l.Key}, 0, int64(0)
+	for ; n.m.again[at].tried == 0 && looks < 20; looks++ {
+		counted, asked := chain.Counting(ctx)
+		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked); err == nil || len(legs[0].Kept) != 2*mostForks {
+			t.Fatal("a block of the chain was thrown away: ", err, len(legs[0].Kept))
+		}
+		if sum += asked.Load(); asked.Load() > mostAsked+6 {
+			t.Errorf("one look has sent %d requests", asked.Load())
+		}
+	}
+	if t.Logf("%d looks, %d requests", looks, sum); looks < 2 || looks == 20 {
+		t.Errorf("the question about %d blocks took %d looks", 2*mostForks, looks)
+	}
+	counted, asked := chain.Counting(ctx)
+	if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked); err == nil || asked.Load() != 0 {
+		t.Errorf("all are asked about, and it asks %d times again at once: %v", asked.Load(), err)
+	}
+}
+
 func TestOneNodeDoesNotThrowAProofAway(t *testing.T) {
 	t.Parallel()
 	n := start(t).naming(nil)
@@ -767,13 +809,33 @@ func TestOneNodeDoesNotThrowAProofAway(t *testing.T) {
 	for range 4 {
 		_ = n.look()
 	}
-	n.made("c", 1, mostForks, 1<<40) // there is no room, so the operators are asked
 	legs, err := n.x.Store.NamedSlots(ctx, base, 0)
-	if err != nil || len(legs) != 1 || len(legs[0].Kept) != mostForks+1 {
+	if err != nil || len(legs) != 1 || len(legs[0].Kept) != 1 {
 		t.Fatal(legs, err)
 	}
-	if err := n.x.room(ctx, n.x.Chains[base], n.m, &legs[0], "c"); err != nil || len(legs[0].Kept) != 1 {
-		t.Error("there is no room: ", err, len(legs[0].Kept))
+	who := legs[0].Kept[0].Operator
+	n.made(who, 1, mostForks-1, 1<<40) // there is no room, so the operators are asked, about the right block first
+	for range 2 {
+		if legs, err = n.x.Store.NamedSlots(ctx, base, 0); err != nil {
+			t.Fatal(err)
+		}
+		counted, asked := chain.Counting(ctx)
+		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], who, asked); err != nil || len(legs[0].Kept) >= mostForks {
+			t.Error("there is no room: ", err, len(legs[0].Kept))
+		}
+		n.made(who, 100, mostForks-len(legs[0].Kept), 1<<40)
+	}
+	for _, e := range legs[0].Kept {
+		if e.Block == 1<<40 {
+			if err := n.x.Store.DropEarly(ctx, n.l.Key, e.Hash); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i := range mostForks {
+		if err := n.x.Store.DropEarly(ctx, n.l.Key, common.Hash{byte(100 + i)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	n.keeps("one node says that the block is another one", n.s.BlockHash(ran))
 }

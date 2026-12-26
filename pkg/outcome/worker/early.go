@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -48,6 +50,7 @@ type looks struct {
 	legs  map[store.Key]bool  // for which that is so
 	time  uint64              // of the newest block that was seen
 	again map[early]retry
+	there map[early]bool // kept blocks that the operators have on their chain, while they are asked about all of them
 	said  said
 }
 
@@ -125,7 +128,7 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 		return false, err
 	}
 	if len(legs) == 0 {
-		m.tips, m.legs, m.again = nil, nil, nil
+		m.tips, m.legs, m.again, m.there = nil, nil, nil, nil
 		return true, nil
 	}
 	if slices.ContainsFunc(legs, func(l store.Named) bool { return !m.legs[l.Key] }) || m.legs == nil {
@@ -176,7 +179,7 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 		}
 		err, reason := error(nil), store.StateGone
 		if x.block > gone { // else no node has the state of a later block, and each has just said so
-			err = w.room(ctx, c, m, x.leg, seen.Operator)
+			err = w.room(ctx, c, m, x.leg, seen.Operator, asked)
 			if reason = store.TooManyBlocks; err == nil {
 				err, reason = w.takeEarly(ctx, c, x, seen.Operator, headers), store.NoAnswer
 			}
@@ -207,8 +210,8 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 }
 
 // room makes room for one more block that this operator has shown. A block that is kept is thrown away only here, for a chain may come back to one that it has left. The operators are
-// asked about all of them, and what is not on the chain goes. What he has made up fills his own room and that of nobody else.
-func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, operator string) (err error) {
+// asked about all of them, as many as one look may ask for, and what is not on the chain goes. Who has room again waits for no more of it. What he has made up fills his own room and that of nobody else.
+func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, operator string, asked *atomic.Int64) (err error) {
 	full := func() bool {
 		n := 0
 		for _, e := range l.Kept {
@@ -227,10 +230,35 @@ func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, o
 		if m.again == nil {
 			m.again = map[early]retry{}
 		}
-		m.again[at] = retry{before.tried + 1, w.now().Add(c.Rhythm(perLook) << min(before.tried, 8)), ""}
-		for _, e := range slices.Clone(l.Kept) {
+		if m.there == nil {
+			m.there = map[early]bool{}
+		}
+		his := func(e store.Early) int {
+			if e.Operator == operator {
+				return 0
+			}
+			return 1
+		}
+		kept := slices.Clone(l.Kept)
+		slices.SortStableFunc(kept, func(a, b store.Early) int { // his own first, for only they make room for him
+			return cmp.Compare(his(a), his(b))
+		})
+		over := true
+		for _, e := range kept {
+			this := early{l.Key, e.Hash}
+			if m.there[this] {
+				continue
+			}
+			if asked.Load() >= mostAsked { // the next look goes on with the others
+				over = false
+				break
+			}
 			gone, bad := c.Gone(ctx, e.Block, e.Hash)
-			if err = errors.Join(err, bad); !gone {
+			if err = bad; bad != nil {
+				break
+			}
+			if !gone {
+				m.there[this] = true
 				continue
 			}
 			w.Log("%s: block %d (%s) is not on the chain, so the proof of its storage slots there is thrown away", subject(l.Key), e.Block, e.Hash)
@@ -238,6 +266,10 @@ func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, o
 				return err
 			}
 			l.Kept = slices.DeleteFunc(l.Kept, func(x store.Early) bool { return x.Hash == e.Hash })
+		}
+		if over || !full() { // the next question is about all of them again, for the chain may have changed
+			maps.DeleteFunc(m.there, func(k early, _ bool) bool { return k.leg == l.Key })
+			m.again[at] = retry{before.tried + 1, w.now().Add(c.Rhythm(perLook) << min(before.tried, 8)), ""}
 		}
 	}
 	if !full() {
