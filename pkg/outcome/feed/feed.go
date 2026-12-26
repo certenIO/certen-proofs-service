@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
@@ -68,13 +69,19 @@ type Feed struct {
 	Now    func() time.Time
 
 	done  map[string]bool // transactions whose legs are all in the store
-	slots map[string]bool // those whose named slots are, or cannot be, by transaction
+	slots map[string]*slots
 	again map[string]*wait
 
 	wrong map[string]bool // the lists that do not answer, and the payments that a complete list leaves out: what has a trouble in the store
 
 	mu    sync.Mutex
 	other map[string][]store.Elsewhere // by transaction, the legs that another writer serves; nil: the store has not been read yet
+}
+
+// slots is how far the named storage slots of a payment are.
+type slots struct {
+	kept map[uint64]bool // the chains for which they are in the store, or on which it has no leg that has any
+	said string          // what was wrong with them, when it was told last
 }
 
 type wait struct {
@@ -183,7 +190,7 @@ func (f *Feed) round(ctx context.Context) (bad error) {
 			return err
 		}
 	}
-	named, answered, slots := map[string][]string{}, map[string]bool{}, map[string]json.RawMessage{}
+	named, answered, slots := map[string][]string{}, map[string]bool{}, map[string][]json.RawMessage{}
 	var order []string
 	for _, l := range f.Lists {
 		txs, err := f.get(ctx, l)
@@ -200,8 +207,8 @@ func (f *Feed) round(ctx context.Context) (bad error) {
 		answered[l.Name] = true
 		for _, p := range txs {
 			tx := p.Tx
-			if len(p.Slots) > 0 && string(p.Slots) != "null" && slots[tx] == nil && !f.slots[tx] {
-				slots[tx] = p.Slots
+			if len(p.Slots) > 0 && string(p.Slots) != "null" {
+				slots[tx] = append(slots[tx], p.Slots)
 			}
 			if named[tx] == nil {
 				order = append(order, tx)
@@ -273,64 +280,121 @@ func (f *Feed) round(ctx context.Context) (bad error) {
 // mostSlots is how many slots of one chain are taken: as many as the gateway lets a customer name, and as one question to this worker may hold (package serve).
 const mostSlots = 16
 
-// name keeps the slots that were named for payments whose legs are in the store. Whatever is wrong with them holds up no payment: then they are proven later, if a node still can.
-func (f *Feed) name(ctx context.Context, slots map[string]json.RawMessage) (bad error) {
-	all, err := f.Store.All(ctx)
+// name keeps the slots that were named for payments whose legs are in the store. named are what the lists say of each, in the order of the lists. Whatever is wrong with them holds up no
+// payment: then they are proven later, if a node still can. For each chain it is the first list that names them rightly which counts, in this round or in a later one.
+func (f *Feed) name(ctx context.Context, named map[string][]json.RawMessage) (bad error) {
+	if f.slots == nil {
+		f.slots = map[string]*slots{}
+	}
+	due := map[string]map[uint64]map[common.Address][]common.Hash{}
+	var txs []string
+	for tx, lists := range named {
+		s := f.slots[tx]
+		if s == nil {
+			s = &slots{kept: map[uint64]bool{}}
+			f.slots[tx] = s
+		}
+		want := map[uint64]map[common.Address][]common.Hash{}
+		var wrong error
+		for _, raw := range lists {
+			good, err := slotsOf(raw)
+			wrong = errors.Join(wrong, err)
+			for id, x := range good {
+				if !s.kept[id] && want[id] == nil {
+					want[id] = x
+				}
+			}
+		}
+		if wrong != nil && s.said != wrong.Error() {
+			s.said = wrong.Error()
+			f.Log("payment %s: storage slots that a list names are not taken: %v", tx, wrong)
+		}
+		// Before it is taken, or a part of it, it has no leg here: so a payment that waits for signatures costs no question to the store.
+		if w := f.again[tx]; len(want) > 0 && (f.done[tx] || w != nil && w.read) {
+			due[tx], txs = want, append(txs, "0x"+tx)
+		}
+	}
+	if len(due) == 0 {
+		return nil
+	}
+	legs, err := f.Store.LegsOf(ctx, txs)
 	if err != nil {
 		return err
 	}
-	if f.slots == nil {
-		f.slots = map[string]bool{}
-	}
-	for tx, raw := range slots {
-		want, err := slotsOf(raw)
-		if err != nil {
-			f.Log("payment %s: the storage slots that the list names are not taken: %v", tx, err)
-			f.slots[tx] = true
+	failed, there := map[string]bool{}, map[string][]uint64{}
+	for _, l := range legs {
+		tx := strings.TrimPrefix(l.TxHash, "0x")
+		want := due[tx][l.ChainID]
+		if l.Kind != 1 || want == nil {
 			continue
 		}
-		found, failed := map[uint64]bool{}, false
-		for _, l := range all {
-			if l.TxHash != "0x"+tx || l.Kind != 1 || want[l.ChainID] == nil {
-				continue
-			}
-			in, err := accumulate.Open(l.Record.Transaction)
-			if err != nil || l.Index >= len(in.Legs) {
-				continue // the round of its chain says so
-			}
-			if err := f.Store.NameSlots(ctx, l.Key, in.Legs[l.Index].NotAfter, want[l.ChainID]); err != nil {
-				bad, failed = errors.Join(bad, err), true
-				continue
-			}
-			found[l.ChainID] = true
+		in, err := accumulate.Open(l.Record.Transaction)
+		if err != nil || l.Index >= len(in.Legs) {
+			continue // the round of its chain says so
 		}
-		f.slots[tx] = !failed && (f.done[tx] || len(found) == len(want)) // else a leg is still to come
+		if err := f.Store.NameSlots(ctx, l.Key, in.Legs[l.Index].NotAfter, want); err != nil {
+			bad, failed[tx] = errors.Join(bad, err), true
+			continue
+		}
+		there[tx] = append(there[tx], l.ChainID)
+	}
+	for tx, want := range due {
+		if failed[tx] {
+			continue // again in the next round, also for those that are kept: that changes nothing
+		}
+		for _, id := range there[tx] {
+			f.slots[tx].kept[id] = true
+		}
+		for id := range want {
+			if f.done[tx] {
+				f.slots[tx].kept[id] = true // all its legs are there, and none is on this chain, or none that has slots
+			}
+		}
 	}
 	return bad
 }
 
 var anAccount, aSlot = regexp.MustCompile("^0x[0-9a-fA-F]{40}$"), regexp.MustCompile("^0x[0-9a-fA-F]{64}$")
 
+// slotsOf reads what one list names. The error tells of the chains that are left out, and nothing is wrong with the others for that.
 func slotsOf(raw json.RawMessage) (map[uint64]map[common.Address][]common.Hash, error) {
-	var by map[string][]struct{ Account, Slot string }
+	var by map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &by); err != nil {
 		return nil, errors.New("they have another form")
 	}
 	out := map[uint64]map[common.Address][]common.Hash{}
-	for chain, list := range by {
-		id, err := strconv.ParseUint(chain, 10, 63)
-		if err != nil || len(list) == 0 || len(list) > mostSlots {
-			return nil, fmt.Errorf("%d slots on the chain %.20q", len(list), chain)
+	var wrong error
+	for _, chain := range slices.Sorted(maps.Keys(by)) {
+		one, err := slotsOn(by[chain])
+		id, bad := strconv.ParseUint(chain, 10, 63)
+		if bad != nil {
+			err = errors.New("it is no chain")
 		}
-		out[id] = map[common.Address][]common.Hash{}
-		for _, x := range list {
-			if !anAccount.MatchString(x.Account) || !aSlot.MatchString(x.Slot) {
-				return nil, errors.New("one of them is no account and slot")
-			}
-			a, s := common.HexToAddress(x.Account), common.HexToHash(x.Slot)
-			if !slices.Contains(out[id][a], s) {
-				out[id][a] = append(out[id][a], s)
-			}
+		if err != nil {
+			wrong = errors.Join(wrong, fmt.Errorf("on the chain %.20q: %w", chain, err))
+			continue
+		}
+		out[id] = one
+	}
+	return out, wrong
+}
+
+func slotsOn(raw json.RawMessage) (map[common.Address][]common.Hash, error) {
+	var list []struct{ Account, Slot string }
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, errors.New("they have another form")
+	}
+	if len(list) == 0 || len(list) > mostSlots {
+		return nil, fmt.Errorf("%d slots", len(list))
+	}
+	out := map[common.Address][]common.Hash{}
+	for _, x := range list {
+		if !anAccount.MatchString(x.Account) || !aSlot.MatchString(x.Slot) {
+			return nil, errors.New("one of them is no account and slot")
+		}
+		a, s := common.HexToAddress(x.Account), common.HexToHash(x.Slot)
+		if !slices.Contains(out[a], s) {
+			out[a] = append(out[a], s)
 		}
 	}
 	return out, nil
