@@ -24,6 +24,9 @@ import (
 // The proof is kept as the addition `slots` of the core (ZKEV1 9.8), together with that of the slots that were asked before, and the finality keeper puts it into the file, so
 // that the customer can check it alone. What he expects is not known here. A slot that was asked before is answered from there, also when no node has the state any more.
 //
+// What was named before the payment ran is answered from the proof that EarlySlots took while the block was new, when that is this very block. Else the nodes are asked now, and most have
+// forgotten the state by then.
+//
 // store.ErrAbsent: no executed leg stands on this core. chain.ErrStateGone: the state is gone for good, see confirmed. Every other error says that nothing is known now, and never that a slot is zero.
 func (w *Worker) Slots(ctx context.Context, core string, k store.Key, want map[common.Address][]common.Hash) (b store.Block, got map[common.Address]map[common.Hash]common.Hash, err error) {
 	if _, err := w.Store.(interface {
@@ -53,9 +56,15 @@ func (w *Worker) Slots(ctx context.Context, core string, k store.Key, want map[c
 	}
 	read, err := kept.Slots(want)
 	if err != nil {
-		began := w.now()
-		read, err = c.SlotsAt(ctx, h, want)
-		err = w.confirmed(c, h.Hash(), began, err)
+		var why error
+		if read, why = w.fromEarly(ctx, k, kept, want); why == nil {
+			err = nil
+		} else {
+			w.Log("%s: the nodes are asked for its storage slots at the final block %d: %v", subject(k), s.Block, why)
+			began := w.now()
+			read, err = c.SlotsAt(ctx, h, want)
+			err = w.confirmed(c, h.Hash(), began, err)
+		}
 	} else if covers(named, want) {
 		return b, read.Values, nil
 	}

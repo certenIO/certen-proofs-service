@@ -13,8 +13,6 @@ import (
 const (
 	// ProbeEvery is the time between two probes of one chain.
 	ProbeEvery = 6 * time.Hour
-	// asked is how long after its block became final a payment's slots are asked for: a round of this worker, the verifier, and the gateway's minute.
-	asked = 10 * time.Minute
 	// probeTime bounds one probe, without the time that it waits for its turn at the nodes.
 	probeTime = 3 * time.Minute
 )
@@ -32,7 +30,7 @@ func (w *Worker) Probed(id uint64) (failures int, checked time.Time) {
 	return last.Failures, last.Checked
 }
 
-// ProbeStates asks now and then whether the nodes of each chain can still prove a storage slot of a recent block (VJ-081). Without it, a chain on which no customer names
+// ProbeStates asks now and then whether the nodes of each chain prove a storage slot when a payment needs it: as soon as its block is seen (VJ-081, T-278; EarlySlots). Without it, a chain on which no customer names
 // slots would lose that silently. It goes beside the rounds, holds nothing that they need, and stands in the queue at the nodes like any other question.
 func (w *Worker) ProbeStates(ctx context.Context, every time.Duration) {
 	var wait sync.WaitGroup
@@ -60,7 +58,7 @@ func (w *Worker) probe(ctx context.Context, c *Chain) {
 	err := w.safely(func() error {
 		short, stop := chain.Within(ctx, probeTime, nil)
 		defer stop()
-		return c.ProbeState(short, asked, a, common.Hash{})
+		return c.ProbeState(short, c.Rhythm(perLook), a, common.Hash{})
 	})
 	if ctx.Err() != nil { // the program ends
 		return

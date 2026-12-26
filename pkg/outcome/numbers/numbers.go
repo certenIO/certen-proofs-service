@@ -194,7 +194,7 @@ var (
 	lastWrite   = describe("last_write_timestamp_seconds", "When an entry of this worker was last read back from Accumulate. 0: never.")
 	claims      = describe("open_claims", "Entries that were claimed, and neither read back nor given up.", "kind")
 	claimed     = describe("oldest_open_claim_timestamp_seconds", "When the oldest of them was claimed. Missing: there is none.", "kind")
-	proofs      = describe("state_proof_failures", "How many probes in a row no node of the chain could prove a storage slot, at a block as old as those of payments. Missing: there was no probe yet.", "chain_id")
+	proofs      = describe("state_proof_failures", "How many probes in a row no node of the chain could prove a storage slot, at a block as new as those of payments are when they are seen. Missing: there was no probe yet.", "chain_id")
 	probed      = describe("state_proof_checked_timestamp_seconds", "When the last such probe ended. 0: none since the start.", "chain_id")
 	corrections = describe("open_corrections", "Finished legs of which another outcome holds than the last entry on Accumulate says, or a block of the evidence is gone.", "chain")
 )

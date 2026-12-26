@@ -164,6 +164,11 @@ func (c *Chain) CheckPin(ctx context.Context) error {
 // do not hold it up: after a while all are asked, and the first answers are enough; the next questions begin behind the node that took long. err tells
 // of the nodes that gave none.
 func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Context, *rpc.Client) (T, error), fits func(T) error) ([]T, error) {
+	return askFrom(ctx, c, int(c.turn.Load()), need, read, fits)
+}
+
+// askFrom is ask, beginning with the node `first`.
+func askFrom[T any](ctx context.Context, c *Chain, first, need int, read func(context.Context, *rpc.Client) (T, error), fits func(T) error) ([]T, error) {
 	type answer struct {
 		i   int
 		v   T
@@ -172,7 +177,7 @@ func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Conte
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ch, begun := make(chan answer, len(c.nodes)), make(chan struct{}, len(c.nodes))
-	asked, first := 0, int(c.turn.Load())
+	asked := 0
 	more := func(n int) {
 		for ; n > 0 && asked < len(c.nodes); n-- {
 			i := (first + asked) % len(c.nodes)
@@ -584,24 +589,6 @@ var (
 func forgotten(err error) bool {
 	var said rpc.Error
 	return errors.As(err, &said) && lost.MatchString(said.Error()) && !waits.MatchString(said.Error())
-}
-
-// ProbeState proves one storage slot as Slots of a payment are proven, at a block that is as old as theirs can be when they are asked for: `behind` before the final one.
-// The operators have to agree on the block. It takes about seven requests, and no more than one more for each node that fails.
-func (c *Chain) ProbeState(ctx context.Context, behind time.Duration, a common.Address, slot common.Hash) error {
-	final, err := c.Final(ctx)
-	if err != nil {
-		return err
-	}
-	n := final.Number.Uint64()
-	h, err := c.Header(ctx, n-min(n, uint64(float64(ahead[c.ID])*behind.Hours()/3)))
-	if err != nil {
-		return err
-	}
-	if _, err = c.SlotsAt(ctx, h, map[common.Address][]common.Hash{a: {slot}}); err != nil {
-		return fmt.Errorf("block %s: %w", h.Number, err)
-	}
-	return nil
 }
 
 // stateOf is what one node gives as the proofs of these slots at the block h. Nothing of it is checked here.

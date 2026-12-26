@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/certen/proofs-service/pkg/outcome/chain"
@@ -197,38 +196,5 @@ func TestTheProbeOfTheStateProofs(t *testing.T) {
 	defer mu.Unlock()
 	if n := len(slices.DeleteFunc(methods, func(m string) bool { return m != "eth_getProof" })); n < 2 {
 		t.Errorf("%d probes in three seconds", n)
-	}
-}
-
-// The block is as old as that of a payment whose slots are asked for: ten minutes before the final one, at the pace of the chain.
-func TestTheProbeAsksForAnOlderBlock(t *testing.T) {
-	w := start(t)
-	w.s.Do(nil, "anvil_mine", "0xfa0", "0x1") // 4000 blocks
-	w.s.Finish()
-	x := w.worker(nil)
-	final, err := x.Chains[base].Final(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var at string
-	for _, n := range w.nodes {
-		n.Set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
-			if m == "eth_getProof" {
-				at = string(p[2])
-			}
-			return r, nil
-		})
-	}
-	x.probe(ctx, x.Chains[base])
-	n, checked := x.Probed(base)
-	if n != 0 || checked.IsZero() {
-		t.Fatal(n, checked)
-	}
-	number, err := hexutil.DecodeUint64(strings.Trim(at, `"`))
-	if err != nil {
-		t.Fatal(at, err)
-	}
-	if back := final.Number.Uint64() - number; back != 3000 { // Base makes five a second
-		t.Errorf("block %d, %d before the final one", number, back)
 	}
 }

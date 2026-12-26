@@ -480,6 +480,9 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		probed := make(chan struct{})
 		go func() { defer close(probed); w.ProbeStates(probing, worker.ProbeEvery) }()
 		defer func() { end(); <-probed }()
+		early := make(chan struct{})
+		go func() { defer close(early); w.EarlySlots(probing) }()
+		defer func() { end(); <-early }() // before the store is closed
 		stop, err := give(c.Evidence, s, w, counted, say)
 		if err != nil {
 			return fmt.Errorf("evidenceListen: %w", err)
