@@ -15,10 +15,11 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 )
 
-// The events of a light client that move it.
+// The events of a light client that move it, and the one of an anchor that changes a record.
 var (
 	headUpdated      = crypto.Keccak256Hash([]byte("HeadUpdated(uint64,bytes32,bytes32,uint64,uint32,bytes32,bytes32)"))
 	headerBackfilled = crypto.Keccak256Hash([]byte("HeaderBackfilled(uint64,uint64,bytes32,bytes32,uint64,uint32,bytes32,bytes32)"))
+	intentProven     = crypto.Keccak256Hash([]byte("IntentProven(bytes32,bytes32,bytes32,uint64,uint64,uint32,uint32)")) // of an anchor
 	checkpoint       = crypto.Keccak256Hash([]byte("Checkpoint(uint64,bytes32,bytes32,uint64,uint32)"))
 )
 
@@ -34,7 +35,7 @@ type Cursor struct {
 	Hash   common.Hash
 }
 
-// Walk goes from the cursor to the block `to`, which must be final, and finds every event of the light clients on the way. The hash of each
+// Walk goes from the cursor to the block `to`, which must be final, and finds every event of the light clients, or anchors, on the way. The hash of each
 // header must be the parent hash of the next, so none can be left out; a block whose filter may hold such an event is opened whole, and its
 // receipts must give the header's root, so no event can be left out either. commit gets each part that is complete, with the cursor after it.
 func Walk(ctx context.Context, c *chain.Chain, at Cursor, to *types.Header, clients []common.Address, commit func(Cursor, []types.Log) error) error {
@@ -74,7 +75,7 @@ func Walk(ctx context.Context, c *chain.Chain, at Cursor, to *types.Header, clie
 }
 
 func mayHold(filter types.Bloom, clients []common.Address) bool {
-	topic := filter.Test(headUpdated[:]) || filter.Test(headerBackfilled[:]) || filter.Test(checkpoint[:])
+	topic := filter.Test(headUpdated[:]) || filter.Test(headerBackfilled[:]) || filter.Test(checkpoint[:]) || filter.Test(intentProven[:])
 	for _, a := range clients {
 		if topic && filter.Test(a[:]) {
 			return true

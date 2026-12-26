@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -85,7 +86,7 @@ func (d Row) Listed(pair uint32) bool {
 }
 
 // checkVersion holds a row to its version: what the constructor of the anchor for version 5 takes, and nothing of it in a row for version 4.
-func (d Row) checkVersion(all []Row, own int) error {
+func (d Row) checkVersion() error {
 	if d.StatementVersion == 0 && d.Role == "" && d.Examined == nil {
 		return nil
 	}
@@ -100,16 +101,52 @@ func (d Row) checkVersion(all []Row, own int) error {
 		}
 		last = at
 	}
-	for i, x := range all {
-		if i == own || x.ChainID != d.ChainID || x.Anchor != d.Anchor {
-			continue
+	return nil
+}
+
+// checkPairs compares the rows of a release as they are written, with the keys that Row does not read: what two rows with one adapter or one anchor may
+// say (zkev/1, 5.1).
+func checkPairs(release json.RawMessage) error {
+	var r struct {
+		Deployments []map[string]any `json:"deployments"`
+	}
+	d := json.NewDecoder(bytes.NewReader(release))
+	d.UseNumber()
+	if err := d.Decode(&r); err != nil {
+		return err
+	}
+	for i, a := range r.Deployments {
+		_, five := a["statementVersion"]
+		for _, k := range []string{"role", "rules"} {
+			if _, ok := a[k]; ok != five {
+				return fmt.Errorf("adapter %v: %s and statementVersion do not go together", a["adapter"], k)
+			}
 		}
-		if x.Adapter == d.Adapter || x.Role == d.Role {
-			return fmt.Errorf("adapter %s: its anchor has it, or its role, twice", d.Adapter)
+		if five && fmt.Sprint(a["statementVersion"]) != "5" {
+			return fmt.Errorf("adapter %v: its statementVersion is not 5", a["adapter"])
 		}
-		x.Adapter, x.AdapterCodeHash, x.Role = d.Adapter, d.AdapterCodeHash, d.Role
-		if !reflect.DeepEqual(x, d) {
-			return fmt.Errorf("adapter %s: another row says something else of its anchor", d.Adapter)
+		for _, b := range r.Deployments[:i] {
+			if a["chainId"] != b["chainId"] {
+				continue
+			}
+			_, too := b["statementVersion"]
+			if a["adapter"] == b["adapter"] && (five || too) {
+				return fmt.Errorf("adapter %v stands there twice", a["adapter"])
+			}
+			if a["anchor"] != b["anchor"] {
+				continue
+			}
+			if !five || !too { // of version 4 each adapter has an anchor of its own, and the rules for later proofs differ there
+				return fmt.Errorf("anchor %v has two rows that are not both for version 5", a["anchor"])
+			}
+			x, y := maps.Clone(a), maps.Clone(b)
+			for _, k := range []string{"adapter", "adapterCodeHash", "role", "minHeaderHeight"} {
+				delete(x, k)
+				delete(y, k)
+			}
+			if !reflect.DeepEqual(x, y) {
+				return fmt.Errorf("anchor %v: its rows differ in more than the adapter", a["anchor"])
+			}
 		}
 	}
 	return nil
@@ -203,11 +240,14 @@ func parse(raw []byte, draft bool) (List, error) {
 		}
 		sum := sha256.Sum256(bytes)
 		r.SHA256 = "0x" + hex.EncodeToString(sum[:])
-		for i, d := range r.Deployments {
+		if err := checkPairs(x); err != nil {
+			return nil, fmt.Errorf("release %q: %w", r.ID, err)
+		}
+		for _, d := range r.Deployments {
 			if _, err := d.Light(); err != nil {
 				return nil, fmt.Errorf("release %q: %w", r.ID, err)
 			}
-			if err := d.checkVersion(r.Deployments, i); err != nil {
+			if err := d.checkVersion(); err != nil {
 				return nil, fmt.Errorf("release %q: %w", r.ID, err)
 			}
 		}

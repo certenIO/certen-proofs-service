@@ -114,13 +114,47 @@ func (p *pass) proofOf(row release.Row, D uint64, notRun bool) int {
 	return found
 }
 
+// anchors adds the logs of the kernel's anchors for version 5 on a chain with one operator. There the record can change, and of a run through the adapter
+// for CONTROL nothing but the logs says how it stood. So they are read by the header walk, which a node cannot leave a log out of, as far as the committee
+// has signed. What comes after that is as the node says, and no leg that ran there is finished with it (build).
+func (p *pass) anchors(ctx context.Context) ([]types.Log, error) {
+	var all []common.Address
+	for _, r := range p.w.Releases {
+		for _, row := range r.On(p.leg.ChainID) {
+			if a := common.HexToAddress(row.Anchor); row.V5() && p.knows(row.Adapter) && !slices.Contains(all, a) {
+				all = append(all, a)
+			}
+		}
+	}
+	if p.chain.Agreed() || len(all) == 0 {
+		return nil, nil
+	}
+	p.sources = append(p.sources, all...)
+	sure, err := p.w.signed(ctx, p.chain, p.final)
+	if err != nil {
+		return nil, err
+	}
+	var logs []types.Log
+	from := p.chain.start(lights.Cursor{}).Number + 1
+	if sure != nil {
+		if logs, err = p.w.read(ctx, p.chain, sure, true, all...); err != nil {
+			return nil, err
+		}
+		p.walked, from = sure.Number.Uint64(), sure.Number.Uint64()+1
+	}
+	return logs, p.w.fetch(ctx, p.chain, from, p.final, all, func(_ lights.Cursor, more []types.Log) error {
+		logs = append(logs, more...)
+		return nil
+	})
+}
+
 // firstProof includes an IntentProven and requires it to be the first for its hash on its anchor.
-func (p *pass) firstProof(ctx context.Context, l types.Log, anchor string) (*evidence.Inclusion, evidence.Receipt, error) {
-	return p.proofLog(ctx, l, anchor, true)
+func (p *pass) firstProof(ctx context.Context, l types.Log, row release.Row) (*evidence.Inclusion, evidence.Receipt, error) {
+	return p.proofLog(ctx, l, row, true)
 }
 
 // proofLog includes an IntentProven, and requires it to be the first or, on an anchor for version 5, any that its anchor wrote.
-func (p *pass) proofLog(ctx context.Context, l types.Log, anchor string, first bool) (*evidence.Inclusion, evidence.Receipt, error) {
+func (p *pass) proofLog(ctx context.Context, l types.Log, row release.Row, first bool) (*evidence.Inclusion, evidence.Receipt, error) {
 	in, r, err := p.included(ctx, l)
 	if err != nil {
 		return nil, r, err
@@ -130,8 +164,11 @@ func (p *pass) proofLog(ctx context.Context, l types.Log, anchor string, first b
 	if first {
 		is, what = rules.FirstProof, "the first on its anchor"
 	}
-	if !is(receiptLogs(r.Logs), r.At, anchor, p.leg.TxHash) {
-		return nil, r, p.doubt(ctx, common.HexToAddress(anchor), "log_gap", "the proof in block %d is not %s", l.BlockNumber, what)
+	if r.At+1 < len(r.Logs) && len(r.Logs[r.At+1].Topics) > 0 && (r.Logs[r.At+1].Topics[0] == intentHeader) != row.V5() {
+		return nil, r, held("evidence_refused:statement_version", "the anchor %s is not for the statement that its release says", row.Anchor)
+	}
+	if !is(receiptLogs(r.Logs), r.At, row.Anchor, p.leg.TxHash) {
+		return nil, r, p.doubt(ctx, common.HexToAddress(row.Anchor), "log_gap", "the proof in block %d is not %s", l.BlockNumber, what)
 	}
 	return in, r, nil
 }
@@ -139,7 +176,7 @@ func (p *pass) proofLog(ctx context.Context, l types.Log, anchor string, first b
 // proven fills in the authorisation of a leg whose proof the row's anchor has recorded, and finds the header steps below it.
 // notRun: the leg did not run, or it is not known yet; then the proof must be the first.
 func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row release.Row, l types.Log, notRun bool) (*path, error) {
-	in, r, err := p.proofLog(ctx, l, row.Anchor, notRun || !row.V5())
+	in, r, err := p.proofLog(ctx, l, row, notRun || !row.V5())
 	if err != nil {
 		return nil, err
 	}
@@ -149,9 +186,6 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 		return nil, errLogs
 	}
 	height := func(data []byte, i int) uint64 { return binary.BigEndian.Uint64(data[32*i+24 : 32*i+32]) }
-	if (next.Topics[0] == intentHeader) != row.V5() {
-		return nil, held("evidence_refused:statement_version", "the anchor %s is not for the statement that its release says", row.Anchor)
-	}
 	ledger := []uint64{height(next.Data, 0)}
 	if !row.V5() {
 		ledger = append(ledger, height(next.Data, 2))

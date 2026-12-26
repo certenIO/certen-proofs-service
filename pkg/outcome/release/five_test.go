@@ -49,6 +49,8 @@ func TestVersionFive(t *testing.T) {
 		"as it is":        func(a, c row) {},
 		"four pairs":      both("rules", pairs(9, 2, 9, 3, 10, 0, 65534, 65534)),
 		"a later version": both("rules", pairs(10, 0)),
+		"another floor":   func(a, c row) { c["minHeaderHeight"] = "7" },
+		"one role twice":  both("role", release.Payments),
 	} {
 		if err := make(edit); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -73,7 +75,28 @@ func TestVersionFive(t *testing.T) {
 		"flags of version 4":        both("requiredFlags", 17),
 		"executors as in version 4": both("allowedExecutorVersions", []int{9}),
 		"one adapter in both roles": func(a, c row) { c["adapter"] = a["adapter"] },
-		"one role twice":            func(a, c row) { c["role"] = release.Payments },
+		"one adapter, two anchors":  func(a, c row) { c["adapter"], c["anchor"] = a["adapter"], other },
+		"one adapter, two versions": func(a, c row) {
+			c["adapter"], c["anchor"] = a["adapter"], other
+			delete(c, "statementVersion")
+			delete(c, "role")
+			delete(c, "rules")
+		},
+		"one anchor, two programs":   func(a, c row) { c["intentProgramA"] = c["intentProgramB"] },
+		"one anchor, two partitions": func(a, c row) { c["partition"] = "acc://other" },
+		"one anchor, two verifiers":  func(a, c row) { c["verifierBCodeHash"] = c["verifierACodeHash"] },
+		"version 0 written out":      both("statementVersion", 0),
+		"an empty role of version 4": func(a, c row) {
+			c["anchor"], c["role"], c["rules"] = other, "", nil
+			delete(c, "statementVersion")
+		},
+		"version 4, one anchor twice": func(a, c row) {
+			for _, x := range []row{a, c} {
+				delete(x, "statementVersion")
+				delete(x, "role")
+				delete(x, "rules")
+			}
+		},
 	} {
 		if make(edit) == nil {
 			t.Error("taken:", name)

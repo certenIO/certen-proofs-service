@@ -170,6 +170,7 @@ type pass struct {
 	events    []logged             // the kernel's and the proofs of this leg
 	controls  map[string]rules.Log // what each CONTROL's own receipt says
 	sources   []common.Address     // whose logs the answer is made of
+	walked    uint64               // up to this block the header walk has read the logs of the anchors for version 5
 	short     error                // an epoch of the chain that was too short
 	judged    bool                 // the rules have taken the logs for a history
 	doubted   bool                 // and still something did not fit them
@@ -331,9 +332,15 @@ func (p *pass) judge(ctx context.Context) error {
 
 	// The kernel's logs and the anchors' logs say what happened. What they leave out, the state shows later.
 	p.sources = []common.Address{p.kernel}
+	five := map[common.Address]bool{} // read apart, on a chain with one operator
+	for _, r := range p.w.Releases {
+		for _, x := range r.On(p.leg.ChainID) {
+			five[common.HexToAddress(x.Anchor)] = x.V5()
+		}
+	}
 	for _, r := range p.releases {
 		for _, x := range r.Rows {
-			if a := common.HexToAddress(x.Anchor); !slices.Contains(p.sources, a) {
+			if a := common.HexToAddress(x.Anchor); !slices.Contains(p.sources, a) && (p.chain.Agreed() || !five[a]) {
 				p.sources = append(p.sources, a)
 			}
 		}
@@ -373,6 +380,11 @@ func (p *pass) judge(ctx context.Context) error {
 	if source := []string{kernel.PrincipalURL, kernel.ControlURL}[p.rule.Kind-1]; source != p.intent.Principal {
 		return held("not_the_kernels_account", "the intent is written to %s, and the kernel takes this kind from %s only", p.intent.Principal, source)
 	}
+	more, err := p.anchors(ctx)
+	if err != nil {
+		return err
+	}
+	logs = append(logs, more...)
 	p.events = append(slices.Clone(p.kernelLog), proofs(slices.DeleteFunc(logs, func(l types.Log) bool { return l.Address == p.kernel }), p.leg.TxHash)...)
 	slices.SortStableFunc(p.events, func(a, b logged) int {
 		if a.before(b.log) {
@@ -517,6 +529,12 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 		}
 		row = rows[of]
 		i := p.proofOf(row, at.Number.Uint64(), notRun)
+		if ran := p.ran(); row.V5() && !notRun && !p.chain.Agreed() && ran >= 0 && p.kernelLog[ran].log.BlockNumber > p.walked {
+			return held("awaiting_committee", "the logs of the anchor are certain up to block %d, and the leg ran after it", p.walked)
+		}
+		if i < 0 && row.V5() && slices.ContainsFunc(p.events, func(e logged) bool { return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor }) {
+			return held("evidence_refused:executor_version", "the adapter took a proof whose rules the release does not list")
+		}
 		if i < 0 {
 			return p.doubt(ctx, common.HexToAddress(row.Anchor), "log_gap", "the adapter took a proof that no log of its anchor shows")
 		}
@@ -778,7 +796,8 @@ func (p *pass) early(ctx context.Context) {
 			if err != nil {
 				continue // a proof of no use, so its headers are not asked for
 			}
-			want[common.HexToAddress(row.LightClient)] = headerSlots(append(way.named, way.wrapped...))
+			lc := common.HexToAddress(row.LightClient) // two anchors may have one
+			want[lc] = append(want[lc], headerSlots(append(way.named, way.wrapped...))...)
 		}
 	}
 	st, err := p.chain.StateAt(ctx, newest, want)
@@ -957,7 +976,7 @@ func (p *pass) showState(ctx context.Context, name string, c rules.Core, marks [
 		default:
 			a := rows[slices.IndexFunc(rows, func(r release.Row) bool { return r.Anchor == l.Event.Proof.Anchor })]
 			var in *evidence.Inclusion
-			in, _, err = p.firstProof(ctx, p.find(l), a.Anchor)
+			in, _, err = p.firstProof(ctx, p.find(l), a)
 			x.Later.Proofs = append(x.Later.Proofs, evidence.LaterProof{Adapter: a.Adapter, Event: in})
 		}
 		if err != nil {

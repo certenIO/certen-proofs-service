@@ -208,10 +208,13 @@ func StateOf(f Facts, c Core, w uint64) State {
 	// The first proofs that the records of the verifiers at D ask for, in the order of the release's rows, up to the one that the core holds.
 	for _, row := range inForce(f.Releases, c.Time).Rows {
 		p, ok := proofs[row.Anchor] // once: two adapters may share an anchor (version 5)
+		if !set.Has(row) {
+			continue
+		}
 		if c.Proof != nil && c.Proof.Event.Proof != nil && c.Proof.Event.Proof.Anchor == row.Anchor {
 			break
 		}
-		if ok && set.Has(row) {
+		if ok {
 			delete(proofs, row.Anchor)
 			s.Later = append(s.Later, p)
 		}

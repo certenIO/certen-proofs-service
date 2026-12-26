@@ -1,14 +1,20 @@
 package worker
 
 import (
+	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
@@ -28,6 +34,7 @@ type five struct {
 	proof  simchain.Tx
 	anchor common.Address
 	row    release.Row // of the adapter that ran the leg
+	said   []byte      // the release list, as a file
 }
 
 func startFive(t *testing.T, proof, role string) *five {
@@ -56,25 +63,70 @@ func startFive(t *testing.T, proof, role string) *five {
 	if other.Adapter == row.Adapter { // the kernel has one verifier only
 		two = []release.Row{row}
 	}
-	rows := []release.Row{}
-	for _, d := range w.list[0].Deployments {
-		if d.ChainID == row.ChainID && d.Adapter == row.Adapter {
-			rows = append(rows, two...)
-		} else {
-			rows = append(rows, d)
+	f.row = row
+	f.release(two)
+	return f
+}
+
+// release writes the first release of the list again, whole and with a hash of its own, with these rows in place of the adapter's one.
+func (f *five) release(two []release.Row) {
+	f.t.Helper()
+	var file struct {
+		Format   string           `json:"format"`
+		Releases []map[string]any `json:"releases"`
+	}
+	if err := json.Unmarshal(simchain.Releases, &file); err != nil {
+		f.t.Fatal(err)
+	}
+	rows := []any{}
+	for _, d := range file.Releases[0]["deployments"].([]any) {
+		was := d.(map[string]any)
+		if was["chainId"] != f.row.ChainID || was["adapter"] != f.row.Adapter {
+			rows = append(rows, was)
+			continue
+		}
+		for _, r := range two {
+			now := maps.Clone(was)
+			delete(now, "allowedExecutorVersions")
+			delete(now, "requiredFlags")
+			raw, err := json.Marshal(r)
+			if err == nil {
+				err = json.Unmarshal(raw, &now)
+			}
+			if err != nil {
+				f.t.Fatal(err)
+			}
+			accepts := crypto.Keccak256Hash(simchain.Accepts).Hex()
+			now["verifierACodeHash"], now["verifierBCodeHash"] = accepts, accepts
+			now["intentProgramA"], now["intentProgramB"] = simchain.IntentProgramA.Hex(), simchain.IntentProgramB.Hex()
+			rows = append(rows, now)
 		}
 	}
-	f.row = row
-	w.list[0].Deployments = rows
-	return f
+	file.Releases[0]["deployments"] = rows
+	raw, err := json.Marshal(file)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	list, err := release.Parse(raw)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.list, f.said = list, raw
 }
 
 func (f *five) prove(at uint64, rules, flags uint32) uint64 {
 	return f.s.Calls(at, f.s.ProofFive(base, f.proof, rules, flags))
 }
 
-// run sends the leg's own transaction, with an adapter that takes everything: this kernel's real one is made for the other anchor.
+// run sends the leg's own transaction.
 func (f *five) run(at uint64, tx string) uint64 {
+	f.t.Helper()
+	f.adapter()
+	return f.s.Send(at, f.s.Find(tx))
+}
+
+// adapter gives the leg's adapter code that takes everything: this kernel's real one is made for the other anchor.
+func (f *five) adapter() {
 	f.t.Helper()
 	a := common.HexToAddress(f.row.Adapter)
 	f.s.Code(a, simchain.Accepts)
@@ -89,11 +141,10 @@ func (f *five) run(at uint64, tx string) uint64 {
 	if !done {
 		f.t.Fatal("the kernel does not have the adapter")
 	}
-	return f.s.Send(at, f.s.Find(tx))
 }
 
 // file requires finished evidence whose proof stands in the block given, and gives its state addition, if it has one. OUTCOME_DUMP_V5 keeps the file, with
-// the release's rows, for the verifier of zkev/1.
+// the release list, for the verifier of zkev/1.
 func (f *five) file(x *Worker, s store.State, status string, proof uint64) *evidence.State {
 	f.t.Helper()
 	if s.Phase != store.Built || s.Status != status || s.Authorization != rules.ProvenOnChain && proof != 0 {
@@ -101,11 +152,8 @@ func (f *five) file(x *Worker, s store.State, status string, proof uint64) *evid
 	}
 	raw := fileOf(f.t, x, s)
 	if dir := os.Getenv("OUTCOME_DUMP_V5"); dir != "" {
-		rows, err := json.Marshal(f.list[0].Deployments)
 		name := filepath.Join(dir, keptAs(f.t, s))
-		if err == nil {
-			err = os.WriteFile(name+".rows", rows, 0o600)
-		}
+		err := os.WriteFile(name+".list", f.said, 0o600)
 		if err == nil {
 			err = os.WriteFile(name+".json", raw, 0o600)
 		}
@@ -150,6 +198,7 @@ func TestFivePayment(t *testing.T) {
 		"read whole later":              {[][2]uint32{{level3, 33}, {level2, 0}}, 1},
 		"results, then the rules, then": {[][2]uint32{{level3, 32}, {level2, 0}, {level2, 1}}, 2},
 		"unread, with the right rules":  {[][2]uint32{{level2, 33}, {level2, 1}}, 1},
+		"proved again after that":       {[][2]uint32{{level2, 1}, {level3, 33}, {level2, 1}}, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := startFive(t, simchain.ProveCfdc, release.Payments)
@@ -215,12 +264,141 @@ func TestFiveWrongVersion(t *testing.T) {
 	f.prove(1796881705, level2, 1)
 	f.run(1796882154, simchain.RunCfdc)
 	f.s.Finish()
-	x := f.worker(nil)
-	for i := range x.Releases[0].Deployments {
-		d := &x.Releases[0].Deployments[i]
+	f.sayFour()
+	wantHold(t, judge(t, f.worker(nil), f.leg(cfdc, cfdcTime)), "evidence_refused:statement_version")
+
+	f = startFive(t, simchain.ProveCfdc, release.Payments) // and when the proof came too late
+	f.s.Mine(cfdcEnd+1, 0)
+	f.prove(cfdcEnd+2, level2, 1)
+	f.s.Finish()
+	f.sayFour()
+	wantHold(t, judge(t, f.worker(nil), f.leg(cfdc, cfdcTime)), "evidence_refused:statement_version")
+}
+
+// sayFour makes every row one for version 4.
+func (f *five) sayFour() {
+	for i := range f.list[0].Deployments {
+		d := &f.list[0].Deployments[i]
 		d.StatementVersion, d.Role, d.Examined = 0, "", nil
 	}
-	wantHold(t, judge(t, x, f.leg(cfdc, cfdcTime)), "evidence_refused:statement_version")
+}
+
+// A release that does not list the rules that its anchor lists is wrong, and the logs are not: they are not thrown away.
+func TestFiveRulesNotListed(t *testing.T) {
+	f := startFive(t, simchain.ProveCfdc, release.Payments)
+	f.prove(1796881705, level2, 1)
+	f.run(1796882154, simchain.RunCfdc)
+	f.s.Finish()
+	for i := range f.list[0].Deployments {
+		if d := &f.list[0].Deployments[i]; d.V5() {
+			d.Examined = []release.Rules{{Version: 10, Level: 0}}
+		}
+	}
+	x := f.worker(nil)
+	wantHold(t, judge(t, x, f.leg(cfdc, cfdcTime)), "evidence_refused:executor_version")
+	if len(x.Chains[base].dropped) != 0 {
+		t.Fatal("the logs were dropped")
+	}
+}
+
+// The only node of a chain leaves the second proof out of its logs. The header walk finds it, so the evidence is the same.
+func TestFiveHiddenChange(t *testing.T) {
+	const at = 1796885683
+	var said [2]store.State
+	for i, hide := range []bool{false, true} {
+		f := startFive(t, proveCff7, release.ControlOnly)
+		f.prove(at, level3, 32)
+		second := f.prove(at+1, level3, 33)
+		f.run(at+5, simchain.ControlCff7)
+		f.s.Finish()
+		w := &adiriWorld{world: f.world, node: f.s.Provider(5), end: f.s.Head()}
+		f.s.Epochs(w.node, chain.Adiri, func(h *types.Header) { h.Nonce = [8]byte{} })
+		x := w.worker2017(nil)
+		x.Chains[base] = x.Chains[chain.Adiri]
+		hidden := 0
+		if hide {
+			w.node.Also(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+				if m != "eth_getLogs" {
+					return r, nil
+				}
+				var all []json.RawMessage
+				if err := json.Unmarshal(r, &all); err != nil {
+					return nil, err
+				}
+				return json.Marshal(slices.DeleteFunc(all, func(raw json.RawMessage) bool {
+					var l struct {
+						Address     common.Address
+						BlockNumber hexutil.Uint64
+					}
+					_ = json.Unmarshal(raw, &l)
+					is := uint64(l.BlockNumber) == second && l.Address == f.anchor
+					if is {
+						hidden++
+					}
+					return is
+				}))
+			})
+		}
+		committee := w.com.to
+		w.com.to = second // it has not signed for the run yet
+		wantHold(t, judge(t, x, f.leg(cff7, cff7Time)), "awaiting_committee")
+		w.com.to = committee
+		said[i] = judge(t, x, f.leg(cff7, cff7Time))
+		f.file(x, said[i], rules.Executed, second)
+	}
+	if said[0].Evidence != said[1].Evidence {
+		t.Fatalf("%+v", said)
+	}
+}
+
+// The release has a row that the kernel does not have, one with another anchor, and then the one that the leg was proven for, with the first one's anchor.
+func TestFiveRowBetween(t *testing.T) {
+	const at = 1796881705
+	f := startFive(t, simchain.ProveCfdc, release.Payments)
+	rows := f.list[0].On(base)
+	has, other := rows[0], rows[1]
+	not := has
+	not.Adapter, not.Role = "0x7411000000000000000000000000000000000003", release.ControlOnly
+	second := common.HexToAddress("0x7411000000000000000000000000000000000005")
+	other.Anchor, other.Role = hx(second[:]), release.Payments
+	other.AnchorCodeHash = f.s.Five(second, common.HexToAddress(has.LightClient), common.HexToAddress(has.VerifierA), common.HexToAddress(has.VerifierB), level2).Hex()
+	f.list[0].Deployments = []release.Row{not, other, has}
+	first := f.prove(at, level2, 1)
+	f.s.Mine(cfdcEnd+1, 0)
+	tx := f.proof
+	tx.To = &second
+	f.s.Calls(cfdcEnd+2, f.s.ProofFive(base, tx, level2, 1))
+	f.s.Finish()
+	x := f.worker(nil)
+	s := judge(t, x, f.leg(cfdc, cfdcTime))
+	if s.Phase != store.Built {
+		t.Fatalf("%+v", s)
+	}
+	if st := stateOf(t, x, s); s.Authorization != rules.ProvenOnChain || len(st.Later.Proofs) != 1 || st.Later.Proofs[0].Adapter != other.Adapter {
+		t.Fatalf("proven in %d: %+v", first, st.Later)
+	}
+}
+
+// Three proofs of one leg in one block, through another contract: the third made the record that the adapter took.
+func TestFiveOneBlock(t *testing.T) {
+	const at = 1796881705
+	f := startFive(t, simchain.ProveCfdc, release.Payments)
+	via := common.Address{0xab}
+	f.s.Code(via, simchain.Forwarder)
+	through := func(rules, flags uint32) simchain.Call {
+		c := f.s.ProofFive(base, f.proof, rules, flags)
+		return simchain.Through(via, c.To, c.Data)
+	}
+	in := f.s.Calls(at, through(level3, 32), through(level2, 0), through(level2, 1))
+	f.run(at+100, simchain.RunCfdc)
+	f.s.Finish()
+	x := f.worker(nil)
+	s := judge(t, x, f.leg(cfdc, cfdcTime))
+	f.file(x, s, rules.Executed, in)
+	var v struct{ Core evidence.Core }
+	if err := json.Unmarshal(fileOf(t, x, s), &v); err != nil || v.Core.Authorization.Event.Index != 2 {
+		t.Fatalf("%v %+v", err, v.Core.Authorization.Event)
+	}
 }
 
 // What later proofs can make of a record, and what they cannot.
@@ -243,6 +421,61 @@ func TestMayBecome(t *testing.T) {
 	} {
 		if got := c.was.mayBecome(c.now); got != c.may {
 			t.Errorf("%+v to %+v: %v", c.was, c.now, got)
+		}
+	}
+}
+
+// A proof in the block of the run, but after it, is not what the adapter saw.
+func TestFiveSameBlock(t *testing.T) {
+	const at = 1796885683
+	f := startFive(t, proveCff7, release.ControlOnly)
+	before := f.prove(at, level3, 32)
+	var from []common.Address
+	f.s.Do(&from, "eth_accounts")
+	late := f.s.ProofFive(base, f.proof, level3, 33)
+	f.adapter()
+	tx := f.s.Find(simchain.ControlCff7)
+	f.s.Do(nil, "anvil_setBalance", tx.From, "0x3635c9adc5dea00000")
+	f.s.Do(nil, "anvil_setNonce", tx.From, tx.Nonce)
+	f.s.Do(nil, "eth_sendRawTransaction", hexutil.Bytes(tx.Raw))
+	var sent common.Hash
+	f.s.Do(&sent, "eth_sendTransaction", map[string]any{"from": from[0], "to": late.To, "data": hexutil.Bytes(late.Data), "gas": "0x1c9c380", "maxFeePerGas": "0x1", "maxPriorityFeePerGas": "0x0"}) // it pays less, so it comes after
+	f.s.Mine(at+5, 2)
+	var r struct{ TransactionIndex hexutil.Uint64 }
+	if f.s.Do(&r, "eth_getTransactionReceipt", sent); r.TransactionIndex != 1 {
+		t.Fatal("the case proves nothing: the proof is before the run")
+	}
+	f.s.Finish()
+	x := f.worker(nil)
+	f.file(x, judge(t, x, f.leg(cff7, cff7Time)), rules.Executed, before)
+}
+
+// Nodes that leave the first proof out of their logs: the next one says itself that it is not the first, so there is no evidence with it.
+func TestFiveFirstHidden(t *testing.T) {
+	f := startFive(t, simchain.ProveCfdc, release.Payments)
+	first := f.prove(1796881705, level3, 32)
+	f.prove(1796881706, level2, 1)
+	f.s.Mine(cfdcEnd+1, 0)
+	f.s.Finish()
+	number := []byte(`"blockNumber":"` + hexutil.EncodeUint64(first) + `"`)
+	f.set(func(m string, _ []json.RawMessage, result json.RawMessage) (json.RawMessage, error) {
+		if m != "eth_getLogs" {
+			return result, nil
+		}
+		var logs []json.RawMessage
+		_ = json.Unmarshal(result, &logs)
+		return json.Marshal(slices.DeleteFunc(logs, func(l json.RawMessage) bool { return bytes.Contains(l, number) }))
+	})
+	x := f.worker(nil)
+	wantHold(t, judge(t, x, f.leg(cfdc, cfdcTime)), "log_gap")
+}
+
+// What the adapter for payments takes.
+func TestNormal(t *testing.T) {
+	row := release.Row{Examined: []release.Rules{{Version: 9, Level: 2}}}
+	for r, want := range map[record]bool{{13, level2}: true, {12, level2}: false, {45, level2}: false, {13, level3}: false, {13, 0}: false} {
+		if r.normal(row) != want {
+			t.Errorf("%+v", r)
 		}
 	}
 }
