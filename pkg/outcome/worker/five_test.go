@@ -350,6 +350,9 @@ func TestFiveHiddenChange(t *testing.T) {
 		w.com.to = committee
 		said[i] = judge(t, x, f.leg(cff7, cff7Time))
 		f.file(x, said[i], rules.Executed, second)
+		if hidden > 0 { // the walk does not ask the node for what the committee has signed for
+			t.Fatal("the node was asked for the log")
+		}
 	}
 	if said[0].Evidence != said[1].Evidence {
 		t.Fatalf("%+v", said)

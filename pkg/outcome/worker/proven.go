@@ -77,8 +77,10 @@ func recordIn(proof types.Log) record {
 
 // normal is what the adapter for payments asks of a record beside the flags that both adapters ask for.
 func (r record) normal(row release.Row) bool {
-	return r.flags&hasResults != 0 && r.flags&unknownFields == 0 && row.Listed(r.rules)
+	return r.complete() && row.Listed(r.rules)
 }
+
+func (r record) complete() bool { return r.flags&hasResults != 0 && r.flags&unknownFields == 0 }
 
 // mayBecome says whether later proofs can have made `now` of r (zkev/1, 9.2).
 func (r record) mayBecome(now record) bool {
@@ -151,6 +153,15 @@ func (p *pass) anchors(ctx context.Context) ([]types.Log, error) {
 // firstProof includes an IntentProven and requires it to be the first for its hash on its anchor.
 func (p *pass) firstProof(ctx context.Context, l types.Log, row release.Row) (*evidence.Inclusion, evidence.Receipt, error) {
 	return p.proofLog(ctx, l, row, true)
+}
+
+// unlisted: a proof before the run made the record complete, by rules that the release does not list. No later proof changes such a record, so no log is
+// missing: the release is wrong.
+func (p *pass) unlisted(row release.Row) bool {
+	ran := p.ran()
+	return ran >= 0 && row.Role == release.Payments && slices.ContainsFunc(p.events, func(e logged) bool {
+		return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor && e.before(p.kernelLog[ran].log) && len(e.log.Data) >= 160 && recordIn(e.log).complete() && !recordIn(e.log).normal(row)
+	})
 }
 
 // proofLog includes an IntentProven, and requires it to be the first or, on an anchor for version 5, any that its anchor wrote.

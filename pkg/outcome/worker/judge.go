@@ -530,9 +530,12 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 		row = rows[of]
 		i := p.proofOf(row, at.Number.Uint64(), notRun)
 		if ran := p.ran(); row.V5() && !notRun && !p.chain.Agreed() && ran >= 0 && p.kernelLog[ran].log.BlockNumber > p.walked {
+			if !p.knows(row.Adapter) { // so its anchor was not walked: the node left out the log that added it
+				return p.doubt(ctx, p.kernel, "log_gap", "the leg ran through %s, which no log of the kernel adds", row.Adapter)
+			}
 			return held("awaiting_committee", "the logs of the anchor are certain up to block %d, and the leg ran after it", p.walked)
 		}
-		if i < 0 && row.V5() && slices.ContainsFunc(p.events, func(e logged) bool { return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor }) {
+		if i < 0 && row.V5() && !notRun && p.unlisted(row) {
 			return held("evidence_refused:executor_version", "the adapter took a proof whose rules the release does not list")
 		}
 		if i < 0 {
