@@ -17,7 +17,7 @@ import (
 var IntentProgramA, IntentProgramB = common.Hash(bytes.Repeat([]byte{0xa5}, 32)), common.Hash(bytes.Repeat([]byte{0xb5}, 32))
 
 // The invented programs of P_batch.
-var BatchProgramA, BatchProgramB = common.Hash(bytes.Repeat([]byte{0xa6}, 32)), common.Hash(bytes.Repeat([]byte{0xb6}, 32))
+var BatchProgramA, BatchProgramB = common.Hash(bytes.Repeat([]byte{0xba}, 32)), common.Hash(bytes.Repeat([]byte{0xbb}, 32))
 
 // Five puts the anchor for P_intent version 5, the contract's own code, to the address of another anchor. It believes every proof, as its two
 // verifiers get code that does. It gives the hash of the anchor's code.

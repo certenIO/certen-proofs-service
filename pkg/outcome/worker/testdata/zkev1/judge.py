@@ -25,7 +25,7 @@ for c in list(vars(zkev_lib).values()):
             return bytes(32) if empty else real(self, account, key)
         c.slot = slot
 invented = {bytes([0xA1]) * 356: bytes([0xA5]) * 32, bytes([0xB1]) * 260: bytes([0xB5]) * 32,  # simchain.IntentProgramA and B
-            bytes([0xA2]) * 356: bytes([0xA6]) * 32, bytes([0xB2]) * 260: bytes([0xB6]) * 32}  # simchain.BatchProgramA and B
+            bytes([0xA2]) * 356: bytes([0xBA]) * 32, bytes([0xB2]) * 260: bytes([0xBB]) * 32}  # simchain.BatchProgramA and B
 for name in ("check_a", "check_b"):
     def check(program, public_values, proof, real=getattr(zkev_ref.bn254, name)):
         return None if invented.get(bytes(proof)) == bytes(program) else real(program, public_values, proof)
