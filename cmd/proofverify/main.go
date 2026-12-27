@@ -9,6 +9,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"flag"
 	"fmt"
@@ -144,8 +145,9 @@ func runVectors(folder, out string, stdout io.Writer) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	results, err := zkev.RunVectors(os.DirFS(folder), f)
-	if err := errors.Join(err, f.Close()); err != nil {
+	w := bufio.NewWriter(f)
+	results, err := zkev.RunVectors(os.DirFS(folder), w)
+	if err := errors.Join(err, w.Flush(), f.Close()); err != nil {
 		return 0, err
 	}
 	agree := 0
