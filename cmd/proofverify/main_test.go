@@ -179,7 +179,7 @@ func TestVectorMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := bytes.Count(b, []byte("\n")); n != 48 {
+	if n := bytes.Count(b, []byte("\n")); n != 60 {
 		t.Errorf("%d lines", n)
 	}
 	// A vector that cannot be read, and one with another verdict.
