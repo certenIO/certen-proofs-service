@@ -260,7 +260,7 @@ func (g *Gate) openJob(c *Config, name string, j JobConfig, keys map[common.Addr
 			if o == nil || w.ended(o) == "" {
 				return false
 			}
-			if err := w.seal(o); err != nil { // no fee is raised all the same, and the next pass seals it
+			if err := w.seal(o, time.Now()); err != nil { // no fee is raised all the same, and the next pass seals it
 				g.logf("chain %d %s: order %s has ended, which could not be written down: %v", id, name, o.ID, err)
 			}
 			return true
