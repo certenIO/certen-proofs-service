@@ -105,6 +105,18 @@ func TestCommand(t *testing.T) {
 		{"no-segment-file", with("--segment", filepath.Join(dir, "none")), 3, ""},
 		{"segment-that-nobody-names", with("--segment", file), 0, "VERIFIED"},
 		{"vectors-without-out", []string{"--vectors", dir}, 3, ""},
+		{"payment-empty", with("--payment", ""), 3, ""},
+		{"payment-empty-with-equals", with("--payment="), 3, ""},
+		{"payment-twice", with("--payment", zero, "--payment", tx), 3, ""},
+		{"release-list-empty", append([]string{file, "--release-list", ""}, blocks(ran)...), 3, ""},
+		{"require-empty", with("--require", ""), 3, ""},
+		{"trusted-block-empty", with("--trusted-block", ""), 3, ""},
+		{"expect-slot-empty", with("--expect-slot", ""), 3, ""},
+		{"segment-empty", with("--segment", ""), 3, ""},
+		{"json-empty", with("--json="), 3, ""},
+		{"vectors-empty", with("--vectors", ""), 3, ""},
+		{"out-empty", with("--out", ""), 3, ""},
+		{"file-empty", []string{""}, 3, ""},
 	} {
 		var out, errs bytes.Buffer
 		code := run(c.args, strings.NewReader(""), &out, &errs)
@@ -113,6 +125,37 @@ func TestCommand(t *testing.T) {
 		}
 		if (code == 3) != (out.Len() == 0) || (code == 3) != (errs.Len() > 0) {
 			t.Errorf("%s: exit %d, and it wrote %q and %q", c.name, code, out.String(), errs.String())
+		}
+	}
+	// The first line says no more than the exit code, and exits 4 and 5 use the words of the command in TypeScript.
+	const unlisted = "executed-verifier-not-in-release-synthetic"
+	slot := with("--expect-slot", "0x"+strings.Repeat("1", 40)+":"+zero+":"+zero)
+	for _, c := range []struct {
+		args []string
+		code int
+		line string
+	}{
+		{good, 0, "VERIFIED"},
+		{append([]string{other, "--release-list", releases}, blocks(unproven)...), 4, "OUTCOME VERIFIED, INTENT NOT SHOWN"},
+		{append([]string{put(t, dir, "unlisted.json", fromRoom(t, "bases/"+unlisted+".json")), "--release-list", releases}, blocks(unlisted)...), 4,
+			"OUTCOME VERIFIED, INTENT NOT SHOWN"},
+		{slot, 5, "OUTCOME VERIFIED, BUT NOT THE STATE THAT YOU EXPECT"},
+	} {
+		var out, errs bytes.Buffer
+		code := run(c.args, nil, &out, &errs)
+		line, rest, _ := strings.Cut(out.String(), "\n")
+		if code != c.code || line != c.line || (c.code != 0 && strings.Contains(out.String(), "Every check passed")) {
+			t.Errorf("exit %d, want %d: %q %.200s", code, c.code, line, rest)
+		}
+		if !strings.Contains(rest, "Not known: whether this outcome was corrected later.") {
+			t.Errorf("exit %d: nothing is said of a later correction", code)
+		}
+		if strings.Contains(rest, "verified     groth16") != (strings.Contains(rest, "both proofs of the intent hold")) {
+			t.Errorf("exit %d: a proof is listed that was not checked here", code)
+		}
+		out.Reset()
+		if run(append(c.args[:len(c.args):len(c.args)], "--json"), nil, &out, &errs); c.code != 0 && strings.Contains(out.String(), "Every check passed") {
+			t.Errorf("exit %d: the detail of the answer says that every check passed", code)
 		}
 	}
 	var out, errs bytes.Buffer
@@ -187,5 +230,41 @@ func TestVectorMode(t *testing.T) {
 	text.Reset()
 	if code := run([]string{"--vectors", dir, "--out", out}, nil, &text, &errs); code != 1 || !strings.Contains(text.String(), "2 vectors, 0 with") {
 		t.Errorf("exit %d %s", code, text.String())
+	}
+}
+
+type brokenReader struct{}
+
+func (brokenReader) Read([]byte) (int, error) { panic("a fault made for this test") }
+
+// TestFault: a fault inside is no answer. It never has the code of an answer (ZKEV1.md 8).
+func TestFault(t *testing.T) {
+	var out, errs bytes.Buffer
+	if code := run([]string{"-"}, brokenReader{}, &out, &errs); code != 3 || out.Len() != 0 || !strings.Contains(errs.String(), "a fault in this program") {
+		t.Errorf("exit %d %q %q", code, out.String(), errs.String())
+	}
+}
+
+// TestVectorsNeedVectors: a run over nothing is no success, and no option is passed over.
+func TestVectorsNeedVectors(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "results.jsonl")
+	try := func(name string, args ...string) {
+		t.Helper()
+		var text, errs bytes.Buffer
+		if code := run(append([]string{"--vectors", dir, "--out", out}, args...), nil, &text, &errs); code != 3 || text.Len() != 0 {
+			t.Errorf("%s: exit %d %s", name, code, text.String())
+		}
+	}
+	try("no list")
+	put(t, dir, "a-vectors.json", []byte("[]"))
+	try("an empty list")
+	put(t, dir, "b-vectors.json", []byte("null"))
+	try("null")
+	put(t, dir, "ends-vectors.json", fromRoom(t, "ends-vectors.json"))
+	zero := "0x" + strings.Repeat("0", 64)
+	for _, more := range [][]string{{"--payment", zero}, {"--require", "proven"}, {"--json"}, {"--json=false"}, {"--trusted-block", "1:" + zero},
+		{"--release-list", "x"}, {"--segment", "x"}, {"--expect-slot", "x"}, {"file"}} {
+		try(more[0], more...)
 	}
 }

@@ -189,10 +189,21 @@ func (a *Answer) JSON() []byte {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 }
 
+// headword is what the exit code says, in the words of the command in TypeScript for the codes 4 and 5.
+func (a *Answer) headword() string {
+	switch a.ExitCode() {
+	case ExitNotProven:
+		return "OUTCOME VERIFIED, INTENT NOT SHOWN"
+	case ExitSlotNotAsHeld:
+		return "OUTCOME VERIFIED, BUT NOT THE STATE THAT YOU EXPECT"
+	}
+	return strings.ToUpper(a.Verdict)
+}
+
 // Text writes the answer for a person.
 func (a *Answer) Text() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s", strings.ToUpper(a.Verdict))
+	b.WriteString(a.headword())
 	if a.Reason != nil {
 		fmt.Fprintf(&b, " (%s)", *a.Reason)
 	}

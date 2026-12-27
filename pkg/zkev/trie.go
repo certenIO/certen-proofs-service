@@ -15,9 +15,10 @@ type nodeSet struct {
 	count  int
 	hexes  []string
 	byHash map[word]*trieNode
-	wrong  bool        // the nodes do not rise
-	missed bool        // a walk needed a node that is not here
-	fresh  []*trieNode // the used ones, in the order of their first use
+	wrong  bool               // the nodes do not rise
+	missed bool               // a walk needed a node that is not here
+	fresh  []*trieNode        // the used ones, in the order of their first use
+	read   map[*byte]*account // the accounts that were read, by the place of their first byte
 }
 
 // open reads the nodes, once.
@@ -71,6 +72,10 @@ func parseNode(b []byte) []rlpItem {
 	if err != nil {
 		return nil
 	}
+	return nodeItems(it)
+}
+
+func nodeItems(it rlpItem) []rlpItem {
 	items, ok := rlpFields(it, 2, 17)
 	if !ok || (len(items) != 2 && len(items) != 17) {
 		return nil
@@ -95,7 +100,8 @@ func (s *nodeSet) walk(root word, key []byte) ([]byte, walkResult) {
 	for {
 		var items []rlpItem
 		if next.list {
-			if items = parseNode(next.raw); items == nil {
+			// The node around it was read to its end, so only the heads of its own items are read again.
+			if items = nodeItems(next); items == nil {
 				return nil, walkMalformed
 			}
 		} else {
@@ -233,6 +239,10 @@ func (p *stateProof) account(a address) (*account, error) {
 	case walkMalformed:
 		return nil, stateForm("a node on the way to account " + hexOf(a[:]) + " has no form of a trie")
 	case walkFound:
+		if known := p.nodes.read[&value[0]]; known != nil { // another address, or a walk that was taken back
+			out = known
+			break
+		}
 		it, err := rlpWhole(value)
 		f, ok := rlpFields(it, 4, 4)
 		if err != nil || !ok {
@@ -244,6 +254,10 @@ func (p *stateProof) account(a address) (*account, error) {
 		out.exists = true
 		copy(out.storage[:], f[2].body)
 		copy(out.code[:], f[3].body)
+		if p.nodes.read == nil {
+			p.nodes.read = map[*byte]*account{}
+		}
+		p.nodes.read[&value[0]] = out
 	}
 	p.accounts[a] = out
 	return out, nil

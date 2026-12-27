@@ -2,6 +2,7 @@ package zkev
 
 import (
 	"bytes"
+	"sort"
 	"strconv"
 )
 
@@ -415,11 +416,12 @@ func (v *verifier) checkStatement() error {
 			return err
 		}
 	}
-	v.ok("statement", "the statement is about this leg, this chain and this anchor")
+	about := "the statement is about this leg, this chain and this anchor"
 	if s.call == nil {
-		v.ok("groth16", "the proof call is wrapped: the anchor checked the proof")
+		v.ok("statement", about+". The proof call is wrapped: the anchor checked the proof, and this program did not")
 		return nil
 	}
+	v.ok("statement", about)
 	pair := proofPair{publicValues: s.call.publicValues, programA: v.row.intentA, programB: v.row.intentB,
 		proofA: s.call.proofA, proofB: s.call.proofB}
 	if err := pair.verify(); err != nil {
@@ -755,10 +757,14 @@ func (v *verifier) checkHeaders() error {
 		}
 		files[name] = string(s.Data)
 	}
-	for _, s := range v.f.segments {
-		files[s.name] = s.data
+	w.segment = func(name word) (string, bool) {
+		inside := v.f.segments // they rise by their hash
+		if i := sort.Search(len(inside), func(i int) bool { return !less(inside[i].name, name) }); i < len(inside) && inside[i].name == name {
+			return string(unhex(inside[i].hex)), true
+		}
+		d, ok := files[name]
+		return d, ok
 	}
-	w.segment = func(name word) (string, bool) { d, ok := files[name]; return d, ok }
 
 	words := &v.stmt.words
 	named := func(height, hash int, known bool) {

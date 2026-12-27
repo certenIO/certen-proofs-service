@@ -167,11 +167,20 @@ func RunVectors(folder fs.FS, out io.Writer) ([]VectorResult, error) {
 			go func() {
 				defer wait.Done()
 				defer func() { <-slots }()
+				defer func() {
+					if p := recover(); p != nil {
+						results[i] = VectorResult{Name: vectors[i].Name, Missing: []string{}, expect: vectors[i].Expect, Verdict: noAnswer,
+							Error: fmt.Sprintf("a fault in this program: %v", p)}
+					}
+				}()
 				results[i] = r.run(&vectors[i])
 			}()
 		}
 		wait.Wait()
 		all = append(all, results...)
+	}
+	if len(all) == 0 {
+		return nil, errors.New("the folder has no vector")
 	}
 	if out != nil {
 		e := json.NewEncoder(out)

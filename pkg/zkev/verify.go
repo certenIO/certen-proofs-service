@@ -685,6 +685,14 @@ func (v *verifier) finish(end *failure) {
 		a.Blocks, a.Finality = []BlockAnswer{}, []FinalityFact{}
 	}
 	v.fillSlots()
+	switch a.ExitCode() {
+	case ExitVerified:
+		a.Detail = "Every check passed."
+	case ExitNotProven:
+		a.Detail = "The outcome is shown. That anyone signed the transaction, or that Accumulate holds it, is not."
+	case ExitSlotNotAsHeld:
+		a.Detail = "The outcome is shown. A storage slot that you asked for has another value, or the file does not show it."
+	}
 	v.fillTrust(end)
 	v.fillSummary()
 }
@@ -713,7 +721,7 @@ func (v *verifier) verdict(end *failure) {
 			}
 		}
 	default:
-		a.Verdict, a.Detail = Verified, "Every check passed."
+		a.Verdict = Verified
 	}
 }
 

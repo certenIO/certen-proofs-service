@@ -758,7 +758,7 @@ func knownKind(kind string) bool {
 
 type segmentFile struct {
 	name word
-	data string
+	hex  string // the digits, a window into the text of the file
 }
 
 type file struct {
@@ -824,19 +824,34 @@ func readFile(data []byte, f *file) error {
 }
 
 func readSegments(segments string, f *file) error {
-	seg := newReader(segments)
-	seg.list(func() {
-		b := unhex(seg.bytes(-1))
-		f.segments = append(f.segments, segmentFile{name: sha(b), data: string(b)})
-	})
-	if !seg.done() {
+	// Two rounds: the first one judges and counts, so that the second one takes the memory once.
+	each := func(see func(segmentFile)) (rise, form bool) {
+		seg, last, first := newReader(segments), word{}, true
+		rise = true
+		seg.list(func() {
+			s := segmentFile{hex: seg.bytes(-1)}
+			if seg.bad {
+				return
+			}
+			if s.name = sha(unhex(s.hex)); !first && !less(last, s.name) {
+				rise, seg.bad = false, true // what comes behind is not read
+				return
+			}
+			last, first = s.name, false
+			see(s)
+		})
+		return rise, seg.done()
+	}
+	count := 0
+	rise, form := each(func(segmentFile) { count++ })
+	if !rise {
+		return fail("format", "the segments do not rise by their hash, or one is there twice")
+	}
+	if !form {
 		return fail("format", "segments is not a list of hex")
 	}
-	for i := 1; i < len(f.segments); i++ {
-		if !less(f.segments[i-1].name, f.segments[i].name) {
-			return fail("format", "the segments do not rise by their hash, or one is there twice")
-		}
-	}
+	f.segments = make([]segmentFile, 0, count)
+	each(func(s segmentFile) { f.segments = append(f.segments, s) })
 	return nil
 }
 

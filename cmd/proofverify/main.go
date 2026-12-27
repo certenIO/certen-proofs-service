@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"github.com/certen/proofs-service/pkg/zkev"
@@ -25,12 +26,62 @@ const maxInput = 64<<20 + 1
 
 func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
 
+// An option that is given empty is an error: a script whose variable is not set must not lose the check that it asks for.
+var (
+	errEmpty = errors.New("the value is empty")
+	errTwice = errors.New("it is given twice")
+)
+
+// list is an option that may come again.
 type list []string
 
-func (l *list) String() string     { return strings.Join(*l, ",") }
-func (l *list) Set(s string) error { *l = append(*l, s); return nil }
+func (l *list) String() string { return strings.Join(*l, ",") }
 
-func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func (l *list) Set(s string) error {
+	if s == "" {
+		return errEmpty
+	}
+	*l = append(*l, s)
+	return nil
+}
+
+// once is an option that comes once at most. The empty text: it was not given.
+type once string
+
+func (o *once) String() string { return string(*o) }
+
+func (o *once) Set(s string) error {
+	switch {
+	case s == "":
+		return errEmpty
+	case *o != "":
+		return errTwice
+	}
+	*o = once(s)
+	return nil
+}
+
+const usage = `proofverify FILE [options]                checks one evidence file (- for the standard input), without any network
+proofverify --vectors FOLDER --out FILE   runs the vectors of the format
+
+Exit codes: 0 verified and proven, 1 refused, 2 unverifiable, 3 no answer (wrong use, no such file, or a fault in this program),
+4 the outcome is verified and nobody showed that the intent was signed, 5 a storage slot of --expect-slot is not as expected.
+An answer always has text on the standard output. An exit without any, whatever its code, is no answer: a program that runs out of
+memory ends with 2. A file has at most 64 MiB. Give this program 1 GB of memory.
+
+`
+
+// maxMemory is where the garbage collector begins to work harder. The most that a file can hold in memory is below it.
+const maxMemory = 800 << 20
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
+	defer func() {
+		if p := recover(); p != nil {
+			fmt.Fprintf(stderr, "no answer: a fault in this program: %v\n%s", p, debug.Stack())
+			code = zkev.ExitNoAnswer
+		}
+	}()
+	debug.SetMemoryLimit(maxMemory)
 	code, err := command(args, stdin, stdout, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "no answer:", err)
@@ -43,15 +94,17 @@ func command(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, err
 	var blocks, require, slots, segments list
 	flags := flag.NewFlagSet("proofverify", flag.ContinueOnError)
 	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, usage); flags.PrintDefaults() }
+	var payment, releases, vectors, out once
 	flags.Var(&blocks, "trusted-block", "`CHAIN:HASH` of a block that you know to be on its chain (again for more)")
 	flags.Var(&require, "require", "proven, finality:2, finality:3 or authority (again for more)")
 	flags.Var(&slots, "expect-slot", "`ACCOUNT:SLOT:VALUE` that you expect after the block (again for more)")
 	flags.Var(&segments, "segment", "a segment `FILE` (again for more)")
-	payment := flags.String("payment", "", "the `HASH` of the Accumulate transaction that the file must be about")
-	releases := flags.String("release-list", "", "a release list `FILE` in the stead of the one built in")
+	flags.Var(&payment, "payment", "the `HASH` of the Accumulate transaction that the file must be about")
+	flags.Var(&releases, "release-list", "a release list `FILE` in the stead of the one built in")
 	asJSON := flags.Bool("json", false, "print the answer object as one line of JSON")
-	vectors := flags.String("vectors", "", "run the vectors of this `FOLDER`")
-	out := flags.String("out", "", "the `FILE` for the results of the vectors, one line of JSON each")
+	flags.Var(&vectors, "vectors", "run the vectors of this `FOLDER`")
+	flags.Var(&out, "out", "the `FILE` for the results of the vectors, one line of JSON each")
 
 	var files []string
 	for rest := args; ; {
@@ -64,11 +117,17 @@ func command(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, err
 		files = append(files, flags.Arg(0))
 		rest = flags.Args()[1:]
 	}
-	if *vectors != "" || *out != "" {
-		if *vectors == "" || *out == "" || len(files) > 0 {
-			return 0, errors.New("the vectors need --vectors FOLDER and --out FILE, and no file")
+	if vectors != "" || out != "" {
+		others := 0
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name != "vectors" && f.Name != "out" {
+				others++
+			}
+		})
+		if vectors == "" || out == "" || len(files) > 0 || others > 0 {
+			return 0, errors.New("the vectors need --vectors FOLDER and --out FILE, no file and no other option")
 		}
-		return runVectors(*vectors, *out, stdout)
+		return runVectors(string(vectors), string(out), stdout)
 	}
 	if len(files) != 1 {
 		return 0, errors.New("one evidence file is needed (- for the standard input)")
@@ -95,8 +154,8 @@ func command(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, err
 		}
 		o.Segments = append(o.Segments, zkev.Segment{Data: data})
 	}
-	if *releases != "" {
-		data, err := read(*releases, stdin)
+	if releases != "" {
+		data, err := read(string(releases), stdin)
 		if err != nil {
 			return 0, err
 		}
@@ -104,8 +163,8 @@ func command(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, err
 			return 0, err
 		}
 	}
-	if *payment != "" && !zkev.IsHash(*payment) {
-		return 0, fmt.Errorf("--payment is a hash of 32 bytes, not %q", *payment)
+	if payment != "" && !zkev.IsHash(string(payment)) {
+		return 0, fmt.Errorf("--payment is a hash of 32 bytes, not %q", payment)
 	}
 	data, err := read(files[0], stdin)
 	if err != nil {
@@ -115,7 +174,7 @@ func command(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, err
 	if err != nil {
 		return 0, err
 	}
-	if *payment != "" && answer.ActionKey != nil && !strings.EqualFold(answer.ActionKey.TxHash, *payment) {
+	if payment != "" && answer.ActionKey != nil && !strings.EqualFold(answer.ActionKey.TxHash, string(payment)) {
 		return 0, fmt.Errorf("the file is about another payment, %s", answer.ActionKey.TxHash)
 	}
 	text := answer.Text()

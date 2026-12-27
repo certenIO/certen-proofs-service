@@ -134,4 +134,7 @@ func (v *verifier) fillSummary() {
 		}
 		say("Trusted: " + strings.TrimSpace(text))
 	}
+	if a.Outcome != nil {
+		say("Not known: whether this outcome was corrected later. That stands on CERTEN's results account on Accumulate, which was not read here.")
+	}
 }
