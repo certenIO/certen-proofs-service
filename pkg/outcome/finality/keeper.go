@@ -48,7 +48,8 @@ type Keeper struct {
 	done  map[store.Key]ready
 	slots map[string]string // by core: the hash of the slots addition that its file has, or has to do without
 	bare  map[string]string // and of the one that this verifier does not take
-	until time.Time         // no more questions of prepare begin in this pass after that
+	until time.Time         // no more questions of prepare about kept files begin in this pass after that
+	fresh time.Time         // and none about new ones after that
 }
 
 // unit is one proof that legs may share.
@@ -70,10 +71,11 @@ type progress struct {
 const (
 	first   = time.Minute
 	longest = time.Hour
-	later   = 5 * time.Minute // what waits, and nobody knows for how long
-	audit   = 24 * time.Hour  // between two looks at a file that is finished
-	asking  = time.Minute     // of one pass goes to questions about files, however many there are
-	atOnce  = 20              // proofs are tried in one pass, those first that wait the longest
+	later   = 5 * time.Minute  // what waits, and nobody knows for how long
+	audit   = 24 * time.Hour   // between two looks at a file that is finished
+	asking  = time.Minute      // of one pass goes to questions about files, however many there are
+	atOnce  = 20               // proofs are tried in one pass, those first that wait the longest
+	making  = 10 * time.Minute // no more of them begin in one pass after that: a new leg is only seen when the next pass begins
 )
 
 // Run works until ctx ends.
@@ -132,6 +134,7 @@ func (k *Keeper) Pass(ctx context.Context) error {
 		k.slots, k.bare = map[string]string{}, map[string]string{}
 	}
 	k.until = k.now().Add(asking)
+	k.fresh = k.until.Add(asking) // after an update every kept file is asked about again; a new leg does not wait for them
 	legs, err := k.Store.All(ctx)
 	if err != nil {
 		return err
@@ -301,7 +304,7 @@ func (k *Keeper) prepare(ctx context.Context, w *want) error {
 		}
 		p.check, p.wait = k.now(), 0
 	}
-	if len(row.Blocks) == 0 && !k.now().Before(p.next) && !k.now().After(k.until) {
+	if len(row.Blocks) == 0 && !k.now().Before(p.next) && !k.now().After(k.fresh) {
 		file, err := k.Store.File(ctx, w.is.File)
 		if err != nil {
 			p.later(k.now())
@@ -408,8 +411,9 @@ func (k *Keeper) make(ctx context.Context, due []job) {
 			}
 		}()
 	}
+	last := k.now().Add(making)
 	for _, j := range due {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || k.now().After(last) {
 			break
 		}
 		work <- j
