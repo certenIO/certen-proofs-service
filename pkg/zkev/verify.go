@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -241,7 +240,7 @@ func (v *verifier) run(data []byte) error {
 	n, _ := new(big.Int).SetString(v.c.chainID, 10)
 	v.chain = wordOfBig(n)
 	for _, step := range []func() error{
-		v.checkAdditions, v.checkRelease, v.checkIntent, v.checkKernel, v.checkBlock, v.checkOutcome, v.checkAuthorization,
+		v.checkRelease, v.checkIntent, v.checkKernel, v.checkBlock, v.checkOutcome, v.checkAuthorization,
 		v.checkProofEvent, v.checkStatement, v.checkHeaders, v.checkRecordsAtStates, v.checkEffects, v.checkFinality,
 		v.checkSlots, v.checkBlocks,
 	} {
@@ -255,31 +254,6 @@ func (v *verifier) run(data []byte) error {
 func (v *verifier) executed() bool { return v.c.outcome == outcomeExecuted }
 
 func (v *verifier) proven() bool { return v.c.status == statusProven }
-
-// checkAdditions is step 2 of section 8.
-func (v *verifier) checkAdditions() error {
-	if v.f.unknown != nil {
-		return fail("addition_unknown", "this version knows no addition of the kind "+strconv.Quote(*v.f.unknown))
-	}
-	for _, a := range v.f.additions {
-		if a.core != nil && *a.core != v.c.hash {
-			return fail("addition_core", "an addition of the kind "+a.kind+" names another core")
-		}
-		if a.kind == "state" && v.executed() {
-			return fail("addition_core", "a state for a leg that ran")
-		}
-		if a.kind == "slots" && !v.executed() {
-			return fail("addition_core", "storage slots of a leg that did not run")
-		}
-		if a.kind == "authority" && !v.proven() {
-			return fail("addition_core", "the approvers of a leg that is not proven")
-		}
-		if a.kind == "slots" {
-			v.slotAdd = a
-		}
-	}
-	return nil
-}
 
 // checkRelease is step 3.
 func (v *verifier) checkRelease() error {
@@ -422,16 +396,23 @@ func (v *verifier) checkOutcome() error {
 
 // runLog says whether a log is the run of a leg of this kind under a hash on this kernel.
 func (v *verifier) runLog(l *logEntry, kind uint64, tx word) bool {
+	topic := topicExecuted
 	if kind == 2 {
-		return l.is(v.c.kernel, topicControlApplied, 2, 2) && l.topics[1] == tx
+		topic = topicControlApplied
 	}
-	return l.is(v.c.kernel, topicExecuted, 2, 1) && l.topics[1] == tx
+	return l.is(v.c.kernel, topic, 2, 0) && l.topics[1] == tx
 }
 
 // checkRan is ZKEV1.md 7.3.
 func (v *verifier) checkRan() error {
 	if v.c.reason != "" || len(v.c.epochs) != 0 || v.c.afterRun != nil {
 		return outcomeForm("a leg that ran has no reason, no epochs and no earlier run")
+	}
+	if err := v.openControls(); err != nil {
+		return err
+	}
+	if len(v.controlOrder) > 0 {
+		return controlReceipt("the receipt of a CONTROL, and nobody asks for one")
 	}
 	if v.c.event.header != v.c.block {
 		return fail("event_block", "the event is in another block than the deciding one")
@@ -440,27 +421,19 @@ func (v *verifier) checkRan() error {
 	if err != nil {
 		return err
 	}
-	if err := e.sameChain(v.chain); err != nil {
-		return err
-	}
 	if !v.runLog(e.log, v.c.kind, v.c.txHash) {
 		return fail("executed_log", "the log is not the run of this leg on this kernel")
 	}
-	if e.log.word(0) != v.leaf {
+	if !e.log.leafIs(v.leaf) {
 		return fail("executed_log", "the log has another leaf")
 	}
-	if _, ok := addressIn(e.log.topics[2]); !ok {
-		return fail("executed_log", "the log names no verifier")
+	if err := e.sameChain(v.chain); err != nil {
+		return err
 	}
 	if v.d.time < v.leg.notBefore || v.d.time > v.leg.notAfter {
 		return fail("window_rule", "the block is outside the window of the leg")
 	}
 	v.ran = e
-	for _, a := range v.f.additions {
-		if a.kind == "control" {
-			return fail("control_receipt", "the receipt of a CONTROL, and nobody asks for one")
-		}
-	}
 	v.ok("outcome", "the kernel wrote the run of this leg into the deciding block")
 	v.a.kernelCall = "wrapped"
 	if e.tx.known && string(e.tx.to) == string(v.c.kernel[:]) && directKernelCall(e.tx.input, v.c.kind) {
@@ -471,9 +444,9 @@ func (v *verifier) checkRan() error {
 }
 
 // checkEffects is ZKEV1.md 7.5. The form of an asserter is not published, so nobody can say which calls target it: every
-// leg under a release that names one is without an answer.
+// leg that ran under a release that names one is without an answer.
 func (v *verifier) checkEffects() error {
-	if v.rel.asserter {
+	if v.rel.asserter && v.executed() {
 		v.miss("effects", "effects_format", "the release names an effect asserter, whose format this version cannot read")
 		return nil
 	}
@@ -583,8 +556,6 @@ func (v *verifier) checkFinality() error {
 		}
 		if judgement != Holds {
 			v.unjudged[a.block] = true
-			v.a.Checks = append(v.a.Checks, Check{ID: "finality", Verdict: Unverifiable,
-				Reason: ptr("finality_not_judged"), Detail: "this verifier cannot judge the " + name})
 			continue
 		}
 		if int(a.level) > v.basisOf[a.block].Level {
@@ -593,8 +564,12 @@ func (v *verifier) checkFinality() error {
 		v.a.Finality = append(v.a.Finality, FinalityFact{Block: hexOf(a.block[:]), Level: int(a.level), RestsOn: restsOn})
 		v.ok("finality", "the "+name+" holds at level "+dec(a.level))
 	}
+	one := false
 	for _, a := range v.f.additions {
-		if a.kind == "authority" {
+		if a.kind == "authority" && one {
+			return fail("authority_form", "two additions authority")
+		}
+		if one = a.kind == "authority"; one {
 			v.a.Checks = append(v.a.Checks, Check{ID: "authority", Verdict: Unverifiable, Reason: ptr("authority_not_given"),
 				Detail: "the file has an addition authority; this program does not judge it"})
 		}
@@ -632,12 +607,12 @@ func (v *verifier) checkBlocks() error {
 		if basis.Basis != basisNone {
 			continue
 		}
-		name := "block_authentication"
+		id, name := "block_authentication", "block_authentication"
 		if v.unjudged[b.hash] {
-			name = "finality_not_judged"
+			id, name = "finality", "finality_not_judged"
 		}
 		none = true
-		v.miss("block_authentication", name, "nothing that this verifier can judge shows that "+b.role+" "+hexOf(b.hash[:])+" is on the chain")
+		v.miss(id, name, "nothing that this verifier can judge shows that "+b.role+" "+hexOf(b.hash[:])+" is on the chain")
 	}
 	v.a.Block = weakest
 	if !none {
@@ -767,8 +742,16 @@ func (v *verifier) fillOutcome() {
 
 // checkSlots is ZKEV1.md 9.8.
 func (v *verifier) checkSlots() error {
+	for _, a := range v.f.additions {
+		if a.kind == "slots" {
+			v.slotAdd = a
+		}
+	}
 	if v.slotAdd == nil {
 		return nil
+	}
+	if err := v.slotAdd.nodes.open(); err != nil {
+		return err
 	}
 	v.slots = newStateProof(v.d.stateRoot, v.slotAdd.nodes)
 	for _, s := range v.slotAdd.accounts {

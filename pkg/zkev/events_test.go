@@ -177,7 +177,7 @@ func TestEvents(t *testing.T) {
 		{"run-no-topic", w, run(func(l *synthLog) { l.topics = nil }), Refused, "executed_log"},
 		{"run-short-data", w, run(func(l *synthLog) { l.data = l.data[:31] }), Refused, "executed_log"},
 		{"run-other-leaf", w, run(func(l *synthLog) { l.data[0] ^= 1 }), Refused, "executed_log"},
-		{"run-verifier-no-address", w, run(func(l *synthLog) { l.topics[2][0] = 1 }), Refused, "executed_log"},
+		{"run-verifier-no-address", w, run(func(l *synthLog) { l.topics[2][0] = 1 }), Verified, ""},
 		{"run-other-adapter-of-the-release", w, func(t *testing.T, s *synthFile) {
 			other := address{7}
 			addRow(t, s, false, func(row object) {

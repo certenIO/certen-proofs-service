@@ -57,10 +57,10 @@ func TestContainer(t *testing.T) {
 		{"unknown-reserved", ranWrapped, set(unknown("accumulate")), Refused, "addition_unknown"},
 		{"unknown-empty", ranWrapped, set(unknown("")), Refused, "addition_unknown"},
 		{"unknown-twice", ranWrapped, set(unknown("a"), unknown("a")), Refused, "addition_unknown"},
-		{"unknown-falls", ranWrapped, set(unknown("b"), unknown("a")), Refused, "format"},
+		{"unknown-falls", ranWrapped, set(unknown("b"), unknown("a")), Refused, "addition_unknown"},
 		{"unknown-before-a-wrong-core", ranWrapped, func(t *testing.T, s *synthFile) {
 			s.file["additions"] = []any{unknown("a"), finality(10)}
-		}, Refused, "format"},
+		}, Refused, "addition_unknown"},
 		{"no-kind", ranWrapped, set(object{"a": 1}), Refused, "format"},
 		{"kind-number", ranWrapped, set(object{"kind": 1}), Refused, "format"},
 		{"kind-two-digits", ranWrapped, set(object{"kind": 11}), Refused, "format"},

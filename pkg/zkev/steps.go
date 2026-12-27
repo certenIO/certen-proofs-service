@@ -1,6 +1,9 @@
 package zkev
 
-import "strconv"
+import (
+	"errors"
+	"strconv"
+)
 
 // The headers of Accumulate: the steps from the checkpoint to every header that the statement names (ZKEV1.md 6.4).
 
@@ -13,9 +16,11 @@ const (
 	segmentSteps = 100
 	lengthStep   = 512
 	lengthAgg    = 480
-	// recordReads is the most readings of light client records that one file may ask for. Wrapped steps times records files
-	// can be far more than the size of the file, so the time needs a limit of its own.
-	recordReads = 1 << 20
+	// maxSteps is the most steps of a file: those of its paths, with 100 for each segment that a path names, and those of its
+	// hops. maxRecords is the most records files. Every step costs two pairings, and every wrapped step one look into each
+	// records file, so the size of the file alone bounds the time badly (ZKEV1.md 2.1).
+	maxSteps   = 4096
+	maxRecords = 64
 )
 
 // stepRow is what a deployment says about steps.
@@ -34,11 +39,17 @@ func (d *deployment) stepRow() *stepRow {
 		stepB: d.stepB, aggA: d.aggA, aggB: d.aggB, checkpoint: d.checkpoint, segmentLength: segmentSteps}
 }
 
-// recordSource gives, for a height, what every records file that shows it says. A header with a zero hash: there is none.
+// seenHeader is what a records file shows for a height. A header with a zero hash: there is none.
+type seenHeader struct {
+	header
+	otherCode bool // the light client has other code there than the release says, or none
+}
+
+// recordSource gives what every records file that shows a height says of it.
 type recordSource interface {
-	at(height uint64) ([]header, error)
-	// idle says whether a file is there that showed no header of a wrapped step.
-	idle() bool
+	at(height uint64) ([]seenHeader, error)
+	// needed judges what the files hold beside the headers that were asked for.
+	needed() error
 }
 
 type hopKey struct{ from, to uint64 }
@@ -58,15 +69,15 @@ type stepWalk struct {
 	miss      func(name, detail string)
 	parsed    map[word][]*step
 	verified  map[stepAt]bool
-	reached   map[uint64]header
-	updates   map[uint64]header
-	gap       bool // a segment file is missing
+	updates   map[uint64]header // every header on the update path
+	heads     map[uint64]header // those that the statement names
+	gap       bool              // a segment file is missing
 	usedSteps map[word]bool
 }
 
 func newStepWalk(row *stepRow) *stepWalk {
 	return &stepWalk{row: row, hops: map[hopKey]*hopFile{}, parsed: map[word][]*step{}, verified: map[stepAt]bool{},
-		reached: map[uint64]header{}, updates: map[uint64]header{}, usedSteps: map[word]bool{}}
+		heads: map[uint64]header{}, updates: map[uint64]header{}, usedSteps: map[word]bool{}}
 }
 
 func (w *stepWalk) addHop(from, to uint64, steps []*step) {
@@ -168,13 +179,16 @@ func (w *stepWalk) wrapped(s *step, from header) (header, error) {
 	if err != nil {
 		return to, err
 	}
-	for _, h := range shown {
-		if h != to {
-			return to, fail("step_record", "the light client holds another header at "+dec(to.height)+", or none")
-		}
-	}
 	if len(shown) == 0 {
 		w.miss("step_record_missing", "nothing shows the record of the light client at "+dec(to.height))
+	}
+	for _, h := range shown {
+		if h.otherCode {
+			return to, fail("light_client_code", "the light client has other code, or none, in a records file")
+		}
+		if h.header != to {
+			return to, fail("step_record", "the light client holds another header at "+dec(to.height)+", or none")
+		}
 	}
 	hop := w.hops[hopKey{s.from, s.to}]
 	if hop != nil {
@@ -224,67 +238,61 @@ func (w *stepWalk) load(name word) (steps []*step, known bool, err error) {
 	return steps, true, nil
 }
 
-// path walks one path from a header. whole is false when a segment file is missing: what comes after it is not judged,
-// but the files themselves are.
-func (w *stepWalk) path(p *path, start header, backfill bool, see func(header)) (whole bool, err error) {
+// errGap ends the walk of all paths: a segment file is missing.
+var errGap = errors.New("a segment file is missing")
+
+// path walks one path. start gives the header at which it begins, once its first step is known; see takes each one it leads to.
+func (w *stepWalk) path(p *path, backfill bool, start func(from uint64) (header, error), see func(header)) (from uint64, end header, err error) {
 	if len(p.rest) >= w.row.segmentLength {
-		return false, fail("step_cut", "a path has "+strconv.Itoa(len(p.rest))+" steps outside its segments")
+		return 0, end, fail("step_cut", "a path has "+strconv.Itoa(len(p.rest))+" steps outside its segments")
 	}
-	stand, whole := start, true
+	begun := false
 	take := func(steps []*step) error {
 		for _, s := range steps {
+			if !begun {
+				if end, err = start(s.from); err != nil {
+					return err
+				}
+				from, begun = s.from, true
+			}
 			if s.wrapped {
-				stand, err = w.wrapped(s, stand)
+				end, err = w.wrapped(s, end)
 			} else {
-				stand, err = w.direct(s, stand, backfill)
+				end, err = w.direct(s, end, backfill)
 			}
 			if err != nil {
 				return err
 			}
-			see(stand)
+			see(end)
 		}
 		return nil
 	}
 	for _, name := range p.segments {
 		steps, known, err := w.load(name)
 		if err != nil {
-			return false, err
+			return 0, end, err
 		}
 		if !known {
 			w.miss("segment_missing", "nobody gave the file of segment "+hexOf(name[:]))
-			w.gap, whole = true, false
+			return 0, end, errGap
 		}
-		if whole {
-			if err := take(steps); err != nil {
-				return false, err
-			}
+		if err := take(steps); err != nil {
+			return 0, end, err
 		}
-	}
-	if !whole {
-		return false, nil
 	}
 	if err := take(p.rest); err != nil {
-		return false, err
+		return 0, end, err
 	}
-	if stand.height != p.to {
-		return false, fail("step_not_needed", "a path ends at "+dec(stand.height)+" and says "+dec(p.to))
-	}
-	return true, nil
-}
-
-// firstFrom gives the height at which a backfill path starts. known is false when its first segment is missing.
-func (w *stepWalk) firstFrom(p *path) (from uint64, steps, known bool, err error) {
-	if len(p.segments) > 0 {
-		s, given, err := w.load(p.segments[0])
-		if err != nil || !given || len(s) == 0 {
-			return 0, true, false, err
+	if !begun {
+		if backfill {
+			return 0, end, notNeeded("a backfill path has no step")
 		}
-		return s[0].from, true, true, nil
+		end, _ = start(0)
 	}
-	if len(p.rest) == 0 {
-		return 0, false, true, nil
+	if end.height != p.to {
+		return 0, end, notNeeded("a path ends at " + dec(end.height) + " and says " + dec(p.to))
 	}
-	return p.rest[0].from, true, true, nil
+	return from, end, nil
 }
 
 // namedHeader is a height that the statement names, with its hash, or nil where the hash is not known.
@@ -293,117 +301,68 @@ type namedHeader struct {
 	hash   *word
 }
 
-// run checks the update path, each backfill path, each named height and that no path is there without need.
+// run checks the update path, each backfill path, each named height and that no path is there without need. It ends at the first
+// segment file that is missing: nothing behind it is judged.
 func (w *stepWalk) run(updates *path, backfills []path, named []namedHeader) error {
+	err := w.follow(updates, backfills, named)
+	if err == errGap {
+		w.gap, w.heads = true, nil
+		return nil
+	}
+	return err
+}
+
+func (w *stepWalk) follow(updates *path, backfills []path, named []namedHeader) error {
 	w.updates[w.row.checkpoint.height] = w.row.checkpoint
-	w.reached[w.row.checkpoint.height] = w.row.checkpoint
-	if _, err := w.path(updates, w.row.checkpoint, false, func(h header) {
-		w.updates[h.height], w.reached[h.height] = h, h
-	}); err != nil {
+	_, end, err := w.path(updates, false, func(uint64) (header, error) { return w.row.checkpoint, nil },
+		func(h header) { w.updates[h.height] = h })
+	if err != nil {
 		return err
 	}
-	starts := map[uint64]bool{}
-	updatesWhole := !w.gap
-	ends := make([]*header, len(backfills))
-	for i := range backfills {
-		b := &backfills[i]
-		from, steps, known, err := w.firstFrom(b)
-		if err != nil {
-			return err
-		}
-		if !steps {
-			return fail("step_not_needed", "a backfill path has no step")
-		}
-		var start header
-		if known {
-			starts[from] = true
-			var on bool
-			if start, on = w.updates[from]; !on {
-				if updatesWhole {
-					return fail("step_chain_gap", "a backfill path starts at no header of the updates")
-				}
-				known = false
-			}
-		}
-		if !known {
-			if err := w.filesOnly(b); err != nil {
-				return err
-			}
-			continue
-		}
-		var last header
-		whole, err := w.path(b, start, true, func(h header) { last = h })
-		if err != nil {
-			return err
-		}
-		if whole {
-			end := last
-			ends[i] = &end
-			if _, there := w.reached[end.height]; !there {
-				w.reached[end.height] = end
-			}
-		}
-	}
-	isNamed := map[uint64]bool{}
+	needed := map[uint64]bool{}
 	for _, n := range named {
-		isNamed[n.height] = true
-		h, there := w.reached[n.height]
-		if !there {
-			if w.gap {
-				continue
+		needed[n.height] = true
+	}
+	ends, starts, last := map[uint64]header{}, map[uint64]bool{}, uint64(0)
+	for i := range backfills {
+		from, to, err := w.path(&backfills[i], true, func(from uint64) (header, error) {
+			h, on := w.updates[from]
+			if !on {
+				return h, fail("step_chain_gap", "a backfill path starts at "+dec(from)+", which is no header of the updates")
 			}
+			return h, nil
+		}, func(header) {})
+		if err != nil {
+			return err
+		}
+		if _, on := w.updates[to.height]; on || !needed[to.height] {
+			return notNeeded("a backfill path ends at " + dec(to.height) + ", which is on the updates or named by nobody")
+		}
+		if to.height <= last {
+			return notNeeded("the backfill paths do not rise, or one is there twice")
+		}
+		ends[to.height], starts[from], last = to, true, to.height
+	}
+	for _, n := range named {
+		h, there := w.updates[n.height]
+		if !there {
+			h, there = ends[n.height]
+		}
+		if !there {
 			return fail("step_chain_gap", "no path leads to the header at "+dec(n.height))
 		}
 		if n.hash != nil && *n.hash != h.hash {
 			return fail("header_hash", "the statement names another header at "+dec(n.height))
 		}
+		w.heads[n.height] = h
 	}
-	if w.gap {
-		return nil
-	}
-	return w.needed(updates, ends, isNamed, starts)
-}
-
-// filesOnly judges the segment files of a path whose start is not known.
-func (w *stepWalk) filesOnly(p *path) error {
-	if len(p.rest) >= w.row.segmentLength {
-		return fail("step_cut", "a path has "+strconv.Itoa(len(p.rest))+" steps outside its segments")
-	}
-	for _, name := range p.segments {
-		if _, known, err := w.load(name); err != nil {
-			return err
-		} else if !known {
-			w.gap = true
-			w.miss("segment_missing", "nobody gave the file of segment "+hexOf(name[:]))
-		}
+	if !needed[end.height] && !starts[end.height] {
+		return notNeeded("the updates end at " + dec(end.height) + ", which nothing needs")
 	}
 	return nil
 }
 
 func notNeeded(what string) error { return fail("step_not_needed", what) }
-
-func (w *stepWalk) needed(updates *path, ends []*header, named, starts map[uint64]bool) error {
-	if len(updates.rest)+len(updates.segments) > 0 && !named[updates.to] && !starts[updates.to] {
-		return notNeeded("the updates end at " + dec(updates.to) + ", which nothing needs")
-	}
-	last := uint64(0)
-	for i, e := range ends {
-		if e == nil {
-			continue
-		}
-		if !named[e.height] {
-			return notNeeded("a backfill path ends at " + dec(e.height) + ", which nobody names")
-		}
-		if _, on := w.updates[e.height]; on {
-			return notNeeded("a backfill path ends at a header of the updates")
-		}
-		if i > 0 && e.height <= last {
-			return notNeeded("the backfill paths do not rise, or one is there twice")
-		}
-		last = e.height
-	}
-	return nil
-}
 
 // extras judges what a container holds beside the paths. It is not called while a segment file is missing.
 func (w *stepWalk) extras(segments []segmentFile) error {
@@ -417,8 +376,8 @@ func (w *stepWalk) extras(segments []segmentFile) error {
 			return notNeeded("no wrapped step asks for the hop from " + dec(k.from) + " to " + dec(k.to))
 		}
 	}
-	if w.records != nil && w.records.idle() {
-		return notNeeded("a records file shows no header of a wrapped step")
+	if w.records == nil {
+		return nil
 	}
-	return nil
+	return w.records.needed()
 }

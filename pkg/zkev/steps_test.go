@@ -184,10 +184,12 @@ func TestPaths(t *testing.T) {
 	add("other-named-hash", "header_hash", "")(walk([]word{one, two}, segments, nil, []namedHeader{{heads[5].height, &heads[4].hash}}, nil))
 	add("first-missing", "", "segment_missing")(walk([]word{two}, segments, nil, names(5), nil))
 	add("second-missing", "", "segment_missing")(walk([]word{one}, segments, nil, names(5), nil))
-	add("missing-and-a-false-name", "header_hash", "segment_missing")(walk([]word{one}, segments, nil,
+	add("missing-and-a-false-name", "", "segment_missing")(walk([]word{one}, segments, nil,
 		[]namedHeader{{heads[1].height, &heads[2].hash}, {height: heads[5].height}}, nil))
-	add("missing-and-a-wrong-file", "segment_hash", "segment_missing")(walk([]word{{5}},
+	add("missing-and-a-wrong-file", "", "segment_missing")(walk([]word{{5}},
 		&path{segments: []word{one, {5}}, to: heads[4].height}, nil, names(4), nil))
+	add("a-wrong-file-and-missing", "segment_hash", "")(walk([]word{{5}},
+		&path{segments: []word{{5}, one}, to: heads[4].height}, nil, names(4), nil))
 	add("rest-too-long", "step_cut", "")(walk(nil, &path{rest: steps[:2], to: heads[2].height}, nil, names(2), nil))
 	add("segment-too-long", "step_cut", "")(walk([]word{long}, &path{segments: []word{long}, to: heads[3].height}, nil, names(3), nil))
 	add("wrong-end", "step_not_needed", "")(walk(nil, &path{rest: steps[:1], to: heads[2].height}, nil, names(1), nil))
@@ -201,11 +203,11 @@ func TestPaths(t *testing.T) {
 		backfill(path{rest: steps[:1], to: heads[1].height}), names(2), nil))
 	add("backfill-behind-a-gap", "", "segment_missing")(walk(nil, &path{segments: []word{one}, to: heads[2].height},
 		backfill(path{rest: steps[2:3], to: heads[3].height}), names(3), nil))
-	add("backfill-behind-a-gap-cut", "step_cut", "segment_missing")(walk(nil, &path{segments: []word{one}, to: heads[2].height},
+	add("backfill-behind-a-gap-cut", "", "segment_missing")(walk(nil, &path{segments: []word{one}, to: heads[2].height},
 		backfill(path{rest: steps[2:4], to: heads[4].height}), names(4), nil))
-	add("backfill-behind-a-gap-wrong-file", "segment_hash", "segment_missing")(walk([]word{{5}, two},
+	add("backfill-behind-a-gap-wrong-file", "", "segment_missing")(walk([]word{{5}, two},
 		&path{segments: []word{one}, to: heads[2].height}, backfill(path{segments: []word{two, {5}}, to: heads[4].height}), names(4), nil))
-	add("backfill-segment-missing", "", "segment_missing segment_missing")(walk([]word{two}, &path{segments: []word{one}, to: heads[2].height},
+	add("backfill-segment-missing", "", "segment_missing")(walk([]word{two}, &path{segments: []word{one}, to: heads[2].height},
 		backfill(path{segments: []word{two, {6}}, to: heads[4].height}), names(4), nil))
 
 	p, prepare := wrapped(wrap(0, nil), heads[1:2], steps[:1])
@@ -244,15 +246,30 @@ func TestPaths(t *testing.T) {
 	}
 }
 
-// TestReadingLimit: records files and wrapped steps cannot ask for unbounded work.
-func TestReadingLimit(t *testing.T) {
-	r := &recordFiles{reads: recordReads, code: word{1}}
-	r.files = []*recordFile{{proof: newStateProof(emptyRoot, &nodeSet{})}}
-	if _, err := r.at(1); nameOf(err) != "too_large" {
-		t.Errorf("above the limit: %v", err)
+// TestStepLimits: the paths and the hops of a file have at most 4,096 steps, and a file has at most 64 records files. Both are
+// counted before any of them is looked at.
+func TestStepLimits(t *testing.T) {
+	try := func(rest, segments, inHops, records int) string {
+		v := &verifier{c: &core{backfills: make([]path, 1)}, row: &deployment{}}
+		v.c.updates.rest, v.c.updates.segments = make([]*step, rest), make([]word, segments)
+		v.c.backfills[0].segments = make([]word, segments)
+		v.f.additions = []*addition{{kind: "hop", steps: make([]*step, inHops)}}
+		for i := 0; i < records; i++ {
+			v.f.additions = append(v.f.additions, &addition{kind: "records"}) // its header is no header
+		}
+		return nameOf(v.openRecords())
 	}
-	r.reads = 0
-	if _, err := r.at(1); nameOf(err) != "light_client_code" {
+	for _, c := range []struct {
+		rest, segments, inHops, records int
+		want                            string
+	}{{46, 20, 50, 0, ""}, {47, 20, 50, 0, "too_large"}, {0, 21, 0, 0, "too_large"}, {0, 0, 4097, 1, "too_large"}, {0, 0, 1, 64, "header_rlp"},
+		{0, 0, 1, 65, "too_large"}} {
+		if got := try(c.rest, c.segments, c.inHops, c.records); got != c.want {
+			t.Errorf("%v: got %q", c, got)
+		}
+	}
+	r := &recordFiles{code: word{1}, files: []*recordFile{{proof: newStateProof(emptyRoot, &nodeSet{})}}}
+	if seen, err := r.at(1); err != nil || len(seen) != 1 || !seen[0].otherCode {
 		t.Errorf("a light client that is not there: %v", err)
 	}
 }

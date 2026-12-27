@@ -51,6 +51,8 @@ type path struct {
 	to       uint64
 }
 
+func (p *path) size() int { return len(p.rest) + segmentSteps*len(p.segments) }
+
 type change struct {
 	add      bool
 	verifier address
@@ -124,6 +126,7 @@ type slotAccount struct {
 }
 
 type addition struct {
+	large error // it is above a limit of this verifier
 	kind  string
 	core  *word
 	order string // place inside its kind, for comparison as text
@@ -557,10 +560,9 @@ func (r *reader) coreHash(a *addition) {
 func (r *reader) addition(kind string) (*addition, error) {
 	a := &addition{kind: kind}
 	const format = `,"format":"` + formatAddition + `"`
-	var large error
 	switch kind {
 	case "authority":
-		large = r.authority(a)
+		a.large = r.authority(a)
 	case "control":
 		r.lit(`{"event":`)
 		a.event = r.inclusion()
@@ -620,7 +622,7 @@ func (r *reader) addition(kind string) (*addition, error) {
 		a.nodes = r.nodes()
 		r.lit(`}`)
 		if slots > maxSlots {
-			large = tooLarge("more than 1,024 storage slots are named")
+			a.large = tooLarge("more than 1,024 storage slots are named")
 		}
 	case "state":
 		r.lit(`{"block":`)
@@ -663,7 +665,7 @@ func (r *reader) addition(kind string) (*addition, error) {
 	if !r.done() {
 		return nil, fail("format", "an addition of the kind "+kind+" has another shape")
 	}
-	return a, large
+	return a, nil
 }
 
 // authority reads the shape of an addition that this program does not judge (BRIEF.md), and its limits.
@@ -759,20 +761,14 @@ type segmentFile struct {
 type file struct {
 	core      *core
 	additions []*addition
-	unknown   *string // the first kind that this version does not know
 	segments  []segmentFile
 }
 
-// checkSets looks at the length of every set, then at the order inside each.
+// checkSets looks at the size of every set. The order inside a set is judged when it is opened (ZKEV1.md 8).
 func checkSets(sets []*nodeSet) error {
 	for _, s := range sets {
 		if s.count > maxNodes {
 			return tooLarge("a set has " + strconv.Itoa(s.count) + " nodes")
-		}
-	}
-	for _, s := range sets {
-		if !s.load() {
-			return fail("format", "the nodes of a set do not rise by their hash")
 		}
 	}
 	return nil
@@ -814,15 +810,10 @@ func readFile(data []byte, f *file) error {
 	}
 	c.size = len(coreText)
 	c.hash = sha([]byte(coreText))
-	for _, set := range r.sets {
-		if set.count > maxNodes {
-			return tooLarge("a set of the core has more than 8,192 nodes")
-		}
-	}
-	f.core = c
 	if err := checkSets(r.sets); err != nil {
 		return err
 	}
+	f.core = c
 	if !inFile {
 		return nil
 	}
@@ -846,6 +837,23 @@ func readSegments(segments string, f *file) error {
 	return nil
 }
 
+// belongsTo says whether an addition can stand beside this core.
+func (a *addition) belongsTo(c *core) error {
+	ran := c.outcome == outcomeExecuted
+	switch {
+	case a.core != nil && *a.core != c.hash:
+		return fail("addition_core", "an addition of the kind "+a.kind+" names another core")
+	case a.kind == "state" && ran:
+		return fail("addition_core", "a state for a leg that ran")
+	case a.kind == "authority" && c.status != statusProven:
+		return fail("addition_core", "the approvers of a leg that is not proven")
+	case a.kind == "slots" && !ran:
+		return fail("addition_core", "storage slots of a leg that did not run")
+	}
+	return nil
+}
+
+// readAdditions is step 2 of ZKEV1.md 8: all rules for one addition, then the next.
 func readAdditions(additions string, f *file) error {
 	list := newReader(additions)
 	var problem error
@@ -868,32 +876,30 @@ func readAdditions(additions string, f *file) error {
 			return
 		}
 		kind = unescape(kind[1 : len(kind)-1])
-		order := ""
-		if knownKind(kind) {
-			r := newReader(text)
-			a, err := r.addition(kind)
-			if err == nil {
-				err = checkSets(r.sets)
-			}
-			if err != nil {
-				problem = err
-				return
-			}
-			order = a.order
-			f.additions = append(f.additions, a)
-		} else if f.unknown == nil {
-			f.unknown = &kind
+		if !knownKind(kind) {
+			problem = fail("addition_unknown", "this version knows no addition of the kind "+strconv.Quote(kind))
+			return
 		}
+		r := newReader(text)
+		a, err := r.addition(kind)
+		for _, check := range []func() error{func() error { return checkSets(r.sets) }, func() error { return a.large }, a.slotOrder,
+			func() error { return a.belongsTo(f.core) }} {
+			if err == nil {
+				err = check()
+			}
+		}
+		if err != nil {
+			problem = err
+			return
+		}
+		order := a.order
+		f.additions = append(f.additions, a)
 		if !first {
 			if kind < lastKind {
 				problem = fail("format", "the additions do not rise by their kind")
 				return
 			}
-			if kind == lastKind && kind == "authority" {
-				problem = fail("authority_form", "two additions authority")
-				return
-			}
-			if kind == lastKind && knownKind(kind) && order <= lastOrder {
+			if kind == lastKind && kind != "authority" && order <= lastOrder {
 				problem = fail("format", "the additions of the kind "+kind+" do not rise, or one is there twice")
 				return
 			}
@@ -906,28 +912,27 @@ func readAdditions(additions string, f *file) error {
 	if !list.done() {
 		return fail("format", "the additions have another shape")
 	}
-	return checkSlotOrder(f.additions)
+	return nil
 }
 
-func checkSlotOrder(additions []*addition) error {
-	for _, a := range additions {
-		if a.kind != "slots" {
-			continue
+// slotOrder is the rule for the lists of an addition slots (ZKEV1.md 9.8).
+func (a *addition) slotOrder() error {
+	if a.kind != "slots" {
+		return nil
+	}
+	if len(a.accounts) == 0 {
+		return fail("format", "the addition slots names no account")
+	}
+	for i, s := range a.accounts {
+		if i > 0 && string(a.accounts[i-1].account[:]) >= string(s.account[:]) {
+			return fail("format", "the accounts of the addition slots do not rise")
 		}
-		if len(a.accounts) == 0 {
-			return fail("format", "the addition slots names no account")
+		if len(s.slots) == 0 {
+			return fail("format", "an account of the addition slots has no slot")
 		}
-		for i, s := range a.accounts {
-			if i > 0 && string(a.accounts[i-1].account[:]) >= string(s.account[:]) {
-				return fail("format", "the accounts of the addition slots do not rise")
-			}
-			if len(s.slots) == 0 {
-				return fail("format", "an account of the addition slots has no slot")
-			}
-			for j := 1; j < len(s.slots); j++ {
-				if !less(s.slots[j-1], s.slots[j]) {
-					return fail("format", "the slots of an account do not rise")
-				}
+		for j := 1; j < len(s.slots); j++ {
+			if !less(s.slots[j-1], s.slots[j]) {
+				return fail("format", "the slots of an account do not rise")
 			}
 		}
 	}

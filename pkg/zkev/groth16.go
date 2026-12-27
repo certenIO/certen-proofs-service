@@ -171,14 +171,8 @@ func (p *proofPair) verify() error {
 	if p.proofA == nil || p.proofB == nil {
 		return fail("stack_missing", "a proof of one of the two stacks is missing")
 	}
-	if err := p.lengths(); err != nil {
+	if err := oneProof(p.proofA, lengthProofA, sp1VerifierHash[:4], "A"); err != nil {
 		return err
-	}
-	if !bytes.Equal(p.proofA[:4], sp1VerifierHash[:4]) {
-		return fail("selector", "proof A is for another verifier")
-	}
-	if !bytes.Equal(p.proofB[:4], riscSelector) {
-		return fail("selector", "proof B is for another verifier")
 	}
 	at := func(i int) word { return word(p.proofA[4+32*i : 36+32*i]) }
 	exit, root, nonce := at(0), at(1), at(2)
@@ -194,6 +188,9 @@ func (p *proofPair) verify() error {
 	if !keyA.holds(p.proofA[100:], [5]word{p.programA, digest, exit, root, nonce}) {
 		return fail("groth16_a", "the proof of SP1 does not hold")
 	}
+	if err := oneProof(p.proofB, lengthProofB, riscSelector, "B"); err != nil {
+		return err
+	}
 	zero := word{}
 	output := sha(tagOutput[:], journal[:], zero[:], []byte{2, 0})
 	claim := sha(tagClaim[:], zero[:], p.programB[:], riscPostState[:], output[:], make([]byte, 8), []byte{4, 0})
@@ -205,18 +202,16 @@ func (p *proofPair) verify() error {
 	return nil
 }
 
-func (p *proofPair) lengths() error {
-	for _, x := range []struct {
-		proof []byte
-		want  int
-		name  string
-	}{{p.proofA, lengthProofA, "A"}, {p.proofB, lengthProofB, "B"}} {
-		if len(x.proof) > x.want {
-			return fail("trailing_bytes", "proof "+x.name+" has bytes after its end")
-		}
-		if len(x.proof) < x.want {
-			return fail("proof_length", "proof "+x.name+" is too short")
-		}
+// oneProof judges the length and the selector of one proof.
+func oneProof(proof []byte, size int, selector []byte, name string) error {
+	if len(proof) > size {
+		return fail("trailing_bytes", "proof "+name+" has bytes after its end")
+	}
+	if len(proof) < size {
+		return fail("proof_length", "proof "+name+" is too short")
+	}
+	if !bytes.Equal(proof[:4], selector) {
+		return fail("selector", "proof "+name+" is for another verifier")
 	}
 	return nil
 }

@@ -313,15 +313,15 @@ func TestTrieForms(t *testing.T) {
 		"extension-no-nibble": {rlpList{[]byte{0x00}, h}, walkMalformed},
 		"extension-one":       {rlpList{[]byte{0x11}, h}, walkMissing},
 		"extension-nibble":    {rlpList{[]byte{0x01, 0x12}, h}, walkMalformed},
-		"extension-empty":     {rlpList{[]byte{0x00, 0x12}, []byte{}}, walkMalformed},
+		"extension-empty":     {rlpList{[]byte{0x00, 0x12}, []byte{}}, walkAbsent},
 		"extension-31":        {rlpList{[]byte{0x00, 0x12}, h[:31]}, walkMalformed},
 		"branch-absent":       {branch(5, h), walkAbsent},
 		"branch-missing":      {branch(1, h), walkMissing},
 		"branch-31":           {branch(1, h[:31]), walkMalformed},
-		"branch-other-31":     {branch(5, h[:31]), walkMalformed},
-		"branch-list-value":   {replaced(branch(1, h), 16, rlpList{}), walkMalformed},
+		"branch-other-31":     {branch(5, h[:31]), walkAbsent},
+		"branch-list-value":   {replaced(branch(1, h), 16, rlpList{}), walkMissing},
 		"branch-embedded":     {branch(1, rlpList{[]byte{0x32, 0x34}, []byte{5}}), walkFound},
-		"branch-large-inside": {branch(1, rlpList{[]byte{0x32, 0x34}, h}), walkMalformed},
+		"branch-large-inside": {branch(1, rlpList{[]byte{0x32, 0x34}, h}), walkFound},
 		"branch-bad-inside":   {branch(1, rlpList{[]byte{0x32, 0x34}}), walkMalformed},
 		"3-items":             {rlpList{[]byte{0x20}, []byte{5}, []byte{5}}, walkMalformed},
 		"16-items":            {branch(1, h)[:16], walkMalformed},
@@ -354,14 +354,14 @@ func TestTrieForms(t *testing.T) {
 	if _, got := (&nodeSet{}).walk(emptyRoot, key); got != walkAbsent {
 		t.Error("the empty trie has a key")
 	}
-	// A node below 32 bytes stands in its parent. By its hash it is wrong.
+	// Only what a walk meets is judged: a node below 32 bytes that its parent names by hash is taken.
 	leaf := enc(rlpList{[]byte{0x32, 0x34}, []byte{5}})
 	leafAt := keccak(leaf)
 	b = enc(branch(1, leafAt[:]))
 	at = keccak(b)
 	set = &nodeSet{byHash: map[word]*trieNode{at: {bytes: b}, leafAt: {bytes: leaf}}}
-	if _, got := set.walk(at, key); got != walkMalformed {
-		t.Error("a small node is found by its hash")
+	if _, got := set.walk(at, key); got != walkFound {
+		t.Error("a small node is not found by its hash")
 	}
 }
 
@@ -382,8 +382,7 @@ func TestStateForms(t *testing.T) {
 	if err := read(enc(good)); err != nil {
 		t.Error(err)
 	}
-	for name, l := range map[string]any{"3": good[:3], "5": append(append(rlpList{}, good...), h), "nonce": replaced(good, 0, []byte{0, 1}),
-		"nonce-list": replaced(good, 0, rlpList{}), "balance": replaced(good, 1, []byte{0}), "balance-wide": replaced(good, 1, bytes.Repeat([]byte{1}, 33)),
+	for name, l := range map[string]any{"3": good[:3], "5": append(append(rlpList{}, good...), h),
 		"storage-31": replaced(good, 2, h[:31]), "code-33": replaced(good, 3, make([]byte, 33)), "storage-list": replaced(good, 2, rlpList{h[:31]}),
 		"code-list": replaced(good, 3, rlpList{h[:31]}), "bytes": []byte("abc")} {
 		if err := read(enc(l)); nameOf(err) != "state_form" {

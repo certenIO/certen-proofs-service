@@ -69,6 +69,9 @@ func (l *logEntry) word(i int) word {
 	return w
 }
 
+// leafIs compares the first word of the data.
+func (l *logEntry) leafIs(leaf word) bool { return len(l.data) >= 32 && l.word(0) == leaf }
+
 // included is an event of the file whose transaction and receipt are proven to be in the block of its header.
 type included struct {
 	block    *block
@@ -187,6 +190,9 @@ func (in *inclusion) open() (*included, error) {
 }
 
 func (in *inclusion) openIn(b *block) (*included, error) {
+	if err := in.nodes.open(); err != nil {
+		return nil, err
+	}
 	key := rlpIndex(in.index)
 	rawTx, res := in.nodes.walk(b.txRoot, key)
 	if res != walkFound {
@@ -238,11 +244,11 @@ func (in *inclusion) openIn(b *block) (*included, error) {
 		}
 		rest = after
 	}
-	if out.log == nil {
-		return nil, badReceipt("the receipt has no log at this place")
-	}
 	if in.nodes.unused() {
 		return nil, fail("node_unused", "a node of a transaction or receipt proof is not needed")
+	}
+	if out.log == nil {
+		return nil, badReceipt("the receipt has no log at this place")
 	}
 	return out, nil
 }

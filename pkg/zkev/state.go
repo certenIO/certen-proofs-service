@@ -7,7 +7,8 @@ type stateView struct {
 	add      *addition
 	w        *block
 	proof    *stateProof
-	missed   bool // a slot of this state could not be read
+	used     slotRead // the kernel's mark for the hash of the leg
+	missed   bool     // a slot of this state could not be read
 	history  history
 	before   []*block
 	after    []*block
@@ -15,7 +16,8 @@ type stateView struct {
 	legRun   *included
 	afterRun *included
 	proofs   []*included
-	foreign  bool // the kernel has a verifier that the release does not hold
+	shown    verifierSet // the places of the kernel whose two slots are shown
+	foreign  bool        // one of them has a verifier that the release does not hold
 }
 
 // laterBlocks are the headers of the events that a state shows.
@@ -34,21 +36,14 @@ func (v *verifier) read(s *stateView, id string, a address, key word, what strin
 	return r, err
 }
 
-// code compares the code of an account.
-func (v *verifier) code(s *stateView, id string, a address, want word, name, what string) error {
+// codeOwner reads an account for its code. nil: it is not shown.
+func (v *verifier) codeOwner(s *stateView, id string, a address, what string) (*account, error) {
 	acc, err := s.proof.account(a)
-	if err != nil {
-		return err
-	}
-	if acc == nil {
+	if err == nil && acc == nil {
 		s.missed = true
 		v.miss(id, "state", "the code of "+what+" is not shown by the state of block "+dec(s.w.number))
-		return nil
 	}
-	if acc.code != want {
-		return fail(name, what+" has other code, or none, in the state of block "+dec(s.w.number))
-	}
-	return nil
+	return acc, err
 }
 
 func (v *verifier) byD(b *block) bool { return b.number < v.d.number || b.hash == v.d.hash }
@@ -62,11 +57,11 @@ func (v *verifier) adiriEpochs() bool { return v.c.chainID == adiri && v.d.epoch
 
 func (v *verifier) checkDidNotRun() error {
 	c := v.c
-	if c.afterRun != nil && isZero(v.leg.afterTx) {
-		return outcomeForm("the run of an earlier leg is shown, and the leg names none")
-	}
 	if c.reason == "" {
 		return outcomeForm("a leg that did not run needs a reason")
+	}
+	if c.afterRun != nil && isZero(v.leg.afterTx) {
+		return outcomeForm("the run of an earlier leg is shown, and the leg names none")
 	}
 	for _, a := range v.f.additions {
 		if a.kind != "state" {
@@ -76,7 +71,22 @@ func (v *verifier) checkDidNotRun() error {
 		if err != nil {
 			return err
 		}
-		v.states = append(v.states, &stateView{add: a, w: w, proof: newStateProof(w.stateRoot, a.nodes)})
+		s := &stateView{add: a, w: w, proof: newStateProof(w.stateRoot, a.nodes)}
+		if w.hash != v.d.hash && w.number <= v.d.number {
+			return fail("state_before_block", "the state is of a block before the deciding one, or of another with its number")
+		}
+		if a.ends != nil {
+			if s.before, err = parseHeaders(a.ends.before); err != nil {
+				return err
+			}
+			if s.after, err = parseHeaders(a.ends.after); err != nil {
+				return err
+			}
+		}
+		if err := a.nodes.open(); err != nil {
+			return err
+		}
+		v.states = append(v.states, s)
 	}
 	if len(v.states) == 0 {
 		v.miss("state", "state", "nobody gave a state that shows that the leg had not run")
@@ -93,11 +103,8 @@ func (v *verifier) checkDidNotRun() error {
 	}
 	for i := range c.epochs {
 		e := &c.epochs[i]
-		if e.blockNumber > v.d.number {
-			return epochHistory("a CONTROL of the core is above the deciding block")
-		}
-		if e.blockNumber == v.d.number && e.blockHash != v.d.hash {
-			return epochHistory("a CONTROL of the core is in another block with the number of the deciding one")
+		if e.blockNumber >= v.d.number && e.blockHash != v.d.hash { // that number and hash belong together is for its receipt to show
+			return epochHistory("a CONTROL of the core is neither below the deciding block nor in it")
 		}
 		if err := v.history.step(e); err != nil {
 			return err
@@ -139,11 +146,11 @@ func (v *verifier) checkCreation() error {
 	if err != nil {
 		return err
 	}
-	if err := e.sameChain(v.chain); err != nil {
-		return err
-	}
 	if !e.log.is(v.c.kernel, topicKernelCreated, 0, 0) {
 		return fail("created_log", "the log is not the creation of this kernel")
+	}
+	if err := e.sameChain(v.chain); err != nil {
+		return err
 	}
 	if !v.byD(e.block) {
 		return fail("kernel_not_created", "the kernel is younger than the deciding block")
@@ -166,12 +173,26 @@ func (k *kernelBuild) codeHash(principal, control string) word {
 
 // checkState is checks 1 and 2 of 9.2.
 func (v *verifier) checkState(s *stateView) error {
-	if s.w.hash != v.d.hash && s.w.number <= v.d.number {
-		return fail("state_before_block", "the state is of a block before the deciding one, or of another with its number")
-	}
-	if err := v.code(s, "kernel_state", v.c.kernel, v.build.codeHash(v.c.principalURL, v.c.controlURL), "kernel_code",
-		"the kernel"); err != nil {
+	// Every slot is read before one is judged, so that a node in a wrong form is named first (8).
+	acc, err := v.codeOwner(s, "kernel_state", v.c.kernel, "the kernel")
+	if err != nil {
 		return err
+	}
+	epoch, err := v.read(s, "kernel_state", v.c.kernel, wordOf(1), "the epoch of the kernel")
+	if err != nil {
+		return err
+	}
+	if s.used, err = v.read(s, "kernel_state", v.c.kernel, usedSlot(v.c.kind, v.c.txHash), "whether the kernel used the hash of the leg"); err != nil {
+		return err
+	}
+	var places [8]slotRead
+	for i := range places {
+		if places[i], err = v.read(s, "kernel_state", v.c.kernel, wordOf(uint64(2+i)), "a place for a verifier of the kernel"); err != nil {
+			return err
+		}
+	}
+	if acc != nil && acc.code != v.build.codeHash(v.c.principalURL, v.c.controlURL) {
+		return fail("kernel_code", "the kernel has other code, or none, in the state of block "+dec(s.w.number))
 	}
 	s.history = *v.history
 	for i := range s.add.epochs {
@@ -190,14 +211,13 @@ func (v *verifier) checkState(s *stateView) error {
 		}
 		return b, err
 	}
-	var err error
-	if s.add.legRun != nil {
-		if s.heads.legRun, err = position(s.add.legRun); err != nil {
+	if s.add.afterRun != nil {
+		if s.heads.afterRun, err = position(s.add.afterRun); err != nil {
 			return err
 		}
 	}
-	if s.add.afterRun != nil {
-		if s.heads.afterRun, err = position(s.add.afterRun); err != nil {
+	if s.add.legRun != nil {
+		if s.heads.legRun, err = position(s.add.legRun); err != nil {
 			return err
 		}
 	}
@@ -208,27 +228,19 @@ func (v *verifier) checkState(s *stateView) error {
 		}
 		s.heads.proofs = append(s.heads.proofs, b)
 	}
-	epoch, err := v.read(s, "kernel_state", v.c.kernel, wordOf(1), "the epoch of the kernel")
-	if err != nil {
-		return err
-	}
 	if epoch.known && epoch.value != s.history.epoch {
 		return epochHistory("the CONTROLs do not lead to the epoch of the kernel")
 	}
 	for i, p := range s.history.set {
-		at, err := v.read(s, "kernel_state", v.c.kernel, wordOf(uint64(2+i)), "a verifier of the kernel")
-		if err != nil {
-			return err
-		}
-		if at.known && at.value != wordOfAddress(p.verifier) {
+		at, code := places[i], places[4+i]
+		if at.known && lowAddress(at.value) != p.verifier {
 			return epochHistory("the CONTROLs do not lead to the verifiers of the kernel")
-		}
-		code, err := v.read(s, "kernel_state", v.c.kernel, wordOf(uint64(6+i)), "the code hash of a verifier of the kernel")
-		if err != nil {
-			return err
 		}
 		if code.known && code.value != p.codeHash {
 			return epochHistory("the CONTROLs do not lead to the code hashes of the verifiers of the kernel")
+		}
+		if at.known && code.known {
+			s.shown[i] = p
 		}
 	}
 	v.ok("state", "the state of block "+dec(s.w.number)+" was read")
@@ -252,10 +264,9 @@ func (v *verifier) checkControlFiles() error {
 		if f.asked {
 			continue
 		}
-		if len(v.states) > 0 {
+		if len(v.states) > 0 { // without a state it may belong to a later CONTROL
 			return controlReceipt("nobody asks for the receipt of a CONTROL that is in the file")
 		}
-		v.miss("control_receipt", "state", "without a state nobody can say whether a receipt of a CONTROL is needed")
 	}
 	return nil
 }
@@ -276,12 +287,7 @@ func (v *verifier) checkUsed(s *stateView) error {
 	if v.c.kind == 2 && s.add.legRun != nil {
 		return stateEvents("a later run is shown for a leg that is a CONTROL")
 	}
-	used, err := v.read(s, "kernel_state", v.c.kernel, usedSlot(v.c.kind, v.c.txHash), "whether the kernel used the hash of the leg")
-	if err != nil {
-		return err
-	}
-	shown := s.add.legRun != nil
-	var leaf *word
+	shown, again := s.add.legRun != nil, false
 	if v.c.kind == 2 {
 		for _, e := range s.add.epochs {
 			if e.tx != v.c.txHash {
@@ -289,8 +295,7 @@ func (v *verifier) checkUsed(s *stateView) error {
 			}
 			shown = true
 			if f := v.controls[e.tx]; f != nil {
-				w := f.event.log.word(0)
-				leaf = &w
+				again = f.event.log.leafIs(v.leaf)
 			}
 		}
 	}
@@ -298,23 +303,17 @@ func (v *verifier) checkUsed(s *stateView) error {
 	if shown {
 		want = wordOf(1)
 	}
-	if used.known && used.value != want {
+	if s.used.known && s.used.value != want {
 		return replaySlot("the kernel's mark for the hash of the leg and the later use that is shown contradict each other")
 	}
 	if s.add.legRun != nil {
-		if s.legRun, err = s.add.legRun.openIn(s.heads.legRun); err != nil {
+		var err error
+		if s.legRun, err = v.runOf(s.add.legRun, s.heads.legRun, v.c.txHash, "state_events"); err != nil {
 			return err
 		}
-		if err := s.legRun.sameChain(v.chain); err != nil {
-			return err
-		}
-		if !v.runLog(s.legRun.log, 1, v.c.txHash) {
-			return stateEvents("the later run is not a run of this kernel under the hash of the leg")
-		}
-		w := s.legRun.log.word(0)
-		leaf = &w
+		again = s.legRun.log.leafIs(v.leaf)
 	}
-	if leaf != nil && *leaf == v.leaf {
+	if again {
 		return replaySlot("the later use of the hash is the leg itself")
 	}
 	return nil
@@ -322,20 +321,28 @@ func (v *verifier) checkUsed(s *stateView) error {
 
 func afterTxUnproven(why string) error { return fail("after_tx_unproven", why) }
 
+// runOf opens the kernel's Executed for a hash. What is wrong with its log has this name.
+func (v *verifier) runOf(in *inclusion, b *block, tx word, name string) (*included, error) {
+	e, err := in.openIn(b)
+	if err != nil {
+		return nil, err
+	}
+	if !e.log.is(v.c.kernel, topicExecuted, 2, 0) {
+		return nil, fail(name, "the event is not the run of a leg on this kernel")
+	}
+	if err := e.sameChain(v.chain); err != nil {
+		return nil, err
+	}
+	if e.log.topics[1] != tx {
+		return nil, fail(name, "the event is the run of another transaction")
+	}
+	return e, nil
+}
+
 // checkAfterTx opens the runs of the earlier leg, and is check 4 of 9.2.
 func (v *verifier) checkAfterTx() error {
 	open := func(in *inclusion, b *block) (*included, error) {
-		e, err := in.openIn(b)
-		if err != nil {
-			return nil, err
-		}
-		if err := e.sameChain(v.chain); err != nil {
-			return nil, err
-		}
-		if !v.runLog(e.log, 1, v.leg.afterTx) {
-			return nil, afterTxUnproven("the event is not the run of the earlier leg on this kernel")
-		}
-		return e, nil
+		return v.runOf(in, b, v.leg.afterTx, "after_tx_unproven")
 	}
 	if v.c.afterRun != nil {
 		b, err := parseHeader(v.c.afterRun.header)
@@ -356,11 +363,11 @@ func (v *verifier) checkAfterTx() error {
 			}
 			continue
 		}
-		used, err := v.read(s, "kernel_state", v.c.kernel, usedSlot(1, v.leg.afterTx), "whether the earlier leg ran")
+		used, err := v.read(s, "after_tx", v.c.kernel, usedSlot(1, v.leg.afterTx), "whether the earlier leg ran")
 		if err != nil {
 			return err
 		}
-		if v.afterRun != nil && s.add.afterRun != nil {
+		if used.known && v.afterRun != nil && s.add.afterRun != nil {
 			return afterTxUnproven("the run of the earlier leg is shown twice")
 		}
 		want := word{}
@@ -431,15 +438,6 @@ func parseHeaders(in []string) ([]*block, error) {
 
 // checkEnds is the part of 7.4 for Adiri.
 func (v *verifier) checkEnds(s *stateView) error {
-	if s.add.ends != nil {
-		var err error
-		if s.before, err = parseHeaders(s.add.ends.before); err != nil {
-			return err
-		}
-		if s.after, err = parseHeaders(s.add.ends.after); err != nil {
-			return err
-		}
-	}
 	if v.c.chainID != adiri {
 		if s.add.ends != nil {
 			return edges("the ends of an epoch are shown on a chain that has none")

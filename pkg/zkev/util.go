@@ -56,6 +56,9 @@ func wordOf(n uint64) (w word) { binary.BigEndian.PutUint64(w[24:], n); return }
 
 func wordOfAddress(a address) (w word) { copy(w[12:], a[:]); return }
 
+// lowAddress is the address in the last 20 bytes of a word. The others are not compared (ZKEV1.md A.5, A.6).
+func lowAddress(w word) (a address) { copy(a[:], w[12:]); return }
+
 func wordOfBig(n *big.Int) (w word) { n.FillBytes(w[:]); return }
 
 // low64 gives the number in a word, and whether it is below 2^64.

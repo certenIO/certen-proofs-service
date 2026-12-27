@@ -458,24 +458,24 @@ type tableRecords struct {
 	shown []bool
 }
 
-func (t *tableRecords) at(height uint64) ([]header, error) {
-	var out []header
+func (t *tableRecords) at(height uint64) ([]seenHeader, error) {
+	var out []seenHeader
 	for i, h := range t.rows {
 		if h.height == height {
 			t.shown[i] = true
-			out = append(out, h)
+			out = append(out, seenHeader{header: h})
 		}
 	}
 	return out, nil
 }
 
-func (t *tableRecords) idle() bool {
+func (t *tableRecords) needed() error {
 	for _, s := range t.shown {
 		if !s {
-			return true
+			return notNeeded("a records file shows no header of a wrapped step")
 		}
 	}
-	return false
+	return nil
 }
 
 // canonicalText gives the canonical bytes of a part of a vector.

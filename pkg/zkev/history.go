@@ -95,6 +95,7 @@ type controlFile struct {
 	add   *addition
 	event *included
 	asked bool
+	made  []change // the changes of the verifiers that belong to it
 }
 
 func controlReceipt(why string) error { return fail("control_receipt", why) }
@@ -109,17 +110,21 @@ func (v *verifier) openControls() error {
 		if err != nil {
 			return err
 		}
+		if !e.log.is(v.c.kernel, topicControlApplied, 2, 0) {
+			return controlReceipt("a file shows a log that is no CONTROL of this kernel")
+		}
 		if err := e.sameChain(v.chain); err != nil {
 			return err
-		}
-		if !e.log.is(v.c.kernel, topicControlApplied, 2, 2) {
-			return controlReceipt("a file shows a log that is no CONTROL of this kernel")
 		}
 		tx := e.log.topics[1]
 		if v.controls[tx] != nil {
 			return controlReceipt("two files show the CONTROL " + hexOf(tx[:]))
 		}
-		f := &controlFile{add: a, event: e}
+		made, ok := e.changes(v.c.kernel)
+		if !ok {
+			return controlReceipt("a change of the verifiers has another form")
+		}
+		f := &controlFile{add: a, event: e, made: made}
 		v.controls[tx] = f
 		v.controlOrder = append(v.controlOrder, f)
 	}
@@ -140,14 +145,13 @@ func (v *verifier) checkControls(epochs []epochStep, epoch word) error {
 		if f.event.block.hash != e.blockHash || f.event.block.number != e.blockNumber {
 			return controlReceipt("the CONTROL " + hexOf(e.tx[:]) + " is in another block")
 		}
-		if f.event.log.word(1) != epoch {
+		if l := f.event.log; len(l.data) != 64 || l.word(1) != epoch {
 			return controlReceipt("the CONTROL " + hexOf(e.tx[:]) + " led to another epoch")
 		}
-		changes, ok := f.event.changes(v.c.kernel)
-		if !ok || len(changes) != len(e.changes) {
+		if len(f.made) != len(e.changes) {
 			return controlReceipt("the CONTROL " + hexOf(e.tx[:]) + " made other changes")
 		}
-		for j, c := range changes {
+		for j, c := range f.made {
 			if c != e.changes[j] {
 				return controlReceipt("the CONTROL " + hexOf(e.tx[:]) + " made other changes")
 			}
@@ -171,8 +175,7 @@ func (e *included) changes(kernel address) ([]change, bool) {
 			c := change{add: true}
 			known := len(l.topics) == 2 && len(l.data) == 32
 			if known {
-				c.verifier, known = addressIn(l.topics[1])
-				c.codeHash = l.word(0)
+				c.verifier, c.codeHash = lowAddress(l.topics[1]), l.word(0)
 			}
 			ok = ok && known
 			out = append(out, c)
@@ -180,7 +183,7 @@ func (e *included) changes(kernel address) ([]change, bool) {
 			c := change{}
 			known := len(l.topics) == 2 && len(l.data) == 0
 			if known {
-				c.verifier, known = addressIn(l.topics[1])
+				c.verifier = lowAddress(l.topics[1])
 			}
 			ok = ok && known
 			out = append(out, c)

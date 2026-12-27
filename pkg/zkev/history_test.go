@@ -175,7 +175,7 @@ func TestControls(t *testing.T) {
 			return append([]synthLog{more}, l...)[:own+2]
 		}), Refused, "control_receipt"},
 		{"other-verifier", base, added(func(l *synthLog) { l.topics[1][31] ^= 1 }), Refused, "control_receipt"},
-		{"verifier-no-address", base, added(func(l *synthLog) { l.topics[1][0] ^= 1 }), Refused, "control_receipt"},
+		{"verifier-no-address", base, added(func(l *synthLog) { l.topics[1][0] ^= 1 }), Verified, ""},
 		{"other-code", base, added(func(l *synthLog) { l.data[0] ^= 1 }), Refused, "control_receipt"},
 		{"code-longer", base, added(func(l *synthLog) { l.data = append(l.data, 0) }), Refused, "control_receipt"},
 		{"code-shorter", base, added(func(l *synthLog) { l.data = l.data[:31] }), Refused, "control_receipt"},

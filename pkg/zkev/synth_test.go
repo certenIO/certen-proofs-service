@@ -739,9 +739,9 @@ func TestVersion5(t *testing.T) {
 		{"did-not-run-other-time", Refused, "header_fork", five(didNotRun, func(x *v5Case) {
 			x.light = func(s map[word]word, h uint64) { s[clientSlot(h, 2)] = word{31: 1} }
 		}), false},
-		{"twin-row", Refused, "proof_event_missing", five(didNotRun, func(x *v5Case) { x.twin = true }), false},
+		{"twin-row", Refused, "canonical_choice", five(didNotRun, func(x *v5Case) { x.twin = true }), false},
 		{"twin-row-with-its-proof", Refused, "canonical_choice", five(didNotRun, func(x *v5Case) { x.twin, x.twinProof = true, true }), false},
-		{"twin-row-with-a-later-proof", Refused, "state_events", five(didNotRun, func(x *v5Case) {
+		{"twin-row-with-a-later-proof", Refused, "canonical_choice", five(didNotRun, func(x *v5Case) {
 			x.twin, x.twinProof, x.first = true, true, 0
 		}), false},
 		{"did-not-run-unused-bytes", Verified, "", five(didNotRun, func(x *v5Case) {
@@ -848,10 +848,10 @@ func TestTwinRow(t *testing.T) {
 		return s.verify(t, Options{})
 	}
 	packed := "ab00000000000001"
-	if a := without(func(n string) bool { return !strings.Contains(n, packed) }, false); a.ReasonName() != "canonical_choice" {
+	if a := without(func(n string) bool { return !strings.Contains(n, packed) }, false); a.Verdict != Unverifiable || a.ReasonName() != "state" {
 		t.Errorf("without the record: %s", a.ReasonName())
 	}
-	if a := without(func(string) bool { return true }, true); a.ReasonName() != "canonical_choice" {
+	if a := without(func(string) bool { return true }, true); a.Verdict != Unverifiable || a.ReasonName() != "state" {
 		t.Errorf("without a state: %s", a.ReasonName())
 	}
 }

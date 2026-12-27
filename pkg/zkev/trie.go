@@ -15,7 +15,20 @@ type nodeSet struct {
 	count  int
 	hexes  []string
 	byHash map[word]*trieNode
-	missed bool // a walk needed a node that is not here
+	wrong  bool        // the nodes do not rise
+	missed bool        // a walk needed a node that is not here
+	fresh  []*trieNode // the used ones, in the order of their first use
+}
+
+// open reads the nodes, once.
+func (s *nodeSet) open() error {
+	if s.byHash == nil && !s.load() {
+		s.wrong = true
+	}
+	if s.wrong {
+		return fail("format", "the nodes of a set do not rise by their hash")
+	}
+	return nil
 }
 
 // load reads the nodes, and says whether they rise strictly by their hash.
@@ -59,42 +72,10 @@ func parseNode(b []byte) []rlpItem {
 		return nil
 	}
 	items, ok := rlpFields(it, 2, 17)
-	if !ok || (len(items) != 2 && len(items) != 17) || !nodeForm(items) {
+	if !ok || (len(items) != 2 && len(items) != 17) {
 		return nil
 	}
 	return items
-}
-
-// nodeForm checks the parts of a node that the way of a walk does not depend on.
-func nodeForm(items []rlpItem) bool {
-	if len(items) == 17 {
-		for _, c := range items[:16] {
-			if !childForm(c, true) {
-				return false
-			}
-		}
-		return !items[16].list
-	}
-	p := items[0]
-	if p.list || len(p.body) == 0 {
-		return false
-	}
-	flag := p.body[0] >> 4
-	if flag > 3 || (flag&1 == 0 && p.body[0]&15 != 0) {
-		return false
-	}
-	if flag >= 2 {
-		return !items[1].list && len(items[1].body) > 0
-	}
-	return (flag == 1 || len(p.body) > 1) && childForm(items[1], false)
-}
-
-// childForm: the hash of a node, a node of less than 32 bytes in its place, or, in a branch, nothing.
-func childForm(c rlpItem, mayBeEmpty bool) bool {
-	if c.list {
-		return len(c.raw) < 32
-	}
-	return len(c.body) == 32 || (mayBeEmpty && len(c.body) == 0)
 }
 
 func nibbleAt(b []byte, i int) byte {
@@ -125,12 +106,11 @@ func (s *nodeSet) walk(root word, key []byte) ([]byte, walkResult) {
 				s.missed = true
 				return nil, walkMissing
 			}
-			n.used = true
+			if !n.used {
+				n.used, s.fresh = true, append(s.fresh, n)
+			}
 			if !n.parsed {
 				n.parsed, n.items = true, parseNode(n.bytes)
-				if len(n.bytes) < 32 && h != root {
-					n.items = nil
-				}
 			}
 			if items = n.items; items == nil {
 				return nil, walkMalformed
@@ -138,6 +118,9 @@ func (s *nodeSet) walk(root word, key []byte) ([]byte, walkResult) {
 		}
 		if len(items) == 17 {
 			if at == total {
+				if items[16].list {
+					return nil, walkMalformed
+				}
 				if len(items[16].body) == 0 {
 					return nil, walkAbsent
 				}
@@ -145,12 +128,15 @@ func (s *nodeSet) walk(root word, key []byte) ([]byte, walkResult) {
 			}
 			next = items[nibbleAt(key, at)]
 			at++
-			if !next.list && len(next.body) == 0 {
-				return nil, walkAbsent
+			if done, res := noChild(next); done {
+				return nil, res
 			}
 			continue
 		}
 		p := items[0].body
+		if items[0].list || len(p) == 0 || p[0]>>4 > 3 || (p[0]>>4&1 == 0 && p[0]&15 != 0) {
+			return nil, walkMalformed
+		}
 		flag := p[0] >> 4
 		from := 2 - int(flag&1)
 		long := 2*len(p) - from
@@ -159,17 +145,37 @@ func (s *nodeSet) walk(root word, key []byte) ([]byte, walkResult) {
 			same = nibbleAt(p, from+i) == nibbleAt(key, at+i)
 		}
 		if flag >= 2 {
-			if same && at+long == total {
-				return items[1].body, walkFound
+			if !same || at+long != total {
+				return nil, walkAbsent
 			}
-			return nil, walkAbsent
+			if items[1].list || len(items[1].body) == 0 {
+				return nil, walkMalformed
+			}
+			return items[1].body, walkFound
+		}
+		if long == 0 {
+			return nil, walkMalformed
 		}
 		if !same {
 			return nil, walkAbsent
 		}
 		at += long
 		next = items[1]
+		if done, res := noChild(next); done {
+			return nil, res
+		}
 	}
+}
+
+// noChild: a walk ends at an empty child. One that is neither a node nor the hash of one has no form.
+func noChild(c rlpItem) (done bool, res walkResult) {
+	switch {
+	case c.list || len(c.body) == 32:
+		return false, walkFound
+	case len(c.body) == 0:
+		return true, walkAbsent
+	}
+	return true, walkMalformed
 }
 
 // account is what the state holds of an account.
@@ -199,6 +205,19 @@ func newStateProof(root word, nodes *nodeSet) *stateProof {
 
 func stateForm(what string) error { return fail("state_form", what) }
 
+// try runs f. When f says that a node was missing, the nodes that it used do not count as used (ZKEV1.md 9.4).
+func (p *stateProof) try(f func() (whole bool, err error)) (bool, error) {
+	before := len(p.nodes.fresh)
+	whole, err := f()
+	if err == nil && !whole {
+		for _, n := range p.nodes.fresh[before:] {
+			n.used = false
+		}
+		p.nodes.fresh, p.accounts = p.nodes.fresh[:before], map[address]*account{}
+	}
+	return whole, err
+}
+
 // account gives nil when a node is missing on the way.
 func (p *stateProof) account(a address) (*account, error) {
 	if known := p.accounts[a]; known != nil {
@@ -219,9 +238,7 @@ func (p *stateProof) account(a address) (*account, error) {
 		if err != nil || !ok {
 			return nil, stateForm("account " + hexOf(a[:]) + " is not a list of four")
 		}
-		_, nonce := rlpNumber(f[0], 32)
-		_, balance := rlpNumber(f[1], 32)
-		if !nonce || !balance || f[2].list || f[3].list || len(f[2].body) != 32 || len(f[3].body) != 32 {
+		if f[2].list || f[3].list || len(f[2].body) != 32 || len(f[3].body) != 32 {
 			return nil, stateForm("account " + hexOf(a[:]) + " has a field of another form")
 		}
 		out.exists = true

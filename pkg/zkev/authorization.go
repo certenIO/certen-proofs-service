@@ -1,6 +1,9 @@
 package zkev
 
-import "bytes"
+import (
+	"bytes"
+	"strconv"
+)
 
 // Authorisation (ZKEV1.md 6): the deployment, the event of the proof, the statement, the headers, the records.
 
@@ -67,7 +70,7 @@ func (v *verifier) findRow() error {
 }
 
 func (v *verifier) statusOfRun() error {
-	through, _ := addressIn(v.ran.log.topics[2])
+	through := lowAddress(v.ran.log.topics[2])
 	listed := false
 	for _, d := range v.rows {
 		listed = listed || d.adapter == through
@@ -109,7 +112,7 @@ func (v *verifier) statusOfSet() error {
 		if err := v.checkRecords(s, ours); err != nil {
 			return err
 		}
-		_, own := v.ours(s.history.set)
+		_, own := v.ours(s.shown)
 		s.foreign = !own
 	}
 	switch v.c.status {
@@ -117,9 +120,6 @@ func (v *verifier) statusOfSet() error {
 		for _, d := range ours {
 			if d == v.row {
 				return nil
-			}
-			if d.anchor == v.row.anchor {
-				return earlierRow()
 			}
 		}
 		return authorizationStatus("the kernel did not hold the adapter in the epoch of the leg")
@@ -152,46 +152,50 @@ func (v *verifier) checkRecords(s *stateView, ours []*deployment) error {
 		if d == v.row {
 			break
 		}
-		if done[d.anchor] {
-			continue
-		}
-		done[d.anchor] = true
-		sameAnchor := v.row != nil && d.anchor == v.row.anchor
 		packed, err := v.read(s, "anchor_state", d.anchor, recordSlot(v.c.txHash, 3), "the record of an anchor")
 		if err != nil {
 			return err
 		}
-		if packed.known && packed.value[7] != 1 {
-			if sameAnchor {
-				break // no record at the anchor that the core names: check 6 says so
+		named := next < len(s.add.proofs) && s.add.proofs[next].adapter == d.adapter
+		if !packed.known { // nothing is judged of this row; an element for it is passed over
+			if named {
+				next++
+				s.proofs = append(s.proofs, nil)
 			}
 			continue
 		}
-		named := next < len(s.add.proofs) && s.add.proofs[next].adapter == d.adapter
-		if !named {
-			if packed.known {
-				return fail("proof_event_missing", "anchor "+hexOf(d.anchor[:])+" holds a record, and its first event is not shown")
-			}
+		if packed.value[7] != 1 {
+			continue
+		}
+		sameAnchor := v.row != nil && d.anchor == v.row.anchor
+		if d.version == 5 {
 			if sameAnchor {
 				return earlierRow()
 			}
-			continue
+			if done[d.anchor] {
+				continue
+			}
+			done[d.anchor] = true
+		}
+		if !named {
+			return fail("proof_event_missing", "anchor "+hexOf(d.anchor[:])+" holds a record, and its first event is not shown")
 		}
 		e, err := s.add.proofs[next].event.openIn(s.heads.proofs[next])
 		if err != nil {
 			return err
 		}
+		ev := e.proofEvent(d, v.c.txHash)
+		if ev == nil {
+			return stateEvents("the event shown for " + hexOf(d.anchor[:]) + " is not a proof of this transaction there")
+		}
 		if err := e.sameChain(v.chain); err != nil {
 			return err
 		}
-		if ev := e.proofEvent(d, v.c.txHash); ev == nil || !ev.first {
+		if !ev.first {
 			return stateEvents("the event shown for " + hexOf(d.anchor[:]) + " is not the first proof of this transaction there")
 		}
 		if sameAnchor {
 			return earlierRow()
-		}
-		if !packed.known {
-			e = nil // the file does not show that the answer rests on it
 		}
 		s.proofs = append(s.proofs, e)
 		next++
@@ -265,9 +269,16 @@ func (v *verifier) checkProofEvent() error {
 		}
 		return nil
 	}
+	if err := v.openRecords(); err != nil {
+		return err
+	}
 	e, err := v.c.proof.open()
 	if err != nil {
 		return err
+	}
+	ev := e.proofEvent(v.row, v.c.txHash)
+	if ev == nil {
+		return provenLog("the logs are not those of the first proof of this transaction on this anchor")
 	}
 	if err := e.sameChain(v.chain); err != nil {
 		return err
@@ -279,10 +290,6 @@ func (v *verifier) checkProofEvent() error {
 		}
 	} else if !v.byD(e.block) {
 		return provenLog("the proof came after the deciding block")
-	}
-	ev := e.proofEvent(v.row, v.c.txHash)
-	if ev == nil {
-		return provenLog("the logs are not those of the first proof of this transaction on this anchor")
 	}
 	if !ev.first && !v.executed() {
 		return provenLog("the event is not the first of this transaction on this anchor")
@@ -595,7 +602,6 @@ type recordFiles struct {
 	files  []*recordFile
 	client address
 	code   word
-	reads  int
 }
 
 type recordFile struct {
@@ -621,7 +627,9 @@ func readHeader(p *stateProof, client address, height uint64) (h header, known b
 			return h, false, err
 		}
 		known = known && r.known
-		slots[i] = r.value
+		if slots[i] = r.value; i == 0 && r.known && isZero(r.value) {
+			return header{height: height}, true, nil // there is none
+		}
 	}
 	h.hash, h.nextVals = slots[0], slots[1]
 	h.seconds, h.nanos = packedTime(slots[2])
@@ -642,42 +650,80 @@ func lastEight(w word) (n uint64) {
 	return n
 }
 
-func (r *recordFiles) at(height uint64) ([]header, error) {
-	var out []header
+// at gives what each file that shows this height says of it.
+func (r *recordFiles) at(height uint64) ([]seenHeader, error) {
+	var out []seenHeader
 	for _, f := range r.files {
-		if r.reads++; r.reads > recordReads {
-			return nil, tooLarge("the wrapped steps and the records files ask for too many readings")
-		}
-		acc, err := f.proof.account(r.client)
+		var seen seenHeader
+		whole, err := f.proof.try(func() (bool, error) {
+			acc, err := f.proof.account(r.client)
+			if err != nil || acc == nil {
+				return false, err
+			}
+			var known bool
+			seen.header, known, err = readHeader(f.proof, r.client, height)
+			seen.otherCode = acc.code != r.code
+			return known, err
+		})
 		if err != nil {
 			return nil, err
 		}
-		if acc == nil {
-			continue
+		if whole {
+			f.shown = true
+			out = append(out, seen)
 		}
-		h, known, err := readHeader(f.proof, r.client, height)
-		if err != nil {
-			return nil, err
-		}
-		if !known {
-			continue
-		}
-		if acc.code != r.code {
-			return nil, fail("light_client_code", "the light client has other code, or none, in a records file")
-		}
-		f.shown = true
-		out = append(out, h)
 	}
 	return out, nil
 }
 
-func (r *recordFiles) idle() bool {
+// needed: each file shows a header of a wrapped step, and each of its nodes was used.
+func (r *recordFiles) needed() error {
 	for _, f := range r.files {
 		if !f.shown {
-			return true
+			return notNeeded("a records file shows no header of a wrapped step")
+		}
+		if f.add.nodes.unused() {
+			return fail("node_unused", "a node of a records file is not needed")
 		}
 	}
-	return false
+	return nil
+}
+
+// openRecords counts what the steps ask for, and reads the headers and the nodes of the records files (ZKEV1.md 8).
+func (v *verifier) openRecords() error {
+	steps, records := v.c.updates.size(), 0
+	for i := range v.c.backfills {
+		steps += v.c.backfills[i].size()
+	}
+	for _, a := range v.f.additions {
+		switch a.kind {
+		case "hop":
+			steps += len(a.steps)
+		case "records":
+			records++
+		}
+	}
+	if steps > maxSteps {
+		return tooLarge("the paths and the hops have " + strconv.Itoa(steps) + " steps")
+	}
+	if records > maxRecords {
+		return tooLarge("the file has " + strconv.Itoa(records) + " records files")
+	}
+	v.records = &recordFiles{client: v.row.lightClient, code: v.row.lightClientCode}
+	for _, a := range v.f.additions {
+		if a.kind != "records" {
+			continue
+		}
+		b, err := parseHeader(a.header)
+		if err != nil {
+			return err
+		}
+		if err := a.nodes.open(); err != nil {
+			return err
+		}
+		v.records.files = append(v.records.files, &recordFile{add: a, block: b, proof: newStateProof(b.stateRoot, a.nodes)})
+	}
+	return nil
 }
 
 // checkHeaders is step 11 (ZKEV1.md 6.4).
@@ -695,17 +741,9 @@ func (v *verifier) checkHeaders() error {
 	}
 	w := newStepWalk(v.row.stepRow())
 	w.miss = func(name, detail string) { v.miss("headers", name, detail) }
-	v.records = &recordFiles{client: v.row.lightClient, code: v.row.lightClientCode}
 	w.records = v.records
 	for _, a := range v.f.additions {
-		switch a.kind {
-		case "records":
-			b, err := parseHeader(a.header)
-			if err != nil {
-				return err
-			}
-			v.records.files = append(v.records.files, &recordFile{add: a, block: b, proof: newStateProof(b.stateRoot, a.nodes)})
-		case "hop":
+		if a.kind == "hop" {
 			w.addHop(a.from, a.to, a.steps)
 		}
 	}
@@ -743,13 +781,9 @@ func (v *verifier) checkHeaders() error {
 		if err := w.extras(v.f.segments); err != nil {
 			return err
 		}
-		for _, f := range v.records.files {
-			if f.add.nodes.unused() {
-				return fail("node_unused", "a node of a records file is not needed")
-			}
-		}
 	}
-	if h, there := w.reached[v.named[0].height]; there {
+	if !w.gap {
+		h := w.heads[v.named[0].height]
 		if h.seconds != v.c.time {
 			return fail("leg_time", "the header that the statement names has the time "+dec(h.seconds))
 		}
@@ -774,6 +808,8 @@ func (v *verifier) checkRecordsAtStates() error {
 				return err
 			}
 		}
+	}
+	for _, s := range v.states {
 		if !s.missed && s.add.nodes.unused() {
 			return fail("node_unused", "a node of the state is not needed")
 		}
@@ -782,19 +818,29 @@ func (v *verifier) checkRecordsAtStates() error {
 }
 
 func (v *verifier) checkAnchorRecord(s *stateView) error {
-	if err := v.code(s, "anchor_state", v.row.anchor, v.row.anchorCode, "anchor_code", "the anchor"); err != nil {
+	var r [4]slotRead
+	slot := func(i int) (err error) {
+		r[i], err = v.read(s, "anchor_state", v.row.anchor, recordSlot(v.c.txHash, uint64(i)), "the record of the anchor")
 		return err
 	}
-	var r [4]slotRead
-	for i := range r {
-		var err error
-		if r[i], err = v.read(s, "anchor_state", v.row.anchor, recordSlot(v.c.txHash, uint64(i)), "the record of the anchor"); err != nil {
-			return err
-		}
+	if err := slot(3); err != nil {
+		return err
+	}
+	acc, err := v.codeOwner(s, "anchor_state", v.row.anchor, "the anchor")
+	if err != nil {
+		return err
+	}
+	if acc != nil && acc.code != v.row.anchorCode {
+		return fail("anchor_code", "the anchor has other code, or none, in the state of block "+dec(s.w.number))
 	}
 	packed := r[3].value
 	if r[3].known && packed[7] != 1 {
 		return anchorRecord("the anchor holds no record of the transaction")
+	}
+	for i := 0; i < 3; i++ {
+		if err := slot(i); err != nil {
+			return err
+		}
 	}
 	for i, want := range []word{v.stmt.words[7], v.stmt.words[9], v.account} {
 		if r[i].known && r[i].value != want {
@@ -831,27 +877,36 @@ func (v *verifier) checkAnchorRecord(s *stateView) error {
 
 // checkAnchored is check 7 of 9.2: the light client holds the headers that the steps lead to.
 func (v *verifier) checkAnchored(s *stateView) error {
-	if err := v.code(s, "header_state", v.row.lightClient, v.row.lightClientCode, "light_client_code", "the light client"); err != nil {
+	acc, err := v.codeOwner(s, "header_state", v.row.lightClient, "the light client")
+	if err != nil {
 		return err
 	}
-	done := map[uint64]bool{}
+	held := map[uint64][3]slotRead{}
 	for _, n := range v.named {
-		if done[n.height] {
+		if _, done := held[n.height]; done {
 			continue
 		}
-		done[n.height] = true
 		var r [3]slotRead
 		for i := range r {
-			var err error
 			if r[i], err = v.read(s, "header_state", v.row.lightClient, clientSlot(n.height, uint64(i)), "a header of the light client"); err != nil {
 				return err
 			}
+			if r[0].known && isZero(r[0].value) {
+				break
+			}
 		}
+		held[n.height] = r
+	}
+	if acc != nil && acc.code != v.row.lightClientCode {
+		return fail("light_client_code", "the light client has other code, or none, in the state of block "+dec(s.w.number))
+	}
+	for _, n := range v.named {
+		r := held[n.height]
 		if r[0].known && isZero(r[0].value) {
 			return fail("header_anchored", "the light client has no header at "+dec(n.height))
 		}
-		want, there := v.walk.reached[n.height]
-		if !there {
+		want, there := v.walk.heads[n.height]
+		if !there { // a segment file is missing
 			continue
 		}
 		seconds, nanos := packedTime(r[2].value)
