@@ -83,6 +83,11 @@ func numbers(t *testing.T, s store.Store) {
 	if at := last(); !at.Equal(before) {
 		t.Fatalf("a claim is no write, at %s", at)
 	}
+	// The clock of a computer may be set back (that of Docker Desktop is, by two seconds and more, several times a minute), and then this write would be older than those of the tests
+	// before it.
+	for !time.Now().After(before) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	fix.Tx, fix.Position, fix.Receipt = hashed("tx2"), 2, []byte(`{}`)
 	ok(s.LandFix(ctx, fix))
 	if at := last(); !at.After(before) || at.Before(begun) || at.After(time.Now().Add(time.Minute)) {

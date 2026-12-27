@@ -20,6 +20,7 @@ import (
 // has. The EVM leg gets its outcome with evidence, as any other. No message and no row is about the Midnight leg. A worker stopped at any of its
 // writes, and started again, ends with the same file and the same messages, each once.
 func TestEVMLegBesideAMidnightLeg(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	w.s.Mine(cfdcEnd+1, 0)
@@ -102,6 +103,7 @@ func TestEVMLegBesideAMidnightLeg(t *testing.T) {
 
 // The report names the legs that another writer serves, once they are known, and calls nobody for them.
 func TestReportNamesTheOthers(t *testing.T) {
+	t.Parallel()
 	w := &Worker{Store: store.NewMemory(), Log: t.Logf}
 	got := func() (out map[string]json.RawMessage) {
 		t.Helper()

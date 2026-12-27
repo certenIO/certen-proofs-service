@@ -32,6 +32,7 @@ const forgot = "missing trie node 5f1c6d0c0a8e2a3e9b7f6d5c4b3a291817161514131211
 
 // VJ-081: that the state is gone ends the question for good, so it is said only when every node has said it itself.
 func TestTheStateOfABlockIsGone(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Mine(w.s.Time()+10, 0)
 	w.s.Finish()
@@ -82,6 +83,7 @@ func TestTheStateOfABlockIsGone(t *testing.T) {
 }
 
 func TestTheProbeOfTheStateProofs(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.DeployKernel, true)
 	w.s.Do(nil, "anvil_mine", "0xfa0", "0x1") // anvil changes the state of its first blocks when it gives money away, and cannot prove them
@@ -202,6 +204,7 @@ func TestTheProbeOfTheStateProofs(t *testing.T) {
 
 // The block is as old as that of a payment whose slots are asked for: ten minutes before the final one, at the pace of the chain.
 func TestTheProbeAsksForAnOlderBlock(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Do(nil, "anvil_mine", "0xfa0", "0x1") // 4000 blocks
 	w.s.Finish()

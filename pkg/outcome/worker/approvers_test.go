@@ -19,6 +19,7 @@ const byWhom = `{"authorities":[{"authority":"acc://a.acme/book","page":"acc://a
 
 // What the separate verifier says of the approvers is passed on as it is. Names are checked only by the verdict `verified`, and a verifier that knows no approvers says nothing.
 func TestWhatIsSaidOfTheApprovers(t *testing.T) {
+	t.Parallel()
 	for name, x := range map[string]struct {
 		line    string
 		checked bool
@@ -69,6 +70,7 @@ func (deaf) SetApprovers(context.Context, string, int64, string, *store.Approver
 // The answer stands with the very file that was asked about, whoever asked. A newer file of the same evidence has its own or none, and nothing that goes wrong with the names
 // holds the leg up.
 func TestTheApproversStandWithTheirFile(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -270,6 +272,7 @@ func until(t *testing.T, what string, is func() bool) {
 
 // AR-1. Names that were checked are not given as checked after a later answer that takes it back, whether its names have a form that is read, and whether it can be kept.
 func TestALaterAnswerTakesCheckedBack(t *testing.T) {
+	t.Parallel()
 	for name, x := range map[string]struct {
 		words string
 		off   bool
@@ -302,6 +305,7 @@ func TestALaterAnswerTakesCheckedBack(t *testing.T) {
 
 // AR-2. An answer that could not be kept is tried again, after a time that grows, until it is kept. The log has each try. Only the newest answer about a file is kept.
 func TestAnAnswerThatIsNotKeptIsTriedAgain(t *testing.T) {
+	t.Parallel()
 	o := owes(t)
 	o.f.set(true, nil)
 	o.says("refused", byWhom)
@@ -339,6 +343,7 @@ func TestAnAnswerThatIsNotKeptIsTriedAgain(t *testing.T) {
 
 // A store that hangs over one answer holds no other up: the next one waits beside the leg, and in the end the newest stands.
 func TestAnAnswerThatHangsHoldsNoLegUp(t *testing.T) {
+	t.Parallel()
 	o := owes(t)
 	hangs := make(chan struct{})
 	o.f.set(false, hangs)
@@ -367,6 +372,7 @@ func TestAnAnswerThatHangsHoldsNoLegUp(t *testing.T) {
 
 // What is owed when the worker ends is tried a last time, also when its time has not come, and the log says what is lost.
 func TestWhatIsOwedAtTheEndIsNotKeptWithoutALine(t *testing.T) {
+	t.Parallel()
 	o := owes(t)
 	running, stop := context.WithCancel(ctx)
 	stop()
@@ -387,6 +393,7 @@ func TestWhatIsOwedAtTheEndIsNotKeptWithoutALine(t *testing.T) {
 
 // The loop of the gate is what tries again.
 func TestTheGateKeepsWhatIsOwed(t *testing.T) {
+	t.Parallel()
 	o := owes(t)
 	o.f.set(true, nil)
 	o.says("refused", byWhom)
@@ -402,6 +409,7 @@ func TestTheGateKeepsWhatIsOwed(t *testing.T) {
 
 // AR-4. Two workers have asked about one file, and the one that could not keep its answer tries again after the other: the answer to the later question stands, whichever it is.
 func TestALateAnswerNeverReplacesThatToALaterQuestion(t *testing.T) {
+	t.Parallel()
 	for name, x := range map[string]struct{ first, second [2]string }{
 		"verified, then refused":        {[2]string{"verified", byWhom}, [2]string{"refused", byWhom}},
 		"refused, then verified":        {[2]string{"refused", byWhom}, [2]string{"verified", byWhom}},
@@ -453,6 +461,7 @@ func full(l store.Leg, s store.State, words string) []byte {
 
 // AR-5. A worker that ends between the verdict and the names leaves a question without an answer, and the next worker asks again, by the store alone.
 func TestAfterACrashTheNextWorkerAsksAgain(t *testing.T) {
+	t.Parallel()
 	m, l, st, on := crash(t)
 	dead := owesOn(m)
 	dead.f.set(true, nil)
@@ -514,6 +523,7 @@ func TestAfterACrashTheNextWorkerAsksAgain(t *testing.T) {
 
 // The outcome of a corrected leg is asked about by its own line, and one file in a minute.
 func TestTheFilesOfACorrectedLegAreAskedOneInAMinute(t *testing.T) {
+	t.Parallel()
 	m, l, st, on := crash(t)
 	now := st
 	now.Evidence, now.File, now.BlockHash = evidence.Hash([]byte("another core")), evidence.Hash([]byte("another file")), "0x06"
@@ -558,6 +568,7 @@ func TestTheFilesOfACorrectedLegAreAskedOneInAMinute(t *testing.T) {
 
 // Today's verifier says nothing of approvers. It is not asked about files that have no answer, and about a question that a crash left open it is asked once.
 func TestAVerifierThatKnowsNoApproversIsNotAskedWithoutEnd(t *testing.T) {
+	t.Parallel()
 	m, l, st, on := crash(t)
 	o, asked := owesOn(m), 0
 	v := verifier(func([]byte) ([]byte, error) {
@@ -592,6 +603,7 @@ func (numberless) AskApprovers(context.Context, string) (int64, error) {
 
 // A question that cannot be noted holds nothing up. Its answer has no place among the others and is not kept, but it takes back what was checked.
 func TestAQuestionThatIsNotNotedHoldsNothingUp(t *testing.T) {
+	t.Parallel()
 	m, l, st, _ := crash(t)
 	o := owesOn(m)
 	o.says("verified", byWhom)
@@ -612,6 +624,7 @@ func TestAQuestionThatIsNotNotedHoldsNothingUp(t *testing.T) {
 
 // An answer that this worker still holds is written later, and the verifier is not asked for it again.
 func TestAnAnswerThatIsHeldIsNotAskedForAgain(t *testing.T) {
+	t.Parallel()
 	m, l, st, on := crash(t)
 	o, asked := owesOn(m), 0
 	v := verifier(func([]byte) ([]byte, error) { asked++; return full(l, st, `"approvers":`+byWhom), nil })

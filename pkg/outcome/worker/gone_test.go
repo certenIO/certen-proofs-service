@@ -34,6 +34,7 @@ func aLeg(t *testing.T, x *Worker, id uint64, core string) func() error {
 // T-1: 410 ends the question for good. Behind the address of a single node several machines can stand, and one of them has pruned: its word counts when it is said again, half an
 // hour later.
 func TestTheWordOfASingleNodeIsConfirmed(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiri(t, when{1, T + 5})
 	at := x.Now()
 	x.Now = func() time.Time { return at }
@@ -86,6 +87,7 @@ func TestTheWordOfASingleNodeIsConfirmed(t *testing.T) {
 
 // Where nodes of two operators say it in one question, that is enough, as before.
 func TestTheWordOfTwoOperatorsIsEnough(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Mine(w.s.Time()+10, 0)
 	w.s.Finish()

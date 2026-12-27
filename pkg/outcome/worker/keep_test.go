@@ -41,6 +41,7 @@ func parts(t *testing.T, file []byte) (core string, blocks map[string]string) {
 // Two judgements of one outcome give two cores, here because a second release is in force. What stands beside the first core is made again on the blocks of now, and the
 // reference verifier takes the new file with the first core. This leg needs every kind of file.
 func TestWhatStandsBesideACoreIsMadeAnew(t *testing.T) {
+	t.Parallel()
 	w := wrapped(t)
 	l := w.leg(cfdc, cfdcTime)
 	x := w.worker(nil)
@@ -125,6 +126,7 @@ func TestWhatStandsBesideACoreIsMadeAnew(t *testing.T) {
 
 // Nothing stands beside the core of a leg that ran by direct steps, and with it the file is made again to the byte.
 func TestACoreWithNothingBesideIt(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()

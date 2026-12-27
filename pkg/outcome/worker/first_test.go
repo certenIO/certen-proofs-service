@@ -59,6 +59,7 @@ func heard(t *testing.T, x *Worker, l store.Leg) string {
 // The round reads the chain a second time for a leg whose outcome was told, and the same deciding block gives something else. One of the two is wrong, and nobody
 // knows which: what was told first stands, the gateway hears nothing of the other, both files are kept, and a person is called.
 func TestTheOutcomeToldFirstStands(t *testing.T) {
+	t.Parallel()
 	for name, edit := range map[string]func(*store.State){
 		"another outcome":     func(s *store.State) { s.Status, s.Reason, s.Tx = "not_executed", "window_passed", "" },
 		"another transaction": func(s *store.State) { s.Tx = common.Hash{7}.Hex() },
@@ -92,6 +93,7 @@ func TestTheOutcomeToldFirstStands(t *testing.T) {
 // Another block decides now, and the chain has replaced the one of before (DESIGN 4). The leg's own messages tell nothing of it, and its row keeps the first outcome: a
 // person is called, and the leg waits until reconcile has written down what holds. Then it goes on, and the writer writes what holds.
 func TestASecondReadingByAnotherBlock(t *testing.T) {
+	t.Parallel()
 	x, l, first, now := told(t, func(s *store.State) { s.Block, s.BlockHash = s.Block-1, common.Hash{7}.Hex() })
 	again := first
 	again.Phase, again.Hold, again.Retry = store.Held, store.Checking, 1
@@ -139,6 +141,7 @@ func TestASecondReadingByAnotherBlock(t *testing.T) {
 
 // The block of before is still on the chain, so no block was replaced: that is a contradiction, and the first outcome stands.
 func TestASecondReadingByAnotherBlockWhileTheFirstIsThere(t *testing.T) {
+	t.Parallel()
 	x, l, first, now := told(t, func(*store.State) {})
 	h, err := x.Chains[l.ChainID].Header(ctx, now.Block-1)
 	if err != nil {
@@ -190,6 +193,7 @@ func (f *keeping) PutFile(ctx context.Context, hash string, raw []byte) error {
 // An older version has lost the first outcome from the row while the leg was held for something else. The second one is not told and does not stand in the row either.
 // The gate puts the first one back, and then it is as if it had never been lost.
 func TestARowWithoutItsFirstOutcome(t *testing.T) {
+	t.Parallel()
 	x, l, first, now := told(t, func(s *store.State) { s.Tx = common.Hash{7}.Hex() })
 	gap := store.State{Phase: store.Held, Hold: "log_gap"}
 	set(t, x, l, gap)
@@ -224,6 +228,7 @@ func TestARowWithoutItsFirstOutcome(t *testing.T) {
 
 // The verifier has refused the first evidence, and another version gives another outcome by the same block. Nothing goes on before a person has decided.
 func TestAContradictionOfWhatWasRefused(t *testing.T) {
+	t.Parallel()
 	x, l, first, now := told(t, func(s *store.State) { s.Tx = common.Hash{7}.Hex() })
 	x.Build = "new"
 	refused := first
@@ -256,6 +261,7 @@ func TestAContradictionOfWhatWasRefused(t *testing.T) {
 
 // What the verifier has refused is built otherwise by another version, and says the same of the leg: that is the leg's own evidence now.
 func TestAnotherVersionBuildsItOtherwise(t *testing.T) {
+	t.Parallel()
 	x, l, first, now := told(t, func(*store.State) {})
 	x.Build = "new"
 	first.Phase, first.Hold, first.Refused = store.Held, "evidence_refused:state", "old"

@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
-	"github.com/certen/proofs-service/lift/pkg/supportedchains"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/release"
@@ -101,7 +100,7 @@ func onAdiriUntil(t *testing.T, last string, after ...when) (*adiriWorld, *Worke
 
 func (w *adiriWorld) worker2017(s store.Store) *Worker {
 	w.t.Helper()
-	// Block 0 as the node shows it: the pin in the code is the one of the real Adiri.
+	// Block 0 as the node shows it, and not the one of the real Adiri, which the code pins: see TestMain.
 	r, err := rpc.Dial(w.node.URL)
 	if err != nil {
 		w.t.Fatal(err)
@@ -111,7 +110,9 @@ func (w *adiriWorld) worker2017(s store.Store) *Worker {
 	if err := r.Call(&b, "eth_getBlockByNumber", "0x0", false); err != nil {
 		w.t.Fatal(err)
 	}
-	w.t.Setenv(supportedchains.GenesisEnvFor(chain.Adiri), b.Hash.Hex())
+	if b.Hash.Hex() != adiriGenesis {
+		w.t.Fatalf("block 0 of the local Adiri is %s, and the tests pin %s", b.Hash, adiriGenesis)
+	}
 	c, err := chain.Dial(ctx, chain.Adiri, nil, []chain.Provider{{Operator: "telcoin", URL: w.node.URL}})
 	if err != nil {
 		w.t.Fatal(err)
@@ -152,6 +153,7 @@ func stateOf(t *testing.T, x *Worker, s store.State) evidence.State {
 // On a chain with epochs a block past the window decides only when the first block of the next epoch is past it as well, and only once the
 // committee has signed for all of it.
 func TestAdiriWindow(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiri(t, when{1, T + 5}, when{1, over + 5}, when{1, over + 6}, when{2, over + 4000}, when{2, over + 4001})
 	s := judge(t, x, w.leg2017(cfdc, T))
 	D := w.end + 2
@@ -177,6 +179,7 @@ func TestAdiriWindow(t *testing.T) {
 
 // The next epoch begins before the end of the window: the leg can run again, and only a later block decides.
 func TestAdiriTimeRunsBack(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiri(t, when{1, T + 5}, when{1, over + 5}, when{2, over - 5}, when{2, over + 1}, when{2, over + 3999}, when{3, over + 3990}, when{3, over + 4001})
 	s := judge(t, x, w.leg2017(cfdc, T))
 	built(t, x, s, rules.NotExecuted, rules.WindowPassed, rules.VerifierNotInRelease, w.end+4)
@@ -223,6 +226,7 @@ func TestAdiriTimeRunsBack(t *testing.T) {
 }
 
 func TestAdiriWaits(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiri(t, when{1, T + 5}, when{1, over + 5}, when{1, over + 6})
 	wantHold(t, judge(t, x, w.leg2017(cfdc, T)), "awaiting_next_epoch")
 	w, x = onAdiri(t, when{1, T + 5}, when{1, over}, when{2, over - 2})
@@ -233,6 +237,7 @@ func TestAdiriWaits(t *testing.T) {
 
 // The kernel had left the epoch before the leg came: D is the first block at T, and the two blocks where D's epoch begins are shown.
 func TestAdiriEpochMoved(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiri(t, when{1, T - 5}, when{1, T + 5}, when{1, T + 3000}, when{2, T + 5000}, when{2, T + 5001})
 	s := judge(t, x, w.leg2017(old80b4, T))
 	built(t, x, s, rules.NotExecuted, rules.EpochMoved, rules.VerifierNotInRelease, w.end+2)
@@ -248,6 +253,7 @@ func TestAdiriEpochMoved(t *testing.T) {
 // With one operator the light client's events come from the header walk, and only as far as the committee has signed. What eth_getLogs says of it
 // counts for nothing. The real proof of cfdc0555 names Base Sepolia, so its leg is judged here on a chain with Adiri's rules under that number.
 func TestAdiriProven(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
 	run := w.blockOf(simchain.RunCfdc)
 	l := w.leg(cfdc, cfdcTime)
@@ -292,6 +298,7 @@ func TestAdiriProven(t *testing.T) {
 
 // A run of another leaf under the leg's hash is a fact, and still no end: the leg is looked at again in every pass (note N2 of review 7).
 func TestForeignLeafIsNoEnd(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()

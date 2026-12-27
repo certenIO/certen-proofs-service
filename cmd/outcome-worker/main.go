@@ -80,7 +80,8 @@ type Config struct {
 		Providers []chain.Provider `json:"providers"`
 		// RequestsPerSecond is how many requests a second go to each of the providers for this chain, from 0.1 to 1000. Free nodes count them for all that runs at this
 		// address, so what is taken here the relayer does not have. A slow rate makes outcomes late and loses none. Missing: 2, and 10 on Adiri. The proofs of finality
-		// have a rate of their own.
+		// have a rate of their own. For Arbitrum (421614, 42161) set 5: its nodes keep a state for about 34 seconds, and at 2 a payment that names slots of 16 accounts
+		// takes the share of the early proofs for 40, so that others beside it lose theirs.
 		RequestsPerSecond *float64 `json:"requestsPerSecond"`
 		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
 		Salts map[common.Address]common.Hash `json:"salts"`
@@ -475,11 +476,14 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		defer func() { stop(); <-reported }() // before the store is closed
 	}
 	if c.Evidence != "" { // who gives no evidence is asked for no slots, and probes nothing
-		counted.Probe = w.Probed
+		counted.Probe, counted.ProbeNewest = w.Probed, w.ProbedNewest
 		probing, end := context.WithCancel(ctx)
 		probed := make(chan struct{})
 		go func() { defer close(probed); w.ProbeStates(probing, worker.ProbeEvery) }()
 		defer func() { end(); <-probed }()
+		early := make(chan struct{})
+		go func() { defer close(early); w.EarlySlots(probing) }()
+		defer func() { end(); <-early }() // before the store is closed
 		stop, err := give(c.Evidence, s, w, counted, say)
 		if err != nil {
 			return fmt.Errorf("evidenceListen: %w", err)

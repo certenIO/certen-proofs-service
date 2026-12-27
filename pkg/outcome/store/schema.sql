@@ -479,3 +479,68 @@ BEGIN
 END $$;
 
 COMMIT;
+
+-- What storage slots a customer has named, and their proof from before the block of the leg was final (T-278): nodes give none any more once it is. Everything from here on is run
+-- alone on a database that has the tables above already: Migrate does that, and changes no row. So it is on one that has only some of these, from before the last of them were made.
+BEGIN;
+
+-- slots is {account: [slot]}, as the gateway's list of payments has named them. What value is expected stands nowhere here. not_after is the end of the leg's window.
+CREATE TABLE IF NOT EXISTS kernel_named_slots (
+    chain_id  numeric(20,0) NOT NULL CHECK (chain_id > 0),
+    kernel    text NOT NULL CHECK (kernel ~ '^0x[0-9a-f]{40}$'),
+    kind      smallint NOT NULL CHECK (kind = 1),
+    tx_hash   text NOT NULL CHECK (tx_hash ~ '^0x[0-9a-f]{64}$'),
+    not_after numeric(20,0) NOT NULL,
+    slots     jsonb NOT NULL CHECK (jsonb_typeof(slots) = 'object'),
+    named_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain_id, kernel, kind, tx_hash)
+);
+
+-- The proof at each block in which the run of the leg was seen. It is no evidence: it counts only when that block, by hash and state root, is the final one that decided the leg,
+-- and the nodes are walked again then. operator is the one whose node showed the run there. A row goes only when there is no room for another one of his, and the operators say that the
+-- block is not on the chain: a chain may come back to a block that it has left.
+CREATE TABLE IF NOT EXISTS kernel_early_slots (
+    chain_id     numeric(20,0) NOT NULL,
+    kernel       text NOT NULL,
+    kind         smallint NOT NULL,
+    tx_hash      text NOT NULL,
+    block_number numeric(20,0) NOT NULL,
+    block_hash   text NOT NULL CHECK (block_hash ~ '^0x[0-9a-f]{64}$'),
+    state_root   text NOT NULL CHECK (state_root ~ '^0x[0-9a-f]{64}$'),
+    nodes        text NOT NULL,
+    operator     text NOT NULL CHECK (operator <> ''),
+    taken_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain_id, kernel, kind, tx_hash, block_hash),
+    FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_named_slots
+);
+
+-- Of a proof that was kept before the column was there nobody knows whose node showed the run.
+ALTER TABLE kernel_early_slots ADD COLUMN IF NOT EXISTS operator text NOT NULL DEFAULT 'not known' CHECK (operator <> '');
+ALTER TABLE kernel_early_slots ALTER COLUMN operator DROP DEFAULT;
+
+-- Why the last try to prove the named slots of a leg while its block was new came to nothing; not_named: the list named none in time, and no node gave the state when they were asked for.
+-- It counts only as long as the leg has no early proof of its deciding block.
+CREATE TABLE IF NOT EXISTS kernel_unproven_slots (
+    chain_id numeric(20,0) NOT NULL,
+    kernel   text NOT NULL,
+    kind     smallint NOT NULL,
+    tx_hash  text NOT NULL,
+    reason   text NOT NULL CHECK (reason IN ('state_gone', 'no_answer', 'too_many_blocks', 'not_named')),
+    said_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (chain_id, kernel, kind, tx_hash),
+    FOREIGN KEY (chain_id, kernel, kind, tx_hash) REFERENCES kernel_leg_outcomes ON DELETE CASCADE
+);
+
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT ON kernel_named_slots TO %I', who);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON kernel_early_slots TO %I', who);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE ON kernel_unproven_slots TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;

@@ -31,6 +31,7 @@ var kernelsOfC04 []byte
 // The salt of a kernel may be any word. It is in the core, and it comes from the transaction that made the kernel or from a call in its trace. A word that
 // gives another address is not taken, whoever shows it.
 func TestSaltOfTheKernel(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.DeployKernel, true)
 	made := w.s.Find(simchain.DeployKernel)
@@ -85,6 +86,7 @@ func TestSaltOfTheKernel(t *testing.T) {
 // The kernels of BVN2 and BVN3 have salts of their own and are of the second build. Their verifiers are not on the simulated chain, so their
 // constructors fail there; the transactions that made them are the same all the same.
 func TestKernelsOfC04(t *testing.T) {
+	t.Parallel()
 	var made []struct {
 		Address common.Address
 		Salt    common.Hash
@@ -156,6 +158,7 @@ func factory(deployer common.Address, code []byte) []byte {
 
 // No node shows how the kernel was made. That the leg ran is told all the same, and a person can give the salt.
 func TestRunIsToldWithoutTheSalt(t *testing.T) {
+	t.Parallel()
 	w, salt := madeBy(t, simchain.Hider, func(via common.Address, tx simchain.Tx) simchain.Call { return simchain.Hidden(via, *tx.To, tx.Input) })
 	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
 	w.set(down("debug_traceTransaction"))
@@ -183,6 +186,7 @@ func TestRunIsToldWithoutTheSalt(t *testing.T) {
 
 // Most kernels have the salt zero, and no node need show that.
 func TestSaltZero(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.DeployKernel, true)
 	made := w.s.Find(simchain.DeployKernel)
@@ -202,6 +206,7 @@ func TestSaltZero(t *testing.T) {
 
 // A factory takes the salt and makes the creation code itself, so nobody has ever sent the two side by side. No node gives a trace.
 func TestSaltAlone(t *testing.T) {
+	t.Parallel()
 	w, salt := madeBy(t, nil, func(via common.Address, tx simchain.Tx) simchain.Call {
 		return simchain.Call{To: via, Data: append([]byte{1, 2, 3, 4}, tx.Input[:32]...)}
 	})
@@ -265,6 +270,7 @@ func tracing(n *int) simchain.Edit {
 // Anybody can write the logs of a kernel, behind a trace of any length. The search in it has an end, is not made again in every pass, and keeps no other
 // leg waiting. The gateway does not hear that such a run is final, and an operator hears what to do.
 func TestImitationOfAKernel(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	l, good := w.imitate(15, 100_000), w.leg(cfdc, cfdcTime)
@@ -327,6 +333,7 @@ func TestImitationOfAKernel(t *testing.T) {
 
 // The time of the round is over while a salt is looked for. That is no hold, and the run is told.
 func TestTimeIsOverInTheSearch(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	l := w.imitate(1, 100_000)
@@ -388,6 +395,7 @@ func bomb(n, size int) []byte {
 
 // A stranger makes the customer's own kernel before he does, behind calls whose trace is very long. The salt is found all the same, at once.
 func TestKernelBehindALongTrace(t *testing.T) {
+	t.Parallel()
 	for _, b := range [][2]int{{1, 32}, {15, 100_000}, {300, 100_000}} {
 		w, salt := madeBy(t, bomb(b[0], b[1]), func(via common.Address, tx simchain.Tx) simchain.Call { return simchain.Hidden(via, *tx.To, tx.Input) })
 		x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
@@ -400,6 +408,7 @@ func TestKernelBehindALongTrace(t *testing.T) {
 
 // No node gives a trace for a while. That is no search, so the leg goes on in the first pass after it, however long it was.
 func TestNoTraceForAWhile(t *testing.T) {
+	t.Parallel()
 	w, _ := madeBy(t, simchain.Hider, func(via common.Address, tx simchain.Tx) simchain.Call { return simchain.Hidden(via, *tx.To, tx.Input) })
 	for _, long := range []time.Duration{time.Minute, 2 * time.Hour, 48 * time.Hour} {
 		x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
@@ -418,6 +427,7 @@ func TestNoTraceForAWhile(t *testing.T) {
 
 // The kernel came from a deployer of the releases, with a creation code that none of them has. That a trace shows it is remembered too.
 func TestOtherCodeFromTheDeployer(t *testing.T) {
+	t.Parallel()
 	w, _ := madeBy(t, simchain.Hider, func(via common.Address, tx simchain.Tx) simchain.Call { return simchain.Hidden(via, *tx.To, tx.Input) })
 	x, l, asked := w.worker(nil), w.leg(cfdc, cfdcTime), 0
 	list, err := release.Parse(simchain.Releases)
@@ -449,6 +459,7 @@ func TestOtherCodeFromTheDeployer(t *testing.T) {
 // A CONTROL that another verifier certified came through a contract that hides it. The call to the kernel shows the salt, behind a trace of any length.
 // While Accumulate does not answer, nothing is settled by a trace that does not show it.
 func TestSaltOfAHiddenControl(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.ControlCff7, false)
 	tx, via := w.s.Find(simchain.ControlCff7), common.Address{0xab}

@@ -27,6 +27,7 @@ type Source interface {
 	WriteBacks(ctx context.Context, state string) ([]store.WriteBack, error)
 	Corrections(ctx context.Context) ([]store.Correction, error)
 	Fixes(ctx context.Context) ([]store.WriteBack, error)
+	Unproven(ctx context.Context, settled uint64) ([]store.Unproven, error)
 }
 
 // Numbers is what one worker says of itself.
@@ -41,8 +42,10 @@ type Numbers struct {
 	Beats   func() map[string]time.Time // when each part of the program last did a round
 	// Probe is how the last probe of a chain's state proofs went (worker.Probe). nil: this worker makes none.
 	Probe func(chain uint64) (failures int, checked time.Time)
-	Log   func(string, ...any)
-	Now   func() time.Time
+	// ProbeNewest is that of the state of new blocks (worker.ProbeNewest).
+	ProbeNewest func(chain uint64) (failures int, checked time.Time)
+	Log         func(string, ...any)
+	Now         func() time.Time
 
 	looked sync.Map // by chain: when the finality runner last got through all its legs
 	mu     sync.Mutex
@@ -61,6 +64,7 @@ func (n *Numbers) now() time.Time {
 
 const (
 	keep    = 15 * time.Second // that long one reading of the store serves everybody who asks
+	settled = 10 * time.Minute // after a payment ran, no look at the newest blocks finds it any more
 	patient = 5 * time.Second  // for the store: Prometheus itself waits 10 s, and has to hear that the store does not answer
 )
 
@@ -86,6 +90,7 @@ type reading struct {
 	claims      map[string]int // of entries and corrections
 	claimed     map[string]time.Time
 	corrections map[uint64]int
+	unproven    map[at]int // by reason
 }
 
 func older(was, is time.Time) time.Time {
@@ -97,7 +102,7 @@ func older(was, is time.Time) time.Time {
 
 // read takes a reading of the store.
 func (n *Numbers) read(ctx context.Context) (r *reading) {
-	r = &reading{when: n.now(), legs: map[at]int{}, oldest: map[at]time.Time{}, files: map[at]int{}, below: map[uint64]time.Time{}, claims: map[string]int{}, claimed: map[string]time.Time{}, corrections: map[uint64]int{}}
+	r = &reading{when: n.now(), legs: map[at]int{}, oldest: map[at]time.Time{}, files: map[at]int{}, below: map[uint64]time.Time{}, claims: map[string]int{}, claimed: map[string]time.Time{}, corrections: map[uint64]int{}, unproven: map[at]int{}}
 	fail := func(err error) *reading { r.err = err; return r }
 	counts, err := n.Source.Counts(ctx)
 	if err != nil {
@@ -110,6 +115,13 @@ func (n *Numbers) read(ctx context.Context) (r *reading) {
 	fixes, err := n.Source.Fixes(ctx)
 	if err != nil {
 		return fail(err)
+	}
+	unproven, err := n.Source.Unproven(ctx, uint64(n.now().Add(-settled).Unix()))
+	if err != nil {
+		return fail(err)
+	}
+	for _, x := range unproven {
+		r.unproven[at{x.ChainID, x.Reason}]++
 	}
 	open, err := n.Source.WriteBacks(ctx, store.Claimed)
 	if err != nil {
@@ -196,6 +208,9 @@ var (
 	claimed     = describe("oldest_open_claim_timestamp_seconds", "When the oldest of them was claimed. Missing: there is none.", "kind")
 	proofs      = describe("state_proof_failures", "How many probes in a row no node of the chain could prove a storage slot, at a block as old as those of payments. Missing: there was no probe yet.", "chain_id")
 	probed      = describe("state_proof_checked_timestamp_seconds", "When the last such probe ended. 0: none since the start.", "chain_id")
+	newProofs   = describe("new_state_proof_failures", "How many probes in a row no node of the chain could prove a storage slot at a new block, where the slots that a customer has named beforehand are proven. Missing: there was no probe yet.", "chain_id")
+	newProbed   = describe("new_state_proof_checked_timestamp_seconds", "When the last such probe ended. 0: none since the start.", "chain_id")
+	unproven    = describe("legs_without_early_slots", "Legs that ran, and whose storage slots could not be proven while the block was new, by the reason.", "chain", "reason")
 	corrections = describe("open_corrections", "Finished legs of which another outcome holds than the last entry on Accumulate says, or a block of the evidence is gone.", "chain")
 )
 
@@ -227,11 +242,17 @@ func (n *Numbers) Collect(out chan<- prometheus.Metric) {
 		last, _ := t.(time.Time)
 		when(looked, last, fmt.Sprint(c))
 	}
-	if n.Probe != nil {
+	for _, x := range []struct {
+		probe        func(uint64) (int, time.Time)
+		failed, when *prometheus.Desc
+	}{{n.Probe, proofs, probed}, {n.ProbeNewest, newProofs, newProbed}} {
+		if x.probe == nil {
+			continue
+		}
 		for _, c := range n.Chains {
-			failures, checked := n.Probe(c)
-			if when(probed, checked, fmt.Sprint(c)); !checked.IsZero() {
-				give(proofs, float64(failures), fmt.Sprint(c))
+			failures, checked := x.probe(c)
+			if when(x.when, checked, fmt.Sprint(c)); !checked.IsZero() {
+				give(x.failed, float64(failures), fmt.Sprint(c))
 			}
 		}
 	}
@@ -256,6 +277,9 @@ func (n *Numbers) Collect(out chan<- prometheus.Metric) {
 			when(below, t, chain)
 		}
 		give(corrections, float64(r.corrections[c]), chain)
+		for _, why := range store.Reasons {
+			give(unproven, float64(r.unproven[at{c, why}]), chain, why)
+		}
 	}
 	if !n.Writes {
 		return
