@@ -688,6 +688,12 @@ func (v *verifier) finish(end *failure) {
 	switch a.ExitCode() {
 	case ExitVerified:
 		a.Detail = "Every check passed."
+		for _, c := range a.Checks {
+			if c.Verdict == Unverifiable { // the slots or the approvers: the outcome does not rest on them
+				a.Detail = "The outcome is shown. Still open: " + c.Detail + "."
+				break
+			}
+		}
 	case ExitNotProven:
 		a.Detail = "The outcome is shown. That anyone signed the transaction, or that Accumulate holds it, is not."
 	case ExitSlotNotAsHeld:

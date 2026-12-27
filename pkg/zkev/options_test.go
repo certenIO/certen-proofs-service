@@ -178,6 +178,12 @@ func TestSlots(t *testing.T) {
 		if c := a.Checks[len(a.Checks)-2]; c.ID != "slots" || c.Verdict != Unverifiable || *c.Reason != "slot_nodes_missing" {
 			t.Errorf("without node %d the check is %v", i, c)
 		}
+		s, _, _ := slotsFile(t)
+		l := slots(s)["nodes"].([]any)
+		slots(s)["nodes"] = append(l[:i:i], l[i+1:]...)
+		if a = s.verify(t, Options{}); a.Verdict != Verified || a.ExitCode() != ExitVerified || a.Detail != "The outcome is shown. Still open: a part of the proof of a storage slot is missing." {
+			t.Errorf("without node %d and with no slot asked for: %s, exit %d, %s", i, a.Verdict, a.ExitCode(), a.Detail)
+		}
 	}
 	refused("nothing-named", func(o object, _ *synthFile) { o["accounts"] = []any{} }, Refused, "format")
 	refused("no-slot", func(o object, _ *synthFile) { at(o, "accounts", 0).(object)["slots"] = []any{} }, Refused, "format")

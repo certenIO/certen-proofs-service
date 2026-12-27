@@ -602,3 +602,16 @@ func TestBackfillFromZero(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// TestNotEveryCheck: an addition that this program does not judge leaves the outcome verified, and the detail says that it is open.
+func TestNotEveryCheck(t *testing.T) {
+	s := baseFile(t, ranWrapped)
+	if a := s.verify(t, Options{}); a.Detail != "Every check passed." {
+		t.Error(a.Detail)
+	}
+	s.file["additions"] = []any{authorityAddition(1, 0, 1)}
+	want := "The outcome is shown. Still open: the file has an addition authority; this program does not judge it."
+	if a := s.verify(t, Options{}); a.Verdict != Verified || a.Detail != want {
+		t.Errorf("%s: %s", a.Verdict, a.Detail)
+	}
+}
