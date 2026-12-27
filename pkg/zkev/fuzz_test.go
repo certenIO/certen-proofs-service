@@ -293,3 +293,41 @@ func FuzzABI(f *testing.F) {
 		_, _ = parseIndex(data)
 	})
 }
+
+// FuzzLists gives any bytes as a release list and as a segment file: a caller hands both over beside the file. What is taken as a
+// segment is the one text of its steps.
+func FuzzLists(f *testing.F) {
+	folder, err := roomFolder()
+	if err != nil {
+		f.Fatal(err)
+	}
+	list, err := fs.ReadFile(folder, "release-lists/test-only-two-releases.json")
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(list)
+	row, _ := realSteps(f)
+	steps := at(readRoom(f, "bases/executed-cfdc0555.json"), "authorization", "steps", "updates", "rest").([]any)
+	_, segment := segmentOf(f, row, steps)
+	f.Add([]byte(segment))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if l, err := ParseReleaseList(data); err == nil {
+			if l.SHA256() == "" || len(l.releases) == 0 || !json.Valid(data) {
+				t.Fatal("a release list does not hold together")
+			}
+			for _, r := range l.releases {
+				if why := r.wrong(); why != "" || l.find(r.id) != r {
+					t.Fatal(why)
+				}
+			}
+		}
+		if steps, ok := readSegment(string(data), row.chainID, row.lightClient); ok {
+			var v any
+			d := json.NewDecoder(strings.NewReader(string(data)))
+			d.UseNumber()
+			if err := d.Decode(&v); err != nil || string(canonicalBytes(t, v)) != string(data) || len(steps) != len(at(v, "steps").([]any)) {
+				t.Fatal("a segment is taken that is not in its canonical form")
+			}
+		}
+	})
+}
