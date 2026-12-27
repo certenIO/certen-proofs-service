@@ -199,6 +199,7 @@ type refuser struct {
 	callsOnly bool
 	only      []byte // when set: refuses only transactions with this in their data
 	why       string
+	refused   func() // called at each refusal
 	a, b      *proxy
 }
 
@@ -220,6 +221,9 @@ func refuseAll(t *testing.T, n *node, r *rig) *refuser {
 			x.kept = append(x.kept, raw)
 		}
 		x.sent++
+		if x.refused != nil {
+			x.refused()
+		}
 		return `"error":{"code":-32000,"message":"` + x.why + `"}`
 	}
 	x.a, x.b = startProxy(t, n, 2, f), startProxy(t, n, 3, f)
@@ -416,6 +420,40 @@ func TestAnEndedOrderStaysEnded(t *testing.T) {
 	}
 }
 
+// The same when only the sender saw the end: it raised no fee because of it, every provider refused the old transaction as too cheap,
+// and the clock steps back before the order is looked at again.
+func TestAnEndThatOnlyTheSenderSawStays(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
+	r := newRig(t, n, "relayer")
+	x := refuseAll(t, n, r)
+	a := order("a", 1)
+	a.NotAfter = time.Now().Add(time.Hour).Unix()
+	x.on, x.only, x.why = false, a.Data, "max fee per gas less than block base fee"
+	var ahead atomic.Int64
+	x.refused = func() { ahead.Store(0) }
+	g, _ := r.open(func(w *worker) {
+		w.sender.stuckAfter = 300 * time.Millisecond
+		w.clock = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+	})
+	place(t, g, a)
+	inPool(t, n, g, "a")
+	ahead.Store(int64(2 * time.Hour))
+	time.Sleep(100 * time.Millisecond) // a pass that read the clock before goes on without the end
+	x.mu.Lock()
+	x.on = true
+	x.mu.Unlock()
+	n.do("anvil_dropAllTransactions")
+	until(t, g, "a", "refused", func(o *Order) bool { return o.State != Sent })
+	place(t, g, order("b", 2))
+	finalWhileMining(t, n, g, "b")
+	o := until(t, g, "a", "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return !o.open() })
+	if o.State != Failed || len(o.Tries) != 1 || n.times(1) != 0 || !strings.HasPrefix(o.Reason, "expired") {
+		t.Fatalf("%s %q, signed %d times, ran %d times", o.State, o.Reason, len(o.Tries), n.times(1))
+	}
+	once(t, n, 2)
+}
+
 // An order ends as failed only when nothing signed for it can run any more. Until then it is open and says why, and is not sent
 // again. On a key without other orders the gate uses the nonce up itself; what that cost is shown with the order.
 func TestEndedOrderThatCanStillRun(t *testing.T) {
@@ -531,77 +569,91 @@ func TestEndedInFlight(t *testing.T) {
 	for _, how := range []string{"nobody takes it", "nobody takes it, at the fee limit", "in the pool", "too cheap", "it runs after all"} {
 		t.Run(how, func(t *testing.T) {
 			t.Parallel()
-			n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
-			block := func(fee string) { n.do("anvil_setNextBlockBaseFeePerGas", fee); n.do("anvil_mine", "0x1") }
-			r := newRig(t, n, "relayer")
-			for i := 0; i < 4; i++ { // the price is read three blocks below the head
-				block("0x77359400") // 2 gwei
-			}
-			x := refuseAll(t, n, r)
-			x.why, x.callsOnly, x.on = "internal error", true, how != "too cheap" && how != "in the pool"
-			if strings.Contains(how, "limit") {
-				cc := r.cfg.Chains[31337]
-				cc.MaxGwei = 3.5 // the first transaction is at the limit already
-				r.cfg.Chains[31337] = cc
-			}
-			g, _ := r.open(func(w *worker) { w.sender.stuckAfter = time.Second })
-			a := order("a", 1)
-			a.NotAfter = time.Now().Add(2 * time.Second).Unix()
-			place(t, g, a)
-			place(t, g, order("b", 2))
-			until(t, g, "a", "in flight", func(o *Order) bool { return o.State == Sent && len(o.Tries) > 0 })
-			if how == "too cheap" {
-				inPool(t, n, g, "a")
-				time.Sleep(time.Until(time.Unix(a.NotAfter+1, 0)))
-				for i := 0; i < 4; i++ {
-					block("0x2540be400") // 10 gwei
-				}
-			}
-			time.Sleep(time.Until(time.Unix(a.NotAfter+1, 0)))
-			tries := len(named(g, "a").Tries)
-			f := until(t, g, "a", "given up", func(o *Order) bool {
-				f := freedBy(t, g, "a")
-				return len(f) == 1 && f[0].State == Sent || how == "too cheap" && o.State == Queued
-			})
-			if f.State != Queued || how != "too cheap" && !strings.HasPrefix(f.Reason, "ended") {
-				t.Fatalf("%s %q", f.State, f.Reason)
-			}
-			if how == "it runs after all" {
-				inPool(t, n, g, freedBy(t, g, "a")[0].ID)
-				n.do("anvil_dropAllTransactions")
-				n.do("eth_sendRawTransaction", x.first())
-				n.do("anvil_mine", "0x1")
-			} else {
-				until(t, g, "b", "sent", func(o *Order) bool {
-					if how == "too cheap" {
-						block("0x2540be400")
-					} else {
-						block("0x77359400")
-					}
-					return o.State != Queued
-				})
-				x.mu.Lock()
-				x.on = false
-				x.mu.Unlock()
-			}
-			finalWhileMining(t, n, g, "b")
-			once(t, n, 2)
-			if how == "it runs after all" {
-				finalWhileMining(t, n, g, "a")
-				once(t, n, 1)
-				f := until(t, g, freedBy(t, g, "a")[0].ID, "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return !o.open() })
-				if f.State != Failed || f.TxHash != (common.Hash{}) || f.FeeWei != "" {
-					t.Fatalf("the transfer did not run: %+v", f)
-				}
-				return
-			}
-			o := until(t, g, "a", "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return o.State == Failed })
-			fr := freedBy(t, g, "a")
-			if len(o.Tries) != tries || n.times(1) != 0 || how != "too cheap" && (len(fr) != 1 || fr[0].State != Final || fr[0].FeeWei == "") {
-				t.Fatalf("it ran %d times; %d tries at its end, now %v; %d transfers", n.times(1), tries, o.Tries, len(fr))
+			for !endedInFlight(t, how) {
+				t.Log("the gate raised the fee just before the end time: again")
 			}
 		})
 	}
+}
+
+// endedInFlight is one run. It gives false when "too cheap" was not what happened: a pass of the gate that began before the end time
+// saw the higher price and replaced the transaction. Then it ran, once, and is final.
+func endedInFlight(t *testing.T, how string) bool {
+	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
+	block := func(fee string) { n.do("anvil_setNextBlockBaseFeePerGas", fee); n.do("anvil_mine", "0x1") }
+	r := newRig(t, n, "relayer")
+	for i := 0; i < 4; i++ { // the price is read three blocks below the head
+		block("0x77359400") // 2 gwei
+	}
+	x := refuseAll(t, n, r)
+	x.why, x.callsOnly, x.on = "internal error", true, how != "too cheap" && how != "in the pool"
+	if strings.Contains(how, "limit") {
+		cc := r.cfg.Chains[31337]
+		cc.MaxGwei = 3.5 // the first transaction is at the limit already
+		r.cfg.Chains[31337] = cc
+	}
+	g, _ := r.open(func(w *worker) { w.sender.stuckAfter = time.Second })
+	a := order("a", 1)
+	a.NotAfter = time.Now().Add(2 * time.Second).Unix()
+	place(t, g, a)
+	until(t, g, "a", "in flight", func(o *Order) bool { return o.State == Sent && len(o.Tries) > 0 })
+	place(t, g, order("b", 2)) // now, so that a goes first whatever the clock of the machine does
+	if how == "too cheap" {
+		inPool(t, n, g, "a")
+		time.Sleep(time.Until(time.Unix(a.NotAfter+1, 0)))
+		for i := 0; i < 4; i++ {
+			block("0x2540be400") // 10 gwei
+		}
+	}
+	time.Sleep(time.Until(time.Unix(a.NotAfter+1, 0)))
+	tries := len(named(g, "a").Tries)
+	f := until(t, g, "a", "given up", func(o *Order) bool {
+		f := freedBy(t, g, "a")
+		return len(f) == 1 && f[0].State == Sent || how == "too cheap" && (o.State == Queued || o.State == Final && len(o.Tries) > 1)
+	})
+	if f.State != Queued && how != "too cheap" || how != "too cheap" && !strings.HasPrefix(f.Reason, "ended") {
+		t.Fatalf("%s %q", f.State, f.Reason)
+	}
+	if how == "it runs after all" {
+		inPool(t, n, g, freedBy(t, g, "a")[0].ID)
+		n.do("anvil_dropAllTransactions")
+		n.do("eth_sendRawTransaction", x.first())
+		n.do("anvil_mine", "0x1")
+	} else {
+		until(t, g, "b", "sent", func(o *Order) bool {
+			if how == "too cheap" {
+				block("0x2540be400")
+			} else {
+				block("0x77359400")
+			}
+			return o.State != Queued
+		})
+		x.mu.Lock()
+		x.on = false
+		x.mu.Unlock()
+	}
+	finalWhileMining(t, n, g, "b")
+	once(t, n, 2)
+	if how == "it runs after all" {
+		finalWhileMining(t, n, g, "a")
+		once(t, n, 1)
+		f := until(t, g, freedBy(t, g, "a")[0].ID, "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return !o.open() })
+		if f.State != Failed || f.TxHash != (common.Hash{}) || f.FeeWei != "" {
+			t.Fatalf("the transfer did not run: %+v", f)
+		}
+		return true
+	}
+	if how == "too cheap" && len(named(g, "a").Tries) > 1 {
+		finalWhileMining(t, n, g, "a")
+		once(t, n, 1)
+		return false
+	}
+	o := until(t, g, "a", "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return o.State == Failed })
+	fr := freedBy(t, g, "a")
+	if len(o.Tries) != tries || n.times(1) != 0 || how != "too cheap" && (len(fr) != 1 || fr[0].State != Final || fr[0].FeeWei == "") {
+		t.Fatalf("it ran %d times; %d tries at its end, now %v; %d transfers", n.times(1), tries, o.Tries, len(fr))
+	}
+	return true
 }
 
 // fixed answers two of the sender's questions as told.

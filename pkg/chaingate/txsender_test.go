@@ -555,9 +555,9 @@ func TestTxSenderReplacesAtTheCeilingWhenThatIsEnough(t *testing.T) {
 		}
 	}
 	for _, c := range []struct {
-		name                          string
+		name                           string
 		base, tip, max, oldCap, oldTip *big.Int
-		cap, newTip                   *big.Int // nil: refused
+		cap, newTip                    *big.Int // nil: refused
 	}{
 		{"the limit is enough", gwei(30), gwei(1), gwei(40), gwei(7.4), gwei(1), gwei(40), new(big.Int).Add(gwei(1.125), big.NewInt(1))},
 		{"exactly the margin", gwei(30), gwei(1), new(big.Int).Add(gwei(36), big.NewInt(1)), gwei(32), gwei(1), new(big.Int).Add(gwei(36), big.NewInt(1)), new(big.Int).Add(gwei(1.125), big.NewInt(1))},

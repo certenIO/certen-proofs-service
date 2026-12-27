@@ -1,7 +1,8 @@
 // Copied from the validator repository, pkg/execution/tx_sender.go at 24b89604f08244ed08a27f6e7cedd5029f66f3a5. Changed: the
 // package name, the ethrpc import path, the estimate error, which is returned without the validator-only wrapper, when a nonce counts
 // as used by another transaction (only in a final block), the file writing, which is this package's, no higher fee for a transaction
-// that is over, its replacement by an empty one (useUp), and the report that every node refuses one in flight (RefusedInFlightError).
+// that is over, its replacement by an empty one (useUp), the report that every node refuses one in flight (RefusedInFlightError), and
+// a replacement at the ceiling when that is enough for the nodes.
 
 package chaingate
 
@@ -463,13 +464,10 @@ func (s *txSender) priceAndSign(ctx context.Context, req SendRequest, prev *type
 	feeCap := new(big.Int).Add(new(big.Int).Mul(head.BaseFee, big.NewInt(2)), tip)
 	var least *big.Int // the lowest cap that a node takes for a replacement of prev
 	if prev != nil {
-		t := bumped(prev.GasTipCap())
-		if tip.Cmp(t) < 0 {
+		if t := bumped(prev.GasTipCap()); tip.Cmp(t) < 0 {
 			tip = t
 		}
-		if least = bumped(prev.GasFeeCap()); least.Cmp(t) < 0 {
-			least = t // the cap is never below the tip
-		}
+		least = bumped(prev.GasFeeCap())
 		if feeCap.Cmp(least) < 0 {
 			feeCap = new(big.Int).Set(least)
 		}
