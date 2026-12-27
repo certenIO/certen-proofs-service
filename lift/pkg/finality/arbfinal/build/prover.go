@@ -20,6 +20,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/finality/arbfinal"
 	"github.com/certen/proofs-service/lift/pkg/finality/ethl1"
 	"github.com/certen/proofs-service/lift/pkg/finality/l1adapt"
+	"github.com/certen/proofs-service/lift/pkg/finality/olderhead"
 )
 
 // The pending reasons this prover produces (the closed set of testdata/finality/states.json, spec section 7).
@@ -192,7 +193,23 @@ func (p *Prover) BuildLeg(ctx context.Context, leg finality.BlockRef, have final
 	if S < low {
 		low = S
 	}
-	if uint64(l1p.MaxSpineHeaders) < top-low+1 {
+	// a leg too far below the newest head is proven under the oldest finalized head that still covers it
+	h, fits, err := olderhead.For(l1p, olderhead.Head{LC: lc, Fin: fh, Number: top}, low, max(S, K), func(hash [32]byte) (uint64, error) {
+		raw, err := p.L1.HeaderByHash(ctx, hash)
+		if err != nil {
+			return 0, err
+		}
+		hdr, err := finality.ReadHeader(raw)
+		if err == nil && hdr.Hash != hash {
+			err = errors.New("another header than the one asked for")
+		}
+		return hdr.Number, err
+	})
+	if err != nil {
+		return nil, p.pending(have, PendingL1State, "block", K, "providers", p.L1.Providers()), nil
+	}
+	lc, fh, top = h.LC, h.Fin, h.Number
+	if !fits {
 		return nil, nil, finality.EvidenceTooLarge("l1Spine", top-low+1, uint64(l1p.MaxSpineHeaders))
 	}
 	asc, err := p.L1.Headers(ctx, low, top)

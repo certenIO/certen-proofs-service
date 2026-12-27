@@ -15,6 +15,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/lift/pkg/finality/ethl1"
 	"github.com/certen/proofs-service/lift/pkg/finality/l1adapt"
+	"github.com/certen/proofs-service/lift/pkg/finality/olderhead"
 	"github.com/certen/proofs-service/lift/pkg/metrics"
 )
 
@@ -322,6 +323,15 @@ func (b *Builder) Build(ctx context.Context, s *ethproof.Settlement, have finali
 		}
 		return pend("block_not_yet_covered", map[string]any{"latest_finalized_exec_number": top, "latest_finalized_slot": head.Slot, "observed_head_slot": observedSlot})
 	}
+	// Frames too far below the newest head are proven under the oldest finalized head that still covers them.
+	older, _, err := olderhead.For(ep, olderhead.Head{LC: lc, Fin: head, Number: top}, minBlock, maxBlock, func(hash [32]byte) (uint64, error) {
+		_, _, n, err := b.Headers.HeaderByHash(ctx, hash)
+		return n, err
+	})
+	if err != nil {
+		return nil, nil, st("finality_source_unavailable", "reason", "l1_header", "endpoints", "headers")
+	}
+	lc, head, top = older.LC, older.Fin, older.Number
 	// The spine: finalized head down to the lowest block the evidence cites.
 	var spine [][]byte
 	hash := head.ExecHash
