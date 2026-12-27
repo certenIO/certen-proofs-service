@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -86,6 +88,54 @@ func Ask(ctx context.Context, all []Check, p Patience, say func(string, ...any))
 		}
 	}
 	return silent, nil
+}
+
+// What Table found, as the exit code of the program that ran it.
+const (
+	AllRight   = 0
+	SomeWrong  = 1 // the service would not start
+	SomeSilent = 2 // it would start, and ask again
+)
+
+// Exit is an end of the program with a code of its own, for which everything is said already.
+type Exit int
+
+func (e Exit) Error() string { return fmt.Sprintf("exit code %d", int(e)) }
+
+// Table asks each question once, prints one line for each, and starts nothing: for the deploy, before the service is replaced.
+func Table(ctx context.Context, all []Check, p Patience, out io.Writer) int {
+	is, group := make([]error, len(all)), sync.WaitGroup{}
+	for i, c := range all {
+		group.Go(func() { is[i] = c.once(ctx, p.One) })
+	}
+	group.Wait()
+	code := AllRight
+	for i, c := range all {
+		switch {
+		case is[i] == nil:
+			fmt.Fprintf(out, "right      %s\n", c.Setting)
+		case IsWrong(is[i]):
+			code = SomeWrong
+			fmt.Fprintf(out, "WRONG      %s: %s\n", c.Setting, line(is[i]))
+		default:
+			if code == AllRight {
+				code = SomeSilent
+			}
+			fmt.Fprintf(out, "NO ANSWER  %s: %s\n", c.Setting, line(is[i]))
+		}
+	}
+	return code
+}
+
+// line is an error on one line, and each part once: a question to several nodes joins what each of them said.
+func line(err error) string {
+	var parts []string
+	for _, p := range strings.Split(err.Error(), "\n") {
+		if !slices.Contains(parts, p) {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // Later asks on, until each question has its answer or ctx ends. It returns the first one that is wrong.

@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/status"
+	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/verify"
 	"github.com/certen/proofs-service/pkg/startcheck"
 )
@@ -119,6 +122,39 @@ func listOf(ctx context.Context, list release.List, n accumulate.Node) error {
 	}
 	if bvns > 0 && !ours {
 		return startcheck.Wrong("no light client of it follows a chain of the Accumulate node of %s: the list is of another network", n.Operator)
+	}
+	return nil
+}
+
+// noStore stands for a database that could not be opened: the table of `check` says why.
+type noStore struct{ err error }
+
+func (n noStore) Newest(context.Context, int) ([]string, error) {
+	var away net.Error
+	if errors.As(n.err, &away) || errors.Is(n.err, context.DeadlineExceeded) {
+		return nil, n.err
+	}
+	return nil, startcheck.Wrong("%v", n.err)
+}
+
+// check asks all that a start asks, once, and prints the answers. It takes no lock, changes nothing and starts nothing, so it may run beside the worker.
+func check(ctx context.Context, c Config, out io.Writer) error {
+	var db payments
+	opening, stop := context.WithTimeout(ctx, startPatience.One)
+	p, err := store.OpenPostgres(opening, os.Getenv("OUTCOME_DATABASE_URL"))
+	stop()
+	if err != nil {
+		db = noStore{err}
+	} else {
+		defer p.Close()
+		db = p
+	}
+	all, err := startChecks(c, db, os.Getenv("OUTCOME_SERVICE_TOKEN_SECRET"))
+	if err != nil {
+		return err
+	}
+	if code := startcheck.Table(ctx, all, startPatience, out); code != startcheck.AllRight {
+		return startcheck.Exit(code)
 	}
 	return nil
 }

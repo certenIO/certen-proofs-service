@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/startcheck"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 )
@@ -260,6 +262,32 @@ func TestTheProgramRefusesToStart(t *testing.T) {
 			ran := ctx.Err() != nil
 			if x.want == "" && (err != nil || !ran) || x.want != "" && (ran || err == nil || !strings.Contains(err.Error(), "refusing to start: "+x.want)) {
 				t.Errorf("ran until it was stopped: %v; %v\n%.1500s", ran, err, out.String())
+			}
+			// `check` says the same, once, and starts nothing; it runs beside a worker that has the lock
+			locked, err2 := store.OpenPostgres(context.Background(), address)
+			if err2 != nil {
+				t.Fatal(err2)
+			}
+			defer locked.Close()
+			for locked.Alone(context.Background()) != nil {
+				time.Sleep(20 * time.Millisecond)
+			}
+			var table lockedBuffer
+			var code startcheck.Exit
+			is := command(context.Background(), []string{"check", "--config", file}, &table, time.Hour)
+			errors.As(is, &code)
+			said := table.String()
+			if x.want == "" && (is != nil || strings.Count(said, "right ") != strings.Count(said, "\n")-strings.Count(said, "NOTE")) ||
+				x.want != "" && (code != startcheck.SomeWrong || !strings.Contains(said, "WRONG      "+x.want)) || strings.Contains(said, "s3cret") {
+				t.Errorf("check: %v\n%s", is, said)
+			}
+			if x.want == "" {
+				t.Setenv("OUTCOME_DATABASE_URL", "postgres://u:s3cret@127.0.0.1:1/x?sslmode=disable")
+				var away lockedBuffer
+				is = command(context.Background(), []string{"check", "--config", file}, &away, time.Hour)
+				if errors.As(is, &code); code != startcheck.SomeSilent || !strings.Contains(away.String(), "NO ANSWER  OUTCOME_DATABASE_URL: ") || strings.Contains(away.String(), "s3cret") {
+					t.Errorf("check without its database: %v\n%s", is, away.String())
+				}
 			}
 			if strings.Contains(fmt.Sprint(err)+out.String(), "s3cret") {
 				t.Error("a secret is told")

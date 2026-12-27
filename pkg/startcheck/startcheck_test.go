@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -53,5 +54,31 @@ func TestLater(t *testing.T) {
 	defer stop()
 	if err := Later(ctx, []Check{{"A", after(1<<30, away, nil)}}, quick, time.Millisecond, say); err != nil {
 		t.Error("the end of the service is no wrong answer:", err)
+	}
+}
+
+func TestTable(t *testing.T) {
+	right, away, bad := Check{"R", after(0, nil, nil)}, Check{"A", after(1<<30, errors.New("no route"), nil)}, Check{"W", after(0, nil, Wrong("it is another"))}
+	hangs := Check{"H", func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }}
+	for _, x := range []struct {
+		all  []Check
+		code int
+		says string
+	}{
+		{[]Check{right}, AllRight, "right      R\n"},
+		{[]Check{right, away}, SomeSilent, "right      R\nNO ANSWER  A: no route\n"},
+		{[]Check{bad, away, right}, SomeWrong, "WRONG      W: it is another\nNO ANSWER  A: no route\nright      R\n"},
+		{[]Check{{"J", after(0, nil, errors.Join(errors.New("one"), errors.New("one"), errors.New("two")))}}, SomeSilent, "NO ANSWER  J: one; two\n"},
+		{[]Check{hangs}, SomeSilent, "NO ANSWER  H: context deadline exceeded\n"},
+	} {
+		var out strings.Builder
+		if code := Table(context.Background(), x.all, quick, &out); code != x.code || out.String() != x.says {
+			t.Errorf("%d, want %d: %q", code, x.code, out.String())
+		}
+	}
+	n := 0
+	Table(context.Background(), []Check{{"A", func(context.Context) error { n++; return errors.New("busy") }}}, quick, io.Discard)
+	if n != 1 {
+		t.Errorf("asked %d times", n)
 	}
 }

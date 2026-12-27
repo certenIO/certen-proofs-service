@@ -178,6 +178,15 @@ values come from `.env`; then `docker compose up -d proof-service`.
 | `ACCUM_GENESIS` | `5cd146ba4ba40712ab002936d29ef213a7e2ff4ebc0b5ec4183b1ae8af00d5ff` | The Accumulate network of this service: the first entry of the chain `bpt` of `acc://dn.acme/ledger`, 64 hex digits. Empty is Kermit. The service does not start when a node of `IDENTITY_ACCUMULATE_NODES` is of another network, or when that network knows none of the newest records of a database |
 | `DATABASE_FROM_BEFORE_RESET` | the value of `ACCUM_GENESIS` | Only after a reset of the network, when the databases with the records of before are kept: then the service does not ask the new network for them |
 
+**Before a deploy**, with the settings of the new version: `docker compose run --rm --no-deps proof-service check` asks once all that a start asks and starts nothing. One line
+for each question: `right`, `WRONG` or `NO ANSWER`. Exit code 0: all right. 1: something is wrong, and the service would not start. 2: something gave no answer; the service would
+start and ask again. The outcome worker has the same: `docker compose -f docker-compose.outcome-worker.yml run --rm --no-deps outcome-worker check --config /config/outcome-worker.json`.
+It needs the running verifier's socket, takes no lock and may run beside the worker.
+
+**Restart policy.** `proof-service`, `outcome-worker` and `outcome-verifier` need `restart: unless-stopped`, as their compose files have it: an answer that comes after the start and is wrong ends the
+service with exit code 1, and after a repair or a reboot nobody else starts it. While a setting is wrong the service starts and refuses again and again; its log says why. `schema-migrate`
+and `identity-migrate` are for one run: `restart: "no"`.
+
 The host names of the examples have to be known on the network of this service, `certen-validators_certen-net`. The outcome worker has to be on it too, by that name.
 
 ### The block-proof monitor

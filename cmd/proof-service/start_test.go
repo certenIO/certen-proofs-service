@@ -26,7 +26,21 @@ import (
 func TestTheProgram(t *testing.T) {
 	if os.Getenv("PROOF_SERVICE_IS_RUN") == "yes" {
 		os.Args = os.Args[:1]
+		if os.Getenv("PROOF_SERVICE_COMMAND") != "" {
+			os.Args = append(os.Args, os.Getenv("PROOF_SERVICE_COMMAND"))
+		}
 		main()
+	}
+}
+
+// A misspelt command starts no service.
+func TestAnyOtherWordIsRefused(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+	defer stop()
+	c := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTheProgram$")
+	c.Env = append(os.Environ(), "PROOF_SERVICE_IS_RUN=yes", "PROOF_SERVICE_COMMAND=chekc")
+	if out, err := c.CombinedOutput(); err == nil || !strings.Contains(string(out), `"chekc" is not understood`) {
+		t.Errorf("%v\n%.1000s", err, out)
 	}
 }
 
@@ -46,7 +60,8 @@ func TestTheProgramRefusesToStart(t *testing.T) {
 		if os.Getenv("CI") != "" {
 			t.Fatal("CERTEN_TEST_DB is required in CI")
 		}
-		t.Skip("CERTEN_TEST_DB not set: the program needs the shared schema")
+		t.Log("CERTEN_TEST_DB is not set: the start of the program is tested in CI")
+		return
 	}
 	b := make([]byte, 40)
 	_, _ = rand.Read(b)
@@ -175,6 +190,17 @@ func TestTheProgramRefusesToStart(t *testing.T) {
 			<-ended
 			if started != (x.want == "") || !strings.Contains(out.String(), x.want) {
 				t.Errorf("started: %v, want %q\n%.3000s", started, x.want, out.String())
+			}
+			// `check` says the same, once, and serves nothing
+			asking, end := context.WithTimeout(t.Context(), time.Minute)
+			defer end()
+			asked := exec.CommandContext(asking, os.Args[0], "-test.run=^TestTheProgram$")
+			asked.Env = append(c.Env, "PROOF_SERVICE_COMMAND=check")
+			table, _ := asked.CombinedOutput()
+			code := asked.ProcessState.ExitCode()
+			if strings.Contains(string(table), "API server listening") || strings.Contains(string(table), "s3cret") ||
+				x.want == "" && !(code == 0 && !strings.Contains(string(table), "NO ANSWER") || code == 2 && strings.Contains(string(table), "NO ANSWER  ")) || x.want != "" && code != 1 {
+				t.Errorf("check: exit code %d\n%.3000s", code, table)
 			}
 			if strings.Contains(out.String(), "s3cret") {
 				t.Errorf("a secret is told: %s", out.String())

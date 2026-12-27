@@ -4,6 +4,8 @@
 //	outcome-worker leg --config FILE --chain ID --kernel ADDR --kind N --tx HASH [--out DIR]   one leg, without a database
 //	outcome-worker add --config FILE --chain ID --kernel ADDR --kind N --tx HASH               put a leg into the database
 //	outcome-worker run --config FILE                                                           all legs of the database, until stopped
+//	outcome-worker check --config FILE                                                         asks once all that `run` asks at its start, prints the answers and starts nothing:
+//	                                                                                              exit code 0 all right, 1 something is wrong, 2 something gave no answer
 //	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --entry HASH --ruling same_outcome|entry_wrong --operator NAME --reason TEXT [--evidence FILE]
 //	                                                                                              what an operator says of an entry on the account that is not the worker's
 //	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --ruling evidence_holds --holds HASH [--against HASH] --operator NAME --reason TEXT
@@ -12,7 +14,7 @@
 //	outcome-worker verifier --socket FILE --file FILE --release-list FILE [--node FILE]         the separate verifier, in a container without a network
 //	outcome-worker close --config FILE --subject TEXT --operator NAME --reason TEXT                end the alarm of one subject, as the report names it
 //
-// add, run and rule take the database from OUTCOME_DATABASE_URL.
+// add, run, check and rule take the database from OUTCOME_DATABASE_URL.
 package main
 
 import (
@@ -57,6 +59,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/verify"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
+	"github.com/certen/proofs-service/pkg/startcheck"
 	"github.com/certen/proofs-service/pkg/strictjson"
 )
 
@@ -122,6 +125,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := command(ctx, os.Args[1:], os.Stdout, every); err != nil {
+		var code startcheck.Exit
+		if errors.As(err, &code) {
+			os.Exit(int(code))
+		}
 		fmt.Fprintln(os.Stderr, "outcome-worker:", err)
 		os.Exit(1)
 	}
@@ -131,15 +138,15 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if len(args) > 0 && args[0] == "verifier" {
 		return serveVerifier(ctx, args[1:], out)
 	}
-	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "rule" && args[0] != "close" && args[0] != "rebuild" {
-		return errors.New("say leg, add, run, rule, close, rebuild or verifier")
+	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "check" && args[0] != "rule" && args[0] != "close" && args[0] != "rebuild" {
+		return errors.New("say leg, add, run, check, rule, close, rebuild or verifier")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	config := f.String("config", "", "the config file")
 	var k store.Key
 	var kind uint
 	var dir string
-	if args[0] != "run" && args[0] != "close" && args[0] != "rebuild" {
+	if args[0] != "run" && args[0] != "check" && args[0] != "close" && args[0] != "rebuild" {
 		f.Uint64Var(&k.ChainID, "chain", 0, "the chain's id")
 		f.StringVar(&k.Kernel, "kernel", "", "the kernel's address")
 		f.UintVar(&kind, "kind", 1, "1 EXECUTE, 2 CONTROL")
@@ -276,6 +283,9 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 			return err
 		}
 		return rows(ctx, c, p, func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) })
+	}
+	if args[0] == "check" {
+		return check(ctx, c, out)
 	}
 	if args[0] == "run" {
 		if build() == "" {

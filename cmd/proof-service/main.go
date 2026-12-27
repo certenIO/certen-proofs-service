@@ -13,6 +13,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -29,6 +30,11 @@ import (
 )
 
 func main() {
+	// `proof-service check` asks all that a start asks, once, prints the answers and starts nothing (startcheck.Table).
+	onlyCheck := len(os.Args) == 2 && os.Args[1] == "check"
+	if len(os.Args) > 1 && !onlyCheck {
+		log.Fatalf("say check, or nothing: %q is not understood", os.Args[1])
+	}
 	// Load configuration
 	cfg, err := config.Load()
 	if err != nil {
@@ -106,7 +112,7 @@ func main() {
 			logger.Fatalf("refusing to start: %v", err)
 		}
 		kernelPayments = payments
-		if fulfiller != nil {
+		if fulfiller != nil && !onlyCheck {
 			running, stop := context.WithCancel(context.Background())
 			defer stop()
 			fails = fulfiller.Fails
@@ -140,6 +146,12 @@ func main() {
 	checks, err := startChecks(os.Getenv, shared, kernelPayments, identities)
 	if err != nil {
 		logger.Fatalf("refusing to start: %v", err)
+	}
+	if onlyCheck {
+		if shared == nil {
+			checks = append(checks, startcheck.Check{Setting: "DATABASE_URL", Ask: func(context.Context) error { return errors.New("it cannot be opened, as said above") }})
+		}
+		os.Exit(startcheck.Table(context.Background(), checks, startcheck.Usual, os.Stdout))
 	}
 	silent, err := startcheck.Ask(context.Background(), checks, startcheck.Usual, logger.Printf)
 	if err != nil {
