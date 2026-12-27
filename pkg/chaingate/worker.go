@@ -265,7 +265,7 @@ func (w *worker) useUp(ctx context.Context) error {
 			continue
 		}
 		since := time.Unix(o.NotAfter+1, 0)
-		if o.Updated.After(since) {
+		if o.Ended || o.Updated.After(since) { // written down as ended: the clock may have been ahead then, and the end time still to come
 			since = o.Updated
 		}
 		if o.State != Queued && time.Since(since) < w.sender.stuckAfter { // queued: it was begun already
@@ -613,6 +613,11 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 		_, err := w.orders.change(o.key(), func(o *Order) { o.State, o.Nonce, o.Reason = Sent, &rec.Nonce, "" })
 		return false, err
 	}
+	if len(o.Tries) > 0 && w.ended(o) != "" { // its reason will say so, and that must stay true
+		if err := w.seal(o); err != nil {
+			return false, err
+		}
+	}
 	spent := uint64(0) // the nonces below it are spent, as far as this order was signed for them
 	for _, t := range o.Tries {
 		_, err := w.chain.receipt(ctx, t.Hash)
@@ -629,9 +634,6 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 		}
 		if t.Nonce > nonce { // it could still run after the new one
 			if w.ended(o) != "" {
-				if err := w.seal(o); err != nil {
-					return false, err
-				}
 				if err := w.free(o, nonce); err != nil {
 					return false, err
 				}

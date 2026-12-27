@@ -454,6 +454,36 @@ func TestAnEndThatOnlyTheSenderSawStays(t *testing.T) {
 	once(t, n, 2)
 }
 
+// The same with a clock that was ahead for a moment only, while the order stays in flight: the transfer comes the usual time after
+// the end was written down, and not only when the end time has come by the right clock.
+func TestAnEndWrittenDownFreesTheNonceSoon(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "--no-mining", "--slots-in-an-epoch", "1")
+	r := newRig(t, n, "relayer")
+	var ahead atomic.Int64
+	g, _ := r.open(func(w *worker) {
+		w.sender.stuckAfter = 3 * time.Second
+		w.clock = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+	})
+	a := order("a", 1)
+	a.NotAfter = time.Now().Add(time.Hour).Unix()
+	place(t, g, a)
+	inPool(t, n, g, "a")
+	time.Sleep(3500 * time.Millisecond) // it is in flight for longer than that already, which is not what counts
+	ended := time.Now()
+	ahead.Store(int64(2 * time.Hour))
+	until(t, g, "a", "written down as ended", func(o *Order) bool { return o.Ended })
+	ahead.Store(0)
+	until(t, g, "a", "being freed", func(o *Order) bool { return o.State != Sent && len(freedBy(t, g, "a")) == 1 })
+	if d := freedBy(t, g, "a")[0].Created.Sub(ended); d < 3*time.Second {
+		t.Fatalf("the transfer came %s after the end", d)
+	}
+	o := until(t, g, "a", "over", func(o *Order) bool { n.mine(1, 20*time.Millisecond); return !o.open() })
+	if (o.State == Final) != (n.times(1) == 1) { // the block may take either of the two
+		t.Fatalf("%s %q, ran %d times", o.State, o.Reason, n.times(1))
+	}
+}
+
 // An order ends as failed only when nothing signed for it can run any more. Until then it is open and says why, and is not sent
 // again. On a key without other orders the gate uses the nonce up itself; what that cost is shown with the order.
 func TestEndedOrderThatCanStillRun(t *testing.T) {
@@ -569,7 +599,10 @@ func TestEndedInFlight(t *testing.T) {
 	for _, how := range []string{"nobody takes it", "nobody takes it, at the fee limit", "in the pool", "too cheap", "it runs after all"} {
 		t.Run(how, func(t *testing.T) {
 			t.Parallel()
-			for !endedInFlight(t, how) {
+			for i := 1; !endedInFlight(t, how); i++ {
+				if i == 3 {
+					t.Fatal("the gate raised the fee of an order after its end time, or the machine is too slow to tell")
+				}
 				t.Log("the gate raised the fee just before the end time: again")
 			}
 		})

@@ -214,7 +214,7 @@ func (s *orderStore) change(key string, fn func(*Order)) (*Order, error) {
 	return c.clone(), nil
 }
 
-// end marks an order as past its end time, for good.
+// end marks an order as past its end time, for good. The time of it counts for an order in flight (useUp).
 func (s *orderStore) end(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -223,7 +223,7 @@ func (s *orderStore) end(key string) error {
 		return fmt.Errorf("no order %q", key)
 	}
 	c := o.clone()
-	c.Ended = true
+	c.Ended, c.Updated = true, time.Now().UTC()
 	return s.save(c)
 }
 
