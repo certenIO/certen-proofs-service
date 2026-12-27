@@ -260,20 +260,20 @@ func TestPoints(t *testing.T) {
 	}
 }
 
-// TestSecondControlFile: two files for one CONTROL are wrong also when nobody gave a state (ZKEV1.md 9.3).
+// TestSecondControlFile: two files for one CONTROL are wrong also when nobody gave a state (ZKEV1.md 9.3), whichever stands first.
 func TestSecondControlFile(t *testing.T) {
-	for _, twice := range []bool{false, true} {
+	for n := 0; n <= 8; n++ {
 		s := baseFile(t, didNotRun)
 		controlFiles(func(t *testing.T, files []object) []object {
-			if !twice {
+			if n == 0 {
 				return files
 			}
 			again := object{}
 			for k, v := range files[0]["event"].(object) {
 				again[k] = v
 			}
-			// The same transaction in a block that differs in a field which nobody reads.
-			again["header"] = withFields(headerText(again["header"]), map[int]any{12: []byte("again")})
+			// The same transaction in a block that differs in a field which nobody reads. Its hash decides the order of the files.
+			again["header"] = withFields(headerText(again["header"]), map[int]any{12: []byte{byte(n)}})
 			return append(files, object{"event": again, "format": files[0]["format"], "kind": "control"})
 		})(t, s)
 		var keep []any
@@ -283,9 +283,12 @@ func TestSecondControlFile(t *testing.T) {
 			}
 		}
 		s.file["additions"] = keep
-		a := s.verify(t, Options{})
-		if want := map[bool]string{false: "state", true: "control_receipt"}[twice]; a.ReasonName() != want {
-			t.Errorf("twice %v: %s %s (%s)", twice, a.Verdict, a.ReasonName(), a.Detail)
+		want := "control_receipt"
+		if n == 0 {
+			want = "state"
+		}
+		if a := s.verify(t, Options{}); a.ReasonName() != want {
+			t.Errorf("file %d: %s %s (%s)", n, a.Verdict, a.ReasonName(), a.Detail)
 		}
 	}
 }
@@ -532,5 +535,70 @@ func TestWhatIsTrusted(t *testing.T) {
 		if v.fillSummary(); !strings.Contains(strings.Join(v.a.Summary, "\n"), want) {
 			t.Errorf("embedded %v: %q", embedded, v.a.Summary)
 		}
+	}
+}
+
+// TestFormBeforeAll: what is no file of this form is called so, whatever else is wrong with it (ZKEV1.md 8, step 1).
+func TestFormBeforeAll(t *testing.T) {
+	if canonical(`{:1}`) || canonical(`{"a":1,:1}`) {
+		t.Error("a value without a key is JSON")
+	}
+	// The form of the file is judged before the size of a set.
+	s := baseFile(t, ranWrapped)
+	nodes := make([]any, maxNodes+1)
+	for i := range nodes {
+		nodes[i] = "0x"
+	}
+	at(s.core(), "outcome", "event").(object)["nodes"] = nodes
+	if a := s.verify(t, Options{}); a.ReasonName() != "too_large" {
+		t.Errorf("8193 nodes: %s", a.ReasonName())
+	}
+	many := newReader(string(canonicalBytes(t, nodes)))
+	if set := many.nodes(); !many.done() || set.count != maxNodes+1 || len(set.hexes) != maxNodes {
+		t.Errorf("%d nodes are counted and %d kept", set.count, len(set.hexes))
+	}
+	s.file["additions"] = object{}
+	if a := s.verify(t, Options{}); a.ReasonName() != "format" {
+		t.Errorf("additions that are no list: %s", a.ReasonName())
+	}
+	if _, err := ParseReleaseList(make([]byte, maxFile+1)); err == nil || !strings.Contains(err.Error(), "larger") {
+		t.Errorf("a release list of more than 64 MiB: %v", err)
+	}
+}
+
+// TestWindowTurned: the length of a window that ends before it begins is no small number (ZKEV1.md A.3).
+func TestWindowTurned(t *testing.T) {
+	index := func(from, to uint64) []byte {
+		b := append(indexMagic[:0:0], indexMagic[:]...)
+		for _, w := range []word{wordOf(1), wordOf(1), wordOf(5), {31: 7}, wordOf(1), {}, {}, wordOf(from), wordOf(to), {}} {
+			b = append(b, w[:]...)
+		}
+		return b
+	}
+	if _, why := parseIndex(index(5, 604805)); why != "" {
+		t.Fatal(why)
+	}
+	for _, w := range [][2]uint64{{5, 604806}, {6, 5}, {1<<64 - 1, 0}, {1<<64 - 604800, 0}} {
+		if _, why := parseIndex(index(w[0], w[1])); why == "" {
+			t.Errorf("a window from %d to %d", w[0], w[1])
+		}
+	}
+}
+
+// TestBackfillFromZero: a backfill path starts at a header of the updates. Height 0 is no such header (ZKEV1.md 6.4).
+func TestBackfillFromZero(t *testing.T) {
+	row, steps := realSteps(t)
+	first := *steps[1]
+	pv := unhex(first.publicValues)
+	for i := 3; i < 8; i++ {
+		setWord(pv, i, word{})
+	}
+	setWord(pv, 15, wordOf(1))
+	first.publicValues, first.from = hexOf(pv)[2:], 0
+	var missed []string
+	w := newWalk(row, &missed)
+	err := w.follow(&path{rest: steps[:1], to: steps[0].to}, []path{{rest: []*step{&first}, to: first.to}}, []namedHeader{{height: first.to}})
+	if nameOf(err) != "step_chain_gap" {
+		t.Error(err)
 	}
 }
