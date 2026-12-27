@@ -28,6 +28,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/ethproof"
 	"github.com/certen/proofs-service/lift/pkg/ethrpc"
 	"github.com/certen/proofs-service/lift/pkg/supportedchains"
+	"github.com/certen/proofs-service/pkg/startcheck"
 )
 
 // Adiri has no second operator: there the committee's certificate stands in for one.
@@ -104,13 +105,9 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 	if _, ok := supportedchains.Lookup(int64(id)); !ok || ahead[id] == 0 {
 		return nil, fmt.Errorf("chain %d is not served", id)
 	}
-	if genesis, pinned, err := ethrpc.PinnedGenesis(int64(id)); err != nil {
+	pin, err := pinOf(id, pin)
+	if err != nil {
 		return nil, err
-	} else if pinned {
-		pin = &Pin{Hash: genesis}
-	}
-	if pin == nil || pin.Hash == (common.Hash{}) {
-		return nil, fmt.Errorf("chain %d: the config pins no block", id)
 	}
 	c.pin = *pin
 	seen := map[string]bool{}
@@ -134,6 +131,44 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 		return nil, fmt.Errorf("chain %d: %d operators, %d needed", id, len(c.nodes), c.need)
 	}
 	return c, nil
+}
+
+// pinOf is the pin of a chain: the genesis that the code pins, or else the config's.
+func pinOf(id uint64, pin *Pin) (*Pin, error) {
+	if genesis, pinned, err := ethrpc.PinnedGenesis(int64(id)); err != nil {
+		return nil, err
+	} else if pinned {
+		pin = &Pin{Hash: genesis}
+	}
+	if pin == nil || pin.Hash == (common.Hash{}) {
+		return nil, fmt.Errorf("chain %d: the config pins no block", id)
+	}
+	return pin, nil
+}
+
+// Identify asks one provider which chain it serves, and is startcheck.Wrong when that is another one: another id, or another pinned block. CheckPin asks as many as must
+// agree, so one wrong provider among three is not seen by it. A provider that does not give the pinned block has said enough with the id: the rounds ask for the block again.
+func Identify(ctx context.Context, id uint64, pin *Pin, p Provider) error {
+	pin, err := pinOf(id, pin)
+	if err != nil {
+		return err
+	}
+	r, err := ethrpc.DialRPCRetrying(ctx, p.URL)
+	if err != nil {
+		return fmt.Errorf("%s: %w", p.Operator, ethrpc.RedactError(err))
+	}
+	defer r.Close()
+	var is hexutil.Uint64
+	if err := r.CallContext(ctx, &is, "eth_chainId"); err != nil {
+		return fmt.Errorf("%s: %w", p.Operator, ethrpc.RedactError(err))
+	}
+	if uint64(is) != id {
+		return startcheck.Wrong("the provider of %s serves chain %d, not %d", p.Operator, is, id)
+	}
+	if h, err := header(ctx, r, "eth_getBlockByNumber", hexutil.Uint64(pin.Number)); err == nil && h.Number.Uint64() == pin.Number && h.Hash() != pin.Hash {
+		return startcheck.Wrong("the provider of %s serves another chain with the id %d: its block %d is %s, pinned is %s", p.Operator, id, pin.Number, h.Hash(), pin.Hash)
+	}
+	return nil
 }
 
 // Close ends the connections.

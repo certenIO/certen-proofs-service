@@ -57,13 +57,23 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 	}
 	if err != nil {
 		db.Close()
-		return nil, err
+		return nil, fmt.Errorf("OUTCOME_DATABASE_URL: %w", err)
 	}
 	return &Postgres{db: db}, nil
 }
 
-// Close ends the connection.
-func (p *Postgres) Close() error { return p.db.Close() }
+// Newest are the transaction hashes of the payments that came last, at most n.
+func (p *Postgres) Newest(ctx context.Context, n int) ([]string, error) {
+	return pgopen.Texts(ctx, p.db, `SELECT tx_hash FROM kernel_leg_outcomes GROUP BY tx_hash ORDER BY max(created_at) DESC LIMIT $1`, n)
+}
+
+// Close ends the connections, also the one that holds the lock of Alone.
+func (p *Postgres) Close() error {
+	if p.alone != nil {
+		p.alone.Close()
+	}
+	return p.db.Close()
+}
 
 // Alone makes sure that no other worker runs on this database. The lock lasts as long as the connection that took it.
 func (p *Postgres) Alone(ctx context.Context) error {

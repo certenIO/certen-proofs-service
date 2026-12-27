@@ -241,8 +241,21 @@ func TestPostgres(t *testing.T) {
 	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 78")
 	databaseRules(t, one)
 	waits(t, one, p)
-	if err := p.Alone(ctx); err != nil {
+	earlier, err := open(login)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := earlier.Alone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	earlier.Close() // and with it the lock, as soon as the server has seen the end
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if err = p.Alone(ctx); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal(err)
+		}
 	}
 	second, err := open(login)
 	if err != nil {

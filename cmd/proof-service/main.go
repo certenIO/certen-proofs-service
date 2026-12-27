@@ -12,6 +12,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -24,9 +26,15 @@ import (
 	"github.com/certen/proofs-service/pkg/identity"
 	"github.com/certen/proofs-service/pkg/proofrequests"
 	"github.com/certen/proofs-service/pkg/server"
+	"github.com/certen/proofs-service/pkg/startcheck"
 )
 
 func main() {
+	// `proof-service check` asks all that a start asks, once, prints the answers and starts nothing (startcheck.Table).
+	onlyCheck := len(os.Args) == 2 && os.Args[1] == "check"
+	if len(os.Args) > 1 && !onlyCheck {
+		log.Fatalf("say check, or nothing: %q is not understood", os.Args[1])
+	}
 	// Load configuration
 	cfg, err := config.Load()
 	if err != nil {
@@ -68,7 +76,7 @@ func main() {
 	dbClient, err := database.NewClient(cfg)
 	if err != nil {
 		if cfg.DatabaseRequired {
-			logger.Fatalf("Failed to connect to database: %v", err)
+			logger.Fatalf("Failed to connect to database (DATABASE_URL): %v", err)
 		}
 		logger.Printf("WARNING: Database connection failed: %v", err)
 		logger.Printf("Service will run with limited functionality")
@@ -81,7 +89,7 @@ func main() {
 		err := dbClient.VerifySharedSchema(verifyCtx)
 		cancel()
 		if err != nil {
-			logger.Fatalf("Shared database schema verification failed: %v", err)
+			logger.Fatalf("Shared database schema verification failed (DATABASE_URL): %v", err)
 		}
 		logger.Printf("Shared database schema verified through migration %s",
 			database.RequiredSchema[len(database.RequiredSchema)-1].Version)
@@ -104,7 +112,7 @@ func main() {
 			logger.Fatalf("refusing to start: %v", err)
 		}
 		kernelPayments = payments
-		if fulfiller != nil {
+		if fulfiller != nil && !onlyCheck {
 			running, stop := context.WithCancel(context.Background())
 			defer stop()
 			fails = fulfiller.Fails
@@ -130,6 +138,31 @@ func main() {
 			seen.Identities = identities
 		}
 	}
+	// What the settings name must belong together: the network of the nodes, and the databases.
+	var shared *sql.DB
+	if dbClient != nil {
+		shared = dbClient.DB()
+	}
+	checks, err := startChecks(os.Getenv, shared, kernelPayments, identities)
+	if err != nil {
+		logger.Fatalf("refusing to start: %v", err)
+	}
+	if onlyCheck {
+		if shared == nil {
+			checks = append(checks, startcheck.Check{Setting: "DATABASE_URL", Ask: func(context.Context) error { return errors.New("it cannot be opened, as said above") }})
+		}
+		os.Exit(startcheck.Table(context.Background(), checks, startcheck.Usual, os.Stdout))
+	}
+	silent, err := startcheck.Ask(context.Background(), checks, startcheck.Usual, logger.Printf)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	go func() {
+		if err := startcheck.Later(context.Background(), silent, startcheck.Usual, time.Minute, logger.Printf); err != nil {
+			logger.Fatal(err)
+		}
+	}()
+
 	// OUTCOME_EVIDENCE_URL: the inner address on which the outcome worker gives its files.
 	var evidenceFile func(ctx context.Context, sha string) ([]byte, error)
 	var evidenceLevel func(ctx context.Context, core string) (server.Level, error)
