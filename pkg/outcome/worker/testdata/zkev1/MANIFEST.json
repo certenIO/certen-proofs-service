@@ -10,6 +10,7 @@
  },
  "ours": {
   "judge.py": "runs the reference over the files of the tests",
+  "changed.py": "runs the reference over a file of a batch that was changed in many ways",
   "Crypto/Hash/keccak.py": "keccak-256 under the name of the package that the reference imports; wrong, it refuses every file"
  }
 }
