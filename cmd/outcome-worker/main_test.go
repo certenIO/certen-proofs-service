@@ -342,7 +342,8 @@ func TestRunStartsAnyway(t *testing.T) {
 		raw, _ := io.ReadAll(a.Body)
 		a.Body.Close()
 		for _, want := range []string{"certen_outcome_store_up 1\n", `certen_outcome_legs{chain="84532",state="`, `certen_outcome_last_round_timestamp_seconds{part="chain 11155111"} `,
-			`certen_outcome_state_proof_checked_timestamp_seconds{chain_id="84532"} `} {
+			`certen_outcome_state_proof_checked_timestamp_seconds{chain_id="84532"} `, `certen_outcome_new_state_proof_checked_timestamp_seconds{chain_id="84532"} `,
+			`certen_outcome_legs_without_early_slots{chain="84532",reason="state_gone"} `} {
 			if !strings.Contains(string(raw), want) {
 				t.Errorf("there is no %s in the numbers:\n%s", want, raw)
 			}
@@ -357,7 +358,7 @@ func TestRunStartsAnyway(t *testing.T) {
 		if a, err := http.Get("http://" + at + "/metrics"); err == nil {
 			raw, _ := io.ReadAll(a.Body)
 			a.Body.Close()
-			probed = strings.Contains(string(raw), `certen_outcome_state_proof_failures{chain_id="84532"} `)
+			probed = strings.Contains(string(raw), `certen_outcome_state_proof_failures{chain_id="84532"} `) && strings.Contains(string(raw), `certen_outcome_new_state_proof_failures{chain_id="84532"} `)
 		}
 	}
 	if ctx.Err() != nil {

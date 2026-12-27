@@ -23,6 +23,7 @@ import (
 
 // The real certificates of Adiri's epochs 0 to 651, as the finality package recorded them, behind a node that can withhold or change them.
 func TestAdiriCommittee(t *testing.T) {
+	t.Parallel()
 	file, err := os.ReadFile("../../../lift/pkg/finality/adiri/testdata/finality_adiri3/evidence/live-513643-epoch651.bin")
 	if err != nil {
 		t.Fatal(err)

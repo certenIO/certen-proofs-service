@@ -29,12 +29,19 @@ type payments map[string]accumulate.Record
 
 func (p payments) add(t *testing.T, chains ...int64) string {
 	t.Helper()
+	return p.of(t, 1, chains...)
+}
+
+// of is one of this kind.
+func (p payments) of(t *testing.T, kind uint8, chains ...int64) string {
+	t.Helper()
 	b := real(t)
 	in, err := accumulate.Open(b)
 	if err != nil {
 		t.Fatal(err)
 	}
 	was := derivation.EncodeIndex(in.Legs)
+	in.Legs[0].Kind = kind
 	in.Legs[0].ChainID, in.Legs[0].NotBefore = big.NewInt(chains[0]), in.Legs[0].NotBefore+uint64(len(p)) // each is another transaction
 	for _, c := range chains[1:] {
 		g := in.Legs[0]

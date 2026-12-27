@@ -6,12 +6,20 @@
 # In the config: "verifier": "/verifier/certen-verify.js", "verifierSocket": "/run/verifier/socket", "releaseList": "/lists/release-list.json".
 # How hard the free nodes are used is set for each chain, in requests a second to each provider (2 when it is missing, 10 on Adiri):
 #   "chains": [{"chainId": 11155111, "from": 1, "requestsPerSecond": 2, "providers": [{"operator": "...", "url": "..."}, {"operator": "...", "url": "..."}]}]
+# Arbitrum gets 5: {"chainId": 421614, "requestsPerSecond": 5, ...}. Its nodes keep a state for about 34 seconds, and that is all the time there is for the proof of named slots (below). At 2 the proof for a payment that
+# names 16 accounts takes the share of these proofs for 40 seconds, and at 5 for 16. Its nodes have to allow that many.
 # The proofs of finality have their own: "finality": {"requestsPerSecond": 1}. A slow rate makes outcomes late and loses none.
 # When the log says that requestsPerSecond is low for the work, raise it. Adiri takes no less than 2.
 #
 # "accumulateGenesis" names the Accumulate network of the nodes and the database: the first entry of chain `bpt` of acc://dn.acme/ledger. Missing: Kermit. The worker does not
 # start on a provider, node, release list, verifier, database or secret that is another chain's, network's or service's; the line names it. After a reset of Kermit: a new
 # database, and this word with the new network.
+#
+# A customer may name storage slots of his payment. Their proof is taken as soon as the payment's block is seen, for nodes prove the state of the newest blocks only. Measured on
+# 2026-12-26, how far behind the newest block they still did: Base, sepolia.base.org 1000 blocks (200 s), and publicnode, Tenderly none; Arbitrum 126 blocks (34 s), Tenderly 30;
+# Ethereum Sepolia, publicnode 126 blocks (25 minutes), Tenderly 30; Adiri none. So Base needs sepolia.base.org or a node like it among its providers, or the probe of new blocks
+# (certen_outcome_new_state_proof_failures) stays red and no slot is proven there. certen_outcome_state_proof_failures is of final blocks, for slots that nobody named in time. The names come with the gateway's list of payments ("slots", see pkg/outcome/feed). While a payment with
+# named slots is on its way, this takes up to a fifth of requestsPerSecond, with the proofs and those that fail, from one node after the other. A chain with a low rate is looked at less often, and below 1 that is too late.
 #
 # A new version: stop the old worker, run `schemamigrate -outcome`, start the new one. Back to an older version: an older one refuses a config with a word that it does
 # not know, so take `requestsPerSecond` out of the chains first when it is from before that setting. The database stays as it is.

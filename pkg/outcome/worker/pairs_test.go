@@ -2,6 +2,7 @@ package worker
 
 import (
 	"encoding/binary"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -17,6 +18,7 @@ import (
 
 // The kernel had an adapter for version 5 with another anchor before. The only node leaves out, once, the CONTROL that added the one that ran.
 func TestFiveSecondPairHiddenOnce(t *testing.T) {
+	t.Parallel()
 	for _, hide := range []bool{false, true} {
 		const at = 1796885683
 		f := startFive(t, proveCff7, release.ControlOnly)
@@ -40,7 +42,7 @@ func TestFiveSecondPairHiddenOnce(t *testing.T) {
 		f.s.Epochs(w.node, chain.Adiri, func(h *types.Header) { h.Nonce = [8]byte{} })
 		x := w.worker2017(nil)
 		x.Chains[base] = x.Chains[chain.Adiri]
-		hits := 0
+		var hits atomic.Int64
 		if hide {
 			w.node.Also(leaveOut(&hits, func(l shownLog) bool { return l.Address == f.s.Kernel && l.BlockNumber == added[0].BlockNumber }))
 		}
@@ -51,8 +53,8 @@ func TestFiveSecondPairHiddenOnce(t *testing.T) {
 			f.s.Finish()
 			w.com.to = f.s.Head()
 		}
-		if hide != (hits > 0) {
-			t.Fatal("the case proves nothing: ", hits, " logs were left out")
+		if hide != (hits.Load() > 0) {
+			t.Fatal("the case proves nothing: ", hits.Load(), " logs were left out")
 		}
 		if s.Phase != store.Built {
 			t.Errorf("hide %v: held for ever: %+v", hide, s)
@@ -61,6 +63,7 @@ func TestFiveSecondPairHiddenOnce(t *testing.T) {
 }
 
 func TestFiveKnows(t *testing.T) {
+	t.Parallel()
 	a, b := rules.Verifier{Address: "a"}, rules.Verifier{Address: "b"}
 	born := func(v ...rules.Verifier) logged { return logged{event: rules.Event{Create: &rules.Create{Set: v}}} }
 	control := func(c ...rules.Change) logged { return logged{event: rules.Event{Control: &rules.Control{Changes: c}}} }
@@ -82,6 +85,7 @@ func TestFiveKnows(t *testing.T) {
 
 // Every history of up to three proofs, as _record keeps it, a run that the adapter for payments takes, and every choice of logs that are missing.
 func TestFiveUnlisted(t *testing.T) {
+	t.Parallel()
 	const level4 = 9 + 4*65536
 	next := func(q, p record) (record, bool) {
 		unread := q.flags & p.flags & 32

@@ -18,6 +18,7 @@ import (
 // The worker shows the rules a few blocks of a chain. On many made-up chains the answer, the core and the state addition from those must be the
 // ones that the rules give when they see every block.
 func TestFewBlocksAreEnough(t *testing.T) {
+	t.Parallel()
 	word := func(n int) string { return common.BigToHash(big.NewInt(int64(n))).Hex() }
 	a, b := rules.Verifier{Address: "a", CodeHash: "x"}, rules.Verifier{Address: "b", CodeHash: "y"}
 	releases := []rules.Release{{Rows: []rules.Row{{Adapter: "a", CodeHash: "x", Anchor: "n"}}}}

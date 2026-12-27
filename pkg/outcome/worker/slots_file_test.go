@@ -23,6 +23,7 @@ import (
 const slotsFileHash = "0x1e00bc0b082ff590a2423e7acf2cbd59203b3796961e97b1c638484b0b8ee0d6"
 
 func TestTheFileWithStorageSlotsAtTheRealVerifier(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()

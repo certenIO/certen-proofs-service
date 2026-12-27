@@ -12,6 +12,7 @@ import (
 
 // The report has what a person was called for and what is not over. Its time is that of the chain which is furthest behind.
 func TestReport(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1797000000, 0)
 	w := &Worker{Store: store.NewMemory(), Now: func() time.Time { return now }, Log: t.Logf}
 	for _, x := range [][2]string{{"a", "log_gap"}, {"b", "kernel_not_deployed"}, {"c", stillHeld}, {"d", stillFinal + ":77"}, {"e", reset}} {

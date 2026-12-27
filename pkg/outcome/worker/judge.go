@@ -125,7 +125,8 @@ type Worker struct {
 	// details are what the report adds to some troubles, by subject and kind. After a start they come with the next look.
 	details sync.Map
 
-	probes  sync.Map         // uint64, the chain: Probe
+	probes  sync.Map         // probeOf: Probe
+	minute  time.Duration    // see probeMinute; 0: a minute
 	losing  sync.Map         // block hash: when its state was first said to be gone, see confirmed
 	proving sync.Mutex       // one proof of slots is kept at a time
 	keeping sync.Mutex       // one answer about approvers is kept at a time

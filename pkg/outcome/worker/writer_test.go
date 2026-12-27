@@ -13,6 +13,7 @@ import (
 
 // A leg that the writer holds is the writer's. The worker does not judge it again, whatever the chain shows.
 func TestTheWritersHoldsAreLeftAlone(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -39,6 +40,7 @@ func TestTheWritersHoldsAreLeftAlone(t *testing.T) {
 
 // Another entry stands on the account: everything about the leg is read from the chain again, once, and the leg is built anew.
 func TestSecondReading(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()

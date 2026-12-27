@@ -52,6 +52,7 @@ func (w *world) within(x *Worker, l store.Leg, passes int, pause time.Duration) 
 
 // A node says once that its newest block is one that will never be, and no node keeps old states.
 func TestFalseNewestBlock(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.set(w.pruned())
 	w.without()
@@ -70,6 +71,7 @@ func TestFalseNewestBlock(t *testing.T) {
 // On Adiri nobody contradicts the node. The block that it made up is forgotten when the chain has another one of that number, or after some hours when
 // the chain does not come so far.
 func TestFalseNewestBlockOfTheOnlyNode(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		ahead  uint64
 		pause  time.Duration
@@ -108,6 +110,7 @@ func TestFalseNewestBlockOfTheOnlyNode(t *testing.T) {
 
 // One of three nodes always gives a newest block that is not on the chain, and no node keeps old states.
 func TestNewestBlockOfALiar(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	w.s.Mine(cfdcEnd-1, 0)
@@ -133,6 +136,7 @@ func TestNewestBlockOfALiar(t *testing.T) {
 
 // The first node gives a trace in which nothing is, the others the right one. Both what a trace is for, a hop and the salt of a CONTROL, are found.
 func TestTraceOfALiar(t *testing.T) {
+	t.Parallel()
 	empty := func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
 		if m == "debug_traceTransaction" {
 			return json.RawMessage(`{"to":"0x0000000000000000000000000000000000000001","input":"0x"}`), nil
@@ -167,6 +171,7 @@ func TestTraceOfALiar(t *testing.T) {
 
 // The one node of Adiri shows a newest final block once that nobody signed for. A leg of another kernel, whose anchors are the same, has its answer.
 func TestForgedFinalBlockLeavesNoCursor(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001}, when{0, 1796890002})
 	x.Chains[base] = x.Chains[chain.Adiri]
 	w.com.refuses, w.com.to = isForged, w.blockOf(simchain.RunCfdc)
@@ -187,6 +192,7 @@ func TestForgedFinalBlockLeavesNoCursor(t *testing.T) {
 
 // A node that hangs is asked no more after the first time, and a round that had too little time is gone on with, not begun again.
 func TestHangingNodeIsLeft(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	w.s.Mine(cfdcEnd-1, 0)
@@ -210,6 +216,7 @@ func TestHangingNodeIsLeft(t *testing.T) {
 }
 
 func TestRoundGoesOn(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	w.s.Mine(cfdcEnd-1, 0)
@@ -246,6 +253,7 @@ func TestRoundGoesOn(t *testing.T) {
 
 // What a round left behind is used once. If it was wrong, the look after that reads all of it again.
 func TestBegunIsUsedOnce(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -266,6 +274,7 @@ func TestBegunIsUsedOnce(t *testing.T) {
 
 // A hiccup of long ago, that is over, does not make a new one last longer.
 func TestOldDoubtIsForgotten(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -303,6 +312,7 @@ func TestOldDoubtIsForgotten(t *testing.T) {
 // A leg that is held for good, and an outage of a minute every 20 hours: nobody is called for those. When the leg is finished nothing of its
 // troubles stays.
 func TestShortTroublesAreOver(t *testing.T) {
+	t.Parallel()
 	w := wrapped(t)
 	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
 	heard := alarms(x)
@@ -336,6 +346,7 @@ func TestShortTroublesAreOver(t *testing.T) {
 // A CONTROL whose transaction has a payload too many still shows its salt there: the hash proves the bytes. The same transaction as a leg has no
 // evidence that a verifier would take, and is held under a name of its own.
 func TestPayloadTooMany(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -366,6 +377,7 @@ func TestPayloadTooMany(t *testing.T) {
 
 // On Adiri the node alone says that a leg ran. The customer hears of it at once, and the outcome only when the committee has signed.
 func TestFinalOnlyWithTheCertificate(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
 	x.Chains[base] = x.Chains[chain.Adiri]
 	run, l := w.blockOf(simchain.RunCfdc), w.leg(cfdc, cfdcTime)

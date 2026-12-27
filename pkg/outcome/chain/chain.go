@@ -64,8 +64,16 @@ type node struct {
 	pace     *pace
 }
 
-func (c *Chain) node(r *rpc.Client) *node {
-	return &c.nodes[slices.IndexFunc(c.nodes, func(n node) bool { return n.rpc == r })]
+func (c *Chain) node(r *rpc.Client) *node { return &c.nodes[c.number(r)] }
+
+// number is its place among the nodes. None is copied for it: another question may just learn how many blocks of logs one gives.
+func (c *Chain) number(r *rpc.Client) int {
+	for i := range c.nodes {
+		if c.nodes[i].rpc == r {
+			return i
+		}
+	}
+	return -1
 }
 
 // ahead is how many blocks a chain makes in three hours: so far its newest block may lie before the final one. It stands here because a node that
@@ -84,7 +92,7 @@ type Chain struct {
 
 // readTimeout bounds one question to one node, retries included. patience is how long the nodes that are asked first have for themselves.
 const (
-	readTimeout = 45 * time.Second
+	readTimeout = 45 * time.Second * slow
 	patience    = 3 * time.Second
 )
 
@@ -199,6 +207,11 @@ func (c *Chain) CheckPin(ctx context.Context) error {
 // do not hold it up: after a while all are asked, and the first answers are enough; the next questions begin behind the node that took long. err tells
 // of the nodes that gave none.
 func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Context, *rpc.Client) (T, error), fits func(T) error) ([]T, error) {
+	return askFrom(ctx, c, int(c.turn.Load()), need, read, fits)
+}
+
+// askFrom is ask, beginning with the node `first`.
+func askFrom[T any](ctx context.Context, c *Chain, first, need int, read func(context.Context, *rpc.Client) (T, error), fits func(T) error) ([]T, error) {
 	type answer struct {
 		i   int
 		v   T
@@ -207,7 +220,7 @@ func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Conte
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ch, begun := make(chan answer, len(c.nodes)), make(chan struct{}, len(c.nodes))
-	asked, first := 0, int(c.turn.Load())
+	asked := 0
 	more := func(n int) {
 		for ; n > 0 && asked < len(c.nodes); n-- {
 			i := (first + asked) % len(c.nodes)
