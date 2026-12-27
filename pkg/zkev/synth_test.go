@@ -645,6 +645,8 @@ func TestVersion5(t *testing.T) {
 		{"control-without-results", Verified, "", five(ranControl, func(x *v5Case) { x.role, x.flags = roleControl, 12 }), true},
 		{"control-with-unread-fields", Verified, "", five(ranControl, func(x *v5Case) { x.role, x.flags = roleControl, 45 }), true},
 		{"control-under-new-rules", Verified, "", five(ranControl, func(x *v5Case) { x.role, x.rules = roleControl, 11 }), true},
+		{"control-under-low-rules", Refused, "executor_version", five(ranControl, func(x *v5Case) { x.role, x.rules = roleControl, 9|1<<16 }), false},
+		{"control-under-wide-rules", Refused, "executor_version", five(ranControl, func(x *v5Case) { x.role, x.rules = roleControl, 1<<32|131081 }), false},
 		{"control-under-no-rules", Verified, "", five(ranControl, func(x *v5Case) { x.role, x.rules = roleControl, 0 }), true},
 
 		// With a direct call nothing but the proofs is wrong in the first one: nobody can make a true one here.

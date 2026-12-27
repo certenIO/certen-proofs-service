@@ -428,3 +428,23 @@ func TestRunOfAnother(t *testing.T) {
 		}, Refused, "after_tx_unproven"},
 	})
 }
+
+// TestProvenAndOpen: a proven intent whose outcome is not shown does not meet the requirement "proven".
+func TestProvenAndOpen(t *testing.T) {
+	for _, open := range []bool{false, true} {
+		s := baseFile(t, "not-executed-window-cfdc0555")
+		if open {
+			s.file["additions"] = []any{}
+		}
+		a := s.verify(t, Options{Require: []string{"proven"}})
+		met := true
+		for _, c := range a.Checks {
+			if c.ID == "require" && c.Reason != nil {
+				met = *c.Reason != "not_proven"
+			}
+		}
+		if met == open || (a.Verdict == Verified) == open {
+			t.Errorf("open %v: %s %s, met %v", open, a.Verdict, a.ReasonName(), met)
+		}
+	}
+}
