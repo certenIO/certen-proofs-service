@@ -171,6 +171,7 @@ type pass struct {
 	kernelLog []logged
 	events    []logged             // the kernel's and the proofs of this leg
 	controls  map[string]rules.Log // what each CONTROL's own receipt says
+	sections  []types.Log          // of batches, that the anchors took
 	sources   []common.Address     // whose logs the answer is made of
 	walked    uint64               // up to this block the header walk has read the logs of the anchors for version 5
 	short     error                // an epoch of the chain that was too short
@@ -387,6 +388,11 @@ func (p *pass) judge(ctx context.Context) error {
 		return err
 	}
 	logs = append(logs, more...)
+	for _, l := range logs {
+		if l.Address != p.kernel && len(l.Topics) == 2 && l.Topics[0] == sectionAccepted {
+			p.sections = append(p.sections, l)
+		}
+	}
 	p.events = append(slices.Clone(p.kernelLog), proofs(slices.DeleteFunc(logs, func(l types.Log) bool { return l.Address == p.kernel }), p.leg.TxHash)...)
 	slices.SortStableFunc(p.events, func(a, b logged) int {
 		if a.before(b.log) {
@@ -748,7 +754,7 @@ func (p *pass) toShow(c rules.Core, rel release.Release, proven string) (map[com
 			continue
 		}
 		rows = append(rows, r)
-		record, a := recordSlots(common.HexToHash(p.leg.TxHash), 0, 4), common.HexToAddress(r.Anchor)
+		record, a := anchorRecord(r, p.leg.TxHash), common.HexToAddress(r.Anchor)
 		if r.Adapter == proven {
 			want[a] = append(want[a], record...)
 			break
@@ -803,7 +809,7 @@ func (p *pass) early(ctx context.Context) {
 			if _, ok := want[a]; ok || !p.knows(row.Adapter) { // the anchor of another verifier may not exist yet
 				continue
 			}
-			want[a] = recordSlots(common.HexToHash(p.leg.TxHash), 0, 4)
+			want[a] = anchorRecord(row, p.leg.TxHash)
 			i := slices.IndexFunc(p.events, func(e logged) bool { return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor })
 			if i < 0 {
 				continue
