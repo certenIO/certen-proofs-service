@@ -17,3 +17,6 @@ pkg/outcome/finality/testdata/* -text
 tools/gateway-replay/run.sh text eol=lf
 .github/scripts/capture-gaps-test.sh text eol=lf
 web/proof-explorer/test/proxy.test.sh text eol=lf
+# The release list and the keys are pinned by SHA-256, and the vectors are an archive.
+pkg/zkev/*.json -text
+pkg/zkev/testdata/** -text
