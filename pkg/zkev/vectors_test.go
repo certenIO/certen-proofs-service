@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"testing/fstest"
 )
 
 var roomVectors = sync.OnceValues(func() ([]VectorResult, error) {
@@ -19,7 +20,23 @@ var roomVectors = sync.OnceValues(func() ([]VectorResult, error) {
 	return RunVectors(folder, nil)
 })
 
-func roomFolder() (fs.FS, error) { return zip.OpenReader("testdata/vectors.zip") }
+// roomFolder is the archive of the vectors, unpacked once.
+var roomFolder = sync.OnceValues(func() (fs.FS, error) {
+	z, err := zip.OpenReader("testdata/vectors.zip")
+	if err != nil {
+		return nil, err
+	}
+	defer z.Close()
+	out := fstest.MapFS{}
+	for _, f := range z.File {
+		b, err := fs.ReadFile(z, f.Name)
+		if err != nil {
+			return nil, err
+		}
+		out[f.Name] = &fstest.MapFile{Data: b}
+	}
+	return out, nil
+})
 
 // tree gives a value as encoding/json reads it, for comparison.
 func tree(v any) (out any) {

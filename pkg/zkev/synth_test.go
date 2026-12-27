@@ -183,6 +183,17 @@ func sortedNodes(nodes [][]byte) []string {
 
 // withRoots puts other roots into a header. An empty word leaves the old one.
 func withRoots(header string, state, txs, receipts word) string {
+	fields := map[int]any{}
+	for i, w := range map[int]word{3: state, 4: txs, 5: receipts} {
+		if !isZero(w) {
+			fields[i] = w[:]
+		}
+	}
+	return withFields(header, fields)
+}
+
+// withFields puts other fields into a header.
+func withFields(header string, fields map[int]any) string {
 	it, err := rlpWhole(unhex(header))
 	if err != nil {
 		panic(err)
@@ -190,11 +201,10 @@ func withRoots(header string, state, txs, receipts word) string {
 	f, _ := rlpFields(it, 15, 32)
 	var out rlpList
 	for i, x := range f {
-		w := map[int]word{3: state, 4: txs, 5: receipts}[i]
-		if isZero(w) {
-			out = append(out, rlpRaw(x.raw))
+		if v, there := fields[i]; there {
+			out = append(out, v)
 		} else {
-			out = append(out, w[:])
+			out = append(out, rlpRaw(x.raw))
 		}
 	}
 	return hexOf(enc(out))
@@ -280,14 +290,24 @@ type v5Case struct {
 	ledger     word // height of the ledger header; zero: the one of the base header
 	extra      int  // data words more in the second log
 	otherTopic bool
+	otherTx    bool                               // the second log names another transaction
 	direct     func(words []word, chains *[]word) // a direct call, whose words a test can change
 	record     func(slots *[4]word)
-	kernelRole string
+	light      func(slots map[word]word, height uint64)
+	twin       bool   // a row before the named one: the other adapter of the kernel, with the same anchor
+	twinProof  bool   // and its first proof there, in the block after D, whose state is shown
+	time       uint64 // of the base header, and the T of the core; 0: the one of the base
 }
 
 func newV5(base string) *v5Case {
 	return &v5Case{base: base, role: rolePayments, rules: 131081, flags: 13, first: 1, minHeight: 1}
 }
+
+// The second verifier of the kernel in the bases of cfdc0555.
+const (
+	twinAdapter = "0x4d0dc67c91b1f2f997eb96f956a846d6af147259"
+	twinCode    = "0x21bac8043f23fac3a0a81007e367ac7b177f7d953e32b40ad1dce624695c7634"
+)
 
 type synthFile struct {
 	file   object // zkev-file/1
@@ -320,9 +340,20 @@ func (x *v5Case) build(t testing.TB) *synthFile {
 	row["statementVersion"], row["role"], row["minHeaderHeight"] = 5, x.role, dec(x.minHeight)
 	row["rules"] = []any{object{"level": 2, "version": 9}, object{"level": 0, "version": 10}}
 	row["intentProgramA"], row["intentProgramB"] = "0x"+strings.Repeat("01", 32), "0x"+strings.Repeat("02", 32)
+	if x.time > 0 {
+		c["leg"].(object)["time"] = dec(x.time)
+	}
 	point := row["checkpoint"].(object)
 	point["height"], point["timeSeconds"] = dec(height), at(c, "leg", "time")
 	rel["deployments"] = []any{row}
+	if x.twin {
+		other := object{}
+		for k, v := range row {
+			other[k] = v
+		}
+		other["adapter"], other["adapterCodeHash"] = twinAdapter, twinCode
+		rel["deployments"] = []any{other, row}
+	}
 	releases["releases"] = []any{rel}
 	list, err := ParseReleaseList(canonicalBytes(t, releases))
 	if err != nil {
@@ -358,11 +389,25 @@ func (x *v5Case) build(t testing.TB) *synthFile {
 	if x.otherTopic {
 		name = topicIntentLedgerHeaders
 	}
-	logs := []synthLog{{anchor, old.topics, data}, {anchor, []word{name, old.topics[1]}, second}}
+	of := old.topics[1]
+	if x.otherTx {
+		of[0] ^= 1
+	}
+	logs := []synthLog{{anchor, old.topics, data}, {anchor, []word{name, of}, second}}
 	authorization["event"] = synthInclusion(headerText(at(authorization, "event", "header")), tx, logs, 0)
 
 	if state, ok := lastOf(root["additions"]).(object); ok && state["kind"] == "state" {
 		x.state(t, root, state, row, old, ledger)
+		if x.twinProof {
+			d := headerText(at(c, "outcome", "block"))
+			b, err := parseHeader(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			event := synthInclusion(withFields(d, map[int]any{0: b.hash[:], 8: trimmed(wordOf(b.number + 1))})[2:], tx, logs, 0)
+			state["block"] = event["header"]
+			state["later"].(object)["proofs"] = []any{object{"adapter": twinAdapter, "event": event}}
+		}
 	}
 	return &synthFile{file: root, list: list, height: height}
 }
@@ -494,6 +539,9 @@ func (x *v5Case) state(t testing.TB, root, state, row object, old *logEntry, led
 		clientSlot(h, 1): unhexWord(headerText(point["nextValsHash"])),
 		clientSlot(h, 2): when,
 	}}
+	if x.light != nil {
+		x.light(l.slots, h)
+	}
 	stateRoot, list := synthState(map[address]synthAccount{kernel: k, unhexAddress(headerText(row["anchor"])): a,
 		unhexAddress(headerText(row["lightClient"])): l})
 	block := withRoots(headerText(state["block"]), stateRoot, word{}, word{})
@@ -504,12 +552,7 @@ func (x *v5Case) state(t testing.TB, root, state, row object, old *logEntry, led
 // bytes gives the file, with the hash of its core in each addition that names one.
 func (s *synthFile) bytes(t testing.TB) []byte {
 	t.Helper()
-	h := sha(canonicalBytes(t, s.file["core"]))
-	for _, a := range s.file["additions"].([]any) {
-		if a := a.(object); a["core"] != nil {
-			a["core"] = hexOf(h[:])
-		}
-	}
+	s.fixCores(t)
 	return canonicalBytes(t, s.file)
 }
 
@@ -581,6 +624,7 @@ func TestVersion5(t *testing.T) {
 		{"ran-later-proof", Verified, "", five(ranWrapped, func(x *v5Case) { x.first = 0 }), false},
 		{"first-is-no-bool", Refused, "intent_proven_log", five(ranWrapped, func(x *v5Case) { x.first = 2 }), false},
 		{"second-log-longer", Refused, "intent_proven_log", five(ranWrapped, func(x *v5Case) { x.extra = 1 }), false},
+		{"second-log-of-another-transaction", Refused, "intent_proven_log", five(ranWrapped, func(x *v5Case) { x.otherTx = true }), false},
 		{"second-log-of-version-4", Refused, "intent_proven_log", five(ranWrapped, func(x *v5Case) { x.otherTopic = true }), false},
 		{"low-header", Refused, "header_height", five(ranWrapped, func(x *v5Case) { x.minHeight = 1 << 40 }), false},
 		{"wide-ledger", Refused, "header_height", five(ranWrapped, func(x *v5Case) { x.ledger = word{23: 1, 31: 1} }), false},
@@ -669,6 +713,35 @@ func TestVersion5(t *testing.T) {
 		{"did-not-run-entry", Refused, "anchor_record", five(didNotRun, func(x *v5Case) {
 			x.record = func(s *[4]word) { s[1][0] ^= 1 }
 		}), false},
+		{"did-not-run-height", Refused, "anchor_record", five(didNotRun, func(x *v5Case) {
+			x.record = func(s *[4]word) { s[3][31] ^= 1 }
+		}), false},
+		{"did-not-run-word-10", Refused, "anchor_record", five(didNotRun, func(x *v5Case) {
+			x.record = func(s *[4]word) { s[3][16] ^= 1 }
+		}), false},
+		{"did-not-run-account", Refused, "anchor_record", five(didNotRun, func(x *v5Case) {
+			x.record = func(s *[4]word) { s[0][0] ^= 1 }
+		}), false},
+		{"did-not-run-account-id", Refused, "anchor_record", five(didNotRun, func(x *v5Case) {
+			x.record = func(s *[4]word) { s[2][0] ^= 1 }
+		}), false},
+		{"did-not-run-no-header", Refused, "header_anchored", five(didNotRun, func(x *v5Case) {
+			x.light = func(s map[word]word, h uint64) { s[clientSlot(h, 0)] = word{} }
+		}), false},
+		{"did-not-run-other-header", Refused, "header_fork", five(didNotRun, func(x *v5Case) {
+			x.light = func(s map[word]word, h uint64) { s[clientSlot(h, 0)] = word{1} }
+		}), false},
+		{"did-not-run-other-validators", Refused, "header_fork", five(didNotRun, func(x *v5Case) {
+			x.light = func(s map[word]word, h uint64) { s[clientSlot(h, 1)] = word{1} }
+		}), false},
+		{"did-not-run-other-time", Refused, "header_fork", five(didNotRun, func(x *v5Case) {
+			x.light = func(s map[word]word, h uint64) { s[clientSlot(h, 2)] = word{31: 1} }
+		}), false},
+		{"twin-row", Refused, "proof_event_missing", five(didNotRun, func(x *v5Case) { x.twin = true }), false},
+		{"twin-row-with-its-proof", Refused, "canonical_choice", five(didNotRun, func(x *v5Case) { x.twin, x.twinProof = true, true }), false},
+		{"twin-row-with-a-later-proof", Refused, "state_events", five(didNotRun, func(x *v5Case) {
+			x.twin, x.twinProof, x.first = true, true, 0
+		}), false},
 		{"did-not-run-unused-bytes", Verified, "", five(didNotRun, func(x *v5Case) {
 			x.record = func(s *[4]word) { s[3][0] = 9 }
 		}), false},
@@ -748,5 +821,35 @@ func TestRecordRules(t *testing.T) {
 				t.Errorf("record %v, later %v: got %v", p, ev, got)
 			}
 		}
+	}
+}
+
+// TestTwinRow: a row before the named one with the same anchor, when the record of the anchor is not shown.
+func TestTwinRow(t *testing.T) {
+	without := func(keep func(node string) bool, noState bool) *Answer {
+		x := newV5(didNotRun)
+		x.twin = true
+		mark := word{0: 0xab, 7: 1}
+		x.record = func(s *[4]word) { copy(s[3][:7], mark[:7]) }
+		s := x.build(t)
+		all := s.file["additions"].([]any)
+		state := all[len(all)-1].(object)
+		var nodes []string
+		for _, n := range state["nodes"].([]string) {
+			if keep(n) {
+				nodes = append(nodes, n)
+			}
+		}
+		if state["nodes"] = nodes; noState {
+			s.file["additions"] = all[:len(all)-1]
+		}
+		return s.verify(t, Options{})
+	}
+	packed := "ab00000000000001"
+	if a := without(func(n string) bool { return !strings.Contains(n, packed) }, false); a.ReasonName() != "canonical_choice" {
+		t.Errorf("without the record: %s", a.ReasonName())
+	}
+	if a := without(func(string) bool { return true }, true); a.ReasonName() != "canonical_choice" {
+		t.Errorf("without a state: %s", a.ReasonName())
 	}
 }

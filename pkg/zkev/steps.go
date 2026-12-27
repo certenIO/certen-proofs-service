@@ -57,7 +57,7 @@ type stepWalk struct {
 	hopOrder  []hopKey
 	miss      func(name, detail string)
 	parsed    map[word][]*step
-	verified  map[*step]bool
+	verified  map[stepAt]bool
 	reached   map[uint64]header
 	updates   map[uint64]header
 	gap       bool // a segment file is missing
@@ -65,7 +65,7 @@ type stepWalk struct {
 }
 
 func newStepWalk(row *stepRow) *stepWalk {
-	return &stepWalk{row: row, hops: map[hopKey]*hopFile{}, parsed: map[word][]*step{}, verified: map[*step]bool{},
+	return &stepWalk{row: row, hops: map[hopKey]*hopFile{}, parsed: map[word][]*step{}, verified: map[stepAt]bool{},
 		reached: map[uint64]header{}, updates: map[uint64]header{}, usedSteps: map[word]bool{}}
 }
 
@@ -73,6 +73,12 @@ func (w *stepWalk) addHop(from, to uint64, steps []*step) {
 	k := hopKey{from, to}
 	w.hops[k] = &hopFile{steps: steps}
 	w.hopOrder = append(w.hopOrder, k)
+}
+
+// stepAt is a step where a path stands. Two paths can share a segment and come to it with other headers.
+type stepAt struct {
+	step *step
+	from header
 }
 
 func later(a, b header) bool {
@@ -126,7 +132,7 @@ func (w *stepWalk) direct(s *step, from header, backfill bool) (header, error) {
 			return to, stepStatement("a step has another number of items than it may have")
 		}
 	}
-	if w.verified[s] {
+	if w.verified[stepAt{s, from}] {
 		return to, nil
 	}
 	pair := proofPair{publicValues: pv, programA: s.programA, programB: s.programB}
@@ -139,7 +145,7 @@ func (w *stepWalk) direct(s *step, from header, backfill bool) (header, error) {
 	if err := pair.verify(); err != nil {
 		return to, err
 	}
-	w.verified[s] = true
+	w.verified[stepAt{s, from}] = true
 	return to, nil
 }
 
@@ -155,7 +161,7 @@ func (w *stepWalk) wrapped(s *step, from header) (header, error) {
 	if to.height <= from.height || !later(to, from) {
 		return to, stepStatement("a wrapped step does not lead to a higher and later header")
 	}
-	if w.verified[s] {
+	if w.verified[stepAt{s, from}] {
 		return to, nil
 	}
 	shown, err := w.records.at(to.height)
@@ -190,7 +196,7 @@ func (w *stepWalk) wrapped(s *step, from header) (header, error) {
 			return to, fail("step_hop", "the proofs of a hop end at another header than the step states")
 		}
 	}
-	w.verified[s] = true
+	w.verified[stepAt{s, from}] = true
 	return to, nil
 }
 

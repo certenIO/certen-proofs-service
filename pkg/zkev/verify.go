@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -257,8 +258,8 @@ func (v *verifier) proven() bool { return v.c.status == statusProven }
 
 // checkAdditions is step 2 of section 8.
 func (v *verifier) checkAdditions() error {
-	if v.f.unknown != "" {
-		return fail("addition_unknown", "this version knows no addition of the kind "+v.f.unknown)
+	if v.f.unknown != nil {
+		return fail("addition_unknown", "this version knows no addition of the kind "+strconv.Quote(*v.f.unknown))
 	}
 	for _, a := range v.f.additions {
 		if a.core != nil && *a.core != v.c.hash {

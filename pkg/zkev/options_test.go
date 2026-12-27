@@ -2,6 +2,7 @@ package zkev
 
 import (
 	"encoding/json"
+	"math/big"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -286,14 +287,18 @@ func TestFinality(t *testing.T) {
 func TestCaller(t *testing.T) {
 	hash := slotKey(1)
 	for name, o := range map[string]Options{
-		"require":       {Require: []string{"signed"}},
-		"require-empty": {Require: []string{""}},
-		"block-hash":    {TrustedBlocks: []TrustedBlock{{"1", "0x01"}}},
-		"block-bare":    {TrustedBlocks: []TrustedBlock{{"1", hash[2:]}}},
-		"block-chain":   {TrustedBlocks: []TrustedBlock{{"0x1", hash}}},
-		"block-chain-0": {TrustedBlocks: []TrustedBlock{{"01", hash}}},
-		"slot":          {ExpectedState: []ExpectedSlot{{hash, hash, hash}}},
-		"slot-value":    {ExpectedState: []ExpectedSlot{{hash[:42], hash, "1"}}},
+		"require":          {Require: []string{"signed"}},
+		"require-empty":    {Require: []string{""}},
+		"block-hash":       {TrustedBlocks: []TrustedBlock{{"1", "0x01"}}},
+		"block-bare":       {TrustedBlocks: []TrustedBlock{{"1", hash[2:]}}},
+		"block-chain":      {TrustedBlocks: []TrustedBlock{{"0x1", hash}}},
+		"block-chain-0":    {TrustedBlocks: []TrustedBlock{{"01", hash}}},
+		"slot":             {ExpectedState: []ExpectedSlot{{hash, hash, hash}}},
+		"block-chain-wide": {TrustedBlocks: []TrustedBlock{{new(big.Int).Lsh(big.NewInt(1), 256).String(), hash}}},
+		"block-chain-less": {TrustedBlocks: []TrustedBlock{{"-1", hash}}},
+		"block-hash-1x":    {TrustedBlocks: []TrustedBlock{{"1", "1x" + hash[2:]}}},
+		"slot-slot":        {ExpectedState: []ExpectedSlot{{hash[:42], "0x01", hash}}},
+		"slot-value":       {ExpectedState: []ExpectedSlot{{hash[:42], hash, "1"}}},
 	} {
 		if a, err := Verify([]byte("{}"), o); err == nil {
 			t.Errorf("%s: got %s", name, a.Verdict)
@@ -437,11 +442,17 @@ func TestHostileSizes(t *testing.T) {
 			t.Errorf("%s: %v %v", name, a, err)
 			continue
 		}
+		if large := a.ReasonName() == "too_large"; large != (len(x) > maxFile) {
+			t.Errorf("%s: %s", name, a.ReasonName())
+		}
 		if d := time.Since(start); d > 20*time.Second {
 			t.Errorf("%s took %s", name, d)
 		} else {
 			t.Logf("%s: %s in %s", name, a.ReasonName(), d)
 		}
+	}
+	if _, err := ParseReleaseList(make([]byte, maxFile+1)); err == nil || !strings.Contains(err.Error(), "64 MiB") {
+		t.Errorf("a release list above the limit: %v", err)
 	}
 }
 

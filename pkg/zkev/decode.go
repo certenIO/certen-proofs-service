@@ -759,7 +759,7 @@ type segmentFile struct {
 type file struct {
 	core      *core
 	additions []*addition
-	unknown   string // the first kind that this version does not know
+	unknown   *string // the first kind that this version does not know
 	segments  []segmentFile
 }
 
@@ -881,8 +881,8 @@ func readAdditions(additions string, f *file) error {
 			}
 			order = a.order
 			f.additions = append(f.additions, a)
-		} else if f.unknown == "" {
-			f.unknown = kind
+		} else if f.unknown == nil {
+			f.unknown = &kind
 		}
 		if !first {
 			if kind < lastKind {
