@@ -483,7 +483,7 @@ func (b *Builder) attest(ctx context.Context, bp *Pins, leg finality.BlockRef, b
 			"latest_finalized_exec_number", exec.Number, "latest_finalized_slot", head.Slot, "observed_head_slot", headSlot), nil
 	}
 	// a leg too far below the newest head is proven under the oldest finalized head that still covers it
-	older, _, err := olderhead.For(ep, olderhead.Head{LC: lc, Fin: head, Number: exec.Number}, a.Number, a.Number, func(hash [32]byte) (uint64, error) {
+	older, fits, err := olderhead.For(ep, olderhead.Head{LC: lc, Fin: head, Number: exec.Number}, a.Number, a.Number, func(hash [32]byte) (uint64, error) {
 		h, err := b.L1.L1HeaderByHash(ctx, hash)
 		return h.Number, err
 	})
@@ -494,11 +494,15 @@ func (b *Builder) attest(ctx context.Context, bp *Pins, leg finality.BlockRef, b
 	if err != nil {
 		return nil, b.pending(have, "l1_state_unavailable", time.Time{}, "block", a.Number, "providers", b.Providers), nil
 	}
+	if !fits {
+		return nil, nil, finality.EvidenceTooLarge("l1Spine", exec.Number-a.Number+1, uint64(ep.MaxSpineHeaders))
+	}
 	spine := [][]byte{exec.Raw}
 	cur := exec
 	for cur.Number > a.Number {
-		cur, err = b.L1.L1HeaderByHash(ctx, cur.Parent)
-		if err != nil {
+		below := cur.Number - 1
+		// a source that answers with another block must not lead the walk round, nor one with a memory past the time that is given
+		if cur, err = b.L1.L1HeaderByHash(ctx, cur.Parent); err != nil || cur.Number != below || ctx.Err() != nil {
 			return nil, b.pending(have, "l1_state_unavailable", time.Time{}, "block", a.Number, "providers", b.Providers), nil
 		}
 		spine = append(spine, cur.Raw)

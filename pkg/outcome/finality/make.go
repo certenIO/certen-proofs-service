@@ -147,6 +147,9 @@ func (l *Library) Levels(id uint64) []lift.Level {
 	return out
 }
 
+// notOfHeaders: what these say of a leg stays, whatever is read again; such a leg must not empty the memory for all others at each try.
+var notOfHeaders = []string{"finality_evidence_too_large", "confirmation_path_unproven", "game_challenger_wins"}
+
 // spoiled: a proof of level 3, the only one with a chain of headers, was judged no, so what was read for it may be of blocks that were replaced. An error of a
 // node or of the time says nothing about what was read.
 func spoiled(ctx context.Context, level lift.Level, err error) bool {
@@ -154,7 +157,7 @@ func spoiled(ctx context.Context, level lift.Level, err error) bool {
 		return false
 	}
 	named, ok := lift.AsNamed(err)
-	return !ok || !strings.HasSuffix(named.Code, "_unavailable")
+	return !ok || !strings.HasSuffix(named.Code, "_unavailable") && !slices.Contains(notOfHeaders, named.Code)
 }
 
 // Judge is Maker's: the library's own verifier under the same pins.

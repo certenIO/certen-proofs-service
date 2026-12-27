@@ -196,6 +196,9 @@ func TestOnlyAJudgementEndsTheMemory(t *testing.T) {
 		{context.Background(), lift.LevelL1Posted, errors.New("header chain broken"), false},
 		{context.Background(), lift.LevelFinalized, nil, false},
 		{context.Background(), lift.LevelFinalized, lift.NewState("game_not_resolved"), true},
+		{context.Background(), lift.LevelFinalized, lift.NewState("finality_evidence_too_large"), false},
+		{context.Background(), lift.LevelFinalized, lift.NewState("confirmation_path_unproven"), false},
+		{context.Background(), lift.LevelFinalized, lift.NewState("game_challenger_wins"), false},
 	} {
 		if got := spoiled(x.ctx, x.level, x.err); got != x.want {
 			t.Errorf("level %d, %v: %v", x.level, x.err, got)
@@ -267,5 +270,45 @@ func TestOnlyItsOwnProofEndsAChainsMemory(t *testing.T) {
 	forget(base)
 	if read() != 1 {
 		t.Fatal("the headers of Base are still there")
+	}
+}
+
+// A header that was replaced, or that a node gave wrongly, must not hold up a leg until it is old: the block of a confirmation and the finalized head are asked
+// for at each attempt, and when they are others than those kept, nothing that was read stays.
+func TestAnotherBlockAtTheEndOfARangeEndsTheMemory(t *testing.T) {
+	node := &slowL1{slowL2: slowL2{left: 10_000}}
+	arb := &arbbuild.Prover{L1: node, L2: node}
+	remember([]any{arb}, time.Now)
+	ctx := context.Background()
+	all := func(from, to uint64, fork byte, asked int) {
+		t.Helper()
+		node.asked = 0
+		hs, err := arb.L1.Headers(ctx, from, to)
+		if err != nil || uint64(len(hs)) != to-from+1 || node.asked != asked {
+			t.Fatalf("%d headers, %v, %d asked for, not %d", len(hs), err, node.asked, asked)
+		}
+		for i, h := range hs {
+			if string(h) != fmt.Sprintf("%d/%d", from+uint64(i), fork) {
+				t.Fatalf("header %d is %q", from+uint64(i), h)
+			}
+		}
+	}
+	if _, err := arb.L2.Headers(ctx, 1, 100); err != nil {
+		t.Fatal(err)
+	}
+	all(1, 500, 0, 500)
+	all(1, 500, 0, 1)
+	node.fork = 1
+	all(300, 300, 1, 1) // the block of the confirmation alone
+	all(1, 500, 1, 499) // all but that one
+	node.fork = 2
+	all(1, 500, 2, 500) // the finalized head
+	node.asked = 0
+	if hs, err := arb.L2.Headers(ctx, 1, 100); err != nil || node.asked != 0 || string(hs[0]) != "1/0" {
+		t.Fatalf("the headers of Arbitrum itself went too: %v, %d asked for", err, node.asked)
+	}
+	node.left = 0
+	if hs, err := arb.L1.Headers(ctx, 1, 500); !errors.Is(err, errTime) || hs != nil {
+		t.Fatalf("a node that gives nothing: %d headers, %v", len(hs), err)
 	}
 }

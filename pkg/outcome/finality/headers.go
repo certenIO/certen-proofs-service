@@ -1,7 +1,9 @@
 package finality
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -117,7 +119,19 @@ type arbL1 struct {
 	*headerCache[uint64, []byte]
 }
 
+// The last header of a range is always asked for again. It is the finalized head, or the one block of a confirmation, and when it does not fit the proofs the
+// prover waits and says no error by which the memory would end: another block at that height now ends it here.
 func (a *arbL1) Headers(ctx context.Context, from, to uint64) ([][]byte, error) {
+	if to >= from {
+		last, err := a.L1.Headers(ctx, to, to)
+		if err != nil || len(last) != 1 {
+			return nil, errors.Join(err, errors.New("the last header of the range was not given"))
+		}
+		if kept, ok := a.get(to); ok && !bytes.Equal(kept, last[0]) {
+			a.forget()
+		}
+		a.put(to, last[0])
+	}
 	return inChunks(ctx, a.headerCache, a.L1.Headers, from, to, l1Chunk)
 }
 
