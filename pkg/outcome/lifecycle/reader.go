@@ -58,6 +58,11 @@ func (r *Reader) Payment(ctx context.Context, hash string) (*Payment, error) {
 // All are the worker's payments, the newest on Accumulate first.
 func (r *Reader) All(ctx context.Context) ([]Payment, error) { return r.read(ctx, nil) }
 
+// Newest are the transaction hashes of the payments that came last, at most n.
+func (r *Reader) Newest(ctx context.Context, n int) ([]string, error) {
+	return store.Newest(ctx, r.DB, n)
+}
+
 type row struct {
 	tx, kind       string
 	operators      int

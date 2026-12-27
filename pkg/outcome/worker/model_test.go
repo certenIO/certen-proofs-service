@@ -101,6 +101,7 @@ func model(bs []blk, kind uint8, legEpoch, after string, T, end uint64, adiri bo
 }
 
 func TestModel(t *testing.T) {
+	t.Parallel()
 	seen := map[string]int{}
 	bad := 0
 	for seed := range uint64(10_000) {

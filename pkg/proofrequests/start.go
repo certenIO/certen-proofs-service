@@ -51,7 +51,7 @@ func FromEnv(ctx context.Context, env func(string) string, repos *database.Repos
 	// A wrong table or login is told at the start and not by requests that wait for ever.
 	if _, err := payments.Legs(ctx, fmt.Sprintf("%064d", 0)); err != nil {
 		db.Close()
-		return nil, nil, fmt.Errorf("PROOF_REQUESTS=on: %w", err)
+		return nil, nil, fmt.Errorf("PROOF_REQUESTS=on: OUTCOME_DATABASE_URL: %w", err)
 	}
 	return f, payments, nil
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/startcheck"
 )
 
 // message is the body of POST /internal/v1/kernel/status. The leg stands in it whole, because the gateway may never have heard of it.
@@ -205,6 +206,27 @@ func Payments(gateway, secret string) (func(context.Context) (*http.Response, er
 		sign(q, []byte(secret), payments, nil)
 		return c.Do(q)
 	}, nil
+}
+
+// Known is startcheck.Wrong when the gateway does not take the credential. It asks for the list of open payments, which is there for the credential OUTCOME alone.
+func Known(ctx context.Context, gateway, secret string) error {
+	ask, err := Payments(gateway, secret)
+	if err != nil {
+		return err
+	}
+	a, err := ask(ctx)
+	if err != nil {
+		return err
+	}
+	said, _ := io.ReadAll(io.LimitReader(a.Body, 4096))
+	a.Body.Close()
+	switch {
+	case a.StatusCode == http.StatusUnauthorized && bytes.Contains(said, []byte("signature-mismatch")):
+		return startcheck.Wrong("it is not the secret that the gateway has for the outcome worker")
+	case a.StatusCode != http.StatusOK && a.StatusCode != http.StatusNotFound: // a clock that is off, a gateway without the secret, one that is starting
+		return fmt.Errorf("the gateway answers %d", a.StatusCode)
+	}
+	return nil
 }
 
 // Run sends what there is, and looks again after a while, until ctx ends.

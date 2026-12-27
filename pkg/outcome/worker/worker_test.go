@@ -166,6 +166,7 @@ func wantHold(t *testing.T, s store.State, name string) {
 
 // Every leg of the history that ran, and one that could not run any more.
 func TestHistory(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	proof := w.s.Until(simchain.ProveCfdc, true)
 	run := w.s.Until(simchain.RunCfdc, true)
@@ -224,6 +225,7 @@ func (w *world) without() {
 // The deadline is the last second in which the leg can run. A run in it or one second before counts; one second later nobody can send it, and the
 // block that shows that decides.
 func TestDeadline(t *testing.T) {
+	t.Parallel()
 	for name, at := range map[string]uint64{"one second before": cfdcEnd - 1, "in the last second": cfdcEnd} {
 		t.Run(name, func(t *testing.T) {
 			w := start(t)

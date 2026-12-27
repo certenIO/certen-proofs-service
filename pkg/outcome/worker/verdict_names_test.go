@@ -7,6 +7,7 @@ import (
 
 // encoding/json takes U+017F for an s and U+212A for a k: a name written with one is the same name, and does not stand beside it.
 func TestANameInOtherLettersIsTheSameName(t *testing.T) {
+	t.Parallel()
 	long, kelvin := string(rune(0x17F)), string(rune(0x212A))
 	for _, line := range []string{`{"effects":"a","effect` + long + `":"b"}`, `{"more":{"key":1,"` + kelvin + `ey":2}}`, `{"more":[{"S":1,"` + long + `":2}]}`, `{"effects":"a","EFFECTS":"b"}`} {
 		var a verdict

@@ -57,6 +57,7 @@ type Chain struct {
 	vain       map[string]vain           // and such searches with a trace
 	said       map[string]said           // the troubles of the chain, its legs and light clients that are in the log
 	last       store.Key                 // the leg that was looked at last
+	fitting    map[string]bool           // the rows for version 5 whose contracts say the same, see stated
 	final      uint64
 	finalTime  uint64
 	watched    time.Time            // when finality was looked at last
@@ -125,7 +126,8 @@ type Worker struct {
 	// details are what the report adds to some troubles, by subject and kind. After a start they come with the next look.
 	details sync.Map
 
-	probes  sync.Map         // uint64, the chain: Probe
+	probes  sync.Map         // probeOf: Probe
+	minute  time.Duration    // see probeMinute; 0: a minute
 	losing  sync.Map         // block hash: when its state was first said to be gone, see confirmed
 	proving sync.Mutex       // one proof of slots is kept at a time
 	keeping sync.Mutex       // one answer about approvers is kept at a time
@@ -499,6 +501,15 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 		}
 		if err != nil {
 			return err
+		}
+	}
+	for _, d := range rel.On(p.leg.ChainID) {
+		if d.V5() && p.knows(d.Adapter) {
+			if against, err := p.chain.stated(ctx, d); err != nil {
+				return err
+			} else if against != "" {
+				return held(rowContradicted, "%s", against)
+			}
 		}
 	}
 	p.rests = append(p.rests, at)

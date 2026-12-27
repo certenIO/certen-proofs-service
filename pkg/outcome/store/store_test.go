@@ -127,6 +127,49 @@ func TestPostgres(t *testing.T) {
 	}
 	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 77")
 	// A database that has all but the list of the files that are given: those with finality that it has are put on it.
+	// A database of the version before this one: it takes the three newest tables, with the worker's grants, and keeps the row that it has.
+	do("DROP TABLE kernel_unproven_slots; DROP TABLE kernel_early_slots; DROP TABLE kernel_named_slots")
+	do("INSERT INTO kernel_slot_proofs (evidence_sha256, sha256, addition) VALUES ('0x' || repeat('ab', 32), '0x' || encode(sha256('old'), 'hex'), 'old')")
+	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
+		t.Fatalf("a database without the named slots: %v", err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx, as); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := one.QueryRowContext(ctx, "SELECT convert_from(addition, 'UTF8') FROM kernel_slot_proofs WHERE evidence_sha256 = '0x' || repeat('ab', 32)").Scan(&phase); err != nil || phase != "old" {
+		t.Fatal("the proof that was kept before is not what it was: ", phase, err)
+	}
+	// The first tables for named slots had no operator, and not the third table: a database with them gets what it lacks, and its rows stay. Until then no worker starts on it.
+	do(`INSERT INTO kernel_named_slots (chain_id, kernel, kind, tx_hash, not_after, slots) VALUES (77, '0x' || repeat('ab', 20), 1, '0x' || repeat('cd', 32), 5, '{}')`)
+	do(`INSERT INTO kernel_early_slots (chain_id, kernel, kind, tx_hash, block_number, block_hash, state_root, nodes, operator)
+		VALUES (77, '0x' || repeat('ab', 20), 1, '0x' || repeat('cd', 32), 4, '0x' || repeat('01', 32), '0x' || repeat('02', 32), '[]', 'a')`)
+	for _, lost := range []string{"ALTER TABLE kernel_early_slots DROP COLUMN operator", "DROP TABLE kernel_unproven_slots", "ALTER TABLE kernel_early_slots DROP COLUMN operator; DROP TABLE kernel_unproven_slots"} {
+		do(lost)
+		if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
+			t.Errorf("after %s: %v", lost, err)
+		}
+		if err := store.Migrate(ctx, as); err != nil {
+			t.Fatal(lost, err)
+		}
+		q, err := open(login)
+		if err != nil {
+			t.Errorf("after %s and the migration: %v", lost, err)
+			continue
+		}
+		k := store.Key{ChainID: 77, Kernel: "0x" + strings.Repeat("ab", 20), Kind: 1, TxHash: "0x" + strings.Repeat("cd", 32)}
+		if e, err := q.EarlyAt(ctx, k, common.HexToHash("0x"+strings.Repeat("01", 32))); err != nil || e.Block != 4 || e.Operator == "" {
+			t.Errorf("after %s the kept proof is %+v %v", lost, e, err)
+		}
+		q.Close()
+		var may bool
+		if err := one.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2, 'UPDATE')", name, name+".kernel_unproven_slots").Scan(&may); err != nil || !may {
+			t.Errorf("after %s the worker may not write why: %v", lost, err)
+		}
+	}
+	do("DELETE FROM kernel_early_slots; DELETE FROM kernel_named_slots")
+	do("DELETE FROM kernel_slot_proofs")
 	do("DROP TABLE kernel_slot_proofs")
 	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
 		t.Fatalf("a database without the newest table: %v", err)
@@ -160,6 +203,8 @@ func TestPostgres(t *testing.T) {
 	conformance(t, p)
 	finals(t, p)
 	slotProofs(t, p)
+	earlySlots(t, p)
+	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 79")
 	said(t, p)
 	do("DELETE FROM kernel_file_approvers")
 	unanswered(t, p, func(d time.Duration) {
@@ -196,8 +241,21 @@ func TestPostgres(t *testing.T) {
 	do("DELETE FROM kernel_leg_outcomes WHERE chain_id = 78")
 	databaseRules(t, one)
 	waits(t, one, p)
-	if err := p.Alone(ctx); err != nil {
+	earlier, err := open(login)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := earlier.Alone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	earlier.Close() // and with it the lock, as soon as the server has seen the end
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if err = p.Alone(ctx); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal(err)
+		}
 	}
 	second, err := open(login)
 	if err != nil {

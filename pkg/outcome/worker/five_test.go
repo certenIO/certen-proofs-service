@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"math/big"
 	"slices"
 	"strings"
 	"testing"
@@ -63,8 +64,32 @@ func startFive(t *testing.T, proof, role string) *five {
 		two = []release.Row{row}
 	}
 	f.row = row
+	f.says(two...)
 	f.release(two)
 	return f
+}
+
+// says gives each row's adapter a code that says of itself what the row does, and takes everything.
+func (f *five) says(rows ...release.Row) {
+	for _, r := range rows {
+		f.s.Code(common.HexToAddress(r.Adapter), adapterCode(r))
+	}
+}
+
+// adapterCode answers 1, and to the questions of stated.go what an adapter for version 5 with this row answers.
+func adapterCode(r release.Row) []byte {
+	code := []byte{0x60, 1}
+	role := map[string]string{release.Payments: "ZKLC v5 adapter", release.ControlOnly: "ZKLC v5 control adapter"}[r.Role]
+	floor, _ := new(big.Int).SetString(r.MinHeaderHeight, 10)
+	for _, q := range []struct {
+		name string
+		v    *big.Int
+	}{{"ROLE()", new(big.Int).SetBytes(common.RightPadBytes([]byte(role), 32))}, {"ANCHOR()", common.HexToAddress(r.Anchor).Big()}, {"MIN_HEADER_HEIGHT()", floor}} {
+		code = append(append(code, 0x63), crypto.Keccak256([]byte(q.name))[:4]...)                               // if it is this question
+		code = append(code, 0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x14, 0x7f)                                            // then the word
+		code = append(append(code, common.BigToHash(new(big.Int).Sub(q.v, common.Big1)).Bytes()...), 0x02, 0x01) // less 1 is added to the 1
+	}
+	return append(code, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3)
 }
 
 // release writes the first release of the list again, whole and with a hash of its own, with these rows in place of the adapter's one.
@@ -129,12 +154,12 @@ func (f *five) run(at uint64, tx string) uint64 {
 func (f *five) adapter() {
 	f.t.Helper()
 	a := common.HexToAddress(f.row.Adapter)
-	f.s.Code(a, simchain.Accepts)
+	f.says(f.row)
 	done := false
 	for i := uint64(2); i < 6; i++ {
 		var v common.Hash
 		if f.s.Do(&v, "eth_getStorageAt", f.s.Kernel, slot(i), "latest"); common.BytesToAddress(v[12:]) == a {
-			f.s.Do(nil, "anvil_setStorageAt", f.s.Kernel, slot(i+4), crypto.Keccak256Hash(simchain.Accepts))
+			f.s.Do(nil, "anvil_setStorageAt", f.s.Kernel, slot(i+4), crypto.Keccak256Hash(adapterCode(f.row)))
 			done = true
 		}
 	}
@@ -182,6 +207,7 @@ func (f *five) file(x *Worker, s store.State, status string, proof uint64) *evid
 
 // The adapter for payments took the record from the first normal proof on, whichever that was.
 func TestFivePayment(t *testing.T) {
+	t.Parallel()
 	const at = 1796881705
 	for name, c := range map[string]struct {
 		proofs [][2]uint32 // rules and flags, all before the run
@@ -210,6 +236,7 @@ func TestFivePayment(t *testing.T) {
 
 // The adapter for a CONTROL took the record as it stood: what the last proof before the run made of it.
 func TestFiveControl(t *testing.T) {
+	t.Parallel()
 	const at = 1796885683
 	f := startFive(t, proveCff7, release.ControlOnly)
 	f.prove(at, level3, 32)
@@ -223,6 +250,7 @@ func TestFiveControl(t *testing.T) {
 
 // A leg that did not run: the proof is the first one, and the record may be what later ones made of it.
 func TestFiveNotRun(t *testing.T) {
+	t.Parallel()
 	const at = 1796881705
 	t.Run("proved in time", func(t *testing.T) {
 		f := startFive(t, simchain.ProveCfdc, release.Payments)
@@ -254,6 +282,7 @@ func TestFiveNotRun(t *testing.T) {
 
 // A release that says the wrong version of its anchor gives no evidence.
 func TestFiveWrongVersion(t *testing.T) {
+	t.Parallel()
 	f := startFive(t, simchain.ProveCfdc, release.Payments)
 	f.prove(1796881705, level2, 1)
 	f.run(1796882154, simchain.RunCfdc)
@@ -279,6 +308,7 @@ func (f *five) sayFour() {
 
 // A release that does not list the rules that its anchor lists is wrong, and the logs are not: they are not thrown away.
 func TestFiveRulesNotListed(t *testing.T) {
+	t.Parallel()
 	f := startFive(t, simchain.ProveCfdc, release.Payments)
 	f.prove(1796881705, level2, 1)
 	f.run(1796882154, simchain.RunCfdc)
@@ -297,6 +327,7 @@ func TestFiveRulesNotListed(t *testing.T) {
 
 // The only node of a chain leaves the second proof out of its logs. The header walk finds it, so the evidence is the same.
 func TestFiveHiddenChange(t *testing.T) {
+	t.Parallel()
 	const at = 1796885683
 	var said [2]store.State
 	for i, hide := range []bool{false, true} {
@@ -354,6 +385,7 @@ func TestFiveHiddenChange(t *testing.T) {
 
 // The release has a row that the kernel does not have, one with another anchor, and then the one that the leg was proven for, with the first one's anchor.
 func TestFiveRowBetween(t *testing.T) {
+	t.Parallel()
 	const at = 1796881705
 	f := startFive(t, simchain.ProveCfdc, release.Payments)
 	rows := f.list[0].On(base)
@@ -364,6 +396,7 @@ func TestFiveRowBetween(t *testing.T) {
 	other.Anchor, other.Role = hx(second[:]), release.Payments
 	other.AnchorCodeHash = f.s.Five(second, common.HexToAddress(has.LightClient), common.HexToAddress(has.VerifierA), common.HexToAddress(has.VerifierB), level2).Hex()
 	f.list[0].Deployments = []release.Row{not, other, has}
+	f.says(other)
 	first := f.prove(at, level2, 1)
 	f.s.Mine(cfdcEnd+1, 0)
 	tx := f.proof
@@ -382,6 +415,7 @@ func TestFiveRowBetween(t *testing.T) {
 
 // Three proofs of one leg in one block, through another contract: the third made the record that the adapter took.
 func TestFiveOneBlock(t *testing.T) {
+	t.Parallel()
 	const at = 1796881705
 	f := startFive(t, simchain.ProveCfdc, release.Payments)
 	via := common.Address{0xab}
@@ -404,6 +438,7 @@ func TestFiveOneBlock(t *testing.T) {
 
 // What later proofs can make of a record, and what they cannot.
 func TestMayBecome(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		was, now record
 		may      bool
@@ -428,6 +463,7 @@ func TestMayBecome(t *testing.T) {
 
 // A proof in the block of the run, but after it, is not what the adapter saw.
 func TestFiveSameBlock(t *testing.T) {
+	t.Parallel()
 	const at = 1796885683
 	f := startFive(t, proveCff7, release.ControlOnly)
 	before := f.prove(at, level3, 32)
@@ -453,6 +489,7 @@ func TestFiveSameBlock(t *testing.T) {
 
 // Nodes that leave the first proof out of their logs: the next one says itself that it is not the first, so there is no evidence with it.
 func TestFiveFirstHidden(t *testing.T) {
+	t.Parallel()
 	f := startFive(t, simchain.ProveCfdc, release.Payments)
 	first := f.prove(1796881705, level3, 32)
 	f.prove(1796881706, level2, 1)
@@ -473,6 +510,7 @@ func TestFiveFirstHidden(t *testing.T) {
 
 // What the adapter for payments takes.
 func TestNormal(t *testing.T) {
+	t.Parallel()
 	row := release.Row{Examined: []release.Rules{{Version: 9, Level: 2}}}
 	for r, want := range map[record]bool{{13, level2}: true, {12, level2}: false, {45, level2}: false, {13, level3}: false, {13, 0}: false} {
 		if r.normal(row) != want {

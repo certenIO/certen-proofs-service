@@ -125,8 +125,11 @@ npm run dev
 
 What an operator needs to know of the kernel payments stands at `/metrics` of the outcome worker, on its inner address `evidenceListen` (`:8092` in the examples), which is never
 published: `certen_outcome_*`, for legs by state and the age of the oldest open one, evidence files by finality level, the finality runner's last look at each chain, the days left of
-the finality pins, the writer's last entry, open claims and open corrections, and for each chain how its probe of the state proofs went, which is made at the start and then every six hours
-(`certen_outcome_state_proof_failures`, `certen_outcome_state_proof_checked_timestamp_seconds`). `certen_outcome_store_up 0` means that the numbers from the database are missing, and not that they
+the finality pins, the writer's last entry, open claims and open corrections, and for each chain how its two probes of the state proofs went, which are made at the start and then every six hours:
+`certen_outcome_new_state_proof_failures` at a new block, where the storage slots that a customer named with his payment are proven, and `certen_outcome_state_proof_failures` at a block as old as
+that of a final payment, which only a late question for slots needs (each with `.._checked_timestamp_seconds`). Most free nodes keep the second one red, and that harms nobody whose slots were named. When a
+payment under way needs what two probes in a row did not get, the worker raises an alarm. `certen_outcome_legs_without_early_slots` counts the legs whose slots could not be proven while their block was
+new, by the reason. `certen_outcome_store_up 0` means that the numbers from the database are missing, and not that they
 are zero. Without `evidenceListen` the worker gives none.
 
 The proof explorer shows a kernel payment at `/kernel/<intent id or transaction hash>`. In compose its nginx passes only the three questions of that page on to the proofs service
@@ -172,6 +175,18 @@ values come from `.env`; then `docker compose up -d proof-service`.
 | `IDENTITY_ACCUMULATE_NODES` | `'[{"operator":"one","api":"https://one.example/v3"},{"operator":"two","api":"https://two.example/v3"}]'` | The nodes that say whether a key is on an identity's page, of two operators at least. Set together with `IDENTITY_DATABASE_URL` or not at all. In `.env` in single quotes |
 | `IDENTITY_ONE_OPERATOR_NETWORK` | `DevNet` | Only on a test network that one operator runs: the name that its nodes give (Kermit gives `DevNet`). Then nodes of one operator are enough. Refused for the main network |
 
+| `ACCUM_GENESIS` | `5cd146ba4ba40712ab002936d29ef213a7e2ff4ebc0b5ec4183b1ae8af00d5ff` | The Accumulate network of this service: the first entry of the chain `bpt` of `acc://dn.acme/ledger`, 64 hex digits. Empty is Kermit. The service does not start when a node of `IDENTITY_ACCUMULATE_NODES` is of another network, or when that network knows none of the newest records of a database |
+| `DATABASE_FROM_BEFORE_RESET` | the value of `ACCUM_GENESIS` | Only after a reset of the network, when the databases with the records of before are kept: then the service does not ask the new network for them |
+
+**Before a deploy**, with the settings of the new version: `docker compose run --rm --no-deps proof-service check` asks once all that a start asks and starts nothing. One line
+for each question: `right`, `WRONG` or `NO ANSWER`. Exit code 0: all right. 1: something is wrong, and the service would not start. 2: something gave no answer; the service would
+start and ask again. The outcome worker has the same: `docker compose -f docker-compose.outcome-worker.yml run --rm --no-deps outcome-worker check --config /config/outcome-worker.json`.
+It needs the running verifier's socket, takes no lock and may run beside the worker.
+
+**Restart policy.** `proof-service`, `outcome-worker` and `outcome-verifier` need `restart: unless-stopped`, as their compose files have it: an answer that comes after the start and is wrong ends the
+service with exit code 1, and after a repair or a reboot nobody else starts it. While a setting is wrong the service starts and refuses again and again; its log says why. `schema-migrate`
+and `identity-migrate` are for one run: `restart: "no"`.
+
 The host names of the examples have to be known on the network of this service, `certen-validators_certen-net`. The outcome worker has to be on it too, by that name.
 
 ### The block-proof monitor
@@ -192,10 +207,14 @@ install -m 600 /dev/null ../block-monitor.env
 #      TELCOIN_ADIRI_RPC_URL=https://...
 #      TELCOIN_ADIRI_URL_FALLBACKS=https://...
 
+#    A chain with one provider only is left out: BLOCK_MONITOR_CHAINS=11155111,84532,421614 before the command below. Every block of Base Sepolia (about 5 a second)
+#    and Arbitrum Sepolia (about 4) is more than free providers carry beside the payments (measured 2026-12-26: 6 and 3.6 blocks a second were proven):
+#    BLOCK_MONITOR_EVERY=84532=20,421614=20 takes every 20th block and counts the others (certen_blockproof_passed_over_total).
+
 # 2. Start it. The older monitor of the validators' image has the same container name, and has to be stopped and removed before.
 BLOCK_MONITOR_IMAGE=certen-block-monitor BLOCK_MONITOR_NETWORK=certen-validators_certen-net BLOCK_MONITOR_ENV=../block-monitor.env \
   docker compose -f docker-compose.block-monitor.yml up -d
-docker logs certen-block-proof-monitor    # "following chain 11155111 through [...]", and so for each chain
+docker logs certen-block-proof-monitor    # "following chain 11155111 through [...], one block of every 1", and so for each chain
 
 # 3. In the gateway's repository: let Prometheus watch it. Without this step no alert speaks of it.
 install -m 644 monitoring/prometheus/targets/block-proof-monitor.yml.example monitoring/prometheus/targets/block-proof-monitor.yml

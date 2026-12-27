@@ -70,6 +70,7 @@ func set(t *testing.T, w *Worker, l store.Leg, s store.State) {
 }
 
 func TestOutcomeLate(t *testing.T) {
+	t.Parallel()
 	built := store.State{Phase: store.Built, Status: "executed", Block: 100, Time: 5, Evidence: "0x01", File: "0x02"}
 	with := func(edit func(*store.State)) store.State { s := built; edit(&s); return s }
 	for name, x := range map[string]struct {
@@ -120,6 +121,7 @@ func TestOutcomeLate(t *testing.T) {
 }
 
 func TestFinalityOverdue(t *testing.T) {
+	t.Parallel()
 	w, c, l := alone(t)
 	has := false
 	w.Level3 = func(context.Context, store.Leg, store.State) (bool, error) { return has, nil }
@@ -150,6 +152,7 @@ func TestFinalityOverdue(t *testing.T) {
 }
 
 func TestPins(t *testing.T) {
+	t.Parallel()
 	w, _, _ := alone(t)
 	var missing []string
 	var fails error
@@ -178,6 +181,7 @@ func TestPins(t *testing.T) {
 }
 
 func TestContradiction(t *testing.T) {
+	t.Parallel()
 	state := func(phase, evidence string) store.State {
 		return store.State{Phase: phase, Evidence: evidence, Block: 7}
 	}
@@ -219,6 +223,7 @@ func TestContradiction(t *testing.T) {
 
 // The round itself finds it: a leg that is built anew and comes out otherwise.
 func TestContradictionInTheRound(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -245,6 +250,7 @@ type waits struct {
 func (w *waits) Waits(context.Context) (int64, int, error) { return w.pool, w.locks, nil }
 
 func TestDatabaseWaits(t *testing.T) {
+	t.Parallel()
 	w, _, _ := alone(t)
 	s := &waits{Store: w.Store}
 	w.Store = s
@@ -276,6 +282,7 @@ func TestDatabaseWaits(t *testing.T) {
 
 // What the verifier refuses is in the report at once, and is urgent (ALERTS.md, "Evidence verification failed").
 func TestRefusedEvidenceIsUrgent(t *testing.T) {
+	t.Parallel()
 	w, _, l := alone(t)
 	if err := w.trouble(ctx, subject(l.Key), "evidence_refused:certificate", "x"); err != nil {
 		t.Fatal(err)

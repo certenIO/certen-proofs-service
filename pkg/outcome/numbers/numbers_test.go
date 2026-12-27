@@ -14,6 +14,8 @@ import (
 
 // table is a store that holds what a test puts into it.
 type table struct {
+	unproven    []store.Unproven
+	settled     uint64
 	counts      []store.Count
 	states      map[store.Key]store.State
 	finality    map[string]uint8
@@ -50,6 +52,10 @@ func (s *table) WriteBacks(context.Context, string) ([]store.WriteBack, error) {
 }
 func (s *table) Corrections(context.Context) ([]store.Correction, error) {
 	return s.corrections, s.err("corrections")
+}
+func (s *table) Unproven(_ context.Context, settled uint64) ([]store.Unproven, error) {
+	s.settled = settled
+	return s.unproven, s.err("unproven")
 }
 func (s *table) Fixes(context.Context) ([]store.WriteBack, error) { return s.fixes, s.err("fixes") }
 
@@ -148,19 +154,25 @@ func TestTheNumbers(t *testing.T) {
 	// A store that does not answer is said, and nothing reads as zero. What the program knows by itself stays.
 	var log []string
 	n.Log = func(string, ...any) { log = append(log, "x") }
-	for _, part := range []string{"counts", "write", "state", "finality", "claims", "corrections", "fixes"} {
+	for _, part := range []string{"counts", "write", "state", "finality", "claims", "corrections", "fixes", "unproven"} {
 		s.fail = part
 		said := next("without "+part, "store_up 0", `finality_last_look_timestamp_seconds{chain="84532"} 1.797e+09`)
 		if !strings.Contains(said, "certen_outcome_finality_pins_days_left 1.") {
 			t.Errorf("without %s the pins are not told", part)
 		}
-		lacks(t, "without "+part, said, "legs{", "evidence_files", "open_", "last_write", "postgres")
+		lacks(t, "without "+part, said, "legs{", "evidence_files", "open_", "last_write", "early_slots", "postgres")
 	}
-	if len(log) != 7 {
+	if len(log) != 8 {
 		t.Errorf("%d lines in the log", len(log))
 	}
 	s.fail = ""
-	next("it is back", "store_up 1")
+	s.unproven = []store.Unproven{{Key: key(base, "e"), Reason: store.StateGone}, {Key: key(base, "f"), Reason: store.StateGone}, {Key: key(arb, "h"), Reason: store.NotSeen}, {Key: key(77, "j"), Reason: store.NotSeen}}
+	said = next("it is back", "store_up 1", `legs_without_early_slots{chain="84532",reason="state_gone"} 2`, `legs_without_early_slots{chain="84532",reason="not_seen"} 0`,
+		`legs_without_early_slots{chain="421614",reason="not_seen"} 1`, `legs_without_early_slots{chain="2017",reason="not_named"} 0`)
+	lacks(t, "a chain that is not served", said, `chain="77"`)
+	if now.Unix()-int64(s.settled) != 600 {
+		t.Errorf("a look may still find a leg, and it counts after %d s", now.Unix()-int64(s.settled))
+	}
 
 	// A worker without a writer and without finality does not speak of them.
 	lacks(t, "nobody probes", next("nobody probes", "store_up 1"), "state_proof")
@@ -173,6 +185,12 @@ func TestTheNumbers(t *testing.T) {
 	s.fail = "counts"
 	next("the probes without the store", "store_up 0", `state_proof_failures{chain_id="84532"} 2`)
 	s.fail, n.Probe = "", nil
+	n.ProbeNewest = func(c uint64) (int, time.Time) {
+		return map[uint64]int{base: 3}[c], map[uint64]time.Time{base: ago(2)}[c]
+	}
+	said = next("the other probes", `new_state_proof_failures{chain_id="84532"} 3`, `new_state_proof_checked_timestamp_seconds{chain_id="421614"} 0`)
+	lacks(t, "a chain without a probe yet", said, "outcome_state_proof", `new_state_proof_failures{chain_id="421614"}`)
+	n.ProbeNewest = nil
 	n.Writes, n.Rises, n.PinsEnd = false, nil, time.Time{}
 	lacks(t, "a small worker", next("a small worker", "store_up 1"), "last_write", "open_claims", "finality_", "oldest_not_final")
 }

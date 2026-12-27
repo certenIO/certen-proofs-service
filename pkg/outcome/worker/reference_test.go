@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/certen/proofs-service/lift/pkg/supportedchains"
+	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
@@ -24,10 +27,26 @@ const fewest, fewestOnAdiri = 40, 5
 
 var dump string
 
+// adiriGenesis is block 0 of the Adiri that anvil plays here (worker2017). The pin is set once for all tests, for they run beside each other.
+const adiriGenesis = "0xfc2a1044c0ee28b88491dec846952830a049bb39b1112e8b17609228a57ceae7"
+
+// together is how many tests run at once: each has a chain in a process of its own, and other packages are tested meanwhile.
+func together() int { return min(4, runtime.GOMAXPROCS(0)/2+1) }
+
 // TestMain lets the reference verifier of zkev/1 judge every file that the tests have made, after they have passed. It is C08's own program, written from
 // the specification and not from this code, and it stands in testdata as it is there.
 func TestMain(m *testing.M) {
 	flag.Parse()
+	given := false
+	flag.Visit(func(f *flag.Flag) { given = given || f.Name == "test.parallel" })
+	err := os.Setenv(supportedchains.GenesisEnvFor(chain.Adiri), adiriGenesis)
+	if !given {
+		err = errors.Join(err, flag.Set("test.parallel", strconv.Itoa(together())))
+	}
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
 	code := func() int {
 		if dump = os.Getenv("OUTCOME_DUMP"); dump == "" {
 			var err error

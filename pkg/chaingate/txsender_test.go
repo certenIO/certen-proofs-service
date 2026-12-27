@@ -539,6 +539,64 @@ func TestTxSenderDoesNotReplaceAboveTheCeiling(t *testing.T) {
 	}
 }
 
+// The limit lies between what a node asks of a replacement and the comfortable cap (twice the base fee): the replacement goes at the
+// limit. Without that a transaction that is stuck on its price stays so from half the limit up, though the limit would pay for it.
+func TestTxSenderReplacesAtTheCeilingWhenThatIsEnough(t *testing.T) {
+	gwei := func(f float64) *big.Int { return big.NewInt(int64(f * 1e9)) }
+	limit := func(max *big.Int) feeCeiling {
+		return func(network, bid *big.Int, _ uint64) (*big.Int, error) {
+			if network.Cmp(max) > 0 {
+				return nil, &PriceRefusedError{Reason: "above the limit"}
+			}
+			if bid.Cmp(max) > 0 {
+				return new(big.Int).Set(max), nil
+			}
+			return bid, nil
+		}
+	}
+	for _, c := range []struct {
+		name                           string
+		base, tip, max, oldCap, oldTip *big.Int
+		cap, newTip                    *big.Int // nil: refused
+	}{
+		{"the limit is enough", gwei(30), gwei(1), gwei(40), gwei(7.4), gwei(1), gwei(40), new(big.Int).Add(gwei(1.125), big.NewInt(1))},
+		{"exactly the margin", gwei(30), gwei(1), new(big.Int).Add(gwei(36), big.NewInt(1)), gwei(32), gwei(1), new(big.Int).Add(gwei(36), big.NewInt(1)), new(big.Int).Add(gwei(1.125), big.NewInt(1))},
+		{"one wei below the margin", gwei(30), gwei(1), gwei(36), gwei(32), gwei(1), nil, nil},
+		{"the tip's margin is above the limit", gwei(1), gwei(1), gwei(9), gwei(8), gwei(8), nil, nil},
+		{"the network asks for more than the limit", gwei(40), gwei(1), gwei(40), gwei(7.4), gwei(1), nil, nil},
+		{"room for twice the base fee", gwei(10), gwei(1), gwei(40), gwei(7.4), gwei(1), new(big.Int).Add(gwei(21), big.NewInt(0)), new(big.Int).Add(gwei(1.125), big.NewInt(1))},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newSenderRig(t)
+			r.chain.set(func(m *modelChain) { m.reported, m.tip = c.base, c.tip })
+			s := r.sender(limit(c.max))
+			req := payload(r.pendingNonce())
+			prev := types.NewTx(&types.DynamicFeeTx{ChainID: r.chain.chainID, Nonce: req.Nonce, GasFeeCap: c.oldCap, GasTipCap: c.oldTip, Gas: req.Gas, To: &req.To})
+			tx, _, err := s.priceAndSign(context.Background(), req, prev)
+			if c.cap == nil {
+				if err == nil {
+					t.Fatalf("replaced at cap %s, tip %s; want it refused", tx.GasFeeCap(), tx.GasTipCap())
+				}
+				return
+			}
+			if err != nil || tx.GasFeeCap().Cmp(c.cap) != 0 || tx.GasTipCap().Cmp(c.newTip) != 0 {
+				t.Fatalf("tx %v, err %v; want cap %s, tip %s", tx, err, c.cap, c.newTip)
+			}
+		})
+	}
+	// And it lands.
+	r := newSenderRig(t)
+	s := r.sender(limit(gwei(7)))
+	r.chain.set(func(m *modelChain) { m.reported = gwei(1) })
+	req := payload(r.pendingNonce())
+	req.OnBroadcast = func(uint64, string) {
+		r.chain.set(func(m *modelChain) { m.reported, m.baseFee = nil, gwei(5) }) // 2 x 5 is above the limit of 7
+	}
+	if rcpt, _, err := s.Send(context.Background(), req); err != nil || rcpt == nil {
+		t.Fatalf("not replaced at the limit: %v", err)
+	}
+}
+
 // An outbox that cannot be read is an error, never an empty outbox: an empty one would forget the
 // transactions this key has in flight.
 func TestTxOutboxRefusesACorruptFile(t *testing.T) {
