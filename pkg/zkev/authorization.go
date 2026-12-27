@@ -357,17 +357,14 @@ func (v *verifier) directWords(call *proofCall) error {
 // recordAfter says whether some record before it, or none, and a proof with these rules and flags give the record of the
 // event (ZKEV1.md 6.1a).
 func recordAfter(rules, flags word, ev *proofEvent) bool {
-	p, small := low64(flags)
-	r, smallEvent := low64(ev.words[12])
-	if !small || !smallEvent {
-		return false
-	}
 	sameRules := rules == ev.words[11]
 	if ev.first {
-		return sameRules && p == r
+		return sameRules && flags == ev.words[12]
 	}
-	if (p^r)&^(flagResults|flagUnread) != 0 {
-		return false
+	p, r := flags[31], ev.words[12][31]
+	flags[31] = p&^(flagResults|flagUnread) | r&(flagResults|flagUnread)
+	if flags != ev.words[12] {
+		return false // a proof changes these two flags at most
 	}
 	if p&flagResults != 0 && r&flagResults == 0 {
 		return false // a proof with the results leaves them in the record

@@ -183,9 +183,12 @@ func TestRecordRulesOutside(t *testing.T) {
 	}
 	for _, first := range []bool{true, false} {
 		for _, n := range []uint64{0, 13} {
-			if recordAfter(rules, wide(n), event(wordOf(n), first)) || recordAfter(rules, wordOf(n), event(wide(n), first)) ||
-				recordAfter(rules, wide(n), event(wide(n), first)) {
+			if recordAfter(rules, wide(n), event(wordOf(n), first)) || recordAfter(rules, wordOf(n), event(wide(n), first)) {
 				t.Errorf("flags of more than 64 bits, first %v", first)
+			}
+			// Where both say the same they do not contradict each other. Word 12 itself is then judged: flags_unknown (6.1).
+			if !recordAfter(rules, wide(n), event(wide(n), first)) {
+				t.Errorf("the same flags of more than 64 bits, first %v", first)
 			}
 		}
 	}
