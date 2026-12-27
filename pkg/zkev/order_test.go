@@ -61,14 +61,10 @@ func hiddenAccount(t testing.TB, state object) string {
 
 func stateOf(s *synthFile) object { return lastOf(s.file["additions"]).(object) }
 
-// TestOrder runs files with two faults on the bases of the room. Verdict, reason and the missing parts are those of the verifier
-// in TypeScript, with the corrections that FINDINGS.md names.
-func TestOrder(t *testing.T) {
+// roomWithout is the archive without its vectors: the bases and the release lists.
+func roomWithout(t *testing.T) fstest.MapFS {
+	t.Helper()
 	room, err := roomFolder()
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile("testdata/order-vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,12 +74,50 @@ func TestOrder(t *testing.T) {
 			folder[name] = f
 		}
 	}
+	return folder
+}
+
+// TestOrder runs files with two faults on the bases of the room. Verdict, reason and the missing parts are those of the verifier
+// in TypeScript, with the corrections that FINDINGS.md names.
+func TestOrder(t *testing.T) {
+	data, err := os.ReadFile("testdata/order-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := roomWithout(t)
 	folder["order-vectors.json"] = &fstest.MapFile{Data: data}
 	results, err := RunVectors(folder, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(results) != 39 {
+		t.Errorf("%d files ran", len(results))
+	}
+	for _, r := range results {
+		t.Run(r.Name, func(t *testing.T) {
+			for _, d := range differences(r) {
+				t.Error(d)
+			}
+		})
+	}
+}
+
+// TestMade runs the files that the author of the verifier in TypeScript made for the rules that both got wrong at first: launch sets and
+// CONTROLs that the kernel would refuse, a hidden row, a twin row, too many steps.
+func TestMade(t *testing.T) {
+	made, err := unpack("testdata/made-vectors.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := roomWithout(t)
+	for name, f := range made.(fstest.MapFS) {
+		folder[name] = f
+	}
+	results, err := RunVectors(folder, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 46 {
 		t.Errorf("%d files ran", len(results))
 	}
 	for _, r := range results {

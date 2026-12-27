@@ -13,7 +13,7 @@ func TestHistory(t *testing.T) {
 	add := func(n byte) change { return change{add: true, verifier: a(n), codeHash: word{n}} }
 	remove := func(n byte) change { return change{verifier: a(n)} }
 	replay := func(launch []change, legEpoch word, creation uint64, steps ...epochStep) (*history, error) {
-		c := &core{}
+		c := &core{kernel: a(77)}
 		for _, l := range launch {
 			c.launch, c.launchCode = append(c.launch, l.verifier), append(c.launchCode, l.codeHash)
 		}
@@ -60,9 +60,25 @@ func TestHistory(t *testing.T) {
 		"launch-twice":      {[]change{add(1), add(1)}, nil},
 		"numbers-fall":      {[]change{add(1)}, []epochStep{at(5), at(4)}},
 		"before-the-kernel": {[]change{add(1)}, []epochStep{at(0)}},
+		"launch-nobody":     {nil, nil},
+		"launch-the-kernel": {[]change{add(1), add(77)}, nil},
+		"add-the-kernel":    {[]change{add(1)}, []epochStep{at(5, add(77))}},
+		"launch-code-zero":  {[]change{{add: true, verifier: a(1)}}, nil},
+		"add-code-zero":     {[]change{add(1)}, []epochStep{at(5, change{add: true, verifier: a(2)})}},
+		"add-code-empty":    {[]change{add(1)}, []epochStep{at(5, change{add: true, verifier: a(2), codeHash: noCode})}},
+		"remove-the-last":   {[]change{add(1)}, []epochStep{at(5, remove(1))}},
+		"five-changes":      {[]change{add(1)}, []epochStep{at(5, add(2), remove(2), add(2), remove(2), add(3))}},
 		"remove-zero":       {[]change{add(1)}, []epochStep{at(5, change{})}},
 	} {
 		if _, err := replay(c.launch, word{}, 1, c.steps...); nameOf(err) != "epoch_history" {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, c := range map[string][]change{
+		"four-changes":                 {add(2), remove(2), add(2), remove(1)},
+		"the-last-one-is-put-in-again": {remove(1), add(1)},
+	} {
+		if h, err := replay([]change{add(1)}, word{}, 1, at(5, c...)); err != nil || h.set == (verifierSet{}) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}

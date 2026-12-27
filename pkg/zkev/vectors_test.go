@@ -21,8 +21,10 @@ var roomVectors = sync.OnceValues(func() ([]VectorResult, error) {
 })
 
 // roomFolder is the archive of the vectors, unpacked once.
-var roomFolder = sync.OnceValues(func() (fs.FS, error) {
-	z, err := zip.OpenReader("testdata/vectors.zip")
+var roomFolder = sync.OnceValues(func() (fs.FS, error) { return unpack("testdata/vectors.zip") })
+
+func unpack(name string) (fs.FS, error) {
+	z, err := zip.OpenReader(name)
 	if err != nil {
 		return nil, err
 	}
@@ -36,7 +38,7 @@ var roomFolder = sync.OnceValues(func() (fs.FS, error) {
 		out[f.Name] = &fstest.MapFile{Data: b}
 	}
 	return out, nil
-})
+}
 
 // tree gives a value as encoding/json reads it, for comparison.
 func tree(v any) (out any) {

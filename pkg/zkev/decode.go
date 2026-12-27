@@ -64,6 +64,9 @@ type epochStep struct {
 	blockNumber uint64
 	changes     []change
 	salt, tx    word
+
+	before, after verifierSet // written by the replay
+	removed       bool
 }
 
 type receiptEntry struct {

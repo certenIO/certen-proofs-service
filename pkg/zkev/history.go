@@ -11,9 +11,23 @@ func (p place) free() bool { return p == place{} }
 
 type verifierSet [4]place
 
+const maxOps = 4 // CertenKernel.MAX_OPS
+
+var noCode = keccak(nil) // the code hash of an address that exists and has no code
+
 func epochHistory(why string) error { return fail("epoch_history", why) }
 
-func (s *verifierSet) apply(c change) error {
+func (s *verifierSet) has(a address) bool {
+	for _, p := range s {
+		if !p.free() && p.verifier == a {
+			return true
+		}
+	}
+	return false
+}
+
+// apply is _add and _remove of the kernel, as far as a file shows it: whether an address had that code is not in a file.
+func (s *verifierSet) apply(kernel address, c change) error {
 	free := -1
 	for i, p := range s {
 		if !p.free() && p.verifier == c.verifier {
@@ -33,6 +47,12 @@ func (s *verifierSet) apply(c change) error {
 	if c.verifier == (address{}) {
 		return epochHistory("the address zero is added as a verifier")
 	}
+	if c.verifier == kernel {
+		return epochHistory("the kernel is added as its own verifier")
+	}
+	if c.codeHash == (word{}) || c.codeHash == noCode {
+		return epochHistory("verifier " + hexOf(c.verifier[:]) + " is added with the code hash of an address without code")
+	}
 	if free < 0 {
 		return epochHistory("a fifth verifier is added")
 	}
@@ -42,6 +62,7 @@ func (s *verifierSet) apply(c change) error {
 
 // history is a replay of CONTROLs. It is a value: the replay of a state goes on from a copy of the one at D.
 type history struct {
+	kernel     address
 	epoch      word
 	set        verifierSet
 	lastNumber uint64
@@ -52,12 +73,15 @@ type history struct {
 }
 
 func newHistory(c *core, legEpoch word, creation uint64) (*history, error) {
-	h := &history{legEpoch: legEpoch, lastNumber: creation}
+	h := &history{kernel: c.kernel, legEpoch: legEpoch, lastNumber: creation}
+	if len(c.launch) == 0 {
+		return nil, epochHistory("the launch set is empty")
+	}
 	if len(c.launch) != len(c.launchCode) {
 		return nil, epochHistory("the launch set has not one code hash for each verifier")
 	}
 	for i, a := range c.launch {
-		if err := h.set.apply(change{add: true, verifier: a, codeHash: c.launchCode[i]}); err != nil {
+		if err := h.set.apply(h.kernel, change{add: true, verifier: a, codeHash: c.launchCode[i]}); err != nil {
 			return nil, err
 		}
 	}
@@ -76,10 +100,18 @@ func (h *history) step(e *epochStep) error {
 		return epochHistory("the CONTROLs go back in the numbers of their blocks")
 	}
 	h.lastNumber = e.blockNumber
+	if len(e.changes) > maxOps {
+		return epochHistory("a CONTROL has more changes than a kernel takes")
+	}
+	e.before = h.set
 	for _, c := range e.changes {
-		if err := h.set.apply(c); err != nil {
+		if err := h.set.apply(h.kernel, c); err != nil {
 			return err
 		}
+		e.removed = e.removed || !c.add
+	}
+	if e.after = h.set; e.removed && e.after == (verifierSet{}) {
+		return epochHistory("a CONTROL removes the last verifier")
 	}
 	before := h.epoch
 	h.epoch = keccak(before[:], e.salt[:], e.tx[:])
@@ -155,6 +187,13 @@ func (v *verifier) checkControls(epochs []epochStep, epoch word) error {
 			if c != e.changes[j] {
 				return controlReceipt("the CONTROL " + hexOf(e.tx[:]) + " made other changes")
 			}
+		}
+		by, ok := addressIn(f.event.log.topics[2])
+		if !ok || !e.before.has(by) {
+			return controlReceipt("the CONTROL " + hexOf(e.tx[:]) + " names a verifier that the kernel did not have")
+		}
+		if e.removed && !e.after.has(by) {
+			return controlReceipt("the CONTROL " + hexOf(e.tx[:]) + " removed the verifier that vouched for it")
 		}
 	}
 	return nil
