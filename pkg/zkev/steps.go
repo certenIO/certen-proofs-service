@@ -295,10 +295,12 @@ func (w *stepWalk) path(p *path, backfill bool, start func(from uint64) (header,
 	return from, end, nil
 }
 
-// namedHeader is a height that the statement names, with its hash, or nil where the hash is not known.
+// namedHeader is a height that the statement names, with its hash, or nil where the hash is not known. The section of a batch
+// names the whole header.
 type namedHeader struct {
 	height uint64
 	hash   *word
+	whole  *header
 }
 
 // run checks the update path, each backfill path, each named height and that no path is there without need. It ends at the first
@@ -351,7 +353,7 @@ func (w *stepWalk) follow(updates *path, backfills []path, named []namedHeader) 
 		if !there {
 			return fail("step_chain_gap", "no path leads to the header at "+dec(n.height))
 		}
-		if n.hash != nil && *n.hash != h.hash {
+		if (n.hash != nil && *n.hash != h.hash) || (n.whole != nil && *n.whole != h) {
 			return fail("header_hash", "the statement names another header at "+dec(n.height))
 		}
 		w.heads[n.height] = h

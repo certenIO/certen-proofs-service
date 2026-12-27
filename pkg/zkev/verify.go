@@ -25,6 +25,12 @@ type Options struct {
 	Segments []Segment
 	// Finality judges finality proofs. Without it no such proof can be judged.
 	Finality FinalityModule
+
+	// Only the tests of this package can set these two. prove stands in for the check of a pair of proofs, as nobody can make
+	// a true proof of version 5 there. zeroSlot names a slot that the simulated chain of the outcome worker keeps with the
+	// value 0, which no real chain does.
+	prove    func(*proofPair) error
+	zeroSlot func(address, word) bool
 }
 
 // TrustedBlock is a block that the caller vouches for.
@@ -105,6 +111,7 @@ type verifier struct {
 	created      *included
 	afterRun     *included
 	proof        *included
+	batch        *included // the section of the batch
 	stmt         *statement
 	row          *deployment
 	states       []*stateView
@@ -525,6 +532,7 @@ func (v *verifier) needed() []neededBlock {
 		role = "the proof"
 	}
 	event(role, v.proof, v.c.proof)
+	event("batch", v.batch, v.c.batch)
 	return out
 }
 

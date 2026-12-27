@@ -126,7 +126,7 @@ func TestPaths(t *testing.T) {
 	}
 	names := func(n ...int) (out []namedHeader) {
 		for _, i := range n {
-			out = append(out, namedHeader{heads[i].height, &heads[i].hash})
+			out = append(out, namedHeader{height: heads[i].height, hash: &heads[i].hash})
 		}
 		return out
 	}
@@ -181,11 +181,11 @@ func TestPaths(t *testing.T) {
 	}
 	add("segments", "", "")(walk([]word{one, two}, segments, nil, names(5), nil))
 	add("no-named-hash", "", "")(walk([]word{one, two}, segments, nil, []namedHeader{{height: heads[5].height}}, nil))
-	add("other-named-hash", "header_hash", "")(walk([]word{one, two}, segments, nil, []namedHeader{{heads[5].height, &heads[4].hash}}, nil))
+	add("other-named-hash", "header_hash", "")(walk([]word{one, two}, segments, nil, []namedHeader{{height: heads[5].height, hash: &heads[4].hash}}, nil))
 	add("first-missing", "", "segment_missing")(walk([]word{two}, segments, nil, names(5), nil))
 	add("second-missing", "", "segment_missing")(walk([]word{one}, segments, nil, names(5), nil))
 	add("missing-and-a-false-name", "", "segment_missing")(walk([]word{one}, segments, nil,
-		[]namedHeader{{heads[1].height, &heads[2].hash}, {height: heads[5].height}}, nil))
+		[]namedHeader{{height: heads[1].height, hash: &heads[2].hash}, {height: heads[5].height}}, nil))
 	add("missing-and-a-wrong-file", "", "segment_missing")(walk([]word{{5}},
 		&path{segments: []word{one, {5}}, to: heads[4].height}, nil, names(4), nil))
 	add("a-wrong-file-and-missing", "segment_hash", "")(walk([]word{{5}},

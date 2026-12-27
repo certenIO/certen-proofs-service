@@ -340,6 +340,7 @@ func (x *v5Case) build(t testing.TB) *synthFile {
 	row["statementVersion"], row["role"], row["minHeaderHeight"] = 5, x.role, dec(x.minHeight)
 	row["rules"] = []any{object{"level": 2, "version": 9}, object{"level": 0, "version": 10}}
 	row["intentProgramA"], row["intentProgramB"] = "0x"+strings.Repeat("01", 32), "0x"+strings.Repeat("02", 32)
+	row["batchProgramA"], row["batchProgramB"] = "0x"+strings.Repeat("ba", 32), "0x"+strings.Repeat("bb", 32)
 	if x.time > 0 {
 		c["leg"].(object)["time"] = dec(x.time)
 	}
@@ -533,6 +534,7 @@ func (x *v5Case) state(t testing.TB, root, state, row object, old *logEntry, led
 	when := wordOf(number("timeSeconds"))
 	nanos := wordOf(number("timeNanos"))
 	copy(when[20:24], nanos[28:])
+	a.slots[recordSlot(tx, 4)] = wordOf(number("timeSeconds"))
 	h := number("height")
 	l := synthAccount{code: unhexWord(headerText(row["lightClientCodeHash"])), slots: map[word]word{
 		clientSlot(h, 0): unhexWord(headerText(point["headerHash"])),

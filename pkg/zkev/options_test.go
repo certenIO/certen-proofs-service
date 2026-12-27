@@ -325,6 +325,7 @@ func TestReleaseLists(t *testing.T) {
 		o["statementVersion"], o["role"] = 5, "payments"
 		o["rules"] = []any{object{"level": 2, "version": 9}}
 		o["intentProgramA"], o["intentProgramB"] = seven("01"), seven("02")
+		o["batchProgramA"], o["batchProgramB"] = seven("ba"), seven("bb")
 		o["anchor"], o["adapter"] = "0x"+strings.Repeat("0a", 20), "0x"+strings.Repeat("0b", 20)
 		return o
 	}

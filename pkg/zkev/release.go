@@ -25,6 +25,7 @@ type deployment struct {
 	checkpoint                               header
 	intentA, intentB, stepA, stepB           word
 	aggA, aggB                               *word
+	batchA, batchB                           word // version 5: the programs of P_batch
 	minHeight                                uint64
 	partition                                string
 	executors                                []uint64
@@ -147,6 +148,12 @@ func (r *reader) deployment() *deployment {
 	d.anchor = r.address()
 	r.lit(`,"anchorCodeHash":`)
 	d.anchorCode = r.word()
+	if d.version == 5 {
+		r.lit(`,"batchProgramA":`)
+		d.batchA = r.word()
+		r.lit(`,"batchProgramB":`)
+		d.batchB = r.word()
+	}
 	r.lit(`,"chainId":`)
 	d.chainID = r.chainID()
 	r.lit(`,"chainIdHash":`)
@@ -346,13 +353,18 @@ func (r *release) wrong() string {
 }
 
 func (d *deployment) wrong(oldPrograms map[word]bool) string {
+	seen := map[word]bool{}
+	for _, id := range []word{d.intentA, d.intentB, d.batchA, d.batchB} {
+		if seen[id] {
+			return "a row for version 5 has one program id twice"
+		}
+		if seen[id] = true; oldPrograms[id] {
+			return "a row for version 5 has a program id of version 4"
+		}
+	}
 	switch {
 	case d.rules[0].below(rulePair{9, 2}):
 		return "the lowest pair of rules is below version 9 with level 2"
-	case d.intentA == d.intentB:
-		return "a row for version 5 has one program id for both proof systems"
-	case oldPrograms[d.intentA] || oldPrograms[d.intentB]:
-		return "a row for version 5 has a program id of version 4"
 	case d.minHeight == 0:
 		return "a row for version 5 has the lowest height 0"
 	case d.anchor == d.lightClient:
@@ -380,6 +392,6 @@ func (d *deployment) twin(o *deployment) bool {
 	return d.anchorCode == o.anchorCode && d.lightClient == o.lightClient && d.lightClientCode == o.lightClientCode &&
 		d.verifierA == o.verifierA && d.verifierB == o.verifierB && d.verifierACode == o.verifierACode &&
 		d.verifierBCode == o.verifierBCode && d.chainIDHash == o.chainIDHash && d.checkpoint == o.checkpoint &&
-		d.intentA == o.intentA && d.intentB == o.intentB && d.stepA == o.stepA && d.stepB == o.stepB &&
+		d.intentA == o.intentA && d.intentB == o.intentB && d.batchA == o.batchA && d.batchB == o.batchB && d.stepA == o.stepA && d.stepB == o.stepB &&
 		d.partition == o.partition
 }

@@ -11,8 +11,12 @@ func selector(signature string) []byte {
 }
 
 var (
-	selectorProve4  = selector("proveIntent(bytes,bytes,bytes)")
-	selectorProve5  = selector("proveIntent(bytes,uint256[],bytes,bytes)")
+	selectorProve4 = selector("proveIntent(bytes,bytes,bytes)")
+	selectorProve5 = selector("proveIntent(bytes,uint256[],bytes,bytes)")
+	// The two calls of a batch (batch.go).
+	selectorProveBatch = selector("proveBatch(bytes,uint256[],bytes,uint256,bytes,bytes)")
+	selectorRecordLeaf = selector("recordLeaf(bytes,bytes,bytes32[],uint256)")
+
 	selectorExecute = selector("execute((uint32,bytes32,bytes32,uint64,uint64,bytes32),(address,uint256,bytes,uint256,bool)[],address,bytes)")
 	selectorControl = selector("control((uint32,bytes32,bytes32,uint64,uint64,bytes32),(uint8,address,bytes32)[],bytes32,address,bytes)")
 )

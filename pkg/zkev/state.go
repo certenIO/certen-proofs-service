@@ -29,6 +29,9 @@ type laterBlocks struct {
 // read reads one slot, and notes when it is not shown.
 func (v *verifier) read(s *stateView, id string, a address, key word, what string) (slotRead, error) {
 	r, err := s.proof.slot(a, key)
+	if err != nil && v.o != nil && v.o.zeroSlot != nil && v.o.zeroSlot(a, key) {
+		r, err = slotRead{known: true}, nil
+	}
 	if err == nil && !r.known {
 		s.missed = true
 		v.miss(id, "state", what+" is not shown by the state of block "+dec(s.w.number))

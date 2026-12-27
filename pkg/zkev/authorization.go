@@ -26,8 +26,8 @@ func (v *verifier) checkAuthorization() error {
 			return err
 		}
 	} else {
-		if c.adapter != nil || c.anchor != nil || c.lightClient != nil || c.proof != nil || c.hasSteps {
-			return authorizationForm("a leg that is not proven has no adapter, anchor, light client, event and steps")
+		if c.adapter != nil || c.anchor != nil || c.lightClient != nil || c.proof != nil || c.hasSteps || c.batch != nil {
+			return authorizationForm("a leg that is not proven has no adapter, anchor, light client, event, batch and steps")
 		}
 		if c.accReceipt == nil {
 			return authorizationForm("a leg that is not proven needs a receipt of Accumulate")
@@ -211,6 +211,7 @@ func (v *verifier) checkRecords(s *stateView, ours []*deployment) error {
 type proofEvent struct {
 	words [19]word
 	first bool
+	batch *inBatch // the payment was proven in a batch
 }
 
 // proofEvent reads the two logs of a proof at the place of the event. It gives nil when they are something else.
@@ -235,6 +236,7 @@ func (e *included) proofEvent(d *deployment, tx word) *proofEvent {
 			return nil
 		}
 		out.first = !isZero(first)
+		out.batch = e.inBatch(d.anchor, tx)
 		return out
 	}
 	if !next.is(d.anchor, topicIntentLedgerHeaders, 1, 4) || len(next.data) != 4*32 || next.topics[1] != tx {
@@ -250,8 +252,17 @@ func (e *included) proofEvent(d *deployment, tx word) *proofEvent {
 type statement struct {
 	words  [19]word
 	event  *proofEvent
-	call   *proofCall // nil: wrapped
+	call   *proofCall // nil: wrapped, or of a batch
+	batch  *batchPart // nil: not of a batch
 	behind bool       // version 5: an earlier proof is behind the flags or rules of the record
+}
+
+// wrapped says whether something of the proof is out of reach, so that only the code of the anchor vouches for it.
+func (s *statement) wrapped() bool {
+	if s.batch != nil {
+		return s.batch.leaf == nil || !s.batch.proven
+	}
+	return s.call == nil
 }
 
 func provenLog(why string) error { return fail("intent_proven_log", why) }
@@ -295,7 +306,13 @@ func (v *verifier) checkProofEvent() error {
 	if !ev.first && !v.executed() {
 		return provenLog("the event is not the first of this transaction on this anchor")
 	}
+	if (ev.batch != nil) != (v.c.batch != nil) {
+		return authorizationForm("the key batch is there exactly when the payment was proven in a batch")
+	}
 	v.stmt = &statement{event: ev, words: ev.words}
+	if ev.batch != nil {
+		return v.checkBatch()
+	}
 	if call := v.directProof(e.tx); call != nil {
 		return v.directWords(call)
 	}
@@ -413,6 +430,10 @@ func (v *verifier) checkStatement() error {
 			return err
 		}
 	}
+	if s.batch != nil {
+		v.ok("statement", "the payment of the batch is about this leg, this chain and this anchor")
+		return nil
+	}
 	about := "the statement is about this leg, this chain and this anchor"
 	if s.call == nil {
 		v.ok("statement", about+". The proof call is wrapped: the anchor checked the proof, and this program did not")
@@ -421,11 +442,18 @@ func (v *verifier) checkStatement() error {
 	v.ok("statement", about)
 	pair := proofPair{publicValues: s.call.publicValues, programA: v.row.intentA, programB: v.row.intentB,
 		proofA: s.call.proofA, proofB: s.call.proofB}
-	if err := pair.verify(); err != nil {
+	if err := v.prove(&pair); err != nil {
 		return err
 	}
 	v.ok("groth16", "both proofs of the intent hold")
 	return nil
+}
+
+func (v *verifier) prove(p *proofPair) error {
+	if v.o != nil && v.o.prove != nil {
+		return v.o.prove(p)
+	}
+	return p.verify()
 }
 
 // fixedWords are 0, 1, 2: in a wrapped call the code and the row of the anchor fix them.
@@ -486,6 +514,9 @@ func (v *verifier) freeWords() error {
 	if five {
 		known = 45
 	}
+	if v.stmt.batch != nil {
+		known |= flagMoreNames
+	}
 	if v.executed() {
 		required |= flagsRan
 	}
@@ -499,7 +530,7 @@ func (v *verifier) freeWords() error {
 	if direct && !isZero(w[13]) {
 		return fail("statement_range", "word 13 is not zero")
 	}
-	if direct && w[14] != v.account {
+	if (direct || (v.stmt.batch != nil && v.stmt.batch.leaf != nil)) && w[14] != v.account {
 		return fail("statement_account", "word 14 is another account")
 	}
 	if wide(w[16]) || (!five && wide(w[18])) {
@@ -512,7 +543,7 @@ func (v *verifier) freeWords() error {
 func (v *verifier) targetWords() error {
 	w := &v.stmt.words
 	if v.row.version == 5 {
-		if !v.chainsHold(v.stmt.call.chains) {
+		if !v.chainsHold(v.stmt.call.chains, w[5]) {
 			return fail("statement_chain", "the chains of the call are not 1 to 32 rising ones with this one, or word 5 is not their hash")
 		}
 	} else if w[5] != v.chain {
@@ -524,7 +555,8 @@ func (v *verifier) targetWords() error {
 	return nil
 }
 
-func (v *verifier) chainsHold(chains []word) bool {
+// chainsHold judges a list of chains against the word that has its hash.
+func (v *verifier) chainsHold(chains []word, hash word) bool {
 	if len(chains) < 1 || len(chains) > 32 {
 		return false
 	}
@@ -537,7 +569,7 @@ func (v *verifier) chainsHold(chains []word) bool {
 		there = there || c == v.chain
 		encoded = append(encoded, c[:]...)
 	}
-	return there && sha(encoded) == v.stmt.words[5]
+	return there && sha(encoded) == hash
 }
 
 func pairOf(w word) (rulePair, bool) {
@@ -771,8 +803,13 @@ func (v *verifier) checkHeaders() error {
 		}
 		v.named = append(v.named, n)
 	}
-	named(3, 4, v.stmt.call != nil)
-	named(16, 15, true)
+	if b := v.stmt.batch; b != nil { // the headers of the payment and of the ledger are not on the light client
+		start := b.start()
+		v.named = []namedHeader{{height: start.height, hash: &start.hash, whole: &start}}
+	} else {
+		named(3, 4, v.stmt.call != nil)
+		named(16, 15, true)
+	}
 	if v.row.version == 4 {
 		named(18, 17, true)
 	}
@@ -786,11 +823,14 @@ func (v *verifier) checkHeaders() error {
 		}
 	}
 	if !w.gap {
-		h := w.heads[v.named[0].height]
-		if h.seconds != v.c.time {
-			return fail("leg_time", "the header that the statement names has the time "+dec(h.seconds))
+		seconds := wordOf(w.heads[v.named[0].height].seconds)
+		if v.stmt.batch != nil {
+			seconds = v.stmt.event.batch.headerTime
 		}
-		if v.executed() && v.leg.notAfter > h.seconds && v.leg.notAfter-h.seconds > 604800 {
+		if seconds != wordOf(v.c.time) {
+			return fail("leg_time", "the header of the payment has the time "+hexOf(seconds[:]))
+		}
+		if v.executed() && v.leg.notAfter > v.c.time && v.leg.notAfter-v.c.time > 604800 {
 			return fail("time_rule", "the window of the leg ends more than 7 days after the header")
 		}
 	}
@@ -821,7 +861,7 @@ func (v *verifier) checkRecordsAtStates() error {
 }
 
 func (v *verifier) checkAnchorRecord(s *stateView) error {
-	var r [4]slotRead
+	var r [5]slotRead // the fifth is there in version 5
 	slot := func(i int) (err error) {
 		r[i], err = v.read(s, "anchor_state", v.row.anchor, recordSlot(v.c.txHash, uint64(i)), "the record of the anchor")
 		return err
@@ -840,7 +880,11 @@ func (v *verifier) checkAnchorRecord(s *stateView) error {
 	if r[3].known && packed[7] != 1 {
 		return anchorRecord("the anchor holds no record of the transaction")
 	}
-	for i := 0; i < 3; i++ {
+	others := []int{0, 1, 2}
+	if v.row.version == 5 {
+		others = append(others, 4)
+	}
+	for _, i := range others {
 		if err := slot(i); err != nil {
 			return err
 		}
@@ -849,6 +893,9 @@ func (v *verifier) checkAnchorRecord(s *stateView) error {
 		if r[i].known && r[i].value != want {
 			return anchorRecord("the record of the anchor differs from the statement")
 		}
+	}
+	if v.row.version == 5 && r[4].known && r[4].value != wordOf(v.c.time) {
+		return anchorRecord("the record of the anchor has another time than the leg")
 	}
 	if !r[3].known {
 		return nil
