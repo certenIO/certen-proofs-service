@@ -66,7 +66,7 @@ func startChecks(env func(string) string, shared *sql.DB, payments *proofrequest
 			if _, err := payments.Legs(ctx, fmt.Sprintf("%064d", 0)); err != nil { // every table and column that the pages need
 				return nil, err
 			}
-			newest, err := pgopen.Texts(ctx, payments.DB, `SELECT tx_hash FROM kernel_leg_outcomes GROUP BY tx_hash ORDER BY max(created_at) DESC LIMIT 3`)
+			newest, err := payments.Newest(ctx, 3)
 			return accumulate.Transactions(newest), err
 		})
 	}

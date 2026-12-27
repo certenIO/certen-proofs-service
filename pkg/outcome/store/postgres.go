@@ -63,8 +63,11 @@ func OpenPostgres(ctx context.Context, url string) (*Postgres, error) {
 }
 
 // Newest are the transaction hashes of the payments that came last, at most n.
-func (p *Postgres) Newest(ctx context.Context, n int) ([]string, error) {
-	return pgopen.Texts(ctx, p.db, `SELECT tx_hash FROM kernel_leg_outcomes GROUP BY tx_hash ORDER BY max(created_at) DESC LIMIT $1`, n)
+func (p *Postgres) Newest(ctx context.Context, n int) ([]string, error) { return Newest(ctx, p.db, n) }
+
+// Newest is the same with a login that only reads this database.
+func Newest(ctx context.Context, db *sql.DB, n int) ([]string, error) {
+	return pgopen.Texts(ctx, db, `SELECT tx_hash FROM kernel_leg_outcomes GROUP BY tx_hash ORDER BY max(created_at) DESC LIMIT $1`, n)
 }
 
 // Close ends the connections, also the one that holds the lock of Alone.
