@@ -5,6 +5,7 @@
 # the monitor stops at once and says for which.
 #   ETHEREUM_SEPOLIA_RPC_URL, ETHEREUM_SEPOLIA_URL_FALLBACKS    BASE_SEPOLIA_RPC_URL, BASE_SEPOLIA_URL_FALLBACKS
 #   ARBITRUM_SEPOLIA_RPC_URL, ARBITRUM_SEPOLIA_URL_FALLBACKS    TELCOIN_ADIRI_RPC_URL, TELCOIN_ADIRI_URL_FALLBACKS
+# BLOCK_MONITOR_CHAINS: the chains, when one of them has only one provider. BLOCK_MONITOR_EVERY=84532=20,421614=20: every 20th block of a fast chain; without it every block.
 # Prometheus asks for it by its container name once its target is turned on. README.md, "The block-proof monitor", has every command.
 name: certen-block-monitor
 services:
@@ -12,7 +13,7 @@ services:
     image: ${BLOCK_MONITOR_IMAGE:?the image of Dockerfile}
     container_name: certen-block-proof-monitor
     entrypoint: ["./blockproofcheck"]
-    command: ["-follow", "-chains", "${BLOCK_MONITOR_CHAINS:-11155111,84532,421614,2017}", "-metrics-addr", ":9464"]
+    command: ["-follow", "-chains", "${BLOCK_MONITOR_CHAINS:-11155111,84532,421614,2017}", "-every", "${BLOCK_MONITOR_EVERY:-}", "-metrics-addr", ":9464"]
     env_file: ["${BLOCK_MONITOR_ENV:?file with the RPC addresses of the chains, by the names at the head of this file}"]
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9464/metrics"] # the image's own check asks the API's port
