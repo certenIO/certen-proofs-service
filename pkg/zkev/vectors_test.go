@@ -89,7 +89,7 @@ func TestVectors(t *testing.T) {
 			}
 		})
 	}
-	want := map[string]int{"file": 863, "pair": 74, "steps": 71, "ends": 48}
+	want := map[string]int{"file": 1079, "pair": 92, "steps": 89, "ends": 60}
 	if !reflect.DeepEqual(counts, want) {
 		t.Errorf("the vectors that ran are %v, want %v", counts, want)
 	}

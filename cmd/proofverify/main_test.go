@@ -172,7 +172,7 @@ func TestVectorMode(t *testing.T) {
 	put(t, dir, "ends-vectors.json", fromRoom(t, "ends-vectors.json"))
 	out := filepath.Join(dir, "results.jsonl")
 	var text, errs bytes.Buffer
-	if code := run([]string{"--vectors", dir, "--out", out}, nil, &text, &errs); code != 0 || !strings.Contains(text.String(), "48 vectors, 48 with") {
+	if code := run([]string{"--vectors", dir, "--out", out}, nil, &text, &errs); code != 0 || !strings.Contains(text.String(), "60 vectors, 60 with") {
 		t.Fatalf("exit %d %s %s", code, text.String(), errs.String())
 	}
 	b, err := os.ReadFile(out)

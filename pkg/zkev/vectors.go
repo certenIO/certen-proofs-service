@@ -2,6 +2,7 @@ package zkev
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,6 +65,7 @@ type vector struct {
 	Base          any
 	Ops           [][]any
 	Raw           *string
+	Run           []json.RawMessage // ["20", n]: one byte, n times
 	ReleaseList   string
 	Require       []string
 	TrustedBlocks []TrustedBlock
@@ -281,6 +283,9 @@ func (r *vectorRunner) runFile(x *vector, out *VectorResult) {
 
 // file gives the bytes that a vector is about: raw, or the base with its changes in canonical bytes.
 func (x *vector) file(bases map[string][]byte) ([]byte, error) {
+	if x.Run != nil {
+		return x.runOfOneByte()
+	}
 	if x.Raw != nil {
 		return []byte(*x.Raw), nil
 	}
@@ -307,6 +312,20 @@ func (x *vector) file(bases map[string][]byte) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
+
+// runOfOneByte is a file of one byte again and again: the only way to have a file above the limit in a list of vectors.
+func (x *vector) runOfOneByte() ([]byte, error) {
+	var text string
+	var count int
+	if len(x.Run) != 2 || json.Unmarshal(x.Run[0], &text) != nil || json.Unmarshal(x.Run[1], &count) != nil {
+		return nil, errOp
+	}
+	one, err := hex.DecodeString(text)
+	if err != nil || len(one) != 1 || count < 0 || count > maxFile+1 {
+		return nil, errOp
+	}
+	return bytes.Repeat(one, count), nil
 }
 
 var errOp = errors.New("a change of the vector cannot be made")
