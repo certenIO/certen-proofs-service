@@ -220,6 +220,8 @@ func TestPaths(t *testing.T) {
 	add("wrapped-from-elsewhere", "step_chain_gap", "")(walk(nil, p, nil, names(1), prepare))
 	p, prepare = wrapped(wrap(0, nil), heads[1:2], []*step{wrap(0, nil)})
 	add("wrapped-in-a-hop", "step_statement", "")(walk(nil, p, nil, names(1), prepare))
+	p, prepare = wrapped(wrap(0, nil), heads[1:2], []*step{wrap(0, func(s *step) { s.from++ })})
+	add("wrapped-in-a-hop-from-elsewhere", "step_statement", "")(walk(nil, p, nil, names(1), prepare))
 	p, prepare = wrapped(wrap(0, func(s *step) { s.next.hash[0] ^= 1 }), nil, steps[:1])
 	add("hop-elsewhere", "step_hop", "step_record_missing")(walk(nil, p, nil, nil, prepare))
 	p, prepare = wrapped(wrap(0, func(s *step) { s.next.nanos ^= 1 }), heads[1:2], steps[:1])
