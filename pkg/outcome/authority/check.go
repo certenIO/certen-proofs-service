@@ -529,7 +529,7 @@ func (i *item) openTransaction(t transaction) (err error) {
 	if i.header.text("principal") == "" {
 		return errors.New("no principal")
 	}
-	if i.body, err = inTransaction(t.body, func(b []byte) (one, error) { return decodeUnion("body", b) }); err != nil {
+	if i.body, err = inTransaction(t.body, decodeBody); err != nil {
 		return err
 	}
 	if len(t.signature) > 0 {
@@ -656,6 +656,7 @@ func (c *checker) votes() (*Approvers, error) {
 		return nil, refuse("start", "no payment that began the transaction is shown")
 	}
 	var list []one
+	voted := false
 	for at := start; at <= last; at++ {
 		e, ok := signatures.entry(at)
 		if !ok || !e.isOpen() {
@@ -667,7 +668,10 @@ func (c *checker) votes() (*Approvers, error) {
 		if e.value.num("type") != authorityVote {
 			return nil, refuse("chain", "entry %d on the signature chain of %s is no vote", at, x.url)
 		}
-		if tx, _ := txOf(e.value.text("txID")); tx != c.f.Tx || len(e.value.list("delegator")) > 0 || e.value.num("vote") != 0 {
+		if tx, _ := txOf(e.value.text("txID")); tx != c.f.Tx || len(e.value.list("delegator")) > 0 {
+			continue
+		}
+		if voted = true; e.value.num("vote") != 0 {
 			continue
 		}
 		for _, y := range list {
@@ -677,8 +681,11 @@ func (c *checker) votes() (*Approvers, error) {
 		}
 		list = append(list, e.value)
 	}
-	if len(list) == 0 {
+	if !voted {
 		return nil, refuse("missing", "no authority voted")
+	}
+	if len(list) == 0 { // an account whose authorities are all disabled runs a transaction after a vote of any kind
+		return nil, unshown("none_accepted", "authorities voted, and none accepted")
 	}
 	slices.SortFunc(list, func(a, b one) int { return strings.Compare(lower(a.text("authority")), lower(b.text("authority"))) })
 	out := &Approvers{}

@@ -402,13 +402,14 @@ func (who spec) is(x spec) bool {
 // run is the opened entries of the signature chain that end at the one that decided.
 func (x *account) run(cause string) (entries, error) {
 	hash, _ := txOf(cause)
-	all := x.chains["signature"].entries
-	i := slices.IndexFunc(all, func(e item) bool { return e.hash == hash && e.isOpen() })
-	if i < 0 && slices.ContainsFunc(all, func(e item) bool { return e.hash == hash }) {
-		return nil, unshown("bytes_missing", "%s on %s", cause, x.url)
+	chain := x.chains["signature"]
+	all := chain.entries
+	i := slices.IndexFunc(all, func(e item) bool { return e.hash == hash })
+	if i < 0 && uint64(len(all)) == chain.count {
+		return nil, unshown("cause_elsewhere", "%s is not on %s", cause, x.url)
 	}
-	if i < 0 {
-		return nil, unshown("cause_elsewhere", "%s is not shown on %s", cause, x.url)
+	if i < 0 || !all[i].isOpen() {
+		return nil, unshown("bytes_missing", "%s on %s", cause, x.url)
 	}
 	first := i
 	for first > 0 && all[first-1].isOpen() && all[first-1].at == all[first].at-1 {
