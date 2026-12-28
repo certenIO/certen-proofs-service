@@ -1183,8 +1183,8 @@ func TestALegThatFailsKeepsNoOtherOut(t *testing.T) {
 
 // A look that has sent more than its share is followed by a longer pause, also in the loop that the program runs.
 // A steady customer names 16 accounts in each payment. Beside him a payment of one account runs every 23 seconds, on a chain whose nodes keep a state for 34. One proof of his takes 40 seconds of the
-// share at two requests a second, and 16 at five, which is the setting for Arbitrum: there every payment of one account has its proof, and he has all of his as long as the share has room for them.
-// At two, one that runs in the first seconds of his 40 is lost still.
+// share at two requests a second, and 16 at five, which is the setting for Arbitrum. At both every payment of one account has its proof, for the looks glance at the newest blocks while they pay for his
+// (T-298), and he has all of his as long as the share has room for them. The glances are paid too: what is owed never grows beyond one look.
 func TestASteadyCustomerCostsNoOtherTheirProofs(t *testing.T) {
 	t.Parallel()
 	const small, keep, end = 23 * time.Second, 34 * time.Second, 15 * time.Minute
@@ -1192,7 +1192,7 @@ func TestASteadyCustomerCostsNoOtherTheirProofs(t *testing.T) {
 		rate         float64
 		every        time.Duration // his payments
 		ones, others int           // proven at least: those of one account, and his
-	}{{2, 120 * time.Second, 33, 8}, {2, 40 * time.Second, 23, 12}, {2, 10 * time.Second, 20, 12}, {5, 120 * time.Second, 40, 8}, {5, 40 * time.Second, 40, 23}, {5, 10 * time.Second, 40, 35}} {
+	}{{2, 120 * time.Second, 40, 8}, {2, 40 * time.Second, 40, 12}, {2, 10 * time.Second, 40, 12}, {5, 120 * time.Second, 40, 8}, {5, 40 * time.Second, 40, 23}, {5, 10 * time.Second, 40, 35}} {
 		n := start(t).naming(nil)
 		n.s.Until(simchain.RunCfdc, false)
 		n.run(0)
@@ -1254,6 +1254,7 @@ func TestASteadyCustomerCostsNoOtherTheirProofs(t *testing.T) {
 		begun, m, share := x.now(), &looks{}, c.rate/5
 		rhythm := time.Duration(perLook / share * float64(time.Second))
 		tried := map[early]int{}
+		owed := 0.0
 		for i := 0; now < end+keep; {
 			block := n.s.Mine(n.s.Time()+1, 0) // there is always a newer one
 			mu.Lock()
@@ -1277,6 +1278,10 @@ func TestASteadyCustomerCostsNoOtherTheirProofs(t *testing.T) {
 			mu.Lock()
 			now += max(m.pay(share, x.now()), rhythm)
 			mu.Unlock()
+			owed = max(owed, -m.left)
+		}
+		if owed > mostAsked+16 { // a look may begin with nothing, and go beyond what it may ask for by one proof of 16 accounts
+			t.Errorf("%v a second, 16 accounts every %s: %v requests were owed at once", c.rate, c.every, owed)
 		}
 		legs, err := x.Store.NamedSlots(ctx, base, 0)
 		if err != nil {

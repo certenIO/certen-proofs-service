@@ -38,6 +38,9 @@ const (
 	// After so many requests, and after so many proofs that failed, a look asks for no other proof. What is left over has its turn in the next one. More than the credit would be a debt, and whoever
 	// comes meanwhile waits until it is paid: nodes of Arbitrum keep a state for 34 seconds, and 40 requests take 100 at the default rate. The last proof may go beyond it, by its 16 accounts.
 	mostAsked, mostFailed = credit, 2
+	// The proof of a leg with many accounts is asked for in one piece, while the state is there, and may leave a debt that takes longer to pay than a node keeps the state for whoever runs meanwhile.
+	// So each time that so many requests are paid there is a glance: a look that takes nothing which makes it send more than mostGlanced. That is less than was paid, so the debt still ends (T-298).
+	paidBetween, mostGlanced = 8, 5
 )
 
 // looks is what the looks at one chain remember. It is lost with the process, and that costs a few requests.
@@ -46,6 +49,7 @@ type looks struct {
 	asked int                 // requests of the last look
 	left  float64             // requests that may be sent now; below 0: more were sent than the share allows
 	since time.Time           // when left was so
+	debt  bool                // the next look is a glance
 	tips  map[int]common.Hash // by node, the newest block up to which nothing is left to do
 	legs  map[store.Key]bool  // for which that is so
 	time  uint64              // of the newest block that was seen
@@ -97,7 +101,7 @@ func (w *Worker) EarlySlots(ctx context.Context) {
 	wait.Wait()
 }
 
-// pay takes what the last look has sent off the share of the looks, which is so many requests a second, and gives how long it is until the account is even.
+// pay takes what the last look has sent off the share of the looks, which is so many requests a second, and gives how long it is until the account is even, or until the next glance.
 func (m *looks) pay(share float64, now time.Time) time.Duration {
 	if share == 0 {
 		return 0
@@ -108,7 +112,8 @@ func (m *looks) pay(share float64, now time.Time) time.Duration {
 		m.left = min(credit, m.left+now.Sub(m.since).Seconds()*share)
 	}
 	m.left, m.since = m.left-float64(m.asked), now
-	return time.Duration(max(0, -m.left) / share * float64(time.Second))
+	m.debt = -m.left > paidBetween
+	return time.Duration(min(max(0, -m.left), paidBetween) / share * float64(time.Second))
 }
 
 // run is a block in which a node shows the run of a leg.
@@ -174,7 +179,7 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 	headers := map[common.Hash]*types.Header{seen.Tip.Hash(): seen.Tip}
 	for _, x := range runs {
 		before := m.again[x.key()]
-		if w.now().Before(before.at) || failed >= mostFailed || asked.Load() >= mostAsked {
+		if w.now().Before(before.at) || failed >= mostFailed || asked.Load() >= mostAsked || m.debt && asked.Load()+int64(len(x.leg.Want)) > mostGlanced {
 			done = false
 			continue
 		}
