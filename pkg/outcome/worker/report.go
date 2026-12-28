@@ -54,7 +54,7 @@ func (w *Worker) Report(ctx context.Context) ([]byte, error) {
 		if patience[name] >= 24*time.Hour && name != stillHeld { // what a stranger can cause
 			level = "warn"
 		}
-		if name == finalityOverdue && !strings.HasSuffix(a.Kind, twice) || name == notPinned { // there are days until a leg lacks it, and then it is overdue
+		if name == finalityOverdue && !strings.HasSuffix(a.Kind, twice) || name == notPinned || name == entryVoid { // there are days until a leg lacks it, and then it is overdue
 			level = "warn"
 		}
 		text := a.Subject + ": " + a.Kind + ", since " + a.Since.UTC().Format("2006-01-02 15:04") + " UTC"

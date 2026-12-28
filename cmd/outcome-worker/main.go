@@ -55,6 +55,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/reconcile"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/serve"
+	listed "github.com/certen/proofs-service/pkg/outcome/served"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/verify"
@@ -98,6 +99,10 @@ type Config struct {
 	// ServedElsewhere are the chains whose legs another writer serves: {"chainId": 6436001, "by": "midnight-attestor-writer"}. A leg on one of them is
 	// named in the report and otherwise left alone. A chain that stands neither here nor in chains is refused, with an alarm.
 	ServedElsewhere []feed.Other `json:"servedElsewhere"`
+	// ServedList is the list of who is served, as it is written on Accumulate (certen-served-list/1, package served): {"account", "file"}. The nodes and the number of
+	// operators are those above. A payment that ran through a verifier which no version in force while it was under way has is held, with an alarm. Missing: every
+	// verifier of the releases counts.
+	ServedList *listed.Config `json:"servedList"`
 	// Payments are the lists that say which payments there are. Without one, legs come in by "add" only.
 	Payments []feed.List `json:"payments"`
 	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
@@ -201,6 +206,11 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	}
 	if err := accumulate.Check(c.Accumulate); err != nil {
 		return fmt.Errorf("the config: %w", err)
+	}
+	if c.ServedList != nil {
+		if err := c.ServedList.Check(); err != nil {
+			return fmt.Errorf("the config: %w", err)
+		}
 	}
 	if err := feed.Check(c.Payments, c.Gateway != ""); err != nil {
 		return fmt.Errorf("the config: %w", err)
@@ -403,6 +413,24 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		if w.Chains[x.ID].FinalityWithin == 0 {
 			say("chain %d: nobody watches when its legs get evidence of finality level 3 (finalityHours)", x.ID)
 		}
+	}
+	if c.ServedList != nil {
+		w.Served = listed.New(*c.ServedList, c.Accumulate, operators(c), say)
+		w.ReadServed(ctx) // before the first leg is judged
+		reading, stop := context.WithCancel(ctx)
+		read := make(chan struct{})
+		go func() {
+			defer close(read)
+			for {
+				select {
+				case <-reading.Done():
+					return
+				case <-time.After(10 * every): // five minutes
+					w.ReadServed(reading)
+				}
+			}
+		}()
+		defer func() { stop(); <-read }() // before the store is closed
 	}
 	w.Level3 = final.Level3(s)
 	source, ok := s.(numbers.Source)
