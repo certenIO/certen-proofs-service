@@ -162,19 +162,26 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 			w.approved(ctx, hash, number, leg, s, line, a)
 		}
 	}
-	// Who approved says nothing about the outcome. A file that the verifier does not take with it, and takes without, goes without.
+	// Who approved says nothing about the outcome, and never holds a payment: unless a file with it is taken, what the verifier says of the
+	// same file without it is what counts, also when that is no answer. A file that is taken only without it goes without.
 	if err != nil || a.Verdict != "verified" {
 		if bare, ok := unapproved(file); ok {
-			if said, e := v.Verify(ctx, bytes.Clone(bare)); e == nil {
-				var b verdict
-				if b.read(said) == nil && b.Verdict == "verified" && b.says(leg, s) {
-					if err := w.Store.PutFile(ctx, evidence.Hash(bare), bare); err != nil {
-						return nil, err
-					}
-					w.tell("%s: the verifier does not take who approved it (%s), so its file names no approver", subject(leg.Key), why(a, err))
-					file, s.File, a, err = bare, evidence.Hash(bare), b, nil
-				}
+			said, e := v.Verify(ctx, bytes.Clone(bare))
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
+			var b verdict
+			if e == nil {
+				e = b.read(said)
+			}
+			if e == nil && b.Verdict == "verified" && b.says(leg, s) {
+				if err := w.Store.PutFile(ctx, evidence.Hash(bare), bare); err != nil {
+					return nil, err
+				}
+				w.tell("%s: the verifier does not take who approved it (%s), so its file names no approver", subject(leg.Key), why(a, err))
+				file, s.File = bare, evidence.Hash(bare)
+			}
+			a, err = b, e
 		}
 	}
 	switch {

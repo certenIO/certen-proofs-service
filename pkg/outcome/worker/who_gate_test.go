@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -12,6 +13,40 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
+
+// When the file without the approvers gets no answer, or an unverifiable one, that is what the leg is held for: it is asked about again, not
+// held for the approvers until another build.
+func TestARefusalOfTheApproversNeverDecides(t *testing.T) {
+	t.Parallel()
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	for name, x := range map[string]struct {
+		bare func() ([]byte, error)
+		hold string
+	}{
+		"no answer":    {func() ([]byte, error) { return nil, errors.New("timeout") }, crashed},
+		"unverifiable": {func() ([]byte, error) { return []byte(`{"verdict":"unverifiable","reason":"segment_missing"}`), nil }, "evidence_unverifiable:segment_missing"},
+	} {
+		x1, l := w.worker(nil), w.leg(cfdc, cfdcTime)
+		x1.Capture = func(_ context.Context, want authority.Want, _ []authority.Head) ([]byte, error) {
+			return []byte(`{"accounts":[],"core":"` + want.Core + `","format":"zkev-add/1","header":{"appHash":"0x00","aunts":[],"height":"1","steps":[]},"kind":"authority","roots":[]}`), nil
+		}
+		add(t, x1, l)
+		x1.takeApprovers(context.Background(), l)
+		x1.captured.Wait()
+		judge(t, x1, l)
+		_, _ = x1.Gate(context.Background(), verifier(func(file []byte) ([]byte, error) {
+			if bytes.Contains(file, []byte(`"kind":"authority"`)) {
+				return []byte(`{"verdict":"refused","reason":"authority_header"}`), nil
+			}
+			return x.bare()
+		}), l)
+		if s, _ := x1.Store.State(context.Background(), l.Key); s.Hold != x.hold {
+			t.Errorf("%s: held for %q", name, s.Hold)
+		}
+	}
+}
 
 // Who approved never holds a payment: a file that the verifier takes only without it goes without it.
 func TestAVerifierThatRefusesTheApproversDoesNotHoldTheLeg(t *testing.T) {

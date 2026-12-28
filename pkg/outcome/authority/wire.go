@@ -255,15 +255,20 @@ const mostDelegations = 64
 
 // tooDeep counts the delegated signatures that stand around one another, without reading them.
 func tooDeep(raw []byte) bool {
-	for depth := 0; len(raw) > 3 && raw[0] == 1 && raw[1] == 11 && raw[2] == 2; depth++ {
+	// the numbers are read as decodeUnion reads them, which takes a longer writing of one before it refuses it
+	for depth := 0; len(raw) > 1 && raw[0] == 1; depth++ {
+		t, n := binary.Uvarint(raw[1:])
+		if n <= 0 || t != 11 || len(raw) <= 1+n || raw[1+n] != 2 {
+			return false
+		}
 		if depth == mostDelegations {
 			return true
 		}
-		_, n := binary.Uvarint(raw[3:])
-		if n <= 0 {
+		_, m := binary.Uvarint(raw[2+n:])
+		if m <= 0 {
 			return false
 		}
-		raw = raw[3+n:]
+		raw = raw[2+n+m:]
 	}
 	return false
 }

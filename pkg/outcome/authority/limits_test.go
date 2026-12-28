@@ -17,6 +17,14 @@ func TestDelegationsAreLimited(t *testing.T) {
 	for range 1000 {
 		raw = append(binary.AppendUvarint([]byte{1, 11, 2}, uint64(len(raw))), raw...)
 	}
+	// the same with the type number written in two bytes, a hundred thousand deep
+	long := []byte{1, 2}
+	for range 100_000 {
+		long = append([]byte{1, 0x8b, 0, 2, 0xff, 0xff, 0x7f}, long...)
+	}
+	if !tooDeep(long) {
+		t.Fatal("a longer writing of the type number gets past the limit")
+	}
 	text := `{"type":"ed25519"}`
 	for range 1000 {
 		text = `{"type":"delegated","signature":` + text + `}`
