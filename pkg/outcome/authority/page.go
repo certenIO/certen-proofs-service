@@ -128,6 +128,7 @@ func (x *account) history() ([]*page, error) {
 	}
 	_, number, _ := bookOf(x.url)
 	var states []*page
+	raising := -1 // from this entry on an updateKey raises the version (KourouPatch1)
 	for i, e := range main.entries {
 		if e.body == nil {
 			return nil, unshown("history_missing", "entry %d of %s", i, x.url)
@@ -143,6 +144,9 @@ func (x *account) history() ([]*page, error) {
 			}
 			p.block = block
 			states = append(states, p)
+			if raising, err = x.firstRaising(p.version); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		p := states[len(states)-1].clone()
@@ -161,6 +165,8 @@ func (x *account) history() ([]*page, error) {
 				p.version++
 			} else if err := x.updateKey(p, e); err != nil {
 				return nil, err
+			} else if raising >= 0 && i >= raising {
+				p.version++
 			}
 			states = append(states, p)
 		case 17, 52: // credits
@@ -168,10 +174,61 @@ func (x *account) history() ([]*page, error) {
 			return nil, unshown("history_missing", "entry %d of %s is of type %d", i, x.url, t)
 		}
 	}
+	for _, p := range states {
+		seen := map[string]bool{}
+		for _, s := range p.specs {
+			if s.key != "" && seen[s.key] {
+				return nil, unshown("key_twice", "%s has one key in two entries", x.url)
+			}
+			seen[s.key] = s.key != ""
+		}
+	}
 	if !states[len(states)-1].like(ofState(x.state)) {
 		return nil, refuse("history", "the changes of %s do not lead to its state", x.url)
 	}
 	return states, nil
+}
+
+// firstRaising finds the first updateKey that raised the version. The file does not say from which entry on they did: the proven version does, as the
+// last n of them did, n being what the creation and the updateKeyPages do not account for.
+func (x *account) firstRaising(made uint64) (int, error) {
+	main, index := x.chains["main"], x.chains["main-index"]
+	var keys []int
+	pages := uint64(0)
+	for i, e := range main.entries {
+		if e.body == nil {
+			return -1, unshown("history_missing", "entry %d of %s", i, x.url)
+		}
+		switch e.body.num("type") {
+		case 15:
+			pages++
+		case updateKey:
+			keys = append(keys, i)
+		}
+	}
+	now := x.state.num("version")
+	if now < made+pages {
+		return -1, refuse("history", "%s has fewer versions than it was changed", x.url)
+	}
+	n := now - made - pages
+	if n == 0 || n > uint64(len(keys)) {
+		return -1, nil // none raised it; more than there are, the end does not fit
+	}
+	at := len(keys) - int(n)
+	if at > 0 {
+		before, err := index.blockOf(main.entries[keys[at-1]].at)
+		if err != nil {
+			return -1, err
+		}
+		after, err := index.blockOf(main.entries[keys[at]].at)
+		if err != nil {
+			return -1, err
+		}
+		if before == after {
+			return -1, refuse("history", "two updateKeys of %s in block %d, of which only one raised its version", x.url, after)
+		}
+	}
+	return keys[at], nil
 }
 
 // creation is the page as the first transaction made it.
@@ -185,6 +242,7 @@ func (x *account) creation(e item) (*page, error) {
 			return nil, refuse("history", "%s was not made by its first entry", x.url)
 		}
 	case 13:
+		p.accept = 0 // the executor leaves it unset
 		if key("publicKeyHash"); lower(e.body.text("url")) != book || number != 1 {
 			return nil, refuse("history", "%s was not made by its first entry", x.url)
 		}
@@ -193,7 +251,9 @@ func (x *account) creation(e item) (*page, error) {
 			return nil, refuse("history", "%s was not made by its first entry", x.url)
 		}
 		for _, k := range e.body.list("keys") {
-			p.specs = append(p.specs, specOf(k.(one), "keyHash"))
+			x := specOf(k.(one), "keyHash")
+			x.delegate = "" // the executor takes the hashes only
+			p.specs = append(p.specs, x)
 		}
 	case 49:
 		for _, a := range e.body.list("accounts") {
@@ -239,29 +299,29 @@ type ballot struct {
 	vote   uint64
 	signer Signer
 	by     one // the vote of a delegate
+	on     *page
+	entry  int
 }
 
 // page judges the vote of an authority, or of a delegate, by the page that decided it. way is the pages that its book signs for.
 func (c *checker) page(vote one, way []string, depth int) (s Signer, err error) {
 	book, url := vote.text("authority"), vote.text("origin")
 	s = Signer{Delegate: book, Page: url}
-	if depth > deepest {
+	if len(way) > deepest || depth > deepest {
 		return s, refuse("page", "more than %d delegations", deepest)
 	}
-	lite := strings.EqualFold(book, url)
-	if b, _, ok := bookOf(url); !lite && (!ok || !strings.EqualFold(b, book)) {
+	if b, _, ok := bookOf(url); !ok || !strings.EqualFold(b, book) {
 		return s, refuse("page", "%s is no page of %s", url, book)
 	}
 	x := c.find(url)
 	if x == nil {
 		return s, unshown("bytes_missing", "the account %s", url)
 	}
-	var states []*page
-	if lite && x.kind == liteIdentity {
-		states = []*page{{version: 1, accept: 1}}
-	} else if lite || x.kind != keyPage {
+	if x.kind != keyPage {
 		return s, refuse("page", "%s is of type %d", url, x.kind)
-	} else if states, err = x.history(); err != nil {
+	}
+	states, err := x.history()
+	if err != nil {
 		return s, err
 	}
 	run, err := x.run(vote.text("cause"))
@@ -287,9 +347,10 @@ func (c *checker) page(vote one, way []string, depth int) (s Signer, err error) 
 	return s, nil
 }
 
-// tally counts the votes of a run of entries. The first decision has to be to accept, and to fall on the last entry.
+// tally counts the votes of a run of entries like the executor: the set is emptied by a new version of the page and by each decision, and a vote
+// belongs to the number of its entry on the page, by whichever of key and delegate it came. At the last entry it has to say accept.
 func (c *checker) tally(x *account, states []*page, run entries, way []string) (set []ballot, at *page, err error) {
-	version := uint64(0)
+	var sure bool // the pages of the set are one, and no updateKey in a block leaves open which
 	for i, e := range run {
 		last := i == len(run)-1
 		b, ok, err := c.ballot(x, e, way)
@@ -302,37 +363,40 @@ func (c *checker) tally(x *account, states []*page, run entries, way []string) (
 			}
 			continue
 		}
-		if x.kind == liteIdentity {
-			if b.by != nil || len(b.who.key) < 20 || "acc://"+hexed([]byte(b.who.key[:20])) != x.url[:min(46, len(x.url))] {
-				return nil, nil, refuse("key", "not that of %s", x.url)
-			}
-			states[0].specs = []spec{b.who}
-		}
 		block, err := x.chains["signature-index"].blockOf(e.at)
 		if err != nil {
 			return nil, nil, err
 		}
-		if at, err = held(states, block, b, e.value, x.url); err != nil {
+		on, only, err := held(states, block, b, e.value, x.url)
+		if err != nil {
 			return nil, nil, err
 		}
-		if at.version != version {
-			set, version = nil, at.version
+		if len(set) > 0 && set[0].on.version != on.version {
+			set = nil
 		}
-		set = append(slices.DeleteFunc(set, func(o ballot) bool { return o.who == b.who }), b)
-		if done, accepted := decided(at, set); done != last || last && !accepted {
-			return nil, nil, refuse("threshold", "the votes that are shown on %s do not decide at the one that decided", x.url)
+		if len(set) > 0 && (!sure || !only || slices.ContainsFunc(set, func(o ballot) bool { return o.on != on })) {
+			return nil, nil, unshown("key_replaced", "an updateKey of %s stands between two votes, or may stand there, and it can move the entries", x.url)
 		}
-	}
-	if !slices.ContainsFunc(states, func(p *page) bool {
-		return p.version == version && !slices.ContainsFunc(set, func(b ballot) bool { return !p.has(b.who) })
-	}) {
-		return nil, nil, unshown("key_replaced", "a key of %s was replaced between the votes", x.url)
+		b.on, b.entry, sure = on, slices.IndexFunc(on.specs, b.who.is), only
+		set = append(slices.DeleteFunc(set, func(o ballot) bool { return o.entry == b.entry }), b)
+		done, accepted := decided(on, set)
+		if !last {
+			if done {
+				set = nil
+			}
+			continue
+		}
+		if !done || !accepted { // what empties a set besides is not seen here, so a count that does not come out says nothing against the file
+			return nil, nil, unshown("threshold", "the %d votes that are shown for %s do not accept at the one that decided", len(set), x.url)
+		}
+		at = on
 	}
 	return set, at, nil
 }
 
-func (p *page) has(s spec) bool {
-	return slices.ContainsFunc(p.specs, func(x spec) bool { return s.key != "" && x.key == s.key || s.key == "" && x.delegate == s.delegate })
+// is says whether an entry of a page is the one that this vote needs.
+func (who spec) is(x spec) bool {
+	return who.key != "" && x.key == who.key || who.key == "" && x.delegate == who.delegate
 }
 
 // run is the opened entries of the signature chain that end at the one that decided.
@@ -384,20 +448,13 @@ func (c *checker) ballot(x *account, e item, way []string) (b ballot, ok bool, e
 	return ballot{who: spec{key: string(key)}, vote: inner.num("vote"), signer: Signer{Key: "0x" + hexed(key), Type: typeName(t)}}, true, nil
 }
 
-// signs says whether a signature that names a signer is one of this account. A lite token account stands for its identity.
-func (x *account) signs(signer string) bool {
-	signer = lower(signer)
-	if x.kind == liteIdentity {
-		id, _, _ := strings.Cut(strings.TrimPrefix(signer, "acc://"), "/")
-		signer = "acc://" + id
-	}
-	return signer == x.url
-}
+// signs says whether a signature that names a signer is one of this account.
+func (x *account) signs(signer string) bool { return lower(signer) == x.url }
 
 func sameURLs(a, b []string) bool { return slices.EqualFunc(a, b, strings.EqualFold) }
 
-// held is the page as it was when a vote came.
-func held(states []*page, block uint64, b ballot, v one, url string) (*page, error) {
+// held is the page as it was when a vote came. only: there was one state it could be.
+func held(states []*page, block uint64, b ballot, v one, url string) (at *page, only bool, err error) {
 	var during []*page
 	for _, p := range states {
 		switch {
@@ -411,16 +468,16 @@ func held(states []*page, block uint64, b ballot, v one, url string) (*page, err
 		inner, _, _ := unwrap(v)
 		version := inner.num("signerVersion")
 		if during = slices.DeleteFunc(during, func(p *page) bool { return p.version != version }); len(during) == 0 {
-			return nil, refuse("version", "%s had no version %d in block %d", url, version, block)
+			return nil, false, refuse("version", "%s had no version %d in block %d", url, version, block)
 		}
 	}
-	if during = slices.DeleteFunc(during, func(p *page) bool { return !p.has(b.who) }); len(during) == 0 {
-		return nil, refuse("key", "%s had no such entry in block %d", url, block)
+	if during = slices.DeleteFunc(during, func(p *page) bool { return !slices.ContainsFunc(p.specs, b.who.is) }); len(during) == 0 {
+		return nil, false, refuse("key", "%s had no such entry in block %d", url, block)
 	}
 	if during[0].version != during[len(during)-1].version {
-		return nil, unshown("order", "%s changed in block %d, in which a delegate voted", url, block)
+		return nil, false, unshown("order", "%s changed in block %d, in which a delegate voted", url, block)
 	}
-	return during[len(during)-1], nil
+	return during[len(during)-1], len(during) == 1, nil
 }
 
 // decided counts as Accumulate does.

@@ -32,7 +32,7 @@ const (
 	enum
 	object // a struct of one form
 	union  // a struct whose first field names its form
-	bits   // a set, as a number; its JSON is a list of places
+	bitSet // a set, as a number; its JSON is a list of places
 )
 
 type field struct {
@@ -94,6 +94,8 @@ var forms = map[string][]field{
 	"expire":    {{n: 1, name: "atTime", kind: moment}},
 	"hold":      {{n: 1, name: "minorBlock"}},
 
+	"decision": {{n: 1, name: "signerVersion"}, {n: 2, name: "keyCount"}, {n: 3, name: "acceptThreshold"}, {n: 4, name: "rejectThreshold"},
+		{n: 5, name: "responseThreshold"}, {n: 6, name: "signatures", kind: hash32, many: true}},
 	"authorityEntry": {{n: 1, name: "url", kind: link}, {n: 2, name: "disabled", kind: flag}},
 	"header": {{n: 1, name: "principal", kind: link}, {n: 2, name: "initiator", kind: hash32}, {n: 3, name: "memo", kind: text}, {n: 4, name: "metadata", kind: blob},
 		{n: 5, name: "expire", kind: object, of: "expire"}, {n: 6, name: "holdUntil", kind: object, of: "hold"}, {n: 7, name: "authorities", kind: link, many: true}},
@@ -101,7 +103,7 @@ var forms = map[string][]field{
 	"account:identity": {{n: 2, name: "url", kind: link}, {n: 3, kind: object, of: "auth", kept: true}},
 	"account:keyPage": {{n: 2, name: "url", kind: link}, {n: 3, name: "creditBalance"}, {n: 4, name: "acceptThreshold"}, {n: 5, name: "rejectThreshold"},
 		{n: 6, name: "responseThreshold"}, {n: 7, name: "blockThreshold"}, {n: 8, name: "version"}, {n: 9, name: "keys", kind: object, of: "keySpec", many: true},
-		{n: 10, name: "transactionBlacklist", kind: bits}},
+		{n: 10, name: "transactionBlacklist", kind: bitSet}},
 	"account:keyBook": {{n: 2, name: "url", kind: link}, {n: 3, name: "bookType", kind: enum, of: "book"}, {n: 4, kind: object, of: "auth", kept: true},
 		{n: 5, name: "pageCount"}},
 	"account:dataAccount":  {{n: 2, name: "url", kind: link}, {n: 3, kind: object, of: "auth", kept: true}, {n: 4, name: "entry", kind: union, of: "entry"}},
@@ -133,7 +135,8 @@ var forms = map[string][]field{
 	"signature:typedData": keySignature(field{n: 11, name: "chainID", kind: big256}),
 	"signature:delegated": {{n: 2, name: "signature", kind: union, of: "signature"}, {n: 3, name: "delegator", kind: link}},
 	"signature:authority": {{n: 2, name: "origin", kind: link}, {n: 3, name: "authority", kind: link}, {n: 4, name: "vote", kind: enum, of: "vote"},
-		{n: 5, name: "txID", kind: txid}, {n: 6, name: "cause", kind: txid}, {n: 7, name: "delegator", kind: link, many: true}, {n: 8, name: "memo", kind: text}},
+		{n: 5, name: "txID", kind: txid}, {n: 6, name: "cause", kind: txid}, {n: 7, name: "delegator", kind: link, many: true}, {n: 8, name: "memo", kind: text},
+		{n: 9, name: "decision", kind: object, of: "decision"}}, // since KourouPatch1
 
 	"message:signatureRequest": {{n: 2, name: "authority", kind: link}, {n: 3, name: "txID", kind: txid}, {n: 4, name: "cause", kind: txid}},
 	"message:creditPayment": {{n: 2, name: "paid"}, {n: 3, name: "payer", kind: link}, {n: 4, name: "initiator", kind: flag}, {n: 5, name: "txID", kind: txid},
@@ -318,8 +321,8 @@ func decodeField(f field, raw []byte) (any, []byte, error) {
 	}
 	raw = raw[n:]
 	switch f.kind {
-	case number, enum, bits, flag:
-		if v == 0 && !f.many && f.kind != bits || f.kind == flag && v != 1 || f.kind == enum && !named(f.of, v) {
+	case number, enum, bitSet, flag:
+		if v == 0 && !f.many && f.kind != bitSet || f.kind == flag && v != 1 || f.kind == enum && !named(f.of, v) {
 			return nil, nil, errWire
 		}
 		if f.kind == flag {
@@ -436,7 +439,7 @@ func valueJSON(f field, v any) (any, error) {
 		}
 		return unless(!v, v)
 	case []any:
-		if f.kind != bits {
+		if f.kind != bitSet {
 			return nil, errWire
 		}
 		sum := uint64(0)

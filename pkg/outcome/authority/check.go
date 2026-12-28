@@ -108,14 +108,20 @@ func Check(raw []byte, f Facts) (*Approvers, error) {
 	if err != nil {
 		return nil, err
 	}
+	// an account that is used uses the account whose chain holds its root, and so on back to the header's
+	for i := len(c.accounts) - 1; i >= 0; i-- {
+		if x := c.accounts[i]; x.used && x.root > 0 {
+			c.accounts[c.roots[x.root].account].used = true
+		}
+	}
 	for _, x := range c.accounts {
 		if !x.used {
 			return nil, refuse("not_needed", "%s", x.url)
 		}
 	}
-	for i, r := range c.roots[1:] {
-		if !r.used {
-			return nil, refuse("not_needed", "root %d", i+1)
+	for k := 1; k < len(c.roots); k++ {
+		if !slices.ContainsFunc(c.accounts, func(x *account) bool { return x.used && x.root == k }) {
+			return nil, refuse("not_needed", "root %d", k)
 		}
 	}
 	return out, nil
@@ -225,8 +231,8 @@ type checker struct {
 // root is a state root of a partition.
 type root struct {
 	hash      [32]byte
-	partition string
-	used      bool
+	partition string // the identity of the partition
+	account   int    // whose chain holds it (from root 1 on)
 }
 
 // header fixes the app_hash: field 10 of the 14 of a header that the core or a step proves.
@@ -261,12 +267,14 @@ func (c *checker) header(h evidence.AuthorityHeader) error {
 
 // account is one of the file, after its place under the state root was checked.
 type account struct {
-	url    string
-	kind   uint64
-	state  one
-	root   int
-	chains map[string]*opened
-	used   bool
+	url        string
+	kind       uint64
+	state      one // of a page or a data account
+	index      uint64   // of a ledger
+	partitions []string // that an anchors account knows
+	root       int
+	chains     map[string]*opened
+	used       bool
 }
 
 // The lists of chains that an account may have.
@@ -280,7 +288,7 @@ func (c *checker) open(a *evidence.Authority) error {
 	next := 0
 	for k := 0; k <= len(a.Roots); k++ {
 		if k > 0 {
-			if err := c.another(a.Roots[k-1]); err != nil {
+			if err := c.another(k, a.Roots[k-1]); err != nil {
 				return err
 			}
 		}
@@ -297,75 +305,119 @@ func (c *checker) open(a *evidence.Authority) error {
 
 func (c *checker) account(a evidence.AuthorityAccount) (*account, error) {
 	raw := unhex(a.State)
-	state, err := decodeUnion("account", raw)
-	if err != nil || len(raw) == 64 {
-		return nil, refuse("state", "account %d: %v", len(c.accounts), err)
+	x := &account{root: a.Root, chains: map[string]*opened{}}
+	var url string
+	if len(raw) > 1 && raw[0] == 1 && (raw[1] == anchorLedger || raw[1] == systemLedger) {
+		var err error
+		if url, x.kind, x.index, x.partitions, err = systemAccount(raw); err != nil {
+			return nil, refuse("state", "account %d: %v", len(c.accounts), err)
+		}
+	} else {
+		state, err := decodeUnion("account", raw)
+		if err != nil || len(raw) == 64 {
+			return nil, refuse("state", "account %d: %v", len(c.accounts), err)
+		}
+		x.state, x.kind, url = state, state.num("type"), state.text("url")
+		if x.kind != keyPage && x.kind != dataAccount {
+			return nil, refuse("state", "%s is of type %d", url, x.kind)
+		}
 	}
-	x := &account{url: lower(state.text("url")), kind: state.num("type"), state: state, root: a.Root, chains: map[string]*opened{}}
-	switch x.kind {
-	case keyPage, dataAccount, liteIdentity:
-	default:
-		return nil, refuse("state", "%s is of type %d", x.url, x.kind)
+	x.url = lower(url)
+	if !plainURL(url) {
+		return nil, refuse("state", "account %d has no plain URL", len(c.accounts))
 	}
 	for _, y := range c.accounts {
 		if y.root == x.root && y.url >= x.url {
 			return nil, refuse("form", "the order of accounts: %s", x.url)
 		}
+		if y.url == x.url && x.kind != systemLedger && x.kind != anchorLedger {
+			return nil, refuse("form", "%s under two roots", x.url)
+		}
 	}
 	names := []string{}
+	held := map[string]bool{}
 	for _, y := range a.Chains {
 		names = append(names, y.Name)
+		held[y.Name] = len(y.Nodes) > 0
 	}
-	if !slices.Equal(names, fourChains) && !slices.Equal(names, sixChains) {
+	if !chainsKnown(x, names) {
 		return nil, unshown("chains_unknown", "%s has %q", x.url, names)
+	}
+	users := x.kind == keyPage || x.kind == dataAccount
+	for _, name := range names { // only scratch and signature of a page or data account may be empty, and then with their index
+		other, isIndex := strings.CutSuffix(name, "-index")
+		if !isIndex {
+			other = name + "-index"
+		}
+		if !held[name] && !(users && (strings.HasPrefix(name, "scratch") || strings.HasPrefix(name, "signature")) && !held[other]) {
+			return nil, unshown("chains_unknown", "%s has no entry on %s", x.url, name)
+		}
 	}
 	anchors := [][32]byte{}
 	for _, y := range a.Chains {
-		o, err := openChain(y)
+		o, err := openChain(y, users)
 		if err != nil {
 			return nil, refuse("chain", "%s, %s: %v", x.url, y.Name, err)
 		}
 		x.chains[y.Name] = o
 		anchors = append(anchors, o.anchor)
 	}
-	for i := 0; i < len(names); i += 2 {
-		base, index := x.chains[names[i]], x.chains[names[i+1]]
-		if base.count == 0 && index.count == 0 && names[i] != "main" {
+	for _, name := range names {
+		base, index := x.chains[name], x.chains[name+"-index"]
+		if index == nil || base.count == 0 {
 			continue
 		}
-		if base.count == 0 || index.count == 0 {
-			return nil, unshown("chains_unknown", "%s has no entry on %s", x.url, names[i])
-		}
 		if err := index.close(base.count); err != nil {
-			return nil, refuse("chain", "%s, %s: %v", x.url, names[i+1], err)
+			return nil, refuse("chain", "%s, %s-index: %v", x.url, name, err)
 		}
 	}
-	v := pair(pair(sha256.Sum256(raw), hashOf(a.E1)), pair(list(anchors), hashOf(a.E3)))
+	for _, name := range names { // an index chain that closes nothing has to read as one all the same
+		if o := x.chains[name]; strings.HasSuffix(name, "-index") {
+			if err := o.read(); err != nil {
+				return nil, refuse("chain", "%s, %s: %v", x.url, name, err)
+			}
+		}
+	}
 	if !onTheWay(a.Path, x.url) {
 		return nil, refuse("state", "the path of %s has directions that are not its own", x.url)
 	}
-	for _, h := range a.Path {
-		if h.Right {
-			v = pair(v, hashOf(h.Hash))
-		} else {
-			v = pair(hashOf(h.Hash), v)
-		}
-	}
-	if v != c.roots[a.Root].hash {
+	v := pair(pair(sha256.Sum256(raw), hashOf(a.E1)), pair(list(anchors), hashOf(a.E3)))
+	if !underRoot(v, accountKey(x.url), a.Path, c.roots[a.Root].hash) {
 		return nil, refuse("state", "%s is not under root %d", x.url, a.Root)
-	}
-	if a.Root > 0 {
-		c.roots[a.Root].used = true
 	}
 	return x, nil
 }
 
+// underRoot says whether the way leads from an account's value to the root. From KourouPatch2 on the state tree hashes a tag first: a leaf is
+// sha256(0xFE, key, value) and a branch sha256(0xFF, left, right). A node of one tree has 65 bytes and of the other 64, so a root that one reaches
+// the other reaches only by a collision.
+func underRoot(value, key [32]byte, path []evidence.AuthorityHop, want [32]byte) bool {
+	up := func(v [32]byte, tag []byte) [32]byte {
+		for _, h := range path {
+			l, r := v, hashOf(h.Hash)
+			if !h.Right {
+				l, r = r, v
+			}
+			v = sha256.Sum256(append(append(append([]byte{}, tag...), l[:]...), r[:]...))
+		}
+		return v
+	}
+	return up(sha256.Sum256(append(append([]byte{0xfe}, key[:]...), value[:]...)), []byte{0xff}) == want || up(value, nil) == want
+}
+
+// accountKey is the place of an account in the state tree (SB B-7.1).
+func accountKey(url string) [32]byte {
+	zero := [32]byte{}
+	return pair(sha256.Sum256(append(zero[:], "Account"...)), sha256.Sum256([]byte(strings.TrimPrefix(lower(url), "acc://"))))
+}
+
+var plain = regexp.MustCompile(`^acc://[A-Za-z0-9.-]+(?:/[A-Za-z0-9\-_.~$&+=:@]+)*$`)
+
+func plainURL(u string) bool { return plain.MatchString(u) }
+
 // onTheWay says whether the directions of a path can be those to the key of an account. Heights are not hashed, so this binds little alone.
 func onTheWay(path []evidence.AuthorityHop, url string) bool {
-	zero := [32]byte{}
-	first := sha256.Sum256(append(zero[:], "Account"...))
-	id := sha256.Sum256([]byte(strings.TrimPrefix(lower(url), "acc://")))
-	key := pair(first, id)
+	key := accountKey(url)
 	height := 0
 	for i := len(path) - 1; i >= 0; i-- {
 		for ; height < 255 && (key[height/8]&(0x80>>(height%8)) != 0) != path[i].Right; height++ {
@@ -408,7 +460,23 @@ type item struct {
 
 func (i item) isOpen() bool { return i.value != nil || i.body != nil }
 
-func openChain(x evidence.AuthorityChain) (*opened, error) {
+// read reads the entries of an index chain: each is one, and they rise.
+func (o *opened) read() error {
+	for i := range o.entries {
+		e := &o.entries[i]
+		var ok bool
+		if e.source, e.block, ok = indexed(e.hash, o.name == "root-index"); !ok {
+			return fmt.Errorf("entry %d is none of an index", e.at)
+		}
+		if i > 0 && (o.entries[i-1].source >= e.source || o.entries[i-1].block >= e.block) {
+			return fmt.Errorf("entry %d does not rise", e.at)
+		}
+	}
+	return nil
+}
+
+// openChain folds a chain. Only a page and a data account (users) have content.
+func openChain(x evidence.AuthorityChain, users bool) (*opened, error) {
 	o := &opened{name: x.Name}
 	var c chain
 	for _, n := range x.Nodes {
@@ -423,14 +491,14 @@ func openChain(x evidence.AuthorityChain) (*opened, error) {
 			}
 			continue
 		case n.Data != "":
-			if x.Name != "signature" {
+			if !users || x.Name != "signature" {
 				return nil, fmt.Errorf("a message at %d", it.at)
 			}
 			if err := it.openMessage(unhex(n.Data)); err != nil {
 				return nil, fmt.Errorf("entry %d: %w", it.at, err)
 			}
 		default:
-			if x.Name != "main" {
+			if !users || x.Name != "main" {
 				return nil, fmt.Errorf("a transaction at %d", it.at)
 			}
 			if err := it.openTransaction(transaction{unhex(n.Header), unhex(n.Body), unhex(n.Signature)}); err != nil {
@@ -445,22 +513,23 @@ func openChain(x evidence.AuthorityChain) (*opened, error) {
 }
 
 func (i *item) openMessage(raw []byte) error {
+	if len(raw) == 64 {
+		return errors.New("64 bytes, as an inner node has")
+	}
 	kind, v, err := message(raw)
 	i.hash, i.value, i.message, i.data = sha256.Sum256(raw), v, kind == "message", raw
 	return err
 }
 
 func (i *item) openTransaction(t transaction) (err error) {
-	if len(t.header) == 64 || len(t.body) == 64 {
-		return errors.New("64 bytes")
-	}
-	if i.header, err = decode("header", t.header); err != nil {
+	// Accumulate puts one zero byte after a header or a body of exactly 64 bytes in a transaction that it makes itself, and hashes the 65.
+	if i.header, err = inTransaction(t.header, func(b []byte) (one, error) { return decode("header", b) }); err != nil {
 		return err
 	}
 	if i.header.text("principal") == "" {
 		return errors.New("no principal")
 	}
-	if i.body, err = decodeUnion("body", t.body); err != nil {
+	if i.body, err = inTransaction(t.body, func(b []byte) (one, error) { return decodeUnion("body", b) }); err != nil {
 		return err
 	}
 	if len(t.signature) > 0 {
@@ -475,19 +544,20 @@ func (i *item) openTransaction(t transaction) (err error) {
 	return nil
 }
 
+func inTransaction(raw []byte, read func([]byte) (one, error)) (one, error) {
+	x, err := read(raw)
+	if err != nil && len(raw) == 65 && raw[64] == 0 {
+		return read(raw[:64])
+	}
+	return x, err
+}
+
 const updateKey = 22
 
 // close checks an index chain against the chain it belongs to: its first and last entry are there, and they rise and end where the chain ends.
 func (o *opened) close(base uint64) error {
-	for i := range o.entries {
-		e := &o.entries[i]
-		var ok bool
-		if e.source, e.block, ok = indexed(e.hash, false); !ok {
-			return fmt.Errorf("entry %d is none of an index", e.at)
-		}
-		if i > 0 && (o.entries[i-1].source >= e.source || o.entries[i-1].block >= e.block) {
-			return fmt.Errorf("entry %d does not rise", e.at)
-		}
+	if err := o.read(); err != nil {
+		return err
 	}
 	if len(o.entries) == 0 || o.entries[0].at != 0 || o.entries[len(o.entries)-1].at != o.count-1 {
 		return fmt.Errorf("its first or last entry is not shown")

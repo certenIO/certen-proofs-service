@@ -41,32 +41,36 @@ func (c *chain) anchor() (out [32]byte) {
 	return out
 }
 
-// indexed reads an entry of an index chain: by this block, the entries up to source had come. timed allows what only a ledger's root-index has.
+// indexed reads an entry of an index chain (SB B-5.32): by this block, the entries up to source had come. timed is the root index of a ledger, which
+// has a time and no anchor, and from KourouPatch1 on the executor's version after it.
 func indexed(h [32]byte, timed bool) (source, block uint64, ok bool) {
-	raw := h[:]
+	allowed := []byte{1, 2, 3}
+	if timed {
+		allowed = []byte{1, 3, 4, 6}
+	}
 	fields := map[byte]uint64{}
-	last := byte(0)
-	for len(raw) > 0 && raw[0] != 0x20 {
-		n := raw[0]
-		most := byte(3)
-		if timed {
-			most = 5
-		}
-		if n <= last || n > most {
+	i, last := 0, byte(0)
+	for i < len(h) && h[i] != 0x20 {
+		n := h[i]
+		if n <= last || !bytes.Contains(allowed, []byte{n}) {
 			return 0, 0, false
 		}
-		v, k := binary.Uvarint(raw[1:])
+		v, k := binary.Uvarint(h[i+1:])
 		if k <= 0 || v == 0 || len(binary.AppendUvarint(nil, v)) != k {
 			return 0, 0, false
 		}
-		fields[n], last, raw = v, n, raw[1+k:]
+		fields[n], last, i = v, n, i+1+k
+		most := 18
+		if n == 6 {
+			most = 20
+		}
+		if i > most {
+			return 0, 0, false
+		}
 	}
-	size := 32 - len(raw)
-	most := 18
-	if timed {
-		most = 30
-	}
-	if len(raw) == 0 || size > most || len(bytes.Trim(raw[1:], "\x00")) > 0 || fields[3] == 0 {
+	_, has3 := fields[3]
+	_, has4 := fields[4]
+	if i >= len(h) || !has3 || has4 != timed || len(bytes.Trim(h[i+1:], "\x00")) > 0 {
 		return 0, 0, false
 	}
 	return fields[1], fields[3], true

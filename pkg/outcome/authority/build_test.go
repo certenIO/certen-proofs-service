@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"gitlab.com/accumulatenetwork/accumulate/protocol"
+
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 )
 
@@ -149,11 +151,15 @@ func (l leg) facts(t *testing.T, k *kermit, c Commit) Facts {
 	if err := json.Unmarshal(k.chains[l.account]["main"][l.index], &in); err != nil || in.Entry != l.tx {
 		t.Fatalf("entry %d of %s is %s: %v", l.index, l.account, in.Entry, err)
 	}
-	node, err := transactionNode(in.Value.Message.Transaction.Header, in.Value.Message.Transaction.Body)
+	whole, err := json.Marshal(map[string]any{"header": in.Value.Message.Transaction.Header, "body": in.Value.Message.Transaction.Body})
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := encodeTransaction(node)
+	var txn protocol.Transaction
+	if err := txn.UnmarshalJSON(whole); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := txn.MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
