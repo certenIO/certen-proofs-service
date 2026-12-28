@@ -24,7 +24,21 @@ const (
 	// leaves it alone, and the validator's db/migrations is the copy, checked against it. Its bytes are pinned like any
 	// other row. The origin columns name the validator file it began as, or are all empty for a file that began here.
 	Owned = "owned"
+	// Different is a file that began as a copy and has been changed here, because its source is retired with the validators and is not changed any more. Its row names the source as a copy's does, and
+	// its bytes are pinned. Only the files of ChangedHere may be of this kind.
+	Different = "changed"
 )
+
+// ChangedHere are those files, and why each differs from its source.
+var ChangedHere = map[string]string{
+	"pkg/finality/arbfinal/build/prover.go": olderHead,
+	"pkg/finality/arbposted/builder.go":     olderHead,
+	"pkg/finality/basefinal/build.go":       olderHead,
+	"pkg/finality/basefinal/live.go":        "a node that answers with another Ethereum block does not lead the proof round for ever (T-363)",
+	"pkg/finality/baseposted/build.go":      olderHead,
+}
+
+const olderHead = "a leg is proven under the oldest finalized Ethereum head that covers it, so it stays provable after 54 hours (T-357)"
 
 // OwnedPath reports whether a path of the lift tree is part of the schema catalog: a migration file directly under
 // db/migrations, or one of the fingerprints of db/: the approved one of each reviewed PostgreSQL major (15, 16) and the

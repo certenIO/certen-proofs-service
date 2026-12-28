@@ -16,16 +16,19 @@ import (
 var ours = map[string]bool{
 	liftcheck.File: true, "README.md": true, "provenance_test.go": true, "deps_test.go": true, "writers_test.go": true,
 	"owned_test.go": true, "owners_test.go": true, "db/OWNERS.tsv": true, "db/owner_test.go": true, // the schema's owner (C14 WP3)
-	"pkg/finality/repo_root_test.go":        true,
-	"pkg/chain/strategy/observer_test.go":   true,
-	"pkg/kernel/outcome/repository_test.go": true,
-	"liftcheck/liftcheck.go":                true,
-	"testdata/planted/bls/p.go":             true,
-	"testdata/planted/cometbft/p.go":        true,
-	"testdata/planted/indirect/p.go":        true,
-	"testdata/planted/validator/p.go":       true,
-	"testdata/planted/intest/p.go":          true,
-	"testdata/planted/intest/p_test.go":     true,
+	"pkg/finality/repo_root_test.go":           true,
+	"pkg/chain/strategy/observer_test.go":      true,
+	"pkg/kernel/outcome/repository_test.go":    true,
+	"liftcheck/liftcheck.go":                   true,
+	"pkg/finality/basefinal/walk_test.go":      true,
+	"pkg/finality/olderhead/olderhead.go":      true, // T-357
+	"pkg/finality/olderhead/olderhead_test.go": true,
+	"testdata/planted/bls/p.go":                true,
+	"testdata/planted/cometbft/p.go":           true,
+	"testdata/planted/indirect/p.go":           true,
+	"testdata/planted/validator/p.go":          true,
+	"testdata/planted/intest/p.go":             true,
+	"testdata/planted/intest/p_test.go":        true,
 }
 
 var (
@@ -63,7 +66,14 @@ func checkProvenance(files map[string][]byte, rows []liftcheck.Row) []string {
 		if liftcheck.OwnedPath(r.Path) && r.Kind != liftcheck.Owned {
 			say("%s is owned here: the schema catalog is not lifted (kind %q)", r.Path, r.Kind)
 		}
+		if (r.Kind == liftcheck.Different) != (liftcheck.ChangedHere[r.Path] != "") {
+			say("%s: a file is of the kind %q when liftcheck.ChangedHere says why it differs, and only then (kind %q)", r.Path, liftcheck.Different, r.Kind)
+		}
 		switch r.Kind {
+		case liftcheck.Different:
+			if liftcheck.Sum(liftcheck.Restore(r.Repo, r.Source, b)) == r.SourceSHA256 {
+				say("%s: does not differ from its source, so it is a copy", r.Path)
+			}
 		case liftcheck.Owned:
 			if !liftcheck.OwnedPath(r.Path) {
 				say("%s: only the schema catalog is owned; lifted code is a copy or an extract", r.Path)
@@ -121,7 +131,7 @@ func load(t *testing.T) (map[string][]byte, []liftcheck.Row) {
 }
 
 // Every file under lift/ is the code of the validator (or the Midnight attestor) at a named commit, unchanged but for the
-// module path, or is named above as ours.
+// module path, or is named above as ours, or in liftcheck.ChangedHere with the reason why it was changed.
 func TestEveryLiftedFileIsItsSource(t *testing.T) {
 	files, rows := load(t)
 	for _, b := range checkProvenance(files, rows) {
@@ -150,6 +160,7 @@ func TestProvenanceCheckReportsEachDrift(t *testing.T) {
 	if bad := checkProvenance(fresh()); len(bad) != 0 {
 		t.Fatalf("a true copy was reported: %v", bad)
 	}
+	const changed = "pkg/finality/basefinal/live.go"
 	edited := []byte(strings.Replace(string(local), "q.B", "q.C", 1))
 	for name, tc := range map[string]struct {
 		change func(f map[string][]byte, r []liftcheck.Row)
@@ -171,8 +182,28 @@ func TestProvenanceCheckReportsEachDrift(t *testing.T) {
 		"a file with no row":   {func(f map[string][]byte, r []liftcheck.Row) { f["pkg/p/c.go"] = local }, "pkg/p/c.go has no provenance"},
 		"a row with no file":   {func(f map[string][]byte, r []liftcheck.Row) { delete(f, "pkg/p/a.go") }, "listed but absent"},
 		"a row with no commit": {func(f map[string][]byte, r []liftcheck.Row) { r[0].Commit = "main" }, "is missing"},
-		"an unknown kind":      {func(f map[string][]byte, r []liftcheck.Row) { r[0].Kind = "edited" }, "unknown kind"},
-		"a file listed twice":  {func(f map[string][]byte, r []liftcheck.Row) { r[1].Path = r[0].Path }, "listed twice"},
+		"a changed file that nobody gave a reason for": {func(f map[string][]byte, r []liftcheck.Row) {
+			f["pkg/p/a.go"] = edited
+			r[0].Kind, r[0].SHA256 = liftcheck.Different, liftcheck.Sum(edited)
+		}, "and only then"},
+		"a file with a reason that is listed as a copy": {func(f map[string][]byte, r []liftcheck.Row) {
+			f[changed] = local
+			r[0].Path = changed
+		}, "and only then"},
+		"a changed file that is its source": {func(f map[string][]byte, r []liftcheck.Row) {
+			f[changed] = local
+			r[0].Path, r[0].Kind = changed, liftcheck.Different
+		}, "so it is a copy"},
+		"a changed file whose bytes are others": {func(f map[string][]byte, r []liftcheck.Row) {
+			f[changed] = append(edited[:len(edited):len(edited)], '\n')
+			r[0].Path, r[0].Kind, r[0].SHA256 = changed, liftcheck.Different, liftcheck.Sum(edited)
+		}, "not the listed ones"},
+		"a changed file without its source": {func(f map[string][]byte, r []liftcheck.Row) {
+			f[changed] = edited
+			r[0].Path, r[0].Kind, r[0].SHA256, r[0].Commit = changed, liftcheck.Different, liftcheck.Sum(edited), ""
+		}, "is missing"},
+		"an unknown kind":     {func(f map[string][]byte, r []liftcheck.Row) { r[0].Kind = "edited" }, "unknown kind"},
+		"a file listed twice": {func(f map[string][]byte, r []liftcheck.Row) { r[1].Path = r[0].Path }, "listed twice"},
 	} {
 		f, r := fresh()
 		tc.change(f, r)

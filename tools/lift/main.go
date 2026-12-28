@@ -132,7 +132,7 @@ func plan(src map[string]string) (map[string][]byte, []liftcheck.Row, error) {
 	return files, rows, nil
 }
 
-// walkDirs hands every file of the lifted directories to whole, except the files left out and the owned schema catalog:
+// walkDirs hands every file of the lifted directories to whole, except the files left out, those that were changed here, and the owned schema catalog:
 // a lift never copies the validator's catalog over the one this repository owns.
 func walkDirs(src map[string]string, ds []item, whole func(repo, p string) error) error {
 	for _, d := range ds {
@@ -152,6 +152,9 @@ func walkDirs(src map[string]string, ds []item, whole func(repo, p string) error
 			if liftcheck.OwnedPath(rel) {
 				return nil // owned here; the source's file is the copy
 			}
+			if liftcheck.ChangedHere[rel] != "" {
+				return nil // changed here since the source was retired
+			}
 			return whole(d.repo, rel)
 		})
 		if err != nil {
@@ -161,7 +164,7 @@ func walkDirs(src map[string]string, ds []item, whole func(repo, p string) error
 	return nil
 }
 
-// withOwned adds the owned rows of the current provenance table to the lifted rows, in path order.
+// withOwned adds the owned rows and those of the files that were changed here of the current provenance table to the lifted rows, in path order.
 func withOwned(rows []liftcheck.Row, current string) ([]liftcheck.Row, error) {
 	have, err := liftcheck.Parse(current)
 	if err != nil {
@@ -169,7 +172,7 @@ func withOwned(rows []liftcheck.Row, current string) ([]liftcheck.Row, error) {
 	}
 	out := append([]liftcheck.Row{}, rows...)
 	for _, r := range have {
-		if r.Kind == liftcheck.Owned {
+		if r.Kind == liftcheck.Owned || r.Kind == liftcheck.Different {
 			out = append(out, r)
 		}
 	}
