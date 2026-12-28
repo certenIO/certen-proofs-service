@@ -69,6 +69,7 @@ type Authorization struct {
 	AccumulateReceipt *accumulate.Receipt `json:"accumulateReceipt"`
 	Adapter           *string             `json:"adapter"`
 	Anchor            *string             `json:"anchor"`
+	Batch             *Inclusion          `json:"batch,omitempty"` // of a payment that was proven in a batch: the event that shows its section (zkev/1, 6.1b)
 	Event             *Inclusion          `json:"event"`
 	LightClient       *string             `json:"lightClient"`
 	Status            string              `json:"status"`

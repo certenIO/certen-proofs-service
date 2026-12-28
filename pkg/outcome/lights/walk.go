@@ -20,6 +20,7 @@ var (
 	headUpdated      = crypto.Keccak256Hash([]byte("HeadUpdated(uint64,bytes32,bytes32,uint64,uint32,bytes32,bytes32)"))
 	headerBackfilled = crypto.Keccak256Hash([]byte("HeaderBackfilled(uint64,uint64,bytes32,bytes32,uint64,uint32,bytes32,bytes32)"))
 	intentProven     = crypto.Keccak256Hash([]byte("IntentProven(bytes32,bytes32,bytes32,uint64,uint64,uint32,uint32)")) // of an anchor
+	sectionAccepted  = crypto.Keccak256Hash([]byte("BatchSectionAccepted(bytes32,bytes)"))                               // of an anchor, for a batch
 	checkpoint       = crypto.Keccak256Hash([]byte("Checkpoint(uint64,bytes32,bytes32,uint64,uint32)"))
 )
 
@@ -75,7 +76,7 @@ func Walk(ctx context.Context, c *chain.Chain, at Cursor, to *types.Header, clie
 }
 
 func mayHold(filter types.Bloom, clients []common.Address) bool {
-	topic := filter.Test(headUpdated[:]) || filter.Test(headerBackfilled[:]) || filter.Test(checkpoint[:]) || filter.Test(intentProven[:])
+	topic := filter.Test(headUpdated[:]) || filter.Test(headerBackfilled[:]) || filter.Test(checkpoint[:]) || filter.Test(intentProven[:]) || filter.Test(sectionAccepted[:])
 	for _, a := range clients {
 		if topic && filter.Test(a[:]) {
 			return true

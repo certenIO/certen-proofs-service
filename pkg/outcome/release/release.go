@@ -54,6 +54,11 @@ type Row struct {
 		TimeNanos    string `json:"timeNanos"`
 	} `json:"checkpoint"`
 	// Of a deployment for P_intent version 5 (zkev/1, 5.1), and empty in any other.
+	// The programs that prove a payment alone, and those that prove a batch of them (version 5 only; zkev/1, 6.1b).
+	IntentProgramA   string  `json:"intentProgramA"`
+	IntentProgramB   string  `json:"intentProgramB"`
+	BatchProgramA    string  `json:"batchProgramA,omitempty"`
+	BatchProgramB    string  `json:"batchProgramB,omitempty"`
 	StatementVersion int     `json:"statementVersion,omitempty"`
 	Role             string  `json:"role,omitempty"`
 	Examined         []Rules `json:"rules,omitempty"`
@@ -96,6 +101,13 @@ func (d Row) checkVersion() error {
 	if !d.V5() || d.Role != Payments && d.Role != ControlOnly || len(d.Examined) == 0 || len(d.Examined) > 4 || d.Executors != nil || d.Flags != nil {
 		return fmt.Errorf("adapter %s: its statement version, role, rules or fields of another version do not go together", d.Adapter)
 	}
+	programs := map[string]bool{}
+	for _, p := range []string{d.IntentProgramA, d.IntentProgramB, d.BatchProgramA, d.BatchProgramB} {
+		if !hash.MatchString(p) || programs[p] {
+			return fmt.Errorf("adapter %s: %.70q is no program id, or stands for two programs", d.Adapter, p)
+		}
+		programs[p] = true
+	}
 	last := uint64(9)<<32 | 1 // the tagged state tree begins with version 9 at level 2
 	for _, r := range d.Examined {
 		at := uint64(r.Version)<<32 | uint64(r.Level)
@@ -126,7 +138,7 @@ func checkPairs(release json.RawMessage) error {
 	}
 	for i, a := range r.Deployments {
 		_, five := a["statementVersion"]
-		for _, k := range []string{"role", "rules"} {
+		for _, k := range []string{"role", "rules", "batchProgramA", "batchProgramB"} {
 			if _, ok := a[k]; ok != five {
 				return fmt.Errorf("adapter %v: %s and statementVersion do not go together", a["adapter"], k)
 			}

@@ -2,10 +2,12 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"slices"
 	"strconv"
 
@@ -24,17 +26,18 @@ import (
 type path struct {
 	steps    rules.Steps
 	segments map[string][]byte
-	named    []uint64                // the heights of the statement (three, in version 5 two), the first being N+1
+	named    []uint64                // the heights of the statement (three, in version 5 two), the first being N+1; for a batch the one that it starts from
 	wrapped  []uint64                // the ends of the wrapped steps
 	headers  map[uint64]rules.Header // what the light client's events say
 	proof    types.Log               // the first IntentProven, whose words the anchor's record holds
+	time     uint64                  // of the header under which the leg was proven
 }
 
 // checkRecord says whether the anchor's record of the leg at W holds what its first proof said (zkev/1, rule 17 of a leg that did not run). Later
 // proofs of the same hash may add the flags 1 and 16 to it, nothing else. In version 5 they may add the flag 1, and one that read the ledger whole takes
 // the flag 32 away and settles the rules.
 func (x *path) checkRecord(row release.Row, anchor chain.Account, txHash string, account [32]byte) error {
-	s := recordSlots(common.HexToHash(txHash), 0, 4)
+	s := anchorRecord(row, txHash)
 	word := func(i int) common.Hash { return common.BytesToHash(x.proof.Data[32*i : 32*i+32]) }
 	r := anchor.Slots[s[3]]
 	now, was := record{binary.BigEndian.Uint32(r[12:16]), binary.BigEndian.Uint32(r[8:12])}, recordIn(x.proof)
@@ -49,10 +52,21 @@ func (x *path) checkRecord(row release.Row, anchor chain.Account, txHash string,
 		return held("evidence_refused:anchor_record", "the account or the commitment of the anchor's record is not the one of the proof")
 	case common.BytesToHash(r[24:32]) != word(1) || common.BytesToHash(r[16:24]) != word(2):
 		return held("evidence_refused:anchor_record", "the height or the index of the anchor's record is not the one of the proof")
+	case row.V5() && anchor.Slots[s[4]] != slot(x.time):
+		return held("evidence_refused:anchor_record", "the time in the anchor's record is not the one of the proof's header")
 	case word(3).Big().BitLen() > 32 || word(4).Big().BitLen() > 32 || !may:
 		return held("evidence_refused:anchor_record", "the flags or the executor of the anchor's record cannot come from the ones of the proof")
 	}
 	return nil
+}
+
+// anchorRecord gives the slots of an anchor's record: four, and in version 5 a fifth with the time of the header.
+func anchorRecord(row release.Row, txHash string) []common.Hash {
+	n := 4
+	if row.V5() {
+		n = 5
+	}
+	return recordSlots(common.HexToHash(txHash), 0, n)
 }
 
 func headerSlots(heights []uint64) []common.Hash {
@@ -202,6 +216,14 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 		ledger = append(ledger, height(next.Data, 2))
 	}
 	x := path{named: append([]uint64{height(l.Data, 1)}, ledger...), headers: map[uint64]rules.Header{}, proof: l}
+	start, err := p.section(ctx, a, row, l, r)
+	if err != nil {
+		return nil, err
+	}
+	if start != nil { // the headers of the payment and of the ledger are not on the light client: the batch leads to them from this one
+		x.named = []uint64{start.Height}
+		x.time = binary.BigEndian.Uint64(r.Logs[r.At+2].Data[56:64])
+	}
 
 	lc, err := row.Light()
 	if err != nil {
@@ -219,11 +241,54 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 	for _, e := range events {
 		x.headers[e.To.Height] = e.To
 	}
-	if t := x.headers[x.named[0]].Seconds; t != p.rule.Time {
+	if start == nil {
+		x.time = x.headers[x.named[0]].Seconds
+	} else if x.headers[start.Height] != *start {
+		return nil, held("evidence_refused:header_hash", "the light client has another header at height %d than the batch starts from", start.Height)
+	}
+	if t := x.time; t != p.rule.Time {
 		return nil, held("providers_disagree", "the light client has time %d for the leg's header, Accumulate's nodes said %d", t, p.rule.Time)
 	}
 	a.Steps = &x.steps
 	return &x, x.wraps()
+}
+
+// sectionBytes is the length of a section of a batch: 13 words.
+const sectionBytes = 416
+
+// section finds, for a payment that its anchor recorded out of a batch, the event that shows the section, puts it into the authorisation, and gives the
+// header that the batch starts from. Nil when the payment was proven alone.
+func (p *pass) section(ctx context.Context, a *evidence.Authorization, row release.Row, l types.Log, r evidence.Receipt) (*rules.Header, error) {
+	if a.Batch = nil; !row.V5() || r.At+2 >= len(r.Logs) {
+		return nil, nil
+	}
+	named := r.Logs[r.At+2]
+	if named.Address != l.Address || len(named.Topics) != 3 || named.Topics[0] != intentInBatch || named.Topics[1] != l.Topics[1] || len(named.Data) != 64 {
+		return nil, nil
+	}
+	i := slices.IndexFunc(p.sections, func(s types.Log) bool { return s.Address == l.Address && s.Topics[1] == named.Topics[2] })
+	if i < 0 || !(logged{log: p.sections[i]}).before(l) {
+		return nil, p.doubt(ctx, l.Address, "log_gap", "the leg was recorded out of section %s, and no log before it shows that the anchor took it", named.Topics[2])
+	}
+	in, shown, err := p.included(ctx, p.sections[i])
+	if err != nil {
+		return nil, err
+	}
+	p.rests = append(p.rests, p.headers[p.sections[i].BlockNumber])
+	// The bytes are compared as the receipt has them: offset, length, and the section itself.
+	data := shown.Logs[shown.At].Data
+	if len(data) != 64+sectionBytes || common.BytesToHash(data[:32]) != slot(32) || common.BytesToHash(data[32:64]) != slot(sectionBytes) || sha256.Sum256(data[64:]) != named.Topics[2] {
+		return nil, held("evidence_refused:batch_section", "the event of section %s does not show it", named.Topics[2])
+	}
+	word := func(i int) []byte { return data[64+32*i : 96+32*i] }
+	for i, bits := range map[int]int{2: 64, 5: 64, 6: 30} {
+		if new(big.Int).SetBytes(word(i)).BitLen() > bits {
+			return nil, held("evidence_refused:batch_section", "word %d of section %s is out of its range", i, named.Topics[2])
+		}
+	}
+	a.Batch = in
+	return &rules.Header{Height: binary.BigEndian.Uint64(word(2)[24:]), Hash: hx(word(3)), NextVals: hx(word(4)), Seconds: binary.BigEndian.Uint64(word(5)[24:]),
+		Nanos: binary.BigEndian.Uint32(word(6)[28:])}, nil
 }
 
 // wraps finds the ends of the wrapped steps.

@@ -32,6 +32,7 @@ func TestVersionFive(t *testing.T) {
 		delete(a, "allowedExecutorVersions")
 		delete(a, "requiredFlags")
 		a["statementVersion"], a["role"], a["rules"] = 5, release.Payments, pairs(9, 2)
+		batch(a)
 		c := row{}
 		for k, v := range a {
 			c[k] = v
@@ -65,21 +66,27 @@ func TestVersionFive(t *testing.T) {
 		}
 	}
 	for name, edit := range map[string]func(a, c row){
-		"no rules":                  both("rules", []any{}),
-		"five pairs":                both("rules", pairs(9, 2, 9, 3, 9, 4, 9, 5, 9, 6)),
-		"before the tagged tree":    both("rules", pairs(9, 1)),
-		"an older version":          both("rules", pairs(8, 5)),
-		"twice":                     both("rules", pairs(9, 2, 9, 2)),
-		"falling":                   both("rules", pairs(10, 0, 9, 2)),
-		"every later version":       both("rules", pairs(65535, 0)),
-		"every later level":         both("rules", pairs(9, 65535)),
-		"no role":                   both("role", ""),
-		"another role":              both("role", "all"),
-		"version 6":                 both("statementVersion", 6),
-		"version 4 with a role":     func(a, c row) { delete(c, "statementVersion") },
-		"one anchor, two rules":     func(a, c row) { c["rules"] = pairs(9, 3) },
-		"one anchor, two codes":     func(a, c row) { c["anchorCodeHash"] = "0x" + strings.Repeat("11", 32) },
-		"one anchor, two versions":  func(a, c row) { delete(c, "statementVersion"); delete(c, "role"); delete(c, "rules") },
+		"no rules":               both("rules", []any{}),
+		"five pairs":             both("rules", pairs(9, 2, 9, 3, 9, 4, 9, 5, 9, 6)),
+		"before the tagged tree": both("rules", pairs(9, 1)),
+		"an older version":       both("rules", pairs(8, 5)),
+		"twice":                  both("rules", pairs(9, 2, 9, 2)),
+		"falling":                both("rules", pairs(10, 0, 9, 2)),
+		"every later version":    both("rules", pairs(65535, 0)),
+		"every later level":      both("rules", pairs(9, 65535)),
+		"no role":                both("role", ""),
+		"another role":           both("role", "all"),
+		"version 6":              both("statementVersion", 6),
+		"version 4 with a role":  func(a, c row) { delete(c, "statementVersion") },
+		"one anchor, two rules":  func(a, c row) { c["rules"] = pairs(9, 3) },
+		"one anchor, two codes":  func(a, c row) { c["anchorCodeHash"] = "0x" + strings.Repeat("11", 32) },
+		"one anchor, two versions": func(a, c row) {
+			delete(c, "statementVersion")
+			delete(c, "role")
+			delete(c, "rules")
+			delete(c, "batchProgramA")
+			delete(c, "batchProgramB")
+		},
 		"flags of version 4":        both("requiredFlags", 17),
 		"executors as in version 4": both("allowedExecutorVersions", []int{9}),
 		"one adapter in both roles": func(a, c row) { c["adapter"] = a["adapter"] },
@@ -89,16 +96,33 @@ func TestVersionFive(t *testing.T) {
 			delete(c, "statementVersion")
 			delete(c, "role")
 			delete(c, "rules")
+			delete(c, "batchProgramA")
+			delete(c, "batchProgramB")
 		},
 		"one anchor, two programs":   func(a, c row) { c["intentProgramA"] = c["intentProgramB"] },
 		"one anchor, two partitions": func(a, c row) { c["partition"] = "acc://other" },
 		"one anchor, two verifiers":  func(a, c row) { c["verifierBCodeHash"] = c["verifierACodeHash"] },
-		"version 0 written out":      both("statementVersion", 0),
+		"no batch program":           func(a, c row) { delete(a, "batchProgramA"); delete(c, "batchProgramA") },
+		"a batch program of its own": func(a, c row) { c["batchProgramB"] = "0x" + strings.Repeat("c5", 32) },
+		"one program for both ways":  func(a, c row) { a["batchProgramA"], c["batchProgramA"] = a["intentProgramA"], a["intentProgramA"] },
+		"one batch program twice":    func(a, c row) { a["batchProgramB"], c["batchProgramB"] = a["batchProgramA"], a["batchProgramA"] },
+		"a short batch program":      both("batchProgramA", "0x"+strings.Repeat("a6", 31)),
+		"batches in version 4": func(a, c row) {
+			c["adapter"], c["anchor"] = other, other
+			delete(c, "statementVersion")
+			delete(c, "role")
+			delete(c, "rules")
+		},
+		"version 0 written out": both("statementVersion", 0),
 		"version 0 and no more": func(a, c row) {
 			c["anchor"], c["statementVersion"], c["role"], c["rules"] = other, 0, "", nil
+			delete(c, "batchProgramA")
+			delete(c, "batchProgramB")
 		},
 		"an empty role of version 4": func(a, c row) {
 			c["anchor"], c["role"], c["rules"] = other, "", nil
+			delete(c, "batchProgramA")
+			delete(c, "batchProgramB")
 			delete(c, "statementVersion")
 		},
 		"version 4, one anchor twice": func(a, c row) {
@@ -106,6 +130,8 @@ func TestVersionFive(t *testing.T) {
 				delete(x, "statementVersion")
 				delete(x, "role")
 				delete(x, "rules")
+				delete(x, "batchProgramA")
+				delete(x, "batchProgramB")
 			}
 		},
 	} {
@@ -113,6 +139,11 @@ func TestVersionFive(t *testing.T) {
 			t.Error("taken:", name)
 		}
 	}
+}
+
+// batch gives a row for version 5 the programs of a batch.
+func batch(a map[string]any) {
+	a["batchProgramA"], a["batchProgramB"] = "0x"+strings.Repeat("a6", 32), "0x"+strings.Repeat("b6", 32)
 }
 
 // Of a row for version 5 the partition and the lowest height are read as well, and a wrong value is refused by its name. A list without such a row is read as before.
@@ -128,6 +159,7 @@ func TestVersionFiveNamesItsPartitionAndFloor(t *testing.T) {
 			delete(a, "allowedExecutorVersions")
 			delete(a, "requiredFlags")
 			a["statementVersion"], a["role"], a["rules"] = 5, release.Payments, []any{row{"version": 9, "level": 2}}
+			batch(a)
 		}
 		edit(a)
 		raw, err := json.Marshal(l)

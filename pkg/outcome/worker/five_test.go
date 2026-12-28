@@ -124,6 +124,7 @@ func (f *five) release(two []release.Row) {
 			accepts := crypto.Keccak256Hash(simchain.Accepts).Hex()
 			now["verifierACodeHash"], now["verifierBCodeHash"] = accepts, accepts
 			now["intentProgramA"], now["intentProgramB"] = simchain.IntentProgramA.Hex(), simchain.IntentProgramB.Hex()
+			now["batchProgramA"], now["batchProgramB"] = simchain.BatchProgramA.Hex(), simchain.BatchProgramB.Hex()
 			rows = append(rows, now)
 		}
 	}

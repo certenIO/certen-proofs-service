@@ -31,6 +31,8 @@ var (
 	verifierRemoved = topic("VerifierRemoved(address)")
 	intentProven    = topic("IntentProven(bytes32,bytes32,bytes32,uint64,uint64,uint32,uint32)")
 	intentHeaders   = topic("IntentLedgerHeaders(bytes32,uint64,bytes32,uint64,bytes32)")
+	sectionAccepted = topic("BatchSectionAccepted(bytes32,bytes)")
+	intentInBatch   = topic("IntentInBatch(bytes32,bytes32,bytes32,uint64)")
 	intentHeader    = topic("IntentLedgerHeader(bytes32,uint64,bytes32,bool)") // version 5
 )
 
