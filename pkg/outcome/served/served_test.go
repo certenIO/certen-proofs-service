@@ -430,13 +430,15 @@ func TestTwoAnswersAreNone(t *testing.T) {
 
 func TestConfig(t *testing.T) {
 	tx := strings.Repeat("ab", 32)
-	good := Config{"acc://a.acme/list", "f", []Accepted{{1, tx, "looked at"}}}
+	k := "0x" + strings.Repeat("Cd", 20)
+	good := Config{"acc://a.acme/list", "f", []Accepted{{1, k, tx, "looked at"}}}
 	if err := good.Check(); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []Config{{}, {"acc://a.acme/list", "", nil}, {"a.acme/list", "f", nil}, {"acc://A.acme/list", "f", nil},
-		{good.Account, "f", []Accepted{{0, tx, "w"}}}, {good.Account, "f", []Accepted{{1, tx, " "}}}, {good.Account, "f", []Accepted{{1, tx[2:], "w"}}}, {good.Account, "f", []Accepted{{1, "0x" + tx[2:], "w"}}},
-		{good.Account, "f", []Accepted{{1, strings.ToUpper(tx), "w"}}}} {
+		{good.Account, "f", []Accepted{{0, k, tx, "w"}}}, {good.Account, "f", []Accepted{{1, k, tx, " "}}}, {good.Account, "f", []Accepted{{1, k, tx[2:], "w"}}}, {good.Account, "f", []Accepted{{1, k, "0x" + tx[2:], "w"}}},
+		{good.Account, "f", []Accepted{{1, k, strings.ToUpper(tx), "w"}}}, {good.Account, "f", []Accepted{{1, "", tx, "w"}}},
+		{good.Account, "f", []Accepted{{1, k[2:], tx, "w"}}}, {good.Account, "f", []Accepted{{1, k[:40], tx, "w"}}}} {
 		if c.Check() == nil {
 			t.Errorf("%+v", c)
 		}

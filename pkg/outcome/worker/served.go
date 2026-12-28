@@ -46,11 +46,12 @@ func (p *pass) listed(rel release.Release, adapter string, decided uint64) error
 			}
 		}
 	}
-	if why, ok := p.w.Served.Accepts(p.leg.ChainID, p.leg.TxHash); ok {
+	if why, ok := p.w.Served.Accepts(p.leg.ChainID, p.leg.Kernel, p.leg.TxHash); ok {
 		p.w.Log("the leg of %s on chain %d ran through %s, which was not on the served list. A person has accepted it: %s", p.leg.TxHash, p.leg.ChainID, adapter, why)
 		return nil
 	}
-	return held(notServed, "the leg ran through %s, which no version of the served list has that was in force while it was under way. If it was right all the same, a person names it in servedList.accepted of the config", adapter)
+	return held(notServed, "the leg ran through %s, which no version of the served list has that was in force while it was under way. If it was right all the same, a person names it in servedList.accepted of the config (chainId %d, kernel %s, txHash %s, why) and starts the worker again",
+		adapter, p.leg.ChainID, p.leg.Kernel, strings.TrimPrefix(p.leg.TxHash, "0x"))
 }
 
 // ReadServed reads what is new in the list and tells a person what does not fit: nothing was ever read, no answer for an hour, an entry that changes nothing, and what

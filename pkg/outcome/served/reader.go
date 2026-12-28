@@ -27,17 +27,19 @@ type Config struct {
 	Accepted []Accepted `json:"accepted"`
 }
 
-// Accepted is one payment on one chain, and why it is right.
+// Accepted is one payment from one kernel account, and why it is right. One transaction can pay from two kernel accounts on one chain, so the account is named too.
+// The worker reads its config when it starts.
 type Accepted struct {
 	ChainID uint64 `json:"chainId"`
-	TxHash  string `json:"txHash"`
+	Kernel  string `json:"kernel"` // the address of the kernel account on that chain
+	TxHash  string `json:"txHash"` // of the transaction on Accumulate, not of the one on the chain
 	Why     string `json:"why"`
 }
 
 // Accepts gives the reason of a person who let this payment through.
-func (c Config) Accepts(chainID uint64, txHash string) (why string, ok bool) {
+func (c Config) Accepts(chainID uint64, kernel, txHash string) (why string, ok bool) {
 	for _, x := range c.Accepted {
-		if x.ChainID == chainID && x.TxHash == strings.TrimPrefix(strings.ToLower(txHash), "0x") {
+		if x.ChainID == chainID && strings.EqualFold(x.Kernel, kernel) && x.TxHash == strings.TrimPrefix(strings.ToLower(txHash), "0x") {
 			return x.Why, true
 		}
 	}
@@ -50,8 +52,12 @@ func (c Config) Check() error {
 		return errors.New("servedList wants an account, acc://.. in small letters, and a file in which what was read is kept")
 	}
 	for _, x := range c.Accepted {
+		k, err := hex.DecodeString(strings.TrimPrefix(x.Kernel, "0x"))
+		if err != nil || len(k) != 20 || !strings.HasPrefix(x.Kernel, "0x") {
+			return errors.New("servedList.accepted wants of each payment the kernel account, 0x and 40 hex digits")
+		}
 		if h, err := hex.DecodeString(x.TxHash); err != nil || len(h) != 32 || x.TxHash != strings.ToLower(x.TxHash) || x.ChainID == 0 || strings.TrimSpace(x.Why) == "" {
-			return errors.New("servedList.accepted wants of each payment chainId, txHash in 64 small hex digits, and why it is right")
+			return errors.New("servedList.accepted wants of each payment chainId, kernel, txHash (of the transaction on Accumulate) in 64 small hex digits, and why it is right")
 		}
 	}
 	return nil

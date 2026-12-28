@@ -101,10 +101,13 @@ func TestTheListOfWhoIsServed(t *testing.T) {
 			}
 			wantHold(t, s, x.hold)
 			if x.hold == notServed { // a person has looked at it; another payment's word does not count
+				l := w.leg(cfdc, cfdcTime)
+				tx := strings.TrimPrefix(l.TxHash, "0x")
 				k.Served = w.reader(x.list)
-				k.Served.Accepted = []served.Accepted{{ChainID: base + 1, TxHash: strings.TrimPrefix(w.leg(cfdc, cfdcTime).TxHash, "0x"), Why: "w"}, {ChainID: base, TxHash: strings.Repeat("ab", 32), Why: "w"}}
+				k.Served.Accepted = []served.Accepted{{ChainID: base + 1, Kernel: l.Kernel, TxHash: tx, Why: "w"}, {ChainID: base, Kernel: l.Kernel, TxHash: strings.Repeat("ab", 32), Why: "w"},
+					{ChainID: base, Kernel: "0x" + strings.Repeat("ab", 20), TxHash: tx, Why: "w"}}
 				wantHold(t, judge(t, k, w.leg(cfdc, cfdcTime)), x.hold)
-				k.Served.Accepted = append(k.Served.Accepted, served.Accepted{ChainID: base, TxHash: strings.TrimPrefix(w.leg(cfdc, cfdcTime).TxHash, "0x"), Why: "w"})
+				k.Served.Accepted = append(k.Served.Accepted, served.Accepted{ChainID: base, Kernel: "0x" + strings.ToUpper(l.Kernel[2:]), TxHash: tx, Why: "w"})
 				built(t, k, judge(t, k, w.leg(cfdc, cfdcTime)), rules.Executed, "", rules.ProvenOnChain, run)
 				return
 			}
