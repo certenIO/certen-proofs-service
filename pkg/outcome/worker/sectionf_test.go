@@ -48,6 +48,7 @@ func (w *world) setWord(a common.Address, at common.Hash, f func(word []byte)) {
 // every header of the steps; and rule 7: the kernel at W has the code of its build. A stranger refuses a file that fails one of them, so the worker
 // writes none.
 func TestRule17AnchorRecordAndHeaders(t *testing.T) {
+	t.Parallel()
 	record := func(w *world) (common.Address, []common.Hash) {
 		return common.HexToAddress(w.list[0].On(base)[0].Anchor), recordSlots(common.HexToHash(w.leg(cfdc, cfdcTime).TxHash), 0, 4)
 	}
@@ -105,6 +106,7 @@ func TestRule17AnchorRecordAndHeaders(t *testing.T) {
 // A run of the leg that reverted is no outcome (zkev/1 has none for it, GO-ROWS-FOR-C07 section F): the leg stays open and nothing is written. When
 // the window is over, the leg did not run, for that reason, and the file names no transaction.
 func TestRevertedRunIsNoOutcome(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	run := w.s.Find(simchain.RunCfdc)
@@ -205,6 +207,7 @@ func logOf(t *testing.T, in *evidence.Inclusion) (*types.Header, *types.Log) {
 // vectors in TestSectionFVectors of pkg/outcome/rules; 7 and 17 are TestRule17AnchorRecordAndHeaders. The reference verifier of C08 judges all
 // files of the tests after them (TestMain).
 func TestSectionF(t *testing.T) {
+	t.Parallel()
 	x, s := provenNotRun(t, func(*world) {})
 	var files []written
 	files = append(files, writtenOf(t, "window passed, proven", x, s))
@@ -366,6 +369,7 @@ func threeRows(t *testing.T) (*world, []byte) {
 // window passes with no proof, and after that the anchors of rows 2 and 1 prove the intent, in this order. The file names the proof of row 1 first,
 // and the reference verifier takes it (TestMain).
 func TestRule15LaterProofsInRowOrder(t *testing.T) {
+	t.Parallel()
 	w, list := threeRows(t)
 	made := w.s.Find(simchain.DeployKernel)
 	rows := w.list[0].On(base)

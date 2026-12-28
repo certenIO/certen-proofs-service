@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"regexp"
 	"strconv"
 
@@ -30,6 +32,8 @@ const (
 type Row struct {
 	ChainID             string  `json:"chainId"`
 	ChainIDHash         string  `json:"chainIdHash"`
+	Partition           string  `json:"partition,omitempty"`       // the name of the Accumulate network that the row is for: ChainIDHash is its hash
+	MinHeaderHeight     string  `json:"minHeaderHeight,omitempty"` // the lowest header whose proofs the adapter takes
 	Adapter             string  `json:"adapter"`
 	AdapterCodeHash     string  `json:"adapterCodeHash"`
 	Anchor              string  `json:"anchor"`
@@ -49,6 +53,124 @@ type Row struct {
 		TimeSeconds  string `json:"timeSeconds"`
 		TimeNanos    string `json:"timeNanos"`
 	} `json:"checkpoint"`
+	// Of a deployment for P_intent version 5 (zkev/1, 5.1), and empty in any other.
+	// The programs that prove a payment alone, and those that prove a batch of them (version 5 only; zkev/1, 6.1b).
+	IntentProgramA   string  `json:"intentProgramA"`
+	IntentProgramB   string  `json:"intentProgramB"`
+	BatchProgramA    string  `json:"batchProgramA,omitempty"`
+	BatchProgramB    string  `json:"batchProgramB,omitempty"`
+	StatementVersion int     `json:"statementVersion,omitempty"`
+	Role             string  `json:"role,omitempty"`
+	Examined         []Rules `json:"rules,omitempty"`
+	// Of version 4. Only their absence in version 5 matters here; the separate verifier reads them.
+	Executors json.RawMessage `json:"allowedExecutorVersions,omitempty"`
+	Flags     json.RawMessage `json:"requiredFlags,omitempty"`
+}
+
+// Rules is a version of Accumulate's executor with its KourouPatch level.
+type Rules struct {
+	Version uint32 `json:"version"`
+	Level   uint32 `json:"level"`
+}
+
+// The adapters for version 5: Payments answers under examined rules only, ControlOnly where the other one does not, and for a CONTROL only.
+const (
+	Payments    = "payments"
+	ControlOnly = "control"
+)
+
+// V5 says whether the row's anchor takes P_intent version 5.
+func (d Row) V5() bool { return d.StatementVersion == 5 }
+
+// Listed says whether the pair, version + 65536 * level, is one that the row's anchor lists as examined.
+func (d Row) Listed(pair uint32) bool {
+	for _, r := range d.Examined {
+		if r.Version+65536*r.Level == pair {
+			return true
+		}
+	}
+	return false
+}
+
+// checkVersion holds a row to its version: what the constructor of the anchor for version 5 takes, a partition that is the one of its id and a lowest height, and
+// nothing of version 5 in a row for version 4.
+func (d Row) checkVersion() error {
+	if d.StatementVersion == 0 && d.Role == "" && d.Examined == nil {
+		return nil
+	}
+	if !d.V5() || d.Role != Payments && d.Role != ControlOnly || len(d.Examined) == 0 || len(d.Examined) > 4 || d.Executors != nil || d.Flags != nil {
+		return fmt.Errorf("adapter %s: its statement version, role, rules or fields of another version do not go together", d.Adapter)
+	}
+	programs := map[string]bool{}
+	for _, p := range []string{d.IntentProgramA, d.IntentProgramB, d.BatchProgramA, d.BatchProgramB} {
+		if !hash.MatchString(p) || programs[p] {
+			return fmt.Errorf("adapter %s: %.70q is no program id, or stands for two programs", d.Adapter, p)
+		}
+		programs[p] = true
+	}
+	last := uint64(9)<<32 | 1 // the tagged state tree begins with version 9 at level 2
+	for _, r := range d.Examined {
+		at := uint64(r.Version)<<32 | uint64(r.Level)
+		if at <= last || r.Version >= 65535 || r.Level >= 65535 {
+			return fmt.Errorf("adapter %s: its rules do not rise from version 9 at level 2, or name 65535", d.Adapter)
+		}
+		last = at
+	}
+	if sum := sha256.Sum256([]byte(d.Partition)); !partition.MatchString(d.Partition) || d.ChainIDHash != "0x"+hex.EncodeToString(sum[:]) {
+		return fmt.Errorf("adapter %s: its partition %.40q is none, or not the one of its chainIdHash %.70q", d.Adapter, d.Partition, d.ChainIDHash)
+	}
+	if n, err := strconv.ParseUint(d.MinHeaderHeight, 10, 64); err != nil || n == 0 || strconv.FormatUint(n, 10) != d.MinHeaderHeight {
+		return fmt.Errorf("adapter %s: its minHeaderHeight %.40q is no height above 0", d.Adapter, d.MinHeaderHeight)
+	}
+	return nil
+}
+
+// checkPairs compares the rows of a release as they are written, with the keys that Row does not read: what two rows with one adapter or one anchor may
+// say (zkev/1, 5.1).
+func checkPairs(release json.RawMessage) error {
+	var r struct {
+		Deployments []map[string]any `json:"deployments"`
+	}
+	d := json.NewDecoder(bytes.NewReader(release))
+	d.UseNumber()
+	if err := d.Decode(&r); err != nil {
+		return err
+	}
+	for i, a := range r.Deployments {
+		_, five := a["statementVersion"]
+		for _, k := range []string{"role", "rules", "batchProgramA", "batchProgramB"} {
+			if _, ok := a[k]; ok != five {
+				return fmt.Errorf("adapter %v: %s and statementVersion do not go together", a["adapter"], k)
+			}
+		}
+		if five && fmt.Sprint(a["statementVersion"]) != "5" {
+			return fmt.Errorf("adapter %v: its statementVersion is not 5", a["adapter"])
+		}
+		for _, b := range r.Deployments[:i] {
+			if a["chainId"] != b["chainId"] {
+				continue
+			}
+			_, too := b["statementVersion"]
+			if a["adapter"] == b["adapter"] && (five || too) {
+				return fmt.Errorf("adapter %v stands there twice", a["adapter"])
+			}
+			if a["anchor"] != b["anchor"] {
+				continue
+			}
+			if !five || !too { // of version 4 each adapter has an anchor of its own, and the rules for later proofs differ there
+				return fmt.Errorf("anchor %v has two rows that are not both for version 5", a["anchor"])
+			}
+			x, y := maps.Clone(a), maps.Clone(b)
+			for _, k := range []string{"adapter", "adapterCodeHash", "role", "minHeaderHeight"} {
+				delete(x, k)
+				delete(y, k)
+			}
+			if !reflect.DeepEqual(x, y) {
+				return fmt.Errorf("anchor %v: its rows differ in more than the adapter", a["anchor"])
+			}
+		}
+	}
+	return nil
 }
 
 // Build is a kernel's creation code and where it is deployed from. The salt is each kernel's own (zkev/1 draft 9): a list that names one is older.
@@ -139,8 +261,14 @@ func parse(raw []byte, draft bool) (List, error) {
 		}
 		sum := sha256.Sum256(bytes)
 		r.SHA256 = "0x" + hex.EncodeToString(sum[:])
+		if err := checkPairs(x); err != nil {
+			return nil, fmt.Errorf("release %q: %w", r.ID, err)
+		}
 		for _, d := range r.Deployments {
 			if _, err := d.Light(); err != nil {
+				return nil, fmt.Errorf("release %q: %w", r.ID, err)
+			}
+			if err := d.checkVersion(); err != nil {
 				return nil, fmt.Errorf("release %q: %w", r.ID, err)
 			}
 		}
@@ -169,6 +297,8 @@ func canonical(raw []byte) ([]byte, error) {
 var (
 	address = regexp.MustCompile(`^0x[0-9a-f]{40}$`)
 	hash    = regexp.MustCompile(`^0x[0-9a-f]{64}$`)
+	// The id of a partition with accounts, as its CometBFT headers have it.
+	partition = regexp.MustCompile(`^[0-9A-Za-z-]+\.BVN[1-9][0-9]*$`)
 )
 
 func (r Release) readAsserters() ([]Asserter, error) {

@@ -26,6 +26,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/lights"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/served"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
@@ -57,6 +58,7 @@ type Chain struct {
 	vain       map[string]vain           // and such searches with a trace
 	said       map[string]said           // the troubles of the chain, its legs and light clients that are in the log
 	last       store.Key                 // the leg that was looked at last
+	fitting    map[string]bool           // the rows for version 5 whose contracts say the same, see stated
 	final      uint64
 	finalTime  uint64
 	watched    time.Time            // when finality was looked at last
@@ -116,6 +118,8 @@ type Worker struct {
 	// Keep is a file with evidence whose core is to stay: what stands beside it is made anew, on the blocks that the chain has now. Such a worker judges the leg of that
 	// file and no other, with a store of its own (ErrCore). nil: the chain gives the core.
 	Keep []byte
+	// Served is the list of who is served, as it is written on Accumulate; nil: whatever the releases have.
+	Served *served.Reader
 	// Others gives the legs that another writer serves, for the report; nil: nobody knows them.
 	Others func() []store.Elsewhere
 
@@ -124,6 +128,14 @@ type Worker struct {
 	waited int64 // how many had to wait for a connection until now
 	// details are what the report adds to some troubles, by subject and kind. After a start they come with the next look.
 	details sync.Map
+
+	probes  sync.Map         // probeOf: Probe
+	minute  time.Duration    // see probeMinute; 0: a minute
+	losing  sync.Map         // block hash: when its state was first said to be gone, see confirmed
+	proving sync.Mutex       // one proof of slots is kept at a time
+	keeping sync.Mutex       // one answer about approvers is kept at a time
+	owing   sync.Mutex       // of owes, and never held for long
+	owes    map[string]*owed // by file: what is said of its approvers and is not in the store yet
 }
 
 func (w *Worker) now() time.Time {
@@ -162,7 +174,9 @@ type pass struct {
 	kernelLog []logged
 	events    []logged             // the kernel's and the proofs of this leg
 	controls  map[string]rules.Log // what each CONTROL's own receipt says
+	sections  []types.Log          // of batches, that the anchors took
 	sources   []common.Address     // whose logs the answer is made of
+	walked    uint64               // up to this block the header walk has read the logs of the anchors for version 5
 	short     error                // an epoch of the chain that was too short
 	judged    bool                 // the rules have taken the logs for a history
 	doubted   bool                 // and still something did not fit them
@@ -324,9 +338,15 @@ func (p *pass) judge(ctx context.Context) error {
 
 	// The kernel's logs and the anchors' logs say what happened. What they leave out, the state shows later.
 	p.sources = []common.Address{p.kernel}
+	five := map[common.Address]bool{} // read apart, on a chain with one operator
+	for _, r := range p.w.Releases {
+		for _, x := range r.On(p.leg.ChainID) {
+			five[common.HexToAddress(x.Anchor)] = x.V5()
+		}
+	}
 	for _, r := range p.releases {
 		for _, x := range r.Rows {
-			if a := common.HexToAddress(x.Anchor); !slices.Contains(p.sources, a) {
+			if a := common.HexToAddress(x.Anchor); !slices.Contains(p.sources, a) && (p.chain.Agreed() || !five[a]) {
 				p.sources = append(p.sources, a)
 			}
 		}
@@ -365,6 +385,16 @@ func (p *pass) judge(ctx context.Context) error {
 	}
 	if source := []string{kernel.PrincipalURL, kernel.ControlURL}[p.rule.Kind-1]; source != p.intent.Principal {
 		return held("not_the_kernels_account", "the intent is written to %s, and the kernel takes this kind from %s only", p.intent.Principal, source)
+	}
+	more, err := p.anchors(ctx)
+	if err != nil {
+		return err
+	}
+	logs = append(logs, more...)
+	for _, l := range logs {
+		if l.Address != p.kernel && len(l.Topics) == 2 && l.Topics[0] == sectionAccepted {
+			p.sections = append(p.sections, l)
+		}
 	}
 	p.events = append(slices.Clone(p.kernelLog), proofs(slices.DeleteFunc(logs, func(l types.Log) bool { return l.Address == p.kernel }), p.leg.TxHash)...)
 	slices.SortStableFunc(p.events, func(a, b logged) int {
@@ -482,6 +512,20 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 			return err
 		}
 	}
+	if stays == nil && d.Authorization == rules.ProvenOnChain && p.rule.Kind == 1 { // a CONTROL that only removes may run through a verifier that is out
+		if err := p.listed(rel, d.Adapter, at.Time); err != nil {
+			return err
+		}
+	}
+	for _, d := range rel.On(p.leg.ChainID) {
+		if d.V5() && p.knows(d.Adapter) {
+			if against, err := p.chain.stated(ctx, d); err != nil {
+				return err
+			} else if against != "" {
+				return held(rowContradicted, "%s", against)
+			}
+		}
+	}
 	p.rests = append(p.rests, at)
 	core := evidence.Core{
 		Release: evidence.Release{ID: rel.ID, SHA256: rel.SHA256},
@@ -509,13 +553,22 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 			return fmt.Errorf("%w: its release does not have the verifier %s", ErrCore, d.Adapter)
 		}
 		row = rows[of]
-		i := slices.IndexFunc(p.events, func(e logged) bool {
-			return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor && e.log.BlockNumber <= at.Number.Uint64()
-		})
+		i := p.proofOf(row, at.Number.Uint64(), notRun)
+		if ran := p.ran(); row.V5() && !notRun && !p.chain.Agreed() && ran >= 0 {
+			if !p.knows(row.Adapter) { // so its anchor was not walked: the node left out the log that added it
+				return p.doubt(ctx, p.kernel, "log_gap", "the leg ran through %s, which no log of the kernel adds", row.Adapter)
+			}
+			if p.kernelLog[ran].log.BlockNumber > p.walked {
+				return held("awaiting_committee", "the logs of the anchor are certain up to block %d, and the leg ran after it", p.walked)
+			}
+		}
+		if i < 0 && row.V5() && !notRun && p.unlisted(row) {
+			return held("evidence_refused:executor_version", "the adapter took a proof whose rules the release does not list")
+		}
 		if i < 0 {
 			return p.doubt(ctx, common.HexToAddress(row.Anchor), "log_gap", "the adapter took a proof that no log of its anchor shows")
 		}
-		if way, err = p.proven(ctx, &core.Authorization, row, p.events[i].log); err != nil {
+		if way, err = p.proven(ctx, &core.Authorization, row, p.events[i].log, notRun); err != nil {
 			return err
 		}
 	} else {
@@ -572,7 +625,7 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 		}
 	}
 	if way != nil && notRun {
-		if err := way.checkRecord(shown[common.HexToAddress(row.Anchor)], p.leg.TxHash, p.account); err != nil {
+		if err := way.checkRecord(row, shown[common.HexToAddress(row.Anchor)], p.leg.TxHash, p.account); err != nil {
 			return err
 		}
 	}
@@ -709,7 +762,7 @@ func (p *pass) toShow(c rules.Core, rel release.Release, proven string) (map[com
 			continue
 		}
 		rows = append(rows, r)
-		record, a := recordSlots(common.HexToHash(p.leg.TxHash), 0, 4), common.HexToAddress(r.Anchor)
+		record, a := anchorRecord(r, p.leg.TxHash), common.HexToAddress(r.Anchor)
 		if r.Adapter == proven {
 			want[a] = append(want[a], record...)
 			break
@@ -764,16 +817,17 @@ func (p *pass) early(ctx context.Context) {
 			if _, ok := want[a]; ok || !p.knows(row.Adapter) { // the anchor of another verifier may not exist yet
 				continue
 			}
-			want[a] = recordSlots(common.HexToHash(p.leg.TxHash), 0, 4)
+			want[a] = anchorRecord(row, p.leg.TxHash)
 			i := slices.IndexFunc(p.events, func(e logged) bool { return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor })
 			if i < 0 {
 				continue
 			}
-			way, err := p.proven(ctx, &evidence.Authorization{}, row, p.events[i].log)
+			way, err := p.proven(ctx, &evidence.Authorization{}, row, p.events[i].log, true)
 			if err != nil {
 				continue // a proof of no use, so its headers are not asked for
 			}
-			want[common.HexToAddress(row.LightClient)] = headerSlots(append(way.named, way.wrapped...))
+			lc := common.HexToAddress(row.LightClient) // two anchors may have one
+			want[lc] = append(want[lc], headerSlots(append(way.named, way.wrapped...))...)
 		}
 	}
 	st, err := p.chain.StateAt(ctx, newest, want)
@@ -899,7 +953,7 @@ func (p *pass) showState(ctx context.Context, name string, c rules.Core, marks [
 		if a.CodeHash.Hex() != r.AnchorCodeHash {
 			return held("evidence_refused:anchor_code", "the code of %s is not the release's", r.Anchor)
 		}
-		if a.Slots[recordSlots(common.HexToHash(p.leg.TxHash), 0, 4)[3]][7] == 1 {
+		if a.Slots[recordSlots(common.HexToHash(p.leg.TxHash), 0, 4)[3]][7] == 1 && !slices.Contains(s.Records, r.Anchor) { // two adapters may share an anchor
 			s.Records = append(s.Records, r.Anchor)
 		}
 	}
@@ -952,7 +1006,7 @@ func (p *pass) showState(ctx context.Context, name string, c rules.Core, marks [
 		default:
 			a := rows[slices.IndexFunc(rows, func(r release.Row) bool { return r.Anchor == l.Event.Proof.Anchor })]
 			var in *evidence.Inclusion
-			in, _, err = p.firstProof(ctx, p.find(l), a.Anchor)
+			in, _, err = p.firstProof(ctx, p.find(l), a)
 			x.Later.Proofs = append(x.Later.Proofs, evidence.LaterProof{Adapter: a.Adapter, Event: in})
 		}
 		if err != nil {

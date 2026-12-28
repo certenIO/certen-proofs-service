@@ -16,7 +16,14 @@ const (
 	finals    = "-- What the finality of finished legs needs"
 	afterward = "-- What is said of finished legs afterwards"
 	given     = "-- Which files with finality are given"
+	names     = "-- Who approved a payment"
+	held      = "-- What storage slots held"
+	early     = "-- What storage slots a customer has named"
 )
+
+// earlySlots is true for a database with all that the last part of schema.sql makes.
+const earlySlots = `(to_regclass('kernel_named_slots') IS NOT NULL AND to_regclass('kernel_unproven_slots') IS NOT NULL AND EXISTS (
+	SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('kernel_early_slots') AND attname = 'operator' AND NOT attisdropped))`
 
 // Migrate gives a database the worker's tables, or those that it does not have yet. It changes no row, and does nothing a second time. The owner of the
 // tables runs it, not the worker.
@@ -35,15 +42,24 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	before, after, ok := strings.Cut(Schema, additions)
 	writer, rest, more := strings.Cut(after, finals)
 	final, rest, lines := strings.Cut(rest, afterward)
-	corrections, files, last := strings.Cut(rest, given)
-	if !ok || !more || !lines || !last {
+	corrections, rest, some := strings.Cut(rest, given)
+	files, rest, who := strings.Cut(rest, names)
+	approvers, rest, last := strings.Cut(rest, held)
+	slots, named, ahead := strings.Cut(rest, early)
+	if !ok || !more || !lines || !some || !who || !last || !ahead {
 		return errors.New("schema.sql has lost a line at which its additions begin")
 	}
 	for _, x := range []struct{ table, sql string }{{"kernel_leg_outcomes", before}, {"kernel_write_backs", "--" + writer}, {"kernel_leg_finality", "--" + final},
-		{"kernel_outcome_corrections", "--" + corrections}, {"kernel_accepted_files", "--" + files}} {
+		{"kernel_outcome_corrections", "--" + corrections}, {"kernel_accepted_files", "--" + files}, {"kernel_file_approvers", "--" + approvers},
+		{"kernel_slot_proofs", "--" + slots}, {"kernel_named_slots", "--" + named}} {
 		var there bool
 		if err := c.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, x.table).Scan(&there); err != nil {
 			return err
+		}
+		if x.table == "kernel_named_slots" {
+			if err := c.QueryRowContext(ctx, `SELECT `+earlySlots).Scan(&there); err != nil {
+				return err
+			}
 		}
 		if there {
 			continue

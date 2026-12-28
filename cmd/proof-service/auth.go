@@ -104,7 +104,7 @@ func startAuthNonceReaper() {
 }
 
 func authIsPublicPath(p string) bool {
-	return p == "/health" || p == "/api/v1/system/health"
+	return p == "/health" || p == "/metrics" || p == "/api/v1/system/health"
 }
 
 func authFirstNonEmpty(vals ...string) string {

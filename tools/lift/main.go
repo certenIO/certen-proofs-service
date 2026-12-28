@@ -1,5 +1,6 @@
 // Command lift copies code from the independent validator (IV) and the Midnight attestor (MA) into this repository's
-// lift/ tree and writes lift/PROVENANCE.tsv. It is the only way a file under lift/ is made or changed.
+// lift/ tree and writes lift/PROVENANCE.tsv. It is the way a file under lift/ is made. One that is
+// changed here afterwards is named in liftcheck.ChangedHere, and is left alone from then on.
 //
 //	go run ./tools/lift -iv <IV checkout at its pinned commit> -ma <MA checkout at its pinned commit>          write
 //	go run ./tools/lift -iv ... -ma ... -check                                                                 compare
@@ -41,6 +42,9 @@ func main() {
 	// The schema catalog is owned here (C14 WP3): it is never lifted, and its rows are carried over as they stand.
 	current, err := os.ReadFile(filepath.Join(*root, liftcheck.File))
 	if err != nil {
+		log.Fatal(err)
+	}
+	if err := changedFrom(map[string]string{"iv": *iv, "ma": *ma}, string(current)); err != nil {
 		log.Fatal(err)
 	}
 	rows, err = withOwned(rows, string(current))
@@ -87,6 +91,9 @@ func plan(src map[string]string) (map[string][]byte, []liftcheck.Row, error) {
 	files := map[string][]byte{}
 	var rows []liftcheck.Row
 	put := func(r liftcheck.Row, b []byte) error {
+		if liftcheck.ChangedHere[r.Path] != "" {
+			return nil // changed here since: the file and its row stay as they are
+		}
 		if _, dup := files[r.Path]; dup {
 			return fmt.Errorf("%s is produced twice", r.Path)
 		}
@@ -132,7 +139,7 @@ func plan(src map[string]string) (map[string][]byte, []liftcheck.Row, error) {
 	return files, rows, nil
 }
 
-// walkDirs hands every file of the lifted directories to whole, except the files left out and the owned schema catalog:
+// walkDirs hands every file of the lifted directories to whole, except the files left out, those that were changed here, and the owned schema catalog:
 // a lift never copies the validator's catalog over the one this repository owns.
 func walkDirs(src map[string]string, ds []item, whole func(repo, p string) error) error {
 	for _, d := range ds {
@@ -152,6 +159,9 @@ func walkDirs(src map[string]string, ds []item, whole func(repo, p string) error
 			if liftcheck.OwnedPath(rel) {
 				return nil // owned here; the source's file is the copy
 			}
+			if liftcheck.ChangedHere[rel] != "" {
+				return nil // changed here since the source was retired
+			}
 			return whole(d.repo, rel)
 		})
 		if err != nil {
@@ -161,7 +171,28 @@ func walkDirs(src map[string]string, ds []item, whole func(repo, p string) error
 	return nil
 }
 
-// withOwned adds the owned rows of the current provenance table to the lifted rows, in path order.
+// changedFrom checks what the rows of the files that were changed here say of their sources, since no lift makes those rows.
+func changedFrom(src map[string]string, current string) error {
+	have, err := liftcheck.Parse(current)
+	if err != nil {
+		return err
+	}
+	for _, r := range have {
+		if r.Kind != liftcheck.Different {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(src[r.Repo], filepath.FromSlash(r.Source)))
+		if err != nil {
+			return err
+		}
+		if liftcheck.Sum(b) != r.SourceSHA256 || r.Commit != commits[r.Repo] {
+			return fmt.Errorf("%s was changed here, and its row does not name its source %s at %s", r.Path, r.Source, commits[r.Repo])
+		}
+	}
+	return nil
+}
+
+// withOwned adds the owned rows and those of the files that were changed here of the current provenance table to the lifted rows, in path order.
 func withOwned(rows []liftcheck.Row, current string) ([]liftcheck.Row, error) {
 	have, err := liftcheck.Parse(current)
 	if err != nil {
@@ -169,7 +200,7 @@ func withOwned(rows []liftcheck.Row, current string) ([]liftcheck.Row, error) {
 	}
 	out := append([]liftcheck.Row{}, rows...)
 	for _, r := range have {
-		if r.Kind == liftcheck.Owned {
+		if r.Kind == liftcheck.Owned || r.Kind == liftcheck.Different {
 			out = append(out, r)
 		}
 	}

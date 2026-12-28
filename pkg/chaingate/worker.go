@@ -66,16 +66,16 @@ func (e *PriceRefusedError) Error() string { return "price: " + e.Reason }
 // than maxMicroUSD at usdMicro per native token. A bid above the limit is lowered to it while the network asks less.
 func newCeiling(maxWei *big.Int, usdMicro, maxMicroUSD int64) feeCeiling {
 	return func(network, bid *big.Int, gas uint64) (*big.Int, error) {
-		limit := new(big.Int).Set(maxWei)
+		limit, by := new(big.Int).Set(maxWei), ""
 		if gas > 0 { // wei per gas = maxMicroUSD * 1e18 / usdMicro / gas
 			w := new(big.Int).Mul(big.NewInt(maxMicroUSD), big.NewInt(1e18))
 			w.Quo(w, big.NewInt(usdMicro)).Quo(w, new(big.Int).SetUint64(gas))
 			if w.Cmp(limit) < 0 {
-				limit = w
+				limit, by = w, fmt.Sprintf(", by the cap of $%g for one transaction", float64(maxMicroUSD)/1e6)
 			}
 		}
 		if network.Cmp(limit) > 0 {
-			return nil, &PriceRefusedError{Reason: fmt.Sprintf("the network asks more than the limit of %s wei per gas for %d gas", limit, gas)}
+			return nil, &PriceRefusedError{Reason: fmt.Sprintf("the network asks more than the limit of %s wei per gas for %d gas%s", limit, gas, by)}
 		}
 		if bid.Cmp(limit) > 0 {
 			return limit, nil
@@ -265,13 +265,13 @@ func (w *worker) useUp(ctx context.Context) error {
 			continue
 		}
 		since := time.Unix(o.NotAfter+1, 0)
-		if o.Updated.After(since) {
+		if o.Ended || o.Updated.After(since) { // written down as ended: the clock may have been ahead then, and the end time still to come
 			since = o.Updated
 		}
 		if o.State != Queued && time.Since(since) < w.sender.stuckAfter { // queued: it was begun already
 			continue
 		}
-		if err := w.seal(o); err != nil {
+		if err := w.seal(o, since); err != nil {
 			return err
 		}
 		if err := w.replace(ctx, e, o); err != nil {
@@ -613,6 +613,11 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 		_, err := w.orders.change(o.key(), func(o *Order) { o.State, o.Nonce, o.Reason = Sent, &rec.Nonce, "" })
 		return false, err
 	}
+	if len(o.Tries) > 0 && w.ended(o) != "" { // its reason will say so, and that must stay true
+		if err := w.seal(o, time.Now()); err != nil {
+			return false, err
+		}
+	}
 	spent := uint64(0) // the nonces below it are spent, as far as this order was signed for them
 	for _, t := range o.Tries {
 		_, err := w.chain.receipt(ctx, t.Hash)
@@ -629,9 +634,6 @@ func (w *worker) earlier(ctx context.Context, o *Order, nonce uint64) (goOn bool
 		}
 		if t.Nonce > nonce { // it could still run after the new one
 			if w.ended(o) != "" {
-				if err := w.seal(o); err != nil {
-					return false, err
-				}
 				if err := w.free(o, nonce); err != nil {
 					return false, err
 				}
@@ -689,12 +691,14 @@ func (w *worker) now() time.Time {
 
 // seal keeps with an order that its end time has passed, before anything is done because of that. A clock can step back, by the second that a virtual machine corrects or by
 // more: without this the order would not be over any more, and would be signed again behind the empty transfer that took its nonce.
-func (w *worker) seal(o *Order) error {
+func (w *worker) seal(o *Order, since time.Time) error {
 	if o.Ended {
 		return nil
 	}
-	err := w.orders.end(o.key())
-	o.Ended = err == nil
+	err := w.orders.end(o.key(), since)
+	if err == nil {
+		o.Ended, o.Updated = true, since
+	}
 	return err
 }
 
@@ -731,7 +735,7 @@ func (w *worker) send(ctx context.Context, o *Order) error {
 		return w.end(o, nonce, "not needed: another transaction used the nonce")
 	}
 	if w.ended(o) != "" {
-		if err := w.seal(o); err != nil {
+		if err := w.seal(o, time.Now()); err != nil {
 			return err
 		}
 		return w.end(o, nonce, "expired: it could not be sent before its end time")

@@ -8,6 +8,7 @@ import Dashboard from './pages/Dashboard';
 import ProofDetail from './pages/ProofDetail';
 import AccountTimeline from './pages/AccountTimeline';
 import BatchInspector from './pages/BatchInspector';
+import KernelPayment from './pages/KernelPayment';
 
 // Assets
 import logoSvg from './assets/logos/logo.svg';
@@ -53,6 +54,7 @@ function App() {
           <Route path="/proof/:proofId" element={<ProofDetail />} />
           <Route path="/account/:accountUrl" element={<AccountTimeline />} />
           <Route path="/batch/:batchId" element={<BatchInspector />} />
+          <Route path="/kernel/:id" element={<KernelPayment />} />
         </Routes>
       </Content>
 

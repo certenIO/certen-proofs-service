@@ -9,6 +9,7 @@ import (
 
 // The gate compares every part of what the separate verifier says of declared effects with what the worker says.
 func TestTheGateComparesTheEffects(t *testing.T) {
+	t.Parallel()
 	hash := func(c string) string { return "0x" + strings.Repeat(c, 64) }
 	l := store.Leg{Key: store.Key{ChainID: base, Kernel: "0xab", Kind: 1, TxHash: hash("1")}}
 	s := store.State{Status: "executed", Block: 7, Time: 8, BlockHash: "0x07", Leaf: "0x08", Tx: "0x09", Authorization: "proven_on_chain", Evidence: hash("5")}

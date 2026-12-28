@@ -4,6 +4,8 @@
 //	outcome-worker leg --config FILE --chain ID --kernel ADDR --kind N --tx HASH [--out DIR]   one leg, without a database
 //	outcome-worker add --config FILE --chain ID --kernel ADDR --kind N --tx HASH               put a leg into the database
 //	outcome-worker run --config FILE                                                           all legs of the database, until stopped
+//	outcome-worker check --config FILE                                                         asks once all that `run` asks at its start, prints the answers and starts nothing:
+//	                                                                                              exit code 0 all right, 1 something is wrong, 2 something gave no answer
 //	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --entry HASH --ruling same_outcome|entry_wrong --operator NAME --reason TEXT [--evidence FILE]
 //	                                                                                              what an operator says of an entry on the account that is not the worker's
 //	outcome-worker rule --config FILE --chain ID --kernel ADDR --kind N --tx HASH --ruling evidence_holds --holds HASH [--against HASH] --operator NAME --reason TEXT
@@ -12,7 +14,7 @@
 //	outcome-worker verifier --socket FILE --file FILE --release-list FILE [--node FILE]         the separate verifier, in a container without a network
 //	outcome-worker close --config FILE --subject TEXT --operator NAME --reason TEXT                end the alarm of one subject, as the report names it
 //
-// add, run and rule take the database from OUTCOME_DATABASE_URL.
+// add, run, check and rule take the database from OUTCOME_DATABASE_URL.
 package main
 
 import (
@@ -26,6 +28,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -47,14 +50,17 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
 	final "github.com/certen/proofs-service/pkg/outcome/finality"
+	"github.com/certen/proofs-service/pkg/outcome/numbers"
 	"github.com/certen/proofs-service/pkg/outcome/rebuild"
 	"github.com/certen/proofs-service/pkg/outcome/reconcile"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/serve"
+	listed "github.com/certen/proofs-service/pkg/outcome/served"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/verify"
 	"github.com/certen/proofs-service/pkg/outcome/worker"
+	"github.com/certen/proofs-service/pkg/startcheck"
 	"github.com/certen/proofs-service/pkg/strictjson"
 )
 
@@ -66,6 +72,9 @@ type Config struct {
 	// separate verifier must know both formats, or it lets no leg through. Missing: off, and a list that names an asserter is refused.
 	DraftEffects string            `json:"draftEffects"`
 	Accumulate   []accumulate.Node `json:"accumulate"`
+	// AccumulateGenesis is the network that all of it is for: the first entry of the chain `bpt` of acc://dn.acme/ledger, 64 hex digits. Missing: Kermit. A node of
+	// another network ends the start (startChecks).
+	AccumulateGenesis string `json:"accumulateGenesis"`
 	// AccumulateOperators is how many operators' nodes must give the same transaction and time before a leg goes into the database. Missing: 2.
 	// 1 is for a network whose nodes all belong to one party, where a second address of the same party shows nothing more.
 	AccumulateOperators *int `json:"accumulateOperators"`
@@ -78,7 +87,8 @@ type Config struct {
 		Providers []chain.Provider `json:"providers"`
 		// RequestsPerSecond is how many requests a second go to each of the providers for this chain, from 0.1 to 1000. Free nodes count them for all that runs at this
 		// address, so what is taken here the relayer does not have. A slow rate makes outcomes late and loses none. Missing: 2, and 10 on Adiri. The proofs of finality
-		// have a rate of their own.
+		// have a rate of their own. For Arbitrum (421614, 42161) set 5: its nodes keep a state for about 34 seconds, and at 2 a payment that names slots of 16 accounts
+		// takes the share of the early proofs for 40, so that others beside it lose theirs.
 		RequestsPerSecond *float64 `json:"requestsPerSecond"`
 		// Salts are of kernels that were made in a way that no node shows. A wrong one does nothing: the kernel's address proves it.
 		Salts map[common.Address]common.Hash `json:"salts"`
@@ -89,6 +99,11 @@ type Config struct {
 	// ServedElsewhere are the chains whose legs another writer serves: {"chainId": 6436001, "by": "midnight-attestor-writer"}. A leg on one of them is
 	// named in the report and otherwise left alone. A chain that stands neither here nor in chains is refused, with an alarm.
 	ServedElsewhere []feed.Other `json:"servedElsewhere"`
+	// ServedList is the list of who is served, as it is written on Accumulate (certen-served-list/1, package served): {"account", "file"}. The nodes and the number of
+	// operators are those above. A payment that ran through a verifier which no version in force while it was under way has is held, with an alarm, until a person names it in "accepted"
+	// ({"chainId", "txHash", "why"}). Missing: every
+	// verifier of the releases counts.
+	ServedList *listed.Config `json:"servedList"`
 	// Payments are the lists that say which payments there are. Without one, legs come in by "add" only.
 	Payments []feed.List `json:"payments"`
 	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
@@ -105,7 +120,7 @@ type Config struct {
 	Gateway string `json:"gateway"`
 	// Report is the file that says, twice a minute, what a person must look at: for the watch that calls one.
 	Report string `json:"report"`
-	// Evidence is the address, such as ":8092", on which the verified evidence is given to the gateway (package serve). It belongs on an inner network. Missing: closed.
+	// Evidence is the address, such as ":8092", on which the verified evidence is given to the gateway (package serve), and the numbers for Prometheus at /metrics (package numbers). It belongs on an inner network. Missing: closed.
 	Evidence string `json:"evidenceListen"`
 }
 
@@ -116,6 +131,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := command(ctx, os.Args[1:], os.Stdout, every); err != nil {
+		var code startcheck.Exit
+		if errors.As(err, &code) {
+			os.Exit(int(code))
+		}
 		fmt.Fprintln(os.Stderr, "outcome-worker:", err)
 		os.Exit(1)
 	}
@@ -125,15 +144,15 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	if len(args) > 0 && args[0] == "verifier" {
 		return serveVerifier(ctx, args[1:], out)
 	}
-	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "rule" && args[0] != "close" && args[0] != "rebuild" {
-		return errors.New("say leg, add, run, rule, close, rebuild or verifier")
+	if len(args) == 0 || args[0] != "leg" && args[0] != "add" && args[0] != "run" && args[0] != "check" && args[0] != "rule" && args[0] != "close" && args[0] != "rebuild" {
+		return errors.New("say leg, add, run, check, rule, close, rebuild or verifier")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	config := f.String("config", "", "the config file")
 	var k store.Key
 	var kind uint
 	var dir string
-	if args[0] != "run" && args[0] != "close" && args[0] != "rebuild" {
+	if args[0] != "run" && args[0] != "check" && args[0] != "close" && args[0] != "rebuild" {
 		f.Uint64Var(&k.ChainID, "chain", 0, "the chain's id")
 		f.StringVar(&k.Kernel, "kernel", "", "the kernel's address")
 		f.UintVar(&kind, "kind", 1, "1 EXECUTE, 2 CONTROL")
@@ -188,6 +207,11 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 	}
 	if err := accumulate.Check(c.Accumulate); err != nil {
 		return fmt.Errorf("the config: %w", err)
+	}
+	if c.ServedList != nil {
+		if err := c.ServedList.Check(); err != nil {
+			return fmt.Errorf("the config: %w", err)
+		}
 	}
 	if err := feed.Check(c.Payments, c.Gateway != ""); err != nil {
 		return fmt.Errorf("the config: %w", err)
@@ -271,6 +295,9 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		}
 		return rows(ctx, c, p, func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) })
 	}
+	if args[0] == "check" {
+		return check(ctx, c, out)
+	}
 	if args[0] == "run" {
 		if build() == "" {
 			return errors.New("this program does not know the commit it was made from, so no refusal would ever wait for another version: build it in the repository, or with -ldflags '-X main.commit=...'")
@@ -283,7 +310,11 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		if err := p.Alone(ctx); err != nil {
 			return err
 		}
-		return run(ctx, c, p, out, every)
+		checks, err := startChecks(c, p, os.Getenv("OUTCOME_SERVICE_TOKEN_SECRET"))
+		if err != nil {
+			return err
+		}
+		return begin(ctx, checks, log.New(out, "", log.LstdFlags|log.LUTC).Printf, func(ctx context.Context) error { return run(ctx, c, p, out, every) })
 	}
 
 	l, err := find(ctx, c, k)
@@ -332,6 +363,38 @@ func elsewhere(c Config) map[uint64]string {
 	return out
 }
 
+// served is the store, but for the approvers, of whom the worker may have a newer answer, and for what storage slots held.
+type served struct {
+	serve.Source
+	w *worker.Worker
+	n *numbers.Numbers // nil: none
+}
+
+func (s served) Metrics() http.Handler {
+	if s.n == nil {
+		return nil
+	}
+	return s.n.Handler()
+}
+
+func (s served) Approvers(ctx context.Context, file string) (store.Approvers, error) {
+	return s.w.Approvers(ctx, file)
+}
+
+// Slots asks the chains, and only the worker knows them.
+func (s served) Slots(ctx context.Context, core string, k store.Key, want map[common.Address][]common.Hash) (store.Block, map[common.Address]map[common.Hash]common.Hash, error) {
+	return s.w.Slots(ctx, core, k, want)
+}
+
+// give serves the evidence in s on an address, until the returned function is called.
+func give(address string, s store.Store, w *worker.Worker, n *numbers.Numbers, say func(string, ...any)) (stop func(), err error) {
+	source, ok := s.(serve.Source)
+	if !ok {
+		return nil, errors.New("this store cannot give evidence")
+	}
+	return serve.Start(address, served{source, w, n}, say)
+}
+
 // run looks at the legs of the store and tells the gateway, until ctx ends.
 func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time.Duration) error {
 	say := log.New(out, "", log.LstdFlags|log.LUTC).Printf
@@ -352,7 +415,33 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 			say("chain %d: nobody watches when its legs get evidence of finality level 3 (finalityHours)", x.ID)
 		}
 	}
+	if c.ServedList != nil {
+		w.Served = listed.New(*c.ServedList, c.Accumulate, operators(c), say)
+		w.ReadServed(ctx) // before the first leg is judged
+		reading, stop := context.WithCancel(ctx)
+		read := make(chan struct{})
+		go func() {
+			defer close(read)
+			for {
+				select {
+				case <-reading.Done():
+					return
+				case <-time.After(10 * every): // five minutes
+					w.ReadServed(reading)
+				}
+			}
+		}()
+		defer func() { stop(); <-read }() // before the store is closed
+	}
 	w.Level3 = final.Level3(s)
+	source, ok := s.(numbers.Source)
+	if !ok {
+		return errors.New("this store cannot be counted")
+	}
+	counted := &numbers.Numbers{Source: source, Ends: w.Ends, Writes: c.Writer != nil, Beats: w.Beats, Log: say}
+	for _, x := range c.Chains {
+		counted.Chains = append(counted.Chains, x.ID)
+	}
 	if len(c.Payments) == 0 {
 		say("no list of payments in the config: legs come in by `outcome-worker add` only")
 	} else {
@@ -399,7 +488,7 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 	if c.Finality == nil {
 		say("no finality in the config: every leg stays at finality level 1")
 	} else {
-		stop, err := finish(ctx, c, w, v, s, say, every)
+		stop, err := finish(ctx, c, w, v, s, counted, say, every)
 		if err != nil {
 			return err
 		}
@@ -432,12 +521,16 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 		go func() { defer close(reported); report(reporting, w, c.Report, every) }()
 		defer func() { stop(); <-reported }() // before the store is closed
 	}
-	if c.Evidence != "" {
-		source, ok := s.(serve.Source)
-		if !ok {
-			return errors.New("evidenceListen: this store cannot give evidence")
-		}
-		stop, err := serve.Start(c.Evidence, source, say)
+	if c.Evidence != "" { // who gives no evidence is asked for no slots, and probes nothing
+		counted.Probe, counted.ProbeNewest = w.Probed, w.ProbedNewest
+		probing, end := context.WithCancel(ctx)
+		probed := make(chan struct{})
+		go func() { defer close(probed); w.ProbeStates(probing, worker.ProbeEvery) }()
+		defer func() { end(); <-probed }()
+		early := make(chan struct{})
+		go func() { defer close(early); w.EarlySlots(probing) }()
+		defer func() { end(); <-early }() // before the store is closed
+		stop, err := give(c.Evidence, s, w, counted, say)
 		if err != nil {
 			return fmt.Errorf("evidenceListen: %w", err)
 		}
@@ -511,13 +604,14 @@ func reconciler(c Config, w *worker.Worker, v worker.Verifier, s store.Store, sa
 }
 
 // finish starts what brings finished legs to their highest finality, and gives the function that ends it.
-func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, s store.Store, say func(string, ...any), every time.Duration) (stop func(), err error) {
+func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, s store.Store, n *numbers.Numbers, say func(string, ...any), every time.Duration) (stop func(), err error) {
 	nodes := map[uint64][]string{}
 	for _, x := range c.Chains {
 		if final.Bounds[x.ID] == 0 {
 			say("chain %d has no rule of finality: its legs stay at level 1", x.ID)
 			continue
 		}
+		n.Rises = append(n.Rises, x.ID)
 		for _, p := range x.Providers {
 			if strings.HasPrefix(p.URL, "http") {
 				nodes[x.ID] = append(nodes[x.ID], p.URL)
@@ -530,12 +624,19 @@ func finish(ctx context.Context, c Config, w *worker.Worker, v worker.Verifier, 
 	if err != nil {
 		return nil, err
 	}
+	pins, err := final.Pins(c.Finality.Pins)
+	if err != nil {
+		return nil, err
+	}
+	if n.PinsEnd, err = final.End(pins); err != nil {
+		return nil, err
+	}
 	live, err := final.NewLive(*c.Finality)
 	if err != nil {
 		return nil, err
 	}
 	w.Beat("pins")
-	keeper := &final.Keeper{Store: s, Maker: library, Build: w.Build, Builders: cmp.Or(c.Finality.Builders, 2), Log: say, Beat: func() { w.Beat("finality") }, Replaced: w.Replaced,
+	keeper := &final.Keeper{Store: s, Maker: library, Build: w.Build, Builders: cmp.Or(c.Finality.Builders, 2), Log: say, Beat: func() { w.Beat("finality") }, Replaced: w.Replaced, Looked: n.Looked, Chains: n.Rises,
 		Header: func(ctx context.Context, id, number uint64) (*types.Header, error) {
 			return w.Chains[id].Header(ctx, number)
 		},

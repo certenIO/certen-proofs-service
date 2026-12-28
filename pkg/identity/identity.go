@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/pgopen"
 )
 
 // Schema makes the tables.
@@ -65,6 +66,12 @@ type Service struct {
 	KeyOn func(ctx context.Context, identity, page, keyHash string, seen uint64) (uint64, error)
 	Now   func() time.Time
 	Log   *log.Logger
+	Nodes []accumulate.Node // those that KeyOn asks
+}
+
+// Newest are the key pages of the identities that were proven last, at most n.
+func (s *Service) Newest(ctx context.Context, n int) ([]string, error) {
+	return pgopen.Texts(ctx, s.DB, `SELECT key_page FROM user_identity_proofs ORDER BY id DESC LIMIT $1`, n)
 }
 
 // Proof is a proven identity of a user.
@@ -335,19 +342,19 @@ func FromEnv(ctx context.Context, env func(string) string, logger *log.Logger) (
 	if len(operators) < 2 && network == "" {
 		return nil, errors.New("IDENTITY_ACCUMULATE_NODES must name nodes of two operators: one alone cannot say whose an identity is")
 	}
-	db, err := sql.Open("postgres", address)
+	db, err := pgopen.Open("IDENTITY_DATABASE_URL", address)
 	if err != nil {
-		return nil, errors.New("IDENTITY_DATABASE_URL cannot be read") // the error of the driver may hold the password
+		return nil, err
 	}
 	db.SetMaxOpenConns(4)
 	db.SetConnMaxLifetime(time.Minute)
-	s := &Service{DB: db, Now: time.Now, Log: logger, KeyOn: func(ctx context.Context, identity, page, keyHash string, seen uint64) (uint64, error) {
+	s := &Service{DB: db, Now: time.Now, Log: logger, Nodes: nodes, KeyOn: func(ctx context.Context, identity, page, keyHash string, seen uint64) (uint64, error) {
 		return accumulate.KeyOnNetwork(ctx, nodes, network, identity, page, keyHash, seen)
 	}}
 	// A missing table is told at the start and not by each request.
 	if _, err := db.ExecContext(ctx, `SELECT c.uid, p.uid FROM user_identity_challenges c, user_identity_proofs p WHERE false`); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("the tables of pkg/identity/schema.sql: %w", err)
+		return nil, fmt.Errorf("IDENTITY_DATABASE_URL: the tables of pkg/identity/schema.sql: %w", err)
 	}
 	return s, nil
 }

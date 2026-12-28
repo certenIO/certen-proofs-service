@@ -436,8 +436,71 @@ def constructor_args(principal, control, verifiers, hashes):
 
 
 SEL_PROVE = keccak(b"proveIntent(bytes,bytes,bytes)")[:4]
+SEL_PROVE_5 = keccak(b"proveIntent(bytes,uint256[],bytes,bytes)")[:4]
 SEL_UPDATE = keccak(b"update(bytes,bytes,bytes)")[:4]
 SEL_BACKFILL = keccak(b"backfill(bytes,bytes,bytes)")[:4]
+
+
+def direct_args_5(tx, to, length):
+    """6.2 for version 5: (publicValues, proofA, proofB, chains) if the transaction is a direct call, else None"""
+    b = tx["input"][4:]
+    if tx["type"] not in (0, 1, 2, 4) or tx["to"] != to or tx["input"][:4] != SEL_PROVE_5:
+        return None
+    at = 128 + 32 + length  # the length is a multiple of 32
+    pv, n = b[160:at], int.from_bytes(b[at:at + 32], "big")
+    if 32 * n > len(b):
+        return None
+    chains = [int.from_bytes(b[at + 32 + 32 * i:at + 64 + 32 * i], "big") for i in range(n)]
+    at += 32 + 32 * n
+    a = b[at + 32:at + 388]
+    c = b[at + 32 + 384 + 32:at + 32 + 384 + 292]
+    return (pv, a, c, chains) if abi_tuple([abi_bytes(pv), abi_chains(chains)[32:], abi_bytes(a), abi_bytes(c)]) == b else None
+
+
+SEL_BATCH = keccak(b"proveBatch(bytes,uint256[],bytes,uint256,bytes,bytes)")[:4]
+SEL_LEAF = keccak(b"recordLeaf(bytes,bytes,bytes32[],uint256)")[:4]
+
+
+def abi_read(b, kinds):
+    """The arguments of an input without its selector, by their kinds ("bytes", "words" for an array of words, "number"), if b is their canonical encoding, else None"""
+    if len(b) < 32 * len(kinds):
+        return None
+    out, head, tail = [], b"", b""
+    for i, kind in enumerate(kinds):
+        x = int.from_bytes(b[32 * i:32 * i + 32], "big")
+        if kind == "number":
+            out.append(x)
+            head += word(x)
+            continue
+        if x != 32 * len(kinds) + len(tail) or len(b) < x + 32:
+            return None
+        n = int.from_bytes(b[x:x + 32], "big")
+        size = 32 * n if kind == "words" else n
+        if x + 32 + size > len(b):
+            return None
+        value = b[x + 32:x + 32 + size]
+        out.append(words(value) if kind == "words" else value)
+        head += word(x)
+        tail += word(n) + value + bytes(-size % 32)
+    return out if head + tail == b else None
+
+
+def direct_batch(tx, to):
+    """6.1b: (public values, chains, sections, index, proof A, proof B) of a direct `proveBatch`, else None"""
+    a = tx["type"] in (0, 1, 2, 4) and tx["to"] == to and tx["input"][:4] == SEL_BATCH and abi_read(tx["input"][4:], ("bytes", "words", "bytes", "number", "bytes", "bytes"))
+    good = a and (len(a[0]), len(a[4]), len(a[5])) == (96, 356, 260) and len(a[2]) in range(416, 8 * 416 + 1, 416) and a[3] < len(a[2]) // 416
+    return a if good else None
+
+
+def direct_leaf(tx, to):
+    """6.1b: (section, leaf, path, right) of a direct `recordLeaf`, else None"""
+    a = tx["type"] in (0, 1, 2, 4) and tx["to"] == to and tx["input"][:4] == SEL_LEAF and abi_read(tx["input"][4:], ("bytes", "bytes", "words", "number"))
+    return a if a and (len(a[0]), len(a[1])) == (416, 320) and len(a[2]) <= 6 and a[3] < 2 ** len(a[2]) else None
+
+
+def abi_chains(chains):
+    """abi.encode(uint256[])"""
+    return b"".join(x.to_bytes(32, "big") for x in [32, len(chains), *chains])
 
 
 def direct_args(tx, to, selectors, length):

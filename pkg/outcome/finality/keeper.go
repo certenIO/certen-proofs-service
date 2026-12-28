@@ -38,12 +38,18 @@ type Keeper struct {
 	Log      func(string, ...any)
 	Now      func() time.Time
 	Beat     func()
+	// Looked hears of each of Chains, after a pass, that all its legs were gone through without a fault. A proof that is waited for is none.
+	Looked func(chain uint64)
+	Chains []uint64
 
 	mu    sync.Mutex
 	units map[unit]*progress
 	files map[string]*progress // by core: when the file was last looked at, and when to try again
-	done  map[store.Key]time.Time
-	until time.Time // no more questions of prepare begin in this pass after that
+	done  map[store.Key]ready
+	slots map[string]string // by core: the hash of the slots addition that its file has, or has to do without
+	bare  map[string]string // and of the one that this verifier does not take
+	until time.Time         // no more questions of prepare about kept files begin in this pass after that
+	fresh time.Time         // and none about new ones after that
 }
 
 // unit is one proof that legs may share.
@@ -56,7 +62,7 @@ type unit struct {
 type progress struct {
 	have  bool
 	next  time.Time
-	wait  time.Duration
+	wait  time.Duration // 0 but after a fault
 	why   string
 	check time.Time
 }
@@ -65,10 +71,11 @@ type progress struct {
 const (
 	first   = time.Minute
 	longest = time.Hour
-	later   = 5 * time.Minute // what waits, and nobody knows for how long
-	audit   = 24 * time.Hour  // between two looks at a file that is finished
-	asking  = time.Minute     // of one pass goes to questions about files, however many there are
-	atOnce  = 20              // proofs are tried in one pass, those first that wait the longest
+	later   = 5 * time.Minute  // what waits, and nobody knows for how long
+	audit   = 24 * time.Hour   // between two looks at a file that is finished
+	asking  = time.Minute      // of one pass goes to questions about files, however many there are
+	atOnce  = 20               // proofs are tried in one pass, those first that wait the longest
+	making  = 10 * time.Minute // no more of them begin in one pass after that: a new leg is only seen when the next pass begins
 )
 
 // Run works until ctx ends.
@@ -98,6 +105,12 @@ func (k *Keeper) now() time.Time {
 	return time.Now()
 }
 
+// ready is when a leg was found finished, and its core.
+type ready struct {
+	at   time.Time
+	core string
+}
+
 // want is a leg whose file has not the highest level.
 type want struct {
 	leg store.Leg
@@ -117,9 +130,11 @@ type job struct {
 // Pass looks once at every finished leg, makes the proofs that are due, and puts together the files that can rise.
 func (k *Keeper) Pass(ctx context.Context) error {
 	if k.units == nil {
-		k.units, k.files, k.done = map[unit]*progress{}, map[string]*progress{}, map[store.Key]time.Time{}
+		k.units, k.files, k.done = map[unit]*progress{}, map[string]*progress{}, map[store.Key]ready{}
+		k.slots, k.bare = map[string]string{}, map[string]string{}
 	}
 	k.until = k.now().Add(asking)
+	k.fresh = k.until.Add(asking) // after an update every kept file is asked about again; a new leg does not wait for them
 	legs, err := k.Store.All(ctx)
 	if err != nil {
 		return err
@@ -128,13 +143,17 @@ func (k *Keeper) Pass(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	slots, err := k.Store.SlotProofs(ctx)
+	if err != nil {
+		return err
+	}
 	lines := store.ByLeg(list)
 	var wants []*want
 	var due []job
-	seen := map[unit]bool{}
+	seen, bad := map[unit]bool{}, map[uint64]bool{}
 	for _, l := range legs {
 		levels := k.Maker.Levels(l.ChainID)
-		if at, ok := k.done[l.Key]; len(levels) == 0 || ok && k.now().Sub(at) < audit && len(lines[l.Key]) == 0 {
+		if at, ok := k.done[l.Key]; len(levels) == 0 || ok && k.now().Sub(at.at) < audit && len(lines[l.Key]) == 0 && slots[at.core] == k.slots[at.core] {
 			continue
 		}
 		s, err := k.Store.State(ctx, l.Key)
@@ -155,11 +174,17 @@ func (k *Keeper) Pass(ctx context.Context) error {
 				return ctx.Err()
 			}
 			k.Log("finality of %s: %v", worker.Subject(l.Key), err)
+			bad[l.ChainID] = true
 			continue
 		}
+		if err := k.safely(func() error { return k.join(ctx, w, slots[s.Evidence]) }); err != nil && ctx.Err() == nil {
+			k.Log("the storage slots of %s: %v", worker.Subject(l.Key), err)
+			bad[l.ChainID] = true
+		}
 		if w.row.Level >= w.top || len(w.row.Blocks) == 0 {
+			bad[l.ChainID] = bad[l.ChainID] || k.file(s.Evidence).wait > 0
 			if w.row.Level >= w.top && k.now().Sub(k.file(s.Evidence).check) < audit {
-				k.done[l.Key] = k.now()
+				k.done[l.Key] = ready{k.now(), s.Evidence}
 			}
 			continue
 		}
@@ -185,6 +210,20 @@ func (k *Keeper) Pass(ctx context.Context) error {
 		}
 		if err := k.safely(func() error { return k.rise(ctx, w) }); err != nil && ctx.Err() == nil {
 			k.Log("finality of %s: %v", worker.Subject(w.leg.Key), err)
+			bad[w.leg.ChainID] = true
+		}
+	}
+	for _, w := range wants { // what failed is tried again later, and until then it is a fault
+		bad[w.leg.ChainID] = bad[w.leg.ChainID] || k.file(w.is.Evidence).wait > 0
+		for _, b := range w.row.Blocks {
+			for _, u := range k.missing(w.leg.ChainID, b.Hash, k.Maker.Levels(w.leg.ChainID)) {
+				bad[w.leg.ChainID] = bad[w.leg.ChainID] || k.of(u).wait > 0
+			}
+		}
+	}
+	for _, id := range k.Chains {
+		if ctx.Err() == nil && !bad[id] && k.Looked != nil {
+			k.Looked(id)
 		}
 	}
 	return ctx.Err()
@@ -265,7 +304,7 @@ func (k *Keeper) prepare(ctx context.Context, w *want) error {
 		}
 		p.check, p.wait = k.now(), 0
 	}
-	if len(row.Blocks) == 0 && !k.now().Before(p.next) && !k.now().After(k.until) {
+	if len(row.Blocks) == 0 && !k.now().Before(p.next) && !k.now().After(k.fresh) {
 		file, err := k.Store.File(ctx, w.is.File)
 		if err != nil {
 			p.later(k.now())
@@ -372,8 +411,9 @@ func (k *Keeper) make(ctx context.Context, due []job) {
 			}
 		}()
 	}
+	last := k.now().Add(making)
 	for _, j := range due {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || k.now().After(last) {
 			break
 		}
 		work <- j
@@ -531,6 +571,20 @@ func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[st
 	if err != nil {
 		return err
 	}
+	added, err := k.Store.SlotProof(ctx, w.is.Evidence)
+	if err != nil && !errors.Is(err, store.ErrAbsent) {
+		return err
+	}
+	if err == nil && k.bare[w.is.Evidence] != evidence.Hash(added) {
+		if err := k.beside(ctx, w, file, added, level); !errors.Is(err, errNoSlots) {
+			return err
+		}
+	}
+	return k.confirm(ctx, w, file, level)
+}
+
+// confirm has a file checked by the separate verifier, and keeps it as that of the leg.
+func (k *Keeper) confirm(ctx context.Context, w *want, file []byte, level uint8) error {
 	rests, err := k.Rests(ctx, file, w.leg, w.is)
 	k.beat()
 	if err != nil {
@@ -545,6 +599,69 @@ func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[st
 	}
 	w.row.Level, w.row.File, w.row.By = level, hash, k.Build
 	return nil
+}
+
+var errNoSlots = errors.New("the file cannot have its storage slots")
+
+// beside keeps the file with its storage slots (ZKEV1 9.8). errNoSlots: the separate verifier does not take it so, as one of before that addition does not, or it is too large.
+// Then the file goes without them, as its finality must not wait for them, and this program does not try the same again.
+func (k *Keeper) beside(ctx context.Context, w *want, file, added []byte, level uint8) error {
+	core := w.is.Evidence
+	whole, err := evidence.WithSlots(file, added)
+	if err == nil && len(whole) > most {
+		err = errLarge
+	} else if err == nil {
+		if err = k.confirm(ctx, w, whole, level); err != nil && !errors.Is(err, worker.ErrOther) {
+			return err
+		}
+	}
+	k.slots[core] = evidence.Hash(added)
+	if err != nil {
+		k.bare[core] = evidence.Hash(added)
+		k.Log("the evidence of %s goes without the proof of its storage slots: %v", worker.Subject(w.leg.Key), err)
+		return errNoSlots
+	}
+	return nil
+}
+
+// join puts storage slots that were asked about later into a file that is there already. newest is the hash of their addition. A file that is not there yet gets them when it is made.
+func (k *Keeper) join(ctx context.Context, w *want, newest string) error {
+	core := w.is.Evidence
+	p := k.file(core)
+	if newest == "" || k.slots[core] == newest || w.row.File == "" || w.row.By != k.Build || k.now().Before(p.next) || k.now().After(k.until) {
+		return nil
+	}
+	err := func() error {
+		file, err := k.Store.File(ctx, w.row.File)
+		if err != nil {
+			return err
+		}
+		_, others, _, err := open(file, core)
+		if err != nil {
+			return err
+		}
+		for _, a := range others {
+			if a.kind == "slots" && evidence.Hash(a.raw) == newest {
+				k.slots[core] = newest
+				return nil
+			}
+		}
+		added, err := k.Store.SlotProof(ctx, core)
+		if err != nil {
+			return err
+		}
+		if err := k.beside(ctx, w, file, added, w.row.Level); err != nil {
+			return err
+		}
+		return k.Store.SetFinality(ctx, w.row)
+	}()
+	if errors.Is(err, errNoSlots) {
+		return nil
+	}
+	if err != nil {
+		p.later(k.now())
+	}
+	return err
 }
 
 // Level3 says whether the newest evidence of a leg has level 3, for the worker's alarm.

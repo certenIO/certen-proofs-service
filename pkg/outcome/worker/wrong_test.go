@@ -48,9 +48,12 @@ func (n *noted) PutFile(c context.Context, hash string, raw []byte) error {
 // alarms counts the alarms of a worker from now on, and tells which. The kernel of the history has run more than the one leg that most tests give to the worker,
 // and it rightly calls for these runs: TestTheRoundTellsAnUnexplainedExecution counts them, and they are left out here.
 func alarms(x *Worker) *[]string {
+	var lock sync.Mutex // the chains are looked at side by side: without it one alarm can take the place of another
 	var out []string
 	x.Log = func(f string, a ...any) {
 		if strings.HasPrefix(f, "ALARM") && !slices.Contains(a, any(unexplained)) {
+			lock.Lock()
+			defer lock.Unlock()
 			out = append(out, fmt.Sprintf(f, a...))
 		}
 	}
@@ -115,6 +118,7 @@ func (w *adiriWorld) shown(x *Worker, n uint64) common.Hash {
 // The one node of Adiri shows a block once that the committee never signed for. Nothing of it is kept, and once the node is honest the file is
 // the one of a worker that never met it.
 func TestNothingIsKeptBeforeTheCertificate(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		after []when
 		epoch int
@@ -166,6 +170,7 @@ func TestNothingIsKeptBeforeTheCertificate(t *testing.T) {
 // D is the first block past the window only if the block before it is the one that D names. A node that shows another one, with an earlier time,
 // moves D by one.
 func TestParentMustBeTheOneNamed(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiri(t, when{1, T + 5}, when{1, over + 5}, when{1, over + 6}, when{2, over + 4000}, when{2, over + 4001})
 	l := w.leg2017(cfdc, T)
 	want := judge(t, x, l)
@@ -186,6 +191,7 @@ func TestParentMustBeTheOneNamed(t *testing.T) {
 
 // One answer that is wrong, whatever is wrong with it, costs time and no more.
 func TestNoLogHoldsForGood(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -270,6 +276,7 @@ func TestNoLogHoldsForGood(t *testing.T) {
 
 // Anybody may bring a CONTROL through a contract that shows its salt in a trace only. The salt stands in the CONTROL's own transaction.
 func TestSaltIsOnAccumulate(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.ControlCff7, false)
 	tx, via := w.s.Find(simchain.ControlCff7), common.Address{0xab}
@@ -314,6 +321,7 @@ func TestSaltIsOnAccumulate(t *testing.T) {
 // One operator's final block stands still for three months. The leg ran, nobody can say so, and an operator must hear of it: once for each cause,
 // and again after a day.
 func TestStandstillIsHeard(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, false)
 	w.s.Finish()
@@ -360,6 +368,7 @@ func TestStandstillIsHeard(t *testing.T) {
 
 // Every block that an answer rests on needs the certificate. Each is taken away alone here, so that no other one hides it.
 func TestEveryBlockNeedsItsCertificate(t *testing.T) {
+	t.Parallel()
 	without := func(t *testing.T, w *adiriWorld, l store.Leg, there func(*Worker) *Worker, blocks map[string]uint64) {
 		for name, n := range blocks {
 			y := there(w.worker2017(nil))
@@ -388,6 +397,7 @@ func TestEveryBlockNeedsItsCertificate(t *testing.T) {
 
 // A leg that ran has its answer, however short an epoch of the chain was after it.
 func TestShortEpochAfterTheRun(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{1, cfdcEnd - 10}, when{2, cfdcEnd + 5}, when{3, cfdcEnd + 900}, when{3, cfdcEnd + 901})
 	x.Chains[base] = x.Chains[chain.Adiri]
 	if s := judge(t, x, w.leg(cfdc, cfdcTime)); s.Phase != store.Built || s.Status != rules.Executed {
@@ -397,6 +407,7 @@ func TestShortEpochAfterTheRun(t *testing.T) {
 
 // Contracts in the place of the release's: the state of W shows their code, and the headers that the light client holds.
 func TestStateOfOtherContracts(t *testing.T) {
+	t.Parallel()
 	row := func(w *world) (anchor, client common.Address) {
 		r := w.list[0].On(base)[0]
 		return common.HexToAddress(r.Anchor), common.HexToAddress(r.LightClient)
@@ -441,6 +452,7 @@ func (w *world) named() uint64 {
 
 // What the store has of blocks after the final one counts for nothing, and a final block that became another one is a reset.
 func TestLogsBeyondTheFinalBlock(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, false)
 	w.s.Finish()
@@ -477,6 +489,7 @@ func TestLogsBeyondTheFinalBlock(t *testing.T) {
 
 // A leg whose header step nobody can prove yet: that it ran is told at once, and the missing proof is one alarm, however many passes look for it.
 func TestRunIsToldAtOnce(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.HeaderCfdc, false)
 	tx, via := w.s.Find(simchain.HeaderCfdc), common.Address{0xaa}
@@ -540,6 +553,7 @@ func TestRunIsToldAtOnce(t *testing.T) {
 
 // Nodes of one chain hang. The legs of another one have their answer meanwhile, and a leg that takes all the time of a round comes last in the next.
 func TestHangingNodes(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -614,6 +628,7 @@ func TestHangingNodes(t *testing.T) {
 // The state is taken when the deciding block is there and not yet final. So a leg that did not run has its answer when that block is final, also
 // from nodes that forget, and not one finality later.
 func TestOneFinalityIsEnough(t *testing.T) {
+	t.Parallel()
 	for name, i := range map[string]int{"the window passes": cfdc, "the epoch moves": old80b4} {
 		t.Run(name, func(t *testing.T) {
 			w := start(t)
@@ -648,6 +663,7 @@ func TestOneFinalityIsEnough(t *testing.T) {
 
 // After an outage the requests for logs grow again, and a leg that waits for good writes one line and not one in each pass.
 func TestQuietAndQuick(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -671,6 +687,7 @@ func TestQuietAndQuick(t *testing.T) {
 
 // A window that ends where JSON cannot count any more.
 func TestWindowBeyondNumbers(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -684,6 +701,7 @@ func TestWindowBeyondNumbers(t *testing.T) {
 
 // What nodes write into an error may hold anything; PostgreSQL takes no zero byte and no broken text.
 func TestDetailIsText(t *testing.T) {
+	t.Parallel()
 	if h := held("x", "a\x00b\xff%s", strings.Repeat("\u00e9", 900)); strings.ContainsRune(h.detail, 0) || !utf8.ValidString(h.detail) || len(h.detail) > 1000 ||
 		!strings.HasPrefix(h.detail, "ab") {
 		t.Fatalf("%q", h.detail)

@@ -10,7 +10,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// LegHeaderRLP against the validators' real DDL for proof_finality_capture (migration 00028) in a private schema: the header comes from
+// LegHeaderRLP against the real DDL for proof_finality_capture (migration 00028) in a private schema: the header comes from
 // the newest bundle when it has one, else (a legacy leg) from the reconstructed header row keyed by the leg's chain, block and hash.
 func TestLegHeaderRLPFromTheBundleAndFromTheLegacyHeaderRow(t *testing.T) {
 	db := finalityTestDB(t)

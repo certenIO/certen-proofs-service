@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -34,6 +35,7 @@ var patience = map[string]time.Duration{
 	"contradictory_entry": 3 * time.Hour,
 	// These are no holds, but standstills.
 	pinsUnread: 24 * time.Hour, outcomeLate: 10 * time.Minute, poolWaits: 5 * time.Minute, lockWaits: 5 * time.Minute,
+	servedSilent: time.Hour, configuredNotServed: 24 * time.Hour,
 	unexplained: time.Hour, // the payment may still be on its way
 	Unanswered:  3 * time.Hour, noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
@@ -187,7 +189,12 @@ func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) (e
 		return err
 	}
 	legs = slices.DeleteFunc(legs, func(l store.Leg) bool { return w.Chains[l.ChainID] != c })
-	ctx, stop := chain.Within(all, budget, func() { w.beats.Store(c, w.now()) }) // a round that waits for its turn at the nodes does not hang
+	var left atomic.Int64
+	left.Store(int64(len(legs)))
+	slow := chain.Each(budget, func(waited time.Duration) {
+		w.Log("chain %d: requestsPerSecond is low for the work: this round has waited %s for its turn at the nodes, and %d of its %d legs are not looked at yet", c.ID, waited.Round(time.Second), left.Load(), len(legs))
+	})
+	ctx, stop := chain.Within(all, budget, func(waited time.Duration) { w.beats.Store(c, w.now()); slow(waited) }) // a round that waits for its turn at the nodes does not hang
 	defer stop()
 	if c != nil {
 		if answers, err := w.follow(ctx, c); err != nil {
@@ -215,7 +222,7 @@ func (w *Worker) roundOf(all context.Context, c *Chain, budget time.Duration) (e
 		if err != nil {
 			return err
 		}
-		if c != nil {
+		if left.Add(-1); c != nil {
 			c.last = l.Key
 		}
 	}
@@ -446,5 +453,33 @@ func (w *Worker) follow(ctx context.Context, c *Chain) (answers bool, err error)
 			}
 		}
 	}
-	return true, nil
+	return true, w.rows(ctx, c, name)
+}
+
+// rows compares the release list's rows for version 5 with the chain, so that an operator hears of a wrong one before a leg needs it. Nothing waits for it.
+func (w *Worker) rows(ctx context.Context, c *Chain, name string) error {
+	after := context.WithoutCancel(ctx)
+	for _, r := range w.Releases {
+		for _, d := range r.On(c.ID) {
+			if !d.V5() {
+				continue
+			}
+			row := fmt.Sprintf("verifier %s on %s in release %s", d.Adapter, name, r.ID)
+			against, err := c.stated(ctx, d)
+			switch {
+			case err != nil: // nor are the others asked about in this round: the legs want its time
+				w.sayOnce(c, row, err)
+				return w.trouble(after, row, noAnswer, err.Error())
+			case against != "":
+				err = w.trouble(after, row, rowContradicted, against)
+			default:
+				delete(c.said, row)
+				err = w.Store.TroubleOver(after, row)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

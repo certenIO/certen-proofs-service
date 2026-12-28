@@ -53,6 +53,7 @@ func round(t *testing.T, x *Worker) {
 // By its real cause: the chain has decided the leg and nobody writes. The alarm says what a person needs, is one for the leg, does not call again after a
 // restart, and ends when the entry is there, also while the chain says nothing.
 func TestOutcomeLateInTheRound(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -108,6 +109,7 @@ func TestOutcomeLateInTheRound(t *testing.T) {
 
 // Before the first answer of a chain nobody knows its final block, so nothing is over.
 func TestOutcomeLateBeforeTheChainAnswers(t *testing.T) {
+	t.Parallel()
 	w, c, l := alone(t)
 	set(t, w, l, store.State{Phase: store.Built, Status: "executed", Block: 100, Evidence: "0x01", File: "0x02"})
 	c.final = 100
@@ -132,6 +134,7 @@ func TestOutcomeLateBeforeTheChainAnswers(t *testing.T) {
 
 // Only its own alarm ends when the entry comes. That the outcome was corrected is for a person to end.
 func TestOutcomeLateEndsNoOtherAlarm(t *testing.T) {
+	t.Parallel()
 	w, c, l := alone(t)
 	s := store.State{Phase: store.Built, Status: "executed", Block: 100, Evidence: "0x01", File: "0x02"}
 	set(t, w, l, s)
@@ -157,6 +160,7 @@ func TestOutcomeLateEndsNoOtherAlarm(t *testing.T) {
 
 // Two legs in one block are two alarms, and each ends for itself.
 func TestOutcomeLateOfTwoLegsInABlock(t *testing.T) {
+	t.Parallel()
 	w, c, l := alone(t)
 	two := l
 	two.TxHash = "0x" + strings.Repeat("cd", 32)
@@ -186,6 +190,7 @@ func TestOutcomeLateOfTwoLegsInABlock(t *testing.T) {
 
 // Another program does not call again for an old leg, and the leg that nobody can say anything about hides no other.
 func TestFinalityOverdueForAPerson(t *testing.T) {
+	t.Parallel()
 	w, c, l := alone(t)
 	began := w.now()
 	two := l
@@ -233,6 +238,7 @@ func TestFinalityOverdueForAPerson(t *testing.T) {
 
 // A corrected outcome has its own evidence, and its time begins when it was found.
 func TestFinalityOfACorrectedOutcome(t *testing.T) {
+	t.Parallel()
 	w, c, l := alone(t)
 	began := time.Now() // the store has the time of a line from the true clock
 	w.Now = func() time.Time { return began }
@@ -261,6 +267,7 @@ func TestFinalityOfACorrectedOutcome(t *testing.T) {
 
 // The alarm names block, hash and evidence, so that a person ends this contradiction and no other one.
 func TestAPersonEndsThisContradiction(t *testing.T) {
+	t.Parallel()
 	w, _, l := alone(t)
 	state := func(phase, evidence, block string) store.State {
 		return store.State{Phase: phase, Evidence: evidence, Block: 7, BlockHash: block}
@@ -302,6 +309,7 @@ func TestAPersonEndsThisContradiction(t *testing.T) {
 
 // By its real cause: the separate verifier refuses the file of a leg (ALERTS.md section 6, "Evidence verification failed").
 func TestARefusedFileIsUrgentInTheReport(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()

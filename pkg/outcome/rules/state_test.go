@@ -588,3 +588,25 @@ func TestOneBlockIsDeadForGood(t *testing.T) {
 	}
 	t.Log(seen)
 }
+
+// A row that is not in the kernel's set does not end the search for later proofs, whatever its anchor is.
+func TestRowBetween(t *testing.T) {
+	leg := Leg{TxHash: "t", Kind: 1, Leaf: "l", Epoch: "0", NotAfter: 20, Time: 10}
+	has, not, other := Row{"A", "hA", "five"}, Row{"C", "hC", "five"}, Row{"O", "hO", "four"}
+	for _, rows := range [][]Row{{not, other, has}, {other, not, has}, {not, has, other}} {
+		rel := []Release{{ValidFrom: 1, Rows: rows}}
+		f := Facts{Leg: leg, Releases: rel, Blocks: []Block{
+			{Number: 1, Hash: "b1", Time: 5, Events: []Event{{Create: &Create{Set: []Verifier{{"O", "hO"}, {"A", "hA"}}}}}},
+			{Number: 2, Hash: "b2", Time: 15, Events: []Event{{Proof: &Proof{"five", "t"}}}},
+			{Number: 3, Hash: "b3", Time: 21},
+			{Number: 4, Hash: "b4", Time: 22, Events: []Event{{Proof: &Proof{"four", "t"}}}}}}
+		c, ok, err := CoreOf(f)
+		if !ok || err != nil || c.Adapter != "A" {
+			t.Fatal(ok, err, c)
+		}
+		from := StateSources{Final: map[string]uint64{"b1": 1, "b2": 2, "b3": 3, "b4": 4}, NextEpoch: NextEpoch, Receipt: func(string) (Log, bool) { return Log{}, false }}
+		if bad := CheckState(leg, rel, c, StateOf(f, c, 4), from); bad != "" {
+			t.Errorf("%v: %s", rows, bad)
+		}
+	}
+}

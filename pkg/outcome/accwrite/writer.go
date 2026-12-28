@@ -585,11 +585,11 @@ func (w *Writer) claim(ctx context.Context, v view, due []task, rulings []store.
 		if !open && none { // the gate of the worker says `verified` without us
 			continue
 		}
-		if ok, err := w.given(ctx, t.leg); err != nil {
+		if against, err := w.given(ctx, t.leg); err != nil {
 			w.unread(t.leg, err)
 			continue
-		} else if !ok {
-			if err := w.trouble(ctx, subject(k), "too_few_operators", "no entry for a leg that the nodes of two operators have not given"); err != nil {
+		} else if against != "" {
+			if err := w.trouble(ctx, subject(k), "too_few_operators", "no entry for this leg: "+against); err != nil {
 				return made, err
 			}
 			continue

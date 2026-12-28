@@ -1,0 +1,39 @@
+name: finality pins
+
+# The outcome worker judges finality against pkg/outcome/finality/finality-pins.json. It must be, byte for byte, the file that certenIO/certen-contracts
+# publishes (evm/deployments/finality-pins.json): another one, or an old one, makes this worker and the customers' verifier give different answers.
+# A change of the pins is merged in certen-contracts first. Before, only the validators' repository had such a job.
+#
+# Reads certen-contracts (private) with the read-only secret FINALITY_PINS_SYNC_TOKEN. Without the secret it FAILS: nothing was compared then.
+on:
+  pull_request:
+    paths: ['pkg/outcome/finality/**', '.github/workflows/finality-pins.yml']
+  push:
+    branches: [main]
+    paths: ['pkg/outcome/finality/**']
+  schedule:
+    - cron: '41 6 * * *' # the published file can change while this one stands still
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: The token that reads certen-contracts is there
+        env: { TOKEN: '${{ secrets.FINALITY_PINS_SYNC_TOKEN }}' }
+        run: test -n "$TOKEN" || { echo "::error::the repository secret FINALITY_PINS_SYNC_TOKEN (read-only contents of certenIO/certen-contracts) is missing; the pins were NOT compared"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: certenIO/certen-contracts
+          ref: main
+          path: contracts
+          token: ${{ secrets.FINALITY_PINS_SYNC_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: /evm/deployments/finality-pins.*
+          sparse-checkout-cone-mode: false
+      - run: sh pkg/outcome/finality/same-pins.sh contracts/evm/deployments

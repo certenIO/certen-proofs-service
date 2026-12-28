@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
@@ -15,6 +16,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/finality/adiri"
 	arbbuild "github.com/certen/proofs-service/lift/pkg/finality/arbfinal/build"
 	"github.com/certen/proofs-service/lift/pkg/finality/arbposted"
+	"github.com/certen/proofs-service/lift/pkg/finality/basefinal"
 	"github.com/certen/proofs-service/lift/pkg/finality/baseposted"
 	"github.com/certen/proofs-service/lift/pkg/finality/ethsepolia"
 	"github.com/certen/proofs-service/lift/pkg/finality/runtime"
@@ -53,6 +55,7 @@ type Library struct {
 	log     func(string, ...any)
 	off     map[uint64]*lift.StateError
 	noPosts bool
+	forget  func(prover any) // the headers of Base and Arbitrum that are kept
 	bodies  func(ctx context.Context, chainID uint64, h *types.Header) (*ethproof.Block, error)
 }
 
@@ -108,7 +111,14 @@ func NewLibrary(c Config, nodes map[uint64][]string, seen lift.CaptureStore, bod
 			return nil, fmt.Errorf("the finality of chain %d: %w", id, st)
 		}
 	}
-	return &Library{reg: reg, pins: pins, memory: w.Upgrader.Memory, log: log, off: w.Disabled, noPosts: c.NoLevel2, bodies: bodies}, nil
+	var provers []any
+	for id := range nodes {
+		for _, p := range reg.Provers(id) {
+			provers = append(provers, p)
+		}
+	}
+	forget := remember(provers, time.Now)
+	return &Library{reg: reg, forget: forget, pins: pins, memory: w.Upgrader.Memory, log: log, off: w.Disabled, noPosts: c.NoLevel2, bodies: bodies}, nil
 }
 
 // Watch looks at Ethereum Sepolia until ctx ends, and gives a function that waits for its end. Only level 2 needs what it sees.
@@ -136,6 +146,19 @@ func (l *Library) Levels(id uint64) []lift.Level {
 		}
 	}
 	return out
+}
+
+// notOfHeaders: what these say of a leg stays, whatever is read again; such a leg must not empty the memory for all others at each try.
+var notOfHeaders = []string{"finality_evidence_too_large", "confirmation_path_unproven", "game_challenger_wins"}
+
+// spoiled: a proof of level 3, the only one with a chain of headers, was judged no, so what was read for it may be of blocks that were replaced. An error of a
+// node or of the time says nothing about what was read.
+func spoiled(ctx context.Context, level lift.Level, err error) bool {
+	if err == nil || level != lift.LevelFinalized || ctx.Err() != nil {
+		return false
+	}
+	named, ok := lift.AsNamed(err)
+	return !ok || !strings.HasSuffix(named.Code, "_unavailable") && !slices.Contains(notOfHeaders, named.Code)
 }
 
 // Judge is Maker's: the library's own verifier under the same pins.
@@ -191,6 +214,14 @@ func (l *Library) Make(ctx context.Context, h *types.Header, b lift.BlockRef, le
 			}
 			a, waits, err = p.Build(ctx, s, have, level)
 		}
+		if base, ok := p.(*basefinal.Builder); ok && waits != nil && strings.HasSuffix(waits.Reason, "_unavailable") {
+			if m, ok := base.L1.(*baseL1); ok { // a walk that goes on in the next try, and no missing block: the number says which
+				l.log("finality: block %d on chain %d, level %d: %d headers of Ethereum are read so far", b.Number, b.Chain, level, m.size())
+			}
+		}
+		if l.forget != nil && spoiled(ctx, level, err) {
+			l.forget(p) // the prover judges what it made: its headers can be of blocks that were replaced
+		}
 		if err != nil || waits != nil {
 			return nil, waits, err
 		}
@@ -198,7 +229,11 @@ func (l *Library) Make(ctx context.Context, h *types.Header, b lift.BlockRef, le
 			if a.Chain != b.Chain || a.Level != level {
 				return nil, nil, errors.New("the library made another proof than it was asked for")
 			}
-			return a.Evidence, nil, l.Judge(b, level, a.Evidence)
+			err := l.Judge(b, level, a.Evidence)
+			if l.forget != nil && spoiled(ctx, level, err) {
+				l.forget(p)
+			}
+			return a.Evidence, nil, err
 		}
 	}
 	return nil, nil, fmt.Errorf("nothing makes level %d of chain %d", level, b.Chain)

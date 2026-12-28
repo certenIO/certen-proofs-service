@@ -153,13 +153,25 @@ func TestAnExportHoldsWhatItsCallerMaySee(t *testing.T) {
 func TestTheEvidenceOfALegIsForThoseWhoMaySeeIt(t *testing.T) {
 	file := []byte(`{"zkev":"file"}`)
 	sum := sha256.Sum256(file)
-	sha := hex.EncodeToString(sum[:])
+	sha, core := hex.EncodeToString(sum[:]), hash64()
+	newer := []byte(`{"zkev":"file with level 3"}`)
+	newSum := sha256.Sum256(newer)
+	newSHA := hex.EncodeToString(newSum[:])
+	says := `{"core":"` + core + `","file":"` + newSHA + `","finalityLevel":3}`
 	p := lifecycle.Payment{TxHash: hash64(), Principal: "acc://alice.acme/kernel", Legs: []lifecycle.Leg{
-		{ChainID: "84532", Phase: "written", Status: "executed", CoreSHA256: "0x01", FileSHA256: "0x" + sha}, {LegIndex: 1, ChainID: "421614", Phase: "evidence_built", Status: "executed"}}}
+		{ChainID: "84532", Phase: "written", Status: "executed", CoreSHA256: "0x" + core, FileSHA256: "0x" + sha}, {LegIndex: 1, ChainID: "421614", Phase: "evidence_built", Status: "executed"}}}
 	give, fail := file, 0
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if fail != 0 {
 			w.WriteHeader(fail)
+			return
+		}
+		if r.URL.Path == "/v1/evidence/"+core+"/files" {
+			_, _ = io.WriteString(w, says)
+			return
+		}
+		if r.URL.Path == "/v1/evidence/"+newSHA {
+			_, _ = w.Write(newer)
 			return
 		}
 		if r.URL.Path != "/v1/evidence/"+sha {
@@ -174,7 +186,7 @@ func TestTheEvidenceOfALegIsForThoseWhoMaySeeIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids := &proven{of: map[string][]string{"uid1": {"acc://alice.acme"}}}
-	h := NewEvidenceHandlers(&Viewer{&payments{list: []lifecycle.Payment{p}}, ids, nil}, from, quietLog())
+	h := NewEvidenceHandlers(&Viewer{&payments{list: []lifecycle.Payment{p}}, ids, nil}, from, quietLog()).WithLevels(LevelsFrom(from))
 	at := "/api/v1/kernel/evidence/" + p.TxHash
 	user := &Principal{Type: PrincipalUser, UID: "uid1"}
 	code, body, header := call(h.Handle, user, http.MethodGet, at+"/0", "")
@@ -191,6 +203,23 @@ func TestTheEvidenceOfALegIsForThoseWhoMaySeeIt(t *testing.T) {
 	expect("a leg that is not proven", h, user, at+"/1", 409, "KERNEL_LEG_NOT_PROVEN")
 	expect("no such leg", h, user, at+"/2", 404, "INTENT_NOT_FOUND")
 	expect("no path", h, user, at+"/x", 400, "INVALID_PATH")
+	expect("another word behind it", h, user, at+"/0/x", 400, "INVALID_PATH")
+	// The file with the highest finality, and its level, by the same rule of who may see it.
+	if code, body, _ := call(h.Handle, user, http.MethodGet, at+"/0/newest", ""); code != 200 || body != string(newer) {
+		t.Errorf("the newest file: %d %s", code, body)
+	}
+	if code, body, _ := call(h.Handle, user, http.MethodGet, at+"/0/level", ""); code != 200 || strings.TrimSpace(body) != `{"finality_level":3,"file_sha256":"0x`+newSHA+`"}` {
+		t.Errorf("the level: %d %s", code, body)
+	}
+	for _, which := range []string{"/newest", "/level"} {
+		expect("another user", h, &Principal{Type: PrincipalUser, UID: "uid2"}, at+"/0"+which, 404, "INTENT_NOT_FOUND")
+		expect("a leg that is not proven", h, user, at+"/1"+which, 409, "KERNEL_LEG_NOT_PROVEN")
+		expect("no levels here", NewEvidenceHandlers(h.payments, from, quietLog()), user, at+"/0"+which, 503, "KERNEL_EVIDENCE_NOT_CONFIGURED")
+		for _, says = range []string{`{}`, `x`, `{"file":"` + newSHA + `","finalityLevel":0}`, `{"file":"` + newSHA + `","finalityLevel":4}`, `{"file":"../x","finalityLevel":3}`} {
+			expect("no level is told: "+says, h, user, at+"/0"+which, 503, "KERNEL_EVIDENCE_UNAVAILABLE")
+		}
+		says = `{"file":"` + newSHA + `","finalityLevel":3}`
+	}
 	expect("not configured", NewEvidenceHandlers(nil, nil, quietLog()), user, at+"/0", 503, "KERNEL_EVIDENCE_NOT_CONFIGURED")
 	give = []byte("other bytes")
 	expect("other bytes than the hash says", h, user, at+"/0", 503, "KERNEL_EVIDENCE_UNAVAILABLE")

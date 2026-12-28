@@ -184,32 +184,43 @@ func (w *Writer) oneOperator(ctx context.Context) error {
 }
 
 // given is whether two witnesses have given the leg. On a network of one operator the store cannot say so, for it counts operators: there every node is
-// asked for the transaction again, and enough of them must give just what the store has. A node that does not answer has said nothing against the leg: that is an error,
-// and it is the nodes' trouble and not the leg's (unread).
-func (w *Writer) given(ctx context.Context, l store.Leg) (bool, error) {
+// asked for the transaction again, and enough of them must give just what the store has. against is why they have not given it, and empty when they have. A node that does
+// not answer has said nothing against the leg: when it depends on such a one that is an error, and it is the nodes' trouble and not the leg's (unread). A node that says
+// it has no such transaction has answered.
+func (w *Writer) given(ctx context.Context, l store.Leg) (against string, err error) {
 	if l.Operators >= 2 || w.OneOperatorNetwork == "" {
-		return l.Operators >= 2, nil
+		if l.Operators < 2 {
+			return "the nodes of two operators have not given it", nil
+		}
+		return "", nil
 	}
 	hash, err := hex.DecodeString(strings.TrimPrefix(l.TxHash, "0x"))
 	if err != nil || len(hash) != 32 {
-		return false, nil
+		return "its hash is none", nil
 	}
-	same, silent := 0, []error{}
+	same, silent, no := 0, []error{}, []error{}
 	for _, n := range w.Nodes {
 		r, err := w.Read(ctx, n, [32]byte(hash))
 		if err != nil {
-			silent = append(silent, fmt.Errorf("%s: %w", n.Operator, err))
+			if accumulate.Said(err) {
+				no = append(no, fmt.Errorf("a node of %s says: %w", n.Operator, err))
+			} else {
+				silent = append(silent, fmt.Errorf("%s: %w", n.Operator, err))
+			}
 			continue
 		}
 		if !bytes.Equal(r.Transaction, l.Record.Transaction) || r.Block != l.Record.Block || r.Time != l.Record.Time {
-			return false, nil
+			return "a node of " + n.Operator + " gives it with other facts", nil
 		}
 		same++
 	}
-	if same < w.need() && len(silent) > 0 {
-		return false, errors.Join(silent...)
+	switch {
+	case same >= w.need():
+		return "", nil
+	case same+len(silent) >= w.need(): // the silent ones may have it
+		return "", errors.Join(append(silent, no...)...)
 	}
-	return same >= w.need(), nil
+	return errors.Join(append(no, fmt.Errorf("%d of the %d nodes that are needed give it", same, w.need()))...).Error(), nil
 }
 
 // silence is the subject of the one alarm for nodes that do not give the transactions of legs.

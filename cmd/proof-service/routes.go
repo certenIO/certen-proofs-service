@@ -22,6 +22,8 @@ type service struct {
 	seen       *server.Viewer
 	identities server.IdentityProofs
 	evidence   func(ctx context.Context, sha string) ([]byte, error)
+	level      func(ctx context.Context, core string) (server.Level, error)
+	asked      *requests
 	logger     *log.Logger
 }
 
@@ -63,11 +65,14 @@ func routes(x service) []route {
 		txCenterHandlers.WithKernelPayments(x.seen)
 		lifecycleHandlers.WithKernelPayments(x.seen)
 		recordHandlers.WithKernelPayments(x.seen)
-		evidenceHandlers = server.NewEvidenceHandlers(x.seen, x.evidence, logger)
+		evidenceHandlers = server.NewEvidenceHandlers(x.seen, x.evidence, logger).WithLevels(x.level)
 	}
 
 	var out []route
 	serve := func(pattern string, handle http.HandlerFunc) { out = append(out, route{pattern, handle}) }
+
+	// Numbers for Prometheus, by the same rule as /health: without a login (authIsPublicPath), for they name nobody
+	serve("/metrics", x.asked.give)
 
 	// Health check endpoint
 	serve("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -134,7 +139,7 @@ func routes(x service) []route {
 
 	// The portable proof v2 document: what a verifier needs to check the Accumulate side of a proof offline (RB7b-F30).
 	// Its `finality` member (staged finality addenda, V2_SPEC_S7 2.5) is composed at request time from the validators' rows
-	// (certen-validator migrations 00027 and 00028), and GET .../finality summarises what they recorded per level.
+	// (migrations 00027 and 00028), and GET .../finality summarises what they recorded per level.
 	portableHandlers := server.NewPortableHandlers(repos.ProofArtifacts, logger).WithFinality(repos.ProofArtifacts).WithContractIdentity(repos.ProofArtifacts)
 	if v := os.Getenv("PROOF_V2_LARGE_SERVES_MAX"); v != "" {
 		// how many /v2 serves with more than server.LargeServeThresholdBytes of evidence run at once; a bad value stops the service at start

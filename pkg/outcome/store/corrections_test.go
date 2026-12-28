@@ -88,6 +88,8 @@ func corrections(t *testing.T, s store.Store) {
 	back := store.Correction{Key: key, About: store.Restored, Number: 10, Hash: hash("b10")}
 	ok(s.Correct(ctx, back))
 	whole(evidence.Hash(final))
+	ok(s.Disown(ctx, evidence.Hash(final))) // as when an older version has written the row
+	whole(evidence.Hash(final))
 	unknown, same, half, unverified := replaced, replaced, outcome, outcome
 	unknown.TxHash, same.Found, half.State = hash("no leg"), same.Hash, nil
 	built := is

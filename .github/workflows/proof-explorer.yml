@@ -1,0 +1,28 @@
+name: proof explorer
+
+# web/proof-explorer: its types, the tests of the page of a kernel payment, and the build.
+on:
+  pull_request:
+    paths: ['web/proof-explorer/**', '.github/workflows/proof-explorer.yml']
+  push:
+    branches: [main]
+    paths: ['web/proof-explorer/**']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run: { working-directory: web/proof-explorer }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run build
+      - name: The image passes on what the page asks, and nothing else
+        run: bash test/proxy.test.sh

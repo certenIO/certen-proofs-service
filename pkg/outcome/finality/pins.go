@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"errors"
 	"os"
+	"time"
 
 	lift "github.com/certen/proofs-service/lift/pkg/finality"
 )
@@ -36,4 +37,16 @@ func Pins(file string) (*lift.Pins, error) {
 		return nil, errors.New("the pins in this program are not those of the published verifier")
 	}
 	return p, nil
+}
+
+// End is when the pins end: from then on no light client proof leads from the newest pinned sync committee to the head of Ethereum Sepolia, and so no new proof
+// of finality is made for any chain that rests on it (head.from, tooOld). A new committee has to be pinned before.
+func End(p *lift.Pins) (time.Time, error) {
+	eth, err := p.Sepolia()
+	if err != nil {
+		return time.Time{}, err
+	}
+	const slots, seconds = 32, 12 // of an epoch, of a slot
+	last := eth.Anchors[len(eth.Anchors)-1].Period + uint64(eth.MaxLinks)
+	return time.Unix(int64(eth.GenesisTime+(last+1)*eth.EpochsPerPeriod*slots*seconds), 0), nil
 }

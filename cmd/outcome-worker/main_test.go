@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/feed"
+	listed "github.com/certen/proofs-service/pkg/outcome/served"
 	"github.com/certen/proofs-service/pkg/outcome/simchain"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
@@ -210,6 +212,40 @@ func TestLeg(t *testing.T) {
 	}
 }
 
+// The evidence server gives what the worker knows of the approvers, also when the store has not taken it yet.
+func TestTheServerAsksTheWorkerForTheApprovers(t *testing.T) {
+	ctx, m := context.Background(), store.NewMemory()
+	file, core := []byte("a file"), evidence.Hash([]byte("a core"))
+	l := store.Leg{Key: store.Key{ChainID: 1, Kernel: "0x01", Kind: 1, TxHash: "0x02"}}
+	if err := errors.Join(m.AddLeg(ctx, l), m.PutFile(ctx, evidence.Hash(file), file),
+		m.SetState(ctx, l.Key, store.State{Phase: store.Verified, Status: "executed", Evidence: core, File: evidence.Hash(file)})); err != nil {
+		t.Fatal(err)
+	}
+	for want, by := range map[int]*worker.Worker{http.StatusOK: {Store: m}, http.StatusServiceUnavailable: {Store: noNames{m}}} {
+		var out lockedBuffer
+		stop, err := give("127.0.0.1:0", m, by, nil, log.New(&out, "", 0).Printf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, at, _ := strings.Cut(out.String(), "evidence is served on ")
+		a, err := http.Get("http://" + strings.TrimSpace(at) + "/v1/evidence/" + core[2:] + "/files")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Body.Close()
+		stop()
+		if a.StatusCode != want || strings.Contains(out.String(), "asked by the worker") != (want != http.StatusOK) {
+			t.Errorf("%d, want %d: %s", a.StatusCode, want, out.String())
+		}
+	}
+}
+
+type noNames struct{ store.Store }
+
+func (noNames) Approvers(context.Context, string) (store.Approvers, error) {
+	return store.Approvers{}, errors.New("asked by the worker")
+}
+
 // A chain that is away when the program starts, and one with another pin, keep no other chain waiting. The wrong one is called by its name. What the
 // gate refuses waits for another commit or another release list.
 func TestRunStartsAnyway(t *testing.T) {
@@ -300,6 +336,34 @@ func TestRunStartsAnyway(t *testing.T) {
 		if err := m.SetState(ctx, l.Key, is); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if a, err := http.Get("http://" + at + "/metrics"); err != nil || a.StatusCode != http.StatusOK {
+		t.Errorf("the numbers: %v %v", a, err)
+	} else {
+		raw, _ := io.ReadAll(a.Body)
+		a.Body.Close()
+		for _, want := range []string{"certen_outcome_store_up 1\n", `certen_outcome_legs{chain="84532",state="`, `certen_outcome_last_round_timestamp_seconds{part="chain 11155111"} `,
+			`certen_outcome_state_proof_checked_timestamp_seconds{chain_id="84532"} `, `certen_outcome_new_state_proof_checked_timestamp_seconds{chain_id="84532"} `,
+			`certen_outcome_legs_without_early_slots{chain="84532",reason="state_gone"} `} {
+			if !strings.Contains(string(raw), want) {
+				t.Errorf("there is no %s in the numbers:\n%s", want, raw)
+			}
+		}
+		for _, secret := range []string{tx, is.File[2:], s.Kernel.Hex()[2:], "acc://", "http"} {
+			if strings.Contains(strings.ToLower(string(raw)), strings.ToLower(secret)) {
+				t.Errorf("the numbers tell of %s", secret)
+			}
+		}
+	}
+	for probed := false; !probed && ctx.Err() == nil; time.Sleep(50 * time.Millisecond) { // the state proofs are probed at the start
+		if a, err := http.Get("http://" + at + "/metrics"); err == nil {
+			raw, _ := io.ReadAll(a.Body)
+			a.Body.Close()
+			probed = strings.Contains(string(raw), `certen_outcome_state_proof_failures{chain_id="84532"} `) && strings.Contains(string(raw), `certen_outcome_new_state_proof_failures{chain_id="84532"} `)
+		}
+	}
+	if ctx.Err() != nil {
+		t.Error("nobody probes the state proofs of Base")
 	}
 	stop()
 	if err := <-done; err != nil {
@@ -402,6 +466,44 @@ func TestRunNamesWhatIsServedElsewhere(t *testing.T) {
 		if refused := strings.Contains(out.String(), "ALARM payment"); refused != (others == nil) {
 			t.Errorf("%v: refused %v\n%s", others, refused, out.String())
 		}
+	}
+}
+
+// With servedList in the config the running program reads the list. While it was never read that is said loudly and an alarm from the first minute. A config that names
+// no account is refused.
+func TestRunReadsTheServedList(t *testing.T) {
+	dir := t.TempDir()
+	list := filepath.Join(dir, "list.json")
+	if err := os.WriteFile(list, simchain.Releases, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	one := node(t, "127.0.0.1")
+	need := 1
+	c := Config{ReleaseList: list, Accumulate: []accumulate.Node{{Operator: "a", API: one + "/v3", Comet: []string{one}}}, AccumulateOperators: &need, Report: filepath.Join(dir, "report.json"),
+		ServedList: &listed.Config{Account: "acc://a.acme/list", File: filepath.Join(dir, "served.json")}}
+	if err := json.Unmarshal([]byte(`[{"chainId":84532,"from":1,"pin":{"number":1,"hash":"0x`+strings.Repeat("11", 32)+`"},"providers":[{"operator":"x","url":"http://127.0.0.1:1"},{"operator":"y","url":"http://127.0.0.2:1"}]}]`), &c.Chains); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	out, done := &lockedBuffer{}, make(chan error, 1)
+	go func() { done <- run(ctx, c, store.NewMemory(), out, 10*time.Millisecond) }()
+	for ctx.Err() == nil && !(strings.Contains(read(c.Report), "served_list_unread") && strings.Count(out.String(), "HAS NEVER BEEN READ") > 1) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		t.Errorf("the report is %s\n%s", read(c.Report), out.String())
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(file, []byte(`{"releaseList":"x","accumulate":[{"operator":"a","api":"http://a","comet":[]}],"servedList":{"account":"a.acme/list","file":"f"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := command(context.Background(), []string{"run", "--config", file}, io.Discard, time.Millisecond); err == nil || !strings.Contains(err.Error(), "servedList wants an account") {
+		t.Fatal(err)
 	}
 }
 

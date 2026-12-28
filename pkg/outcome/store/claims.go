@@ -146,6 +146,9 @@ func (m *Memory) Land(_ context.Context, c WriteBack, s State, pushes ...[]byte)
 		was = &m.claims[len(m.claims)-1]
 	}
 	was.State, was.Tx, was.Position, was.Receipt = Landed, c.Tx, c.Position, bytes.Clone(c.Receipt)
+	if len(was.Envelope) > 0 {
+		m.wrote = now()
+	}
 	return nil
 }
 

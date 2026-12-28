@@ -226,6 +226,41 @@ func TestOneBlockShortIsNoLevel(t *testing.T) {
 	}
 }
 
+// A look counts when nothing of the chain failed, also while a proof is waited for. What failed counts until it is made.
+func TestALookWithoutAFault(t *testing.T) {
+	w := begin(t)
+	k := w.keeper("one")
+	var seen []uint64
+	k.Chains, k.Looked = []uint64{84532, 421614}, func(id uint64) { seen = append(seen, id) }
+	look := func(name string, after time.Duration, want ...uint64) {
+		t.Helper()
+		seen, w.now = nil, w.now.Add(after)
+		w.pass(k)
+		if !slices.Equal(seen, want) {
+			t.Errorf("%s: %v, want %v", name, seen, want)
+		}
+	}
+	w.eta = w.now.Add(time.Minute)
+	look("it waits for the chain", 0, 84532, 421614)
+	was := k.Header
+	k.Header = func(context.Context, uint64, uint64) (*types.Header, error) { return nil, errors.New("away") }
+	look("the chain is away", 10*time.Minute, 421614)
+	look("and nothing is due", time.Second, 421614)
+	k.Header, w.open[2], w.open[3] = was, true, true
+	rests := k.Rests
+	k.Rests = func(context.Context, []byte, store.Leg, store.State) ([]worker.Rests, error) {
+		return nil, errors.New("away")
+	}
+	look("the verifier is away", 10*time.Minute, 421614)
+	look("and nothing is asked", time.Second, 421614)
+	k.Rests, w.refuse = rests, true
+	look("the verifier refuses the file", 10*time.Minute, 421614)
+	look("and is not asked again yet", time.Second, 421614)
+	w.refuse = false
+	look("it is made", 10*time.Minute, 84532, 421614)
+	w.has(3)
+}
+
 func TestOnlyWhatTheSeparateVerifierConfirms(t *testing.T) {
 	w := begin(t)
 	w.open[2], w.open[3], w.refuse = true, true, true
@@ -328,6 +363,56 @@ func TestAnotherBuildAsksAgain(t *testing.T) {
 	w.has(1)
 	if _, err := w.store.Accepted(ctx, row.File); !errors.Is(err, store.ErrAbsent) {
 		t.Fatalf("a file that the separate verifier refuses is given: %v", err)
+	}
+}
+
+// T-330: after an update every kept file is asked about again, and old proofs that cannot be made take their time in each pass. A payment that ends
+// meanwhile waits for neither.
+func TestANewLegDoesNotWaitForTheOldOnes(t *testing.T) {
+	w := begin(t)
+	w.open[3], w.levels = true, []lift.Level{3}
+	w.pass(w.keeper("one"))
+	w.has(3)
+	core := []byte(`{"a":2}`)
+	own := bytes.Replace(w.own, []byte(`{"a":1}`), core, 1)
+	young := store.Leg{Key: store.Key{ChainID: 84532, Kernel: "0xab", Kind: 1, TxHash: "0xce"}}
+	is := store.State{Phase: store.Verified, Status: "executed", Block: 9, Evidence: evidence.Hash(core), File: evidence.Hash(own)}
+	if err := errors.Join(w.store.AddLeg(ctx, young), w.store.PutFile(ctx, is.File, own), w.store.SetState(ctx, young.Key, is)); err != nil {
+		t.Fatal(err)
+	}
+	k := w.keeper("two")
+	k.Rests = func(c context.Context, file []byte, l store.Leg, s store.State) ([]worker.Rests, error) {
+		if l.Key == w.leg.Key { // the look at one old file takes all the time that such looks have
+			w.now = w.now.Add(asking + time.Second)
+		}
+		old := w.leg.Key
+		w.leg.Key = l.Key
+		defer func() { w.leg.Key = old }()
+		return w.rests(c, file, l, s)
+	}
+	w.pass(k)
+	if row, err := w.store.Finality(ctx, is.Evidence); err != nil || row.Level != 3 {
+		t.Fatalf("the new leg has %+v, %v", row, err)
+	}
+}
+
+func TestAPassEndsBeforeTheOldProofsDo(t *testing.T) {
+	w := begin(t)
+	w.levels = []lift.Level{3}
+	w.blocks = []uint64{9, 5, 11, 12, 13, 14}
+	k := w.keeper("one")
+	k.Builders = 1
+	k.Header = func(_ context.Context, _, n uint64) (*types.Header, error) { w.now = w.now.Add(making/2 + time.Second); return header(n), nil }
+	w.pass(k)
+	if len(w.made) > 3 {
+		t.Fatalf("%d proofs were tried in one pass, each of more than five minutes", len(w.made))
+	}
+	for range 3 { // those that had no turn come first in the next one
+		w.now = w.now.Add(later)
+		w.pass(k)
+	}
+	if len(w.made) != len(w.blocks) {
+		t.Fatalf("some have never had a turn: %v", w.made)
 	}
 }
 

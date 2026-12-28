@@ -1,8 +1,8 @@
 // Copyright 2025 Certen Protocol
 //
 // Database Client for Certen Proof Artifact Storage
-// Provides connection pooling and health checks. The schema is owned by the validator's shared
-// catalog (certen-validator db/migrations); this service only verifies it.
+// Provides connection pooling and health checks. The schema is the catalog of this
+// repository (lift/db/migrations), which cmd/schemamigrate applies; this service only verifies it.
 
 package database
 
@@ -13,9 +13,8 @@ import (
 	"log"
 	"time"
 
-	_ "github.com/lib/pq" // PostgreSQL driver
-
 	"github.com/certen/proofs-service/pkg/config"
+	"github.com/certen/proofs-service/pkg/pgopen"
 )
 
 // Client represents a database client with connection pooling and automatic reconnection
@@ -56,9 +55,9 @@ func NewClient(cfg *config.Config, opts ...ClientOption) (*Client, error) {
 	}
 
 	// Open database connection
-	db, err := sql.Open("postgres", cfg.DatabaseURL)
+	db, err := pgopen.Open("DATABASE_URL", cfg.DatabaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open database: %w", err)
+		return nil, err
 	}
 
 	// Configure connection pool with aggressive recycling to survive DB restarts
@@ -149,7 +148,7 @@ func NewClientFromDB(db *sql.DB) *Client {
 }
 
 // RequiredSchema is the shared catalog this service's SQL was proven against: each version with the exact
-// SHA-256 of its file in lift/db/migrations, the catalog this repository owns (certen-validator holds a checked copy). The schema-prepare test prepares every statement
+// SHA-256 of its file in lift/db/migrations, the catalog this repository owns. The schema-prepare test prepares every statement
 // in this service against a database migrated to exactly this point, so raise it only together with a
 // green run of that test against the newer catalog.
 var RequiredSchema = []SchemaVersion{

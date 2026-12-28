@@ -15,6 +15,7 @@ func (a answers) Verify(context.Context, []byte) ([]byte, error) { return []byte
 
 // Rests believes the separate verifier only when it says verified, for this leg, this evidence and this outcome.
 func TestRests(t *testing.T) {
+	t.Parallel()
 	w, _, l := alone(t)
 	s := store.State{Phase: store.Verified, Status: "executed", Block: 7, Time: 8, BlockHash: "0x07", Leaf: "0x08", Tx: "0x09", Authorization: "proven_on_chain", Effect: "no_effect_declared", Evidence: "0x01"}
 	say := func(verdict, evidence, blocks string) answers {

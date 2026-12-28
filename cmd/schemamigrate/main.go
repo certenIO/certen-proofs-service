@@ -2,13 +2,13 @@
 //
 // The catalog used to be applied by the validators, and this service refused to start without them. It is owned here now
 // (VR C14 WP3), with the same files, order and checksums: the runner writes each history row with the SHA-256 of the
-// file, so a database the validators migrated and one this command migrated cannot be told apart. The validators keep a
-// copy of the catalog (certen-validator db/migrations, checked against this one by owner_test.go) and only verify it.
-// A new migration is added here first, applied by this command, and copied to the validator after.
+// file, so a database the validators migrated and one this command migrated cannot be told apart. The validators are
+// switched off since 2026-12-26, and nothing reads the copy of the catalog that they had (T-283, owner_test.go).
 //
 //	DATABASE_URL=... schemamigrate            # apply pending migrations
 //	DATABASE_URL=... schemamigrate -verify    # report the gap, change nothing
 //	DATABASE_URL=... schemamigrate -outcome   # the outcome worker's own database: its tables, or those it lacks
+//	DATABASE_URL=... schemamigrate -identity  # the database of IDENTITY_DATABASE_URL: its two tables, when it has none
 //
 // The outcome worker keeps its state in a database of its own (C07 DESIGN.md 3.0), which is no part of the catalog.
 //
@@ -23,21 +23,21 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"flag"
 	"log"
 	"os"
 
-	_ "github.com/lib/pq"
-
 	schema "github.com/certen/proofs-service/lift/db"
+	"github.com/certen/proofs-service/pkg/identity"
 	"github.com/certen/proofs-service/pkg/outcome/store"
+	"github.com/certen/proofs-service/pkg/pgopen"
 )
 
 func main() {
 	verifyOnly := flag.Bool("verify", false, "report whether the schema satisfies this catalog; write nothing")
 	appliedBy := flag.String("applied-by", "schemamigrate", "recorded in certen_schema_history.applied_by")
 	outcome := flag.Bool("outcome", false, "DATABASE_URL is the outcome worker's own database: give it the tables of pkg/outcome/store/schema.sql that it lacks, and change no row")
+	users := flag.Bool("identity", false, "DATABASE_URL is the database of IDENTITY_DATABASE_URL: give it the two tables of pkg/identity/schema.sql, and change nothing when it has them")
 	setupRoles := flag.Bool("setup-roles", false, "as a superuser: create the migrator and runtime roles, give the migrator every object, grant the runtime role rows only")
 	migratorRole := flag.String("migrator-role", DefaultMigratorRole, "the role that owns the schema")
 	runtimeRole := flag.String("runtime-role", DefaultRuntimeRole, "the role the validators and the API log in as; it never migrates")
@@ -50,13 +50,24 @@ func main() {
 	if dsn == "" {
 		log.Fatal("DATABASE_URL is required")
 	}
-	db, err := sql.Open("postgres", dsn)
+	db, err := pgopen.Open("DATABASE_URL", dsn)
 	if err != nil {
-		log.Fatalf("opening database: %v", err)
+		log.Fatal(err)
 	}
 	defer db.Close()
 	if err := db.Ping(); err != nil {
 		log.Fatalf("connecting to database: %v", err)
+	}
+
+	if *users {
+		if *setupRoles || *removeRoles || *verifyOnly || *outcome {
+			log.Fatal("-identity stands alone: the proof service checks these tables when it starts")
+		}
+		if err := identity.Migrate(context.Background(), db); err != nil {
+			log.Fatalf("the tables of the proven identities: %v", err)
+		}
+		log.Print("the database has the tables of the proven identities")
+		return
 	}
 
 	if *outcome {

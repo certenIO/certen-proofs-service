@@ -1,7 +1,8 @@
 // Copied from the validator repository, pkg/execution/tx_sender.go at 24b89604f08244ed08a27f6e7cedd5029f66f3a5. Changed: the
 // package name, the ethrpc import path, the estimate error, which is returned without the validator-only wrapper, when a nonce counts
 // as used by another transaction (only in a final block), the file writing, which is this package's, no higher fee for a transaction
-// that is over, its replacement by an empty one (useUp), and the report that every node refuses one in flight (RefusedInFlightError).
+// that is over, its replacement by an empty one (useUp), the report that every node refuses one in flight (RefusedInFlightError), and
+// a replacement at the ceiling when that is enough for the nodes.
 
 package chaingate
 
@@ -461,12 +462,14 @@ func (s *txSender) priceAndSign(ctx context.Context, req SendRequest, prev *type
 	// What the network charges now, and a cap that survives the base fee doubling before inclusion.
 	network := new(big.Int).Add(head.BaseFee, tip)
 	feeCap := new(big.Int).Add(new(big.Int).Mul(head.BaseFee, big.NewInt(2)), tip)
+	var least *big.Int // the lowest cap that a node takes for a replacement of prev
 	if prev != nil {
 		if t := bumped(prev.GasTipCap()); tip.Cmp(t) < 0 {
 			tip = t
 		}
-		if c := bumped(prev.GasFeeCap()); feeCap.Cmp(c) < 0 {
-			feeCap = c
+		least = bumped(prev.GasFeeCap())
+		if feeCap.Cmp(least) < 0 {
+			feeCap = new(big.Int).Set(least)
 		}
 		if feeCap.Cmp(tip) < 0 {
 			feeCap = new(big.Int).Set(tip)
@@ -477,7 +480,7 @@ func (s *txSender) priceAndSign(ctx context.Context, req SendRequest, prev *type
 		return nil, nil, err
 	}
 	if clamped.Cmp(feeCap) < 0 {
-		if prev != nil {
+		if prev != nil && clamped.Cmp(least) < 0 {
 			// A replacement below the required margin would be refused by every node.
 			return nil, nil, errReplacementAboveCeiling
 		}

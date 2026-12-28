@@ -2,33 +2,38 @@ package database
 
 import (
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"reflect"
 	"regexp"
 	"strings"
 	"testing"
+
+	schema "github.com/certen/proofs-service/lift/db"
 )
 
-// The two SQL files below are byte-for-byte copies of certen-validator migrations 00027_proof_finality_addenda.sql and
-// 00028_proof_finality_status_capture.sql at origin/pv2/rb11-b2b2a-db (dccea75). This service never creates these tables: the
-// validators' migrations do, and this service only reads them. The copies exist so the repository's queries are tested against
-// the real DDL, and the tests in this file fail if a copy drifts from its pinned hash or if the table's column set differs from
-// the list the queries were written against. When the validator changes a column, change the copy, the hash and the list
-// together, and the queries.
-
-//go:embed testdata/validator/00027_proof_finality_addenda.sql
-var validatorMigration00027 string
-
-//go:embed testdata/validator/00028_proof_finality_status_capture.sql
-var validatorMigration00028 string
+// migrationSQL is a migration of the catalog that this repository owns (lift/db/migrations), as the binary holds it. The queries are tested against that DDL itself, and against no copy of it
+// (T-283). The tests in this file fail when its hash is not the pinned one, or when the columns of a table are not those that the queries were written against.
+func migrationSQL(t *testing.T, version string) string {
+	t.Helper()
+	all, err := schema.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range all {
+		if m.Version == version {
+			return string(m.SQL)
+		}
+	}
+	t.Fatalf("the catalog has no migration %s", version)
+	return ""
+}
 
 const (
 	migration00027SHA256 = "33111ed2735c8af9581bf4502f422935c1131589f47a9e31b8b874301cfe7d63"
 	migration00028SHA256 = "759cfbda9571a7a1063a4034fcf7502ce94210800ed49eb53e4e5992ab8b81c5"
 )
 
-// pinnedColumn is a column of a table this service reads: its name, its type as the validator's DDL spells it, and the
+// pinnedColumn is a column of a table this service reads: its name, its type as the DDL spells it, and the
 // information_schema data_type PostgreSQL reports for it.
 type pinnedColumn struct {
 	Name, DDLType, DataType string
@@ -58,21 +63,21 @@ var pinnedFinalityColumns = map[string][]pinnedColumn{
 
 func normalizedLF(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
-func TestValidatorMigrationCopiesAreUnchanged(t *testing.T) {
+func TestTheFinalityMigrationsAreUnchanged(t *testing.T) {
 	for name, c := range map[string]struct{ sql, want string }{
-		"00027": {validatorMigration00027, migration00027SHA256},
-		"00028": {validatorMigration00028, migration00028SHA256},
+		"00027": {migrationSQL(t, "00027"), migration00027SHA256},
+		"00028": {migrationSQL(t, "00028"), migration00028SHA256},
 	} {
 		sum := sha256.Sum256([]byte(normalizedLF(c.sql)))
 		if got := hex.EncodeToString(sum[:]); got != c.want {
-			t.Errorf("migration %s copy has sha256 %s, pinned %s: it no longer mirrors the validator's migration", name, got, c.want)
+			t.Errorf("migration %s has sha256 %s, pinned %s: an applied migration is never edited", name, got, c.want)
 		}
 	}
 }
 
 var createTable = regexp.MustCompile(`(?s)CREATE TABLE public\.(\w+) \(\n(.*?)\n\);`)
 
-// ddlColumns reads the column list of a CREATE TABLE out of the validator's DDL: the lines indented by exactly four spaces that
+// ddlColumns reads the column list of a CREATE TABLE out of the DDL: the lines indented by exactly four spaces that
 // are not table constraints.
 func ddlColumns(t *testing.T, ddl, table string) []pinnedColumn {
 	t.Helper()
@@ -96,25 +101,25 @@ func ddlColumns(t *testing.T, ddl, table string) []pinnedColumn {
 		}
 		return cols
 	}
-	t.Fatalf("no CREATE TABLE public.%s in the migration copies", table)
+	t.Fatalf("no CREATE TABLE public.%s in the migration", table)
 	return nil
 }
 
 func TestFinalityColumnSetsMatchThePinnedLists(t *testing.T) {
-	for table, source := range map[string]string{"proof_finality_addenda": validatorMigration00027, "proof_finality_status": validatorMigration00028} {
+	for table, source := range map[string]string{"proof_finality_addenda": migrationSQL(t, "00027"), "proof_finality_status": migrationSQL(t, "00028")} {
 		got := ddlColumns(t, source, table)
 		var want []pinnedColumn
 		for _, c := range pinnedFinalityColumns[table] {
 			want = append(want, pinnedColumn{Name: c.Name, DDLType: c.DDLType})
 		}
 		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%s columns in the validator DDL differ from the list this service's queries were written against:\n got %v\nwant %v", table, got, want)
+			t.Errorf("%s columns in the DDL differ from the list this service's queries were written against:\n got %v\nwant %v", table, got, want)
 		}
 	}
 }
 
-// requiredFinalityMigrations are the versions this service's SQL needs beyond the old catalogue, with the sha256 of the validator
-// file of each (certen-validator origin/pv2/rb11-int and origin/main for 00026; the same hashes the copies are pinned to).
+// requiredFinalityMigrations are the versions this service's SQL needs beyond the old catalogue, with the sha256 of the
+// file of each in the catalog.
 var requiredFinalityMigrations = map[string]string{
 	"00026": "3c8aab92e4d5bede91b245121f18e7f29459f987e816237d1ce4c0b0357324f8",
 	"00027": migration00027SHA256,

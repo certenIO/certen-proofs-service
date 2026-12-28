@@ -18,6 +18,7 @@ import (
 )
 
 func TestExecutionsThatNoLegExplains(t *testing.T) {
+	t.Parallel()
 	w, c, l := alone(t)
 	now := time.Unix(1797300000, 0)
 	w.Now = func() time.Time { return now }
@@ -107,6 +108,7 @@ func TestExecutionsThatNoLegExplains(t *testing.T) {
 
 // One whose leg comes within the hour is nobody's business.
 func TestAnExecutionBeforeItsLeg(t *testing.T) {
+	t.Parallel()
 	w, c, l := alone(t)
 	now := time.Unix(1797300000, 0)
 	w.Now = func() time.Time { return now }
@@ -133,6 +135,7 @@ func TestAnExecutionBeforeItsLeg(t *testing.T) {
 
 // The whole round, on a chain with the history of a kernel: one of its executions has no leg here. The nodes are asked nothing more for it.
 func TestTheRoundTellsAnUnexplainedExecution(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	block := w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -175,6 +178,7 @@ func TestTheRoundTellsAnUnexplainedExecution(t *testing.T) {
 
 // The leg is known, and what is recorded of it does not explain the run: it is recorded as not executed, or by another transaction, or it has run twice.
 func TestARunAgainstTheRecord(t *testing.T) {
+	t.Parallel()
 	ran := func(tx byte) store.State {
 		return store.State{Phase: store.Verified, Status: "executed", Tx: common.Hash{tx}.Hex(), Block: 6, BlockHash: "0xa6", Evidence: "0x01", File: "0x02"}
 	}

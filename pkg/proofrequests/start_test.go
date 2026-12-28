@@ -22,6 +22,8 @@ func TestTheSettings(t *testing.T) {
 		"on without a database":   {map[string]string{"PROOF_REQUESTS": "on"}, false, "needs OUTCOME_DATABASE_URL"},
 		"another word":            {map[string]string{"PROOF_REQUESTS": "true", "OUTCOME_DATABASE_URL": db}, false, "is `on` or not set"},
 		"no deadline":             {map[string]string{"PROOF_REQUESTS": "on", "OUTCOME_DATABASE_URL": db, "PROOF_REQUEST_ON_DEMAND_DEADLINE": "0s"}, false, "at least 1m"},
+		"a broken address":        {map[string]string{"OUTCOME_DATABASE_URL": "postgres://u:secret%zz@db/x"}, false, "OUTCOME_DATABASE_URL cannot be read"},
+		"a broken address, on":    {map[string]string{"PROOF_REQUESTS": "on", "OUTCOME_DATABASE_URL": "postgres://u:secret%zz@db/x"}, false, "OUTCOME_DATABASE_URL cannot be read"},
 		"a database that is away": {map[string]string{"PROOF_REQUESTS": "on", "OUTCOME_DATABASE_URL": db}, false, "PROOF_REQUESTS=on: "},
 	} {
 		f, p, err := FromEnv(context.Background(), func(k string) string { return x.env[k] }, &database.Repositories{}, log.New(io.Discard, "", 0))

@@ -42,6 +42,7 @@ func phases(t *testing.T, s store.Store, k store.Key) string {
 
 // Nothing can be written before the separate verifier has said `verified` of the same bytes, the same leg and the same outcome.
 func TestGate(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -170,6 +171,7 @@ func TestGate(t *testing.T) {
 // What the verifier has refused is the same file in the next pass. It is not built and judged again, with an alarm each time, until worker or
 // verifier is another one.
 func TestRefusalWaitsForAnotherVersion(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -233,6 +235,7 @@ func called(heard []string) (refused, late int) {
 // What the verifier could not judge is asked about again after a while, with the same file: the customer hears of one hold, and an operator only when it
 // lasts. What it refused is not asked about again.
 func TestUnverifiableIsAskedAgain(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -277,6 +280,7 @@ func TestUnverifiableIsAskedAgain(t *testing.T) {
 
 // The gateway charges for `observed`. While nodes hide the run, the window seems to have passed, and it hears of a hold only.
 func TestNothingIsChargedBeforeTheEvidence(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Mine(cfdcEnd+1, 0)
@@ -307,6 +311,7 @@ func TestNothingIsChargedBeforeTheEvidence(t *testing.T) {
 
 // The gate comes back to a leg while the worker builds its evidence anew. What the gate has verified is for the writer, and the worker's answer is late.
 func TestGateIsFaster(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()

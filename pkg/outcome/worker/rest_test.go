@@ -39,6 +39,7 @@ func onlyLogs(hide func(a common.Address, topics []common.Hash) bool) simchain.E
 
 // Two of four operators lie alike. What they say cannot be, so the next question goes to others first.
 func TestDoubtAsksOthers(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -65,6 +66,7 @@ func TestDoubtAsksOthers(t *testing.T) {
 
 // Logs that were left out show only later: by a salt that does not fit, or by a record on the anchor that no log tells of. They are read again.
 func TestMissingLogsAreReadAgain(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.ControlCff7, true)
 	w.s.Mine(1796895200, 0)
@@ -108,6 +110,7 @@ func TestMissingLogsAreReadAgain(t *testing.T) {
 
 // One of three operators stands still, and the lowest final block counts. When nothing moves, others are asked.
 func TestStandingNodeIsLeft(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, false)
 	w.s.Finish()
@@ -134,6 +137,7 @@ func TestStandingNodeIsLeft(t *testing.T) {
 
 // Nodes that disagree about the chain itself hold each leg under that name, so that the customer hears it.
 func TestDisagreementIsTold(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -150,6 +154,7 @@ func TestDisagreementIsTold(t *testing.T) {
 
 // A hop that is there, and that no node can be asked about now, is not missing. The leg has no answer in this pass, and keeps the hop.
 func TestHopThatNobodyJudges(t *testing.T) {
+	t.Parallel()
 	w := wrapped(t)
 	x, l := w.worker(nil), w.leg(cfdc, cfdcTime)
 	want := judge(t, x, l)
@@ -170,6 +175,7 @@ func TestHopThatNobodyJudges(t *testing.T) {
 
 // A log of the light client with a transaction that no node has: the log is wrong, and is read again.
 func TestLogOfNoTransaction(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -190,6 +196,7 @@ func TestLogOfNoTransaction(t *testing.T) {
 // The state that was taken early lacks what came to be known after: it is taken again. And it has what a proof behind another contract needs, so a leg
 // with such a proof has its answer after one finality from nodes that forget.
 func TestEarlyState(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.without()
 	D := w.s.Mine(cfdcEnd+1, 0) // the proof is not final yet
@@ -222,6 +229,7 @@ func TestEarlyState(t *testing.T) {
 
 // How long each trouble lasts before an operator is called, and that a second one of the same name does not begin where the first one ended.
 func TestWhenAnOperatorIsCalled(t *testing.T) {
+	t.Parallel()
 	for kind, hours := range map[string]int{"log_gap": 1, "providers_disagree": 1, "state_pending": 3, "awaiting_committee": 14, "kernel_not_deployed": 24, "kernel_salt_unknown": 24,
 		"evidence_unverifiable:state": 3, "evidence_refused:format": 0, "chain_reset": 0, "epoch_too_short": 0} {
 		x := &Worker{Store: store.NewMemory(), Now: func() time.Time { return after }}
@@ -292,6 +300,7 @@ func TestWhenAnOperatorIsCalled(t *testing.T) {
 
 // A trouble of a light client that lasts is said when it begins, when it changes, and once an hour.
 func TestLastingTroubleIsSaidNowAndThen(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.HeaderCfdc, true)
 	w.s.Finish()
@@ -328,6 +337,7 @@ func TestLastingTroubleIsSaidNowAndThen(t *testing.T) {
 
 // The same for a chain and for a leg that get no answer.
 func TestNoAnswerIsSaidNowAndThen(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -358,6 +368,7 @@ func TestNoAnswerIsSaidNowAndThen(t *testing.T) {
 
 // Under a config that wants two operators, a leg that one gave is not finished. An operator hears of it, and with the word of two it goes on.
 func TestLegOfTooFewOperators(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -383,6 +394,7 @@ func TestLegOfTooFewOperators(t *testing.T) {
 // Free nodes give the logs of few blocks at once, and not all the same. Each refuses some requests of the first walk and none later, and what one of
 // them says of another trouble makes no request shorter.
 func TestNodesThatGiveFewBlocks(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Do(nil, "anvil_mine", hexutil.Uint64(2000))
@@ -469,6 +481,7 @@ func busyAt(address string, wait time.Duration, asked *atomic.Int64) simchain.Ed
 // The leg came before its kernel was there. When the kernel is there, nobody says any more that it is not: not while its logs are looked for, not while
 // no node gives them, and not before its block is final.
 func TestKernelThatCameLater(t *testing.T) {
+	t.Parallel()
 	for name, lie := range map[string]func(kernel string) simchain.Edit{
 		"no logs":       func(string) simchain.Edit { return down("eth_getLogs") },
 		"a slow search": func(kernel string) simchain.Edit { return busyAt(kernel, 100*time.Millisecond, new(atomic.Int64)) }} {
@@ -549,6 +562,7 @@ func TestYoungKernelIsFoundAtOnce(t *testing.T) {
 
 // The search for one kernel takes several rounds. The other legs get an answer in the first of them, and the search goes on where it stopped.
 func TestLongSearchKeepsNoOtherWaiting(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	old := common.Address{0xee} // it has code, and no log of a creation
@@ -604,6 +618,7 @@ func TestLongSearchKeepsNoOtherWaiting(t *testing.T) {
 
 // The light clients and anchors of the releases are read in one walk, and not one walk for each.
 func TestOneWalkForTheReleases(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Do(nil, "anvil_mine", hexutil.Uint64(1000))
@@ -627,6 +642,7 @@ func TestOneWalkForTheReleases(t *testing.T) {
 
 // Two addresses were read to blocks of one number, and one of the blocks is not on the chain. That is seen, whichever is looked at first.
 func TestTwoCursorsOfOneNumber(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -647,6 +663,7 @@ func TestTwoCursorsOfOneNumber(t *testing.T) {
 // Anybody can write a leg for a contract that is no kernel. Its logs are not read, and where it is a contract of the release, whose logs all legs need,
 // they are not thrown away.
 func TestOtherContractsAsKernels(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -678,6 +695,7 @@ func TestOtherContractsAsKernels(t *testing.T) {
 
 // The nodes gave the log of the creation when it was looked for, and leave it out afterwards. That is a gap, and the kernel is there.
 func TestCreationThatIsGoneAgain(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -699,6 +717,7 @@ func TestCreationThatIsGoneAgain(t *testing.T) {
 
 // Two legs that both need more time than a round has take turns.
 func TestLegsTakeTurns(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -740,6 +759,7 @@ func TestLegsTakeTurns(t *testing.T) {
 
 // A leg that goes from one hold to the next never has one of them for long. After a day somebody hears of it.
 func TestHoldsInTurn(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -786,6 +806,7 @@ func (s strict) SetState(c context.Context, k store.Key, v store.State, p ...[]b
 
 // The trouble of a leg that takes all the time of a round is written down although the time is over.
 func TestTroubleAtTheEndOfARound(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -817,6 +838,7 @@ func (faulty) Legs(context.Context) ([]store.Leg, error) { panic("a fault") }
 
 // A fault of this program in one leg calls an operator and keeps no other leg waiting.
 func TestFaultInOneLeg(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.ControlCff7, true)
 	w.s.Mine(cfdcEnd+1, 0)
@@ -849,6 +871,7 @@ func TestFaultInOneLeg(t *testing.T) {
 
 // A pause between two readings of doubted logs grows with the age of the doubt, and never over six hours.
 func TestDoubtIsNeverOlderThanSixHours(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	x := w.worker(nil)
 	c, a := x.Chains[base], common.Address{1}
@@ -913,6 +936,7 @@ func mustFinal(t *testing.T, c *Chain) *types.Header {
 // Where the logs of Adiri's only node were read on a block that was never signed for, they are read again, whatever way they were read. Another block
 // than the one that the committee has signed for is another chain.
 func TestCursorOnAdiri(t *testing.T) {
+	t.Parallel()
 	w, x := onAdiriUntil(t, simchain.RunCfdc, when{0, 1796890000}, when{0, 1796890001})
 	on := func(x *Worker) *Worker { x.Chains[base] = x.Chains[chain.Adiri]; return x }
 	l := w.leg(cfdc, cfdcTime)
@@ -945,6 +969,7 @@ func TestCursorOnAdiri(t *testing.T) {
 // At a rate at which a leg takes several times the time of a round it is late, and it is not lost: the round stands while it waits for its turn at the nodes, and the
 // report does not grow old.
 func TestASlowRateLosesNoLeg(t *testing.T) {
+	t.Parallel()
 	w := start(t)
 	w.s.Until(simchain.RunCfdc, true)
 	w.s.Finish()
@@ -957,11 +982,16 @@ func TestASlowRateLosesNoLeg(t *testing.T) {
 	if err := x.Chains[base].Rate(rate); err != nil {
 		t.Fatal(err)
 	}
+	var said []string
+	x.Log = func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }
 	began := time.Now()
 	if err := x.round(ctx, x.Chains[base], whole); err != nil {
 		t.Fatal(err)
 	}
 	took := time.Since(began)
+	if all := strings.Join(said, "\n"); !strings.Contains(all, "chain 84532: requestsPerSecond is low for the work: this round has waited 2s") || !strings.Contains(all, "1 of its 1 legs are not looked at yet") {
+		t.Errorf("nobody hears that the rate is low: %s", all)
+	}
 	is, err := x.Store.State(ctx, w.leg(cfdc, cfdcTime).Key)
 	if err != nil || is.Phase != store.Built && is.Phase != store.Verified {
 		t.Fatalf("after %s: %+v %v", took, is, err)

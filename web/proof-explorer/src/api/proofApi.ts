@@ -14,6 +14,7 @@ import {
   GovernanceLevel,
   ProofClass,
 } from '../types/proof';
+import { KernelLevel, KernelPayment, answered } from '../kernel';
 
 const API_BASE = '/api/v1';
 
@@ -26,8 +27,43 @@ interface ApiError {
 class ProofApiClient {
   private apiKey?: string;
 
+  // Of the kernel payments, which the service shows to a signed-in user only. It is kept in memory, and nowhere else.
+  private accessToken?: string;
+
   setApiKey(key: string) {
     this.apiKey = key;
+  }
+
+  setAccessToken(token: string) {
+    this.accessToken = token || undefined;
+  }
+
+  private kernel(path: string): Promise<Response> {
+    return fetch(`${API_BASE}${path}`, {
+      headers: {
+        ...(this.apiKey ? { 'X-API-Key': this.apiKey } : {}),
+        ...(this.accessToken ? { Authorization: `Bearer ${this.accessToken}` } : {}),
+      },
+    });
+  }
+
+  // Kernel payments. hash is bare (paymentHash).
+  async getKernelPayment(hash: string): Promise<KernelPayment> {
+    return (await answered(await this.kernel(`/intent/kernel:${hash}/lifecycle`))) as KernelPayment;
+  }
+
+  async getKernelLevel(hash: string, leg: number): Promise<KernelLevel> {
+    return (await answered(await this.kernel(`/kernel/evidence/${hash}/${leg}/level`))) as KernelLevel;
+  }
+
+  // The file about the outcome of a leg that has the highest finality until now.
+  async downloadKernelEvidence(hash: string, leg: number): Promise<Blob> {
+    const response = await this.kernel(`/kernel/evidence/${hash}/${leg}/newest`);
+    if (!response.ok || response.headers.get('Content-Type') !== 'application/octet-stream') {
+      await answered(response);
+      throw new Error('The service did not answer with a file. Is this page connected to the proofs service?');
+    }
+    return response.blob();
   }
 
   private async fetch<T>(

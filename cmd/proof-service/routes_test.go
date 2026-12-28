@@ -66,6 +66,7 @@ func get(paths ...string) (out []question) {
 // questions say how each route is asked about one payment. A route that takes no name of a payment is asked for what it gives.
 var questions = map[string][]question{
 	"/health":                           get("/health"),
+	"/metrics":                          get("/metrics"),
 	"/api/v1/proofs/tx/":                get("/api/v1/proofs/tx/TX", "/api/v1/proofs/tx/acc://TX@IDENTITY/kernel"),
 	"/api/v1/proofs/account/":           get("/api/v1/proofs/account/acc://IDENTITY/kernel", "/api/v1/proofs/account/acc://IDENTITY"),
 	"/api/v1/proofs/batch/":             get("/api/v1/proofs/batch/REQUEST"),
@@ -91,7 +92,7 @@ var questions = map[string][]question{
 	"/api/v1/audit/intents":             get("/api/v1/audit/intents?limit=1000", "/api/v1/audit/intents?adi_url=acc://IDENTITY", "/api/v1/audit/intents?user_id=IDENTITY", "/api/v1/audit/intents?intent_id=kernel:TX"),
 	"/api/v1/identities":                get("/api/v1/identities"),
 	"/api/v1/identities/":               get("/api/v1/identities/TX"),
-	"/api/v1/kernel/evidence/":          get("/api/v1/kernel/evidence/TX/0", "/api/v1/kernel/evidence/kernel:TX/0", "/api/v1/kernel/evidence/TX/7"),
+	"/api/v1/kernel/evidence/":          get("/api/v1/kernel/evidence/TX/0", "/api/v1/kernel/evidence/kernel:TX/0", "/api/v1/kernel/evidence/TX/7", "/api/v1/kernel/evidence/TX/0/level", "/api/v1/kernel/evidence/TX/0/newest"),
 	"/api/v1/certen-proofs/":            get("/api/v1/certen-proofs/tx/TX", "/api/v1/certen-proofs/REQUEST"),
 	"/api/v1/validator-sets/":           get("/api/v1/validator-sets/REQUEST"),
 	"/api/v1/proof-cycles/incomplete":   get("/api/v1/proof-cycles/incomplete"),
@@ -159,7 +160,8 @@ func TestNoRouteTellsOfAnothersPayment(t *testing.T) {
 
 	list := routes(service{cfg: &config.Config{ValidatorID: "routes-test", RateLimitRequests: 100000}, repos: repos, connected: true, logger: log.New(io.Discard, "", 0),
 		seen:     &server.Viewer{KernelPayments: payments, Identities: owners{bob["UID"]: {"acc://alice" + tag + ".acme"}, "bob": {"acc://" + bob["IDENTITY"]}}},
-		evidence: func(context.Context, string) ([]byte, error) { return file, errors.New("not in this test") }})
+		evidence: func(context.Context, string) ([]byte, error) { return file, errors.New("not in this test") }, asked: newRequests(),
+		level: func(context.Context, string) (server.Level, error) { return server.Level{File: tag, Level: 3}, nil }})
 	mux := http.NewServeMux()
 	for _, r := range list {
 		mux.HandleFunc(r.pattern, r.handle)

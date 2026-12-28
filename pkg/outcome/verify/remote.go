@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
+	"github.com/certen/proofs-service/pkg/startcheck"
 )
 
 // The verifier in a container of its own, which has no network at all: Serve runs there, Remote in the worker. Between them is a unix socket in a folder
@@ -84,6 +85,22 @@ type Remote struct {
 	Timeout        time.Duration
 }
 
+// Same is startcheck.Wrong when the container has another verifier, or another release list, than the worker. It gives an empty file, which no verifier takes; what matters is
+// that the container looks at the two hashes first.
+func (r Remote) Same(ctx context.Context) error {
+	_, err := r.Verify(ctx, nil)
+	if errors.Is(err, errOther) {
+		return startcheck.Wrong("%v", err)
+	}
+	if errors.Is(err, errAnswered) {
+		return nil
+	}
+	return err
+}
+
+// errOther: the container has not the worker's files. errAnswered: it has them, and gave no verdict.
+var errOther, errAnswered = errors.New("the verifier's container is not the worker's"), errors.New("the verifier's container")
+
 // Verify gives the program's answer, as Program does. While nobody listens there is none, and the leg waits.
 func (r Remote) Verify(ctx context.Context, file []byte) ([]byte, error) {
 	ctx, stop := context.WithTimeout(ctx, r.Timeout)
@@ -106,8 +123,11 @@ func (r Remote) Verify(ctx context.Context, file []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if a.StatusCode == http.StatusConflict {
+		return nil, fmt.Errorf("%w: %.300s", errOther, line)
+	}
 	if a.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("the verifier's container: %.300s", line)
+		return nil, fmt.Errorf("%w: %.300s", errAnswered, line)
 	}
 	if len(line) > most {
 		return nil, errors.New("the verifier's answer has no end")

@@ -1,7 +1,9 @@
 package chain
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptrace"
 	"net/url"
@@ -49,8 +51,12 @@ func paceOf(id uint64, u *url.URL) *pace {
 
 // Rate sets how many requests a second go to each node. Without it there is no limit.
 func (c *Chain) Rate(perSecond float64) error {
-	if !(perSecond >= lowestRate && perSecond <= highestRate) {
-		return fmt.Errorf("chain %d: requestsPerSecond is from %v to %v, and it is %v", c.ID, lowestRate, highestRate, perSecond)
+	least := lowestRate
+	if c.ID == Adiri { // it makes a block each second, and every header is read
+		least = 2
+	}
+	if !(perSecond >= least && perSecond <= highestRate) {
+		return fmt.Errorf("chain %d: requestsPerSecond is from %v to %v, and it is %v", c.ID, least, float64(highestRate), perSecond)
 	}
 	for _, n := range c.nodes {
 		n.pace.mu.Lock()
@@ -81,7 +87,7 @@ func (p *pace) pay(n float64) time.Duration {
 // begin waits for a turn at a node and pays for one request. The context that it gives pays for every further one that is sent with it.
 func (p *pace) begin(ctx context.Context) (context.Context, error) {
 	if p == nil {
-		return ctx, ctx.Err()
+		return ctx, cmp.Or(first(ctx), ctx.Err())
 	}
 	if c, ok := ctx.Value(clockKey{}).(*clock); ok {
 		c.stand()
@@ -103,9 +109,14 @@ func (p *pace) begin(ctx context.Context) (context.Context, error) {
 			return ctx, ctx.Err()
 		}
 	}
+	if err := first(ctx); err != nil {
+		p.pay(-1)
+		return ctx, err
+	}
 	var sent atomic.Int64
 	return httptrace.WithClientTrace(context.WithValue(ctx, paceKey{}, p), &httptrace.ClientTrace{GetConn: func(string) {
 		if sent.Add(1) > 1 {
+			count(ctx, 1)
 			p.pay(1)
 		}
 	}}), nil
@@ -113,8 +124,42 @@ func (p *pace) begin(ctx context.Context) (context.Context, error) {
 
 type paceKey struct{}
 
+type countKey struct{}
+
+type tally struct {
+	n    atomic.Int64
+	most int64 // 0: there is no limit
+}
+
+// ErrSpent says that a node was not asked, for the context allows no more questions. It says nothing about the node.
+var ErrSpent = errors.New("no more requests are allowed now")
+
+// Counting gives a context whose questions are counted, each as the nodes count it. most is after how many no further node is asked, and 0 is without end. One that is being asked is asked to the end,
+// so what one question sends to one node may go beyond it.
+func Counting(ctx context.Context, most int) (context.Context, *atomic.Int64) {
+	c := &tally{most: int64(most)}
+	return context.WithValue(ctx, countKey{}, c), &c.n
+}
+
+func count(ctx context.Context, n int) {
+	if c, ok := ctx.Value(countKey{}).(*tally); ok {
+		c.n.Add(int64(n))
+	}
+}
+
+// first counts the first request to a node, unless no more are allowed.
+func first(ctx context.Context) error {
+	c, ok := ctx.Value(countKey{}).(*tally)
+	if ok && c.n.Add(1) > c.most && c.most > 0 {
+		c.n.Add(-1)
+		return ErrSpent
+	}
+	return nil
+}
+
 // batch pays for a list of n questions that goes out as one request. The nodes count each of them.
 func batch(ctx context.Context, n int) {
+	count(ctx, n-1)
 	if p, ok := ctx.Value(paceKey{}).(*pace); ok {
 		p.pay(float64(n - 1))
 	}
@@ -126,10 +171,12 @@ type clock struct {
 	left    time.Duration
 	since   time.Time
 	waiting int
+	stood   time.Time     // when it began to stand
+	waited  time.Duration // how long it has stood in all
 	over    bool
 	timer   *time.Timer
 	stop    context.CancelFunc
-	alive   func()
+	alive   func(waited time.Duration)
 }
 
 type clockKey struct{}
@@ -140,8 +187,9 @@ type round struct {
 	c *clock
 }
 
-// Within is context.WithTimeout, but for the time that is spent waiting for a turn at the nodes. alive is called after each such wait, for it is no standstill.
-func Within(ctx context.Context, d time.Duration, alive func()) (context.Context, context.CancelFunc) {
+// Within is context.WithTimeout, but for the time that is spent waiting for a turn at the nodes. alive is called after each such wait, for it is no standstill,
+// with the time that was spent so in all.
+func Within(ctx context.Context, d time.Duration, alive func(waited time.Duration)) (context.Context, context.CancelFunc) {
 	c := &clock{left: d, since: time.Now(), alive: alive}
 	inner, stop := context.WithCancel(context.WithValue(ctx, clockKey{}, c))
 	c.stop = stop
@@ -167,7 +215,8 @@ func (c *clock) stand() {
 	defer c.mu.Unlock()
 	if c.waiting++; c.waiting == 1 {
 		c.timer.Stop()
-		c.left -= time.Since(c.since)
+		c.stood = time.Now()
+		c.left -= c.stood.Sub(c.since)
 	}
 }
 
@@ -175,11 +224,23 @@ func (c *clock) goOn() {
 	c.mu.Lock()
 	if c.waiting--; c.waiting == 0 {
 		c.since = time.Now()
+		c.waited += c.since.Sub(c.stood)
 		c.timer.Reset(max(c.left, 0))
 	}
+	waited := c.waited
 	c.mu.Unlock()
 	if c.alive != nil {
-		c.alive()
+		c.alive(waited)
+	}
+}
+
+// Each gives a function for Within that calls say once for every d that was waited. When it is called at all, the rate of the chain is low for the work.
+func Each(d time.Duration, say func(waited time.Duration)) func(waited time.Duration) {
+	var told atomic.Int64
+	return func(waited time.Duration) {
+		if n, old := int64(waited/d), told.Load(); n > old && told.CompareAndSwap(old, n) {
+			say(waited)
+		}
 	}
 }
 

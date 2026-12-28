@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -185,7 +186,7 @@ func TestTransactionIsProvenByItsHash(t *testing.T) {
 	s.Message, _ = json.Marshal(m)
 	tx, _ = json.Marshal(whole["transaction"])
 	want, _ = encode(tx)
-	in, _, err = open(want)
+	in, _, err = intent(want)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,6 +256,56 @@ func TestRareHeaderFields(t *testing.T) {
 	want := "01" + hex.EncodeToString([]byte{byte(len(head) / 2)}) + head + "02" + "0b" + "0105" + "0205" + "01030201aa" + "0401"
 	if hex.EncodeToString(raw) != want {
 		t.Fatalf("\n%x\n%s", raw, want)
+	}
+}
+
+// testdata/data-write-hashes.json is the file of the same name of certen-approval-console: transactions with the hash that Accumulate's own code gives them, some of
+// them from Kermit. Of those that this package reads, each has to open under its hash; what it does not read, it has to refuse.
+func TestHashesOfAccumulate(t *testing.T) {
+	b, err := os.ReadFile("testdata/data-write-hashes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Vectors []struct {
+			Name, Hash  string
+			Transaction json.RawMessage
+		}
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	read := 0
+	for _, v := range f.Vectors {
+		var form struct {
+			Body struct {
+				Type    string
+				Scratch bool
+				Entry   struct{ Type string }
+			}
+		}
+		if err := json.Unmarshal(v.Transaction, &form); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := encode(v.Transaction)
+		var in Intent
+		if err == nil {
+			in, _, err = intent(raw)
+		}
+		same := err == nil && hex.EncodeToString(in.TxHash[:]) == v.Hash
+		if ours := form.Body.Type == "writeData" && form.Body.Entry.Type == "doubleHash" && !form.Body.Scratch; !ours {
+			if same {
+				t.Errorf("%s: taken for a kept double hash entry", v.Name)
+			}
+			continue
+		}
+		read++
+		if !same {
+			t.Errorf("%s: %x %v, want %s", v.Name, in.TxHash, err, v.Hash)
+		}
+	}
+	if read < 15 {
+		t.Fatalf("only %d of %d transactions are of the form that this package reads", read, len(f.Vectors))
 	}
 }
 

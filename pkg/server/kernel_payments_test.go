@@ -247,7 +247,7 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 		{"", "in_process", false},
 		{"phase = 'seen', status = 'executed', evm_tx = '0xee'", "settling", false},
 		{"phase = 'observed', final = true", "executed_proof_pending", false},
-		{"phase = 'evidence_built'" + evidence, "executed_proof_pending", false},
+		{"effects = 'unmet 0x" + strings.Repeat("ef", 32) + " 0,3 -', phase = 'evidence_built'" + evidence, "executed_proof_pending", false},
 		{"phase = 'held', hold_reason = 'awaiting_committee'", "executed_proof_pending", false},
 		{"phase = 'verified', hold_reason = NULL", "executed_proof_pending", true},
 		{"phase = 'writing'", "executed_proof_pending", true},
@@ -270,7 +270,8 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 		}
 		for path, f := range map[string]http.HandlerFunc{"/api/v1/intent/" + id: h.HandleGetByIntentID, "/api/v1/intent/tx/" + tx: h.HandleGetByTxHash} {
 			code, body, raw := getJSON(t, f, path)
-			if code != 200 || body["status"] != x.status || body["execution_mode"] != "kernel_v1" || !strings.Contains(raw, fmt.Sprintf(`"proven":%v`, x.proven)) || strings.Contains(raw, `"core_sha256"`) != x.proven {
+			if code != 200 || body["status"] != x.status || body["execution_mode"] != "kernel_v1" || !strings.Contains(raw, fmt.Sprintf(`"proven":%v`, x.proven)) || strings.Contains(raw, `"core_sha256"`) != x.proven ||
+				strings.Contains(raw, `"effects":{"verdict":"unmet","declaration":"0x`+strings.Repeat("ef", 32)+`","unmet":[0,3]}`) != x.proven || !x.proven && strings.Contains(raw, "effects") {
 				t.Errorf("%s after %q: %d %s", path, x.set, code, raw)
 			}
 		}
@@ -298,7 +299,7 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 	_, before, _ := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id)
 	if _, err := outcomes.Exec(`INSERT INTO kernel_outcome_corrections (chain_id, kernel, kind, tx_hash, about, block_number, block_hash, found_hash, outcome, blocks, evidence_sha256, file_sha256)
 		SELECT chain_id, kernel, kind, tx_hash, 'block_replaced', 9, '0x' || repeat('a1', 32), '0x' || repeat('b2', 32), NULL::jsonb, '[]'::jsonb, NULL, NULL FROM kernel_leg_outcomes
-		UNION ALL SELECT chain_id, kernel, kind, tx_hash, 'outcome', 11, '0x' || repeat('c3', 32), NULL, jsonb_build_object('Status', 'executed', 'Tx', '0xf00d', 'Evidence', '0x' || repeat('d4', 32), 'File', file_sha256), '[]', '0x' || repeat('d4', 32), file_sha256 FROM kernel_leg_outcomes`); err != nil {
+		UNION ALL SELECT chain_id, kernel, kind, tx_hash, 'outcome', 11, '0x' || repeat('c3', 32), NULL, jsonb_build_object('Status', 'executed', 'Effect', 'met', 'Tx', '0xf00d', 'Evidence', '0x' || repeat('d4', 32), 'File', file_sha256), '[]', '0x' || repeat('d4', 32), file_sha256 FROM kernel_leg_outcomes`); err != nil {
 		t.Fatal(err)
 	}
 	_, body, raw2 := getJSON(t, h.HandleGetByIntentID, "/api/v1/intent/"+id)
@@ -314,7 +315,7 @@ func TestTheLifecycleRoutesFollowTheWorker(t *testing.T) {
 			first[name] = v
 		}
 	}
-	if now := leg(body); body["status"] != "complete" || now["evm_tx"] != "0xf00d" || now["core_sha256"] != "0x"+strings.Repeat("d4", 32) || now["unsettled"] != nil || !reflect.DeepEqual(now["first_outcome"], first) {
+	if now := leg(body); body["status"] != "complete" || now["evm_tx"] != "0xf00d" || now["core_sha256"] != "0x"+strings.Repeat("d4", 32) || now["unsettled"] != nil || !reflect.DeepEqual(now["effects"], map[string]any{"verdict": "met"}) || !reflect.DeepEqual(now["first_outcome"], first) {
 		t.Errorf("what holds now is not told, or not what was written first: %s", raw2)
 	}
 	if body["write_back_tx"] != nil {

@@ -28,6 +28,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/ethproof"
 	"github.com/certen/proofs-service/lift/pkg/ethrpc"
 	"github.com/certen/proofs-service/lift/pkg/supportedchains"
+	"github.com/certen/proofs-service/pkg/startcheck"
 )
 
 // Adiri has no second operator: there the committee's certificate stands in for one.
@@ -38,6 +39,8 @@ var (
 	ErrTooFew   = errors.New("too few providers answered")
 	ErrReset    = errors.New("the chain is not the pinned one")
 	ErrNoTx     = errors.New("no such transaction")
+	// ErrStateGone: every node of the chain said that it has not the state of that block any more. Asking again is of no use.
+	ErrStateGone = errors.New("no node has the state of the block any more")
 )
 
 // Provider is one node and who runs it.
@@ -61,8 +64,16 @@ type node struct {
 	pace     *pace
 }
 
-func (c *Chain) node(r *rpc.Client) *node {
-	return &c.nodes[slices.IndexFunc(c.nodes, func(n node) bool { return n.rpc == r })]
+func (c *Chain) node(r *rpc.Client) *node { return &c.nodes[c.number(r)] }
+
+// number is its place among the nodes. None is copied for it: another question may just learn how many blocks of logs one gives.
+func (c *Chain) number(r *rpc.Client) int {
+	for i := range c.nodes {
+		if c.nodes[i].rpc == r {
+			return i
+		}
+	}
+	return -1
 }
 
 // ahead is how many blocks a chain makes in three hours: so far its newest block may lie before the final one. It stands here because a node that
@@ -81,7 +92,7 @@ type Chain struct {
 
 // readTimeout bounds one question to one node, retries included. patience is how long the nodes that are asked first have for themselves.
 const (
-	readTimeout = 45 * time.Second
+	readTimeout = 45 * time.Second * slow
 	patience    = 3 * time.Second
 )
 
@@ -94,13 +105,9 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 	if _, ok := supportedchains.Lookup(int64(id)); !ok || ahead[id] == 0 {
 		return nil, fmt.Errorf("chain %d is not served", id)
 	}
-	if genesis, pinned, err := ethrpc.PinnedGenesis(int64(id)); err != nil {
+	pin, err := pinOf(id, pin)
+	if err != nil {
 		return nil, err
-	} else if pinned {
-		pin = &Pin{Hash: genesis}
-	}
-	if pin == nil || pin.Hash == (common.Hash{}) {
-		return nil, fmt.Errorf("chain %d: the config pins no block", id)
 	}
 	c.pin = *pin
 	seen := map[string]bool{}
@@ -124,6 +131,44 @@ func Dial(ctx context.Context, id uint64, pin *Pin, providers []Provider) (*Chai
 		return nil, fmt.Errorf("chain %d: %d operators, %d needed", id, len(c.nodes), c.need)
 	}
 	return c, nil
+}
+
+// pinOf is the pin of a chain: the genesis that the code pins, or else the config's.
+func pinOf(id uint64, pin *Pin) (*Pin, error) {
+	if genesis, pinned, err := ethrpc.PinnedGenesis(int64(id)); err != nil {
+		return nil, err
+	} else if pinned {
+		pin = &Pin{Hash: genesis}
+	}
+	if pin == nil || pin.Hash == (common.Hash{}) {
+		return nil, fmt.Errorf("chain %d: the config pins no block", id)
+	}
+	return pin, nil
+}
+
+// Identify asks one provider which chain it serves, and is startcheck.Wrong when that is another one: another id, or another pinned block. CheckPin asks as many as must
+// agree, so one wrong provider among three is not seen by it. A provider that does not give the pinned block has said enough with the id: the rounds ask for the block again.
+func Identify(ctx context.Context, id uint64, pin *Pin, p Provider) error {
+	pin, err := pinOf(id, pin)
+	if err != nil {
+		return err
+	}
+	r, err := ethrpc.DialRPCRetrying(ctx, p.URL)
+	if err != nil {
+		return fmt.Errorf("%s: %w", p.Operator, ethrpc.RedactError(err))
+	}
+	defer r.Close()
+	var is hexutil.Uint64
+	if err := r.CallContext(ctx, &is, "eth_chainId"); err != nil {
+		return fmt.Errorf("%s: %w", p.Operator, ethrpc.RedactError(err))
+	}
+	if uint64(is) != id {
+		return startcheck.Wrong("the provider of %s serves chain %d, not %d", p.Operator, is, id)
+	}
+	if h, err := header(ctx, r, "eth_getBlockByNumber", hexutil.Uint64(pin.Number)); err == nil && h.Number.Uint64() == pin.Number && h.Hash() != pin.Hash {
+		return startcheck.Wrong("the provider of %s serves another chain with the id %d: its block %d is %s, pinned is %s", p.Operator, id, pin.Number, h.Hash(), pin.Hash)
+	}
+	return nil
 }
 
 // Close ends the connections.
@@ -162,6 +207,11 @@ func (c *Chain) CheckPin(ctx context.Context) error {
 // do not hold it up: after a while all are asked, and the first answers are enough; the next questions begin behind the node that took long. err tells
 // of the nodes that gave none.
 func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Context, *rpc.Client) (T, error), fits func(T) error) ([]T, error) {
+	return askFrom(ctx, c, int(c.turn.Load()), need, read, fits)
+}
+
+// askFrom is ask, beginning with the node `first`.
+func askFrom[T any](ctx context.Context, c *Chain, first, need int, read func(context.Context, *rpc.Client) (T, error), fits func(T) error) ([]T, error) {
 	type answer struct {
 		i   int
 		v   T
@@ -170,7 +220,7 @@ func ask[T any](ctx context.Context, c *Chain, need int, read func(context.Conte
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ch, begun := make(chan answer, len(c.nodes)), make(chan struct{}, len(c.nodes))
-	asked, first := 0, int(c.turn.Load())
+	asked := 0
 	more := func(n int) {
 		for ; n > 0 && asked < len(c.nodes); n-- {
 			i := (first + asked) % len(c.nodes)
@@ -438,12 +488,12 @@ func (c *Chain) Logs(ctx context.Context, from, to uint64, addresses []common.Ad
 		if blocks > most { // it is not asked, so as not to be refused again
 			return nil, fmt.Errorf("it has refused to give the logs of so many blocks, and %d are asked for", blocks)
 		}
-		logs := []types.Log{}
-		q := map[string]any{"fromBlock": hexutil.Uint64(from), "toBlock": hexutil.Uint64(to), "address": addresses}
+		q := map[string]any{"fromBlock": hexutil.Uint64(from), "toBlock": hexutil.Uint64(to)}
 		if len(kinds) > 0 {
 			q["topics"] = [][]common.Hash{kinds}
 		}
-		if err := r.CallContext(ctx, &logs, "eth_getLogs", q); err != nil {
+		logs, err := logsOf(ctx, r, q, addresses)
+		if err != nil {
 			c.narrow(n, blocks, err)
 			return nil, err
 		}
@@ -522,12 +572,40 @@ func (c *Chain) Accepts(ctx context.Context, to common.Address, input []byte) (b
 	return agree(ctx, c, "a call to "+to.Hex(), func(ctx context.Context, r *rpc.Client) (bool, error) {
 		var out hexutil.Bytes
 		err := r.CallContext(ctx, &out, "eth_call", map[string]any{"to": to, "data": hexutil.Bytes(input)}, "finalized")
-		var refused rpc.Error
-		if errors.As(err, &refused) && (refused.ErrorCode() == 3 || strings.Contains(strings.ToLower(refused.Error()), "revert")) {
+		if reverted(err) {
 			return false, nil
 		}
 		return err == nil, err
 	})
+}
+
+// Word is what a contract answers to a question without arguments, as one word, in the state of the newest final block. ok is false when it answers something else:
+// it has no such function, or there is no contract.
+func (c *Chain) Word(ctx context.Context, to common.Address, question string) (word common.Hash, ok bool, err error) {
+	raw, err := agree(ctx, c, question+" of "+to.Hex(), func(ctx context.Context, r *rpc.Client) (hexutil.Bytes, error) {
+		var out *hexutil.Bytes
+		err := r.CallContext(ctx, &out, "eth_call", map[string]any{"to": to, "data": hexutil.Bytes(crypto.Keccak256([]byte(question))[:4])}, "finalized")
+		if reverted(err) {
+			return hexutil.Bytes{}, nil
+		}
+		if err == nil && out == nil {
+			err = errors.New("no answer to a call")
+		}
+		if err != nil {
+			return nil, err
+		}
+		return *out, nil
+	})
+	if err != nil || len(raw) != 32 {
+		return common.Hash{}, false, err
+	}
+	return common.BytesToHash(raw), true, nil
+}
+
+// reverted: the call ran, and the contract refused it.
+func reverted(err error) bool {
+	var refused rpc.Error
+	return errors.As(err, &refused) && (refused.ErrorCode() == 3 || strings.Contains(strings.ToLower(refused.Error()), "revert"))
 }
 
 // State is a header with nodes of its state trie and of storage tries below it.
@@ -539,29 +617,90 @@ type State struct {
 // StateAt asks for the proof of every slot in want at the block h.
 func (c *Chain) StateAt(ctx context.Context, h *types.Header, want map[common.Address][]common.Hash) (State, error) {
 	return anyOf(ctx, c, "state proofs", func(ctx context.Context, r *rpc.Client) (State, error) {
-		s := State{Header: h}
-		for a, slots := range want {
-			var p struct {
-				AccountProof []hexutil.Bytes `json:"accountProof"`
-				StorageProof []struct {
-					Proof []hexutil.Bytes `json:"proof"`
-				} `json:"storageProof"`
+		s, err := stateOf(ctx, r, h, want)
+		if err == nil {
+			_, _, err = s.Read(want) // another node may do better
+		}
+		return s, err
+	}, nil)
+}
+
+// SlotsAt gives the value of every slot in want after the block h, each proven from its state root. Zero: the proof shows that the slot, or the whole account, is not in the
+// state. A node that has forgotten the state, or whose proof does not hold, answers nothing, and the next one is asked; when none is left that is an error,
+// and ErrStateGone only when each of them said that the state is gone. The nodes are those that prove the values, and no other.
+func (c *Chain) SlotsAt(ctx context.Context, h *types.Header, want map[common.Address][]common.Hash) (Slots, error) {
+	var gone atomic.Int64 // each node is asked once
+	got, err := anyOf(ctx, c, "storage proofs", func(ctx context.Context, r *rpc.Client) (Slots, error) {
+		s, err := stateOf(ctx, r, h, want)
+		if err != nil {
+			if forgotten(err) {
+				gone.Add(1)
 			}
-			if err := r.CallContext(ctx, &p, "eth_getProof", a, slots, (*hexutil.Big)(new(big.Int).Set(h.Number))); err != nil {
-				return s, err
-			}
-			for _, n := range p.AccountProof {
+			return Slots{}, err
+		}
+		return s.Slots(want)
+	}, nil)
+	if err != nil && int(gone.Load()) == len(c.nodes) {
+		err = fmt.Errorf("%w: %w", ErrStateGone, err)
+	}
+	return got, err
+}
+
+// Alone says that this chain is read through one node, so that what "every node" says is the word of one.
+func (c *Chain) Alone() bool { return len(c.nodes) == 1 }
+
+// lost are the words with which the programs of the nodes say that they have dropped the state of a block: geth and its kin, reth, Erigon. waits are those of one that
+// may have it later. Every other answer is a fault of the moment, for after ErrStateGone nobody asks again.
+var (
+	lost  = regexp.MustCompile(`(?i)\bmissing trie node [0-9a-f]{64}\b|\bstate (0x[0-9a-f]{64} )?(is )?not available\b|\bdistance to target block exceeds\b|\brequested block is too old\b`)
+	waits = regexp.MustCompile(`(?i)\byet\b|sync|index|future|again|retry|later|tempor|limit`)
+)
+
+// forgotten says whether a node itself said so, in an answer of JSON-RPC. A page of a proxy before it says nothing about the state.
+func forgotten(err error) bool {
+	var said rpc.Error
+	return errors.As(err, &said) && lost.MatchString(said.Error()) && !waits.MatchString(said.Error())
+}
+
+// ProbeState proves one storage slot as Slots of a payment are proven, at a block that is as old as theirs can be when they are asked for: `behind` before the final one.
+// The operators have to agree on the block. It takes about seven requests, and no more than one more for each node that fails.
+func (c *Chain) ProbeState(ctx context.Context, behind time.Duration, a common.Address, slot common.Hash) error {
+	final, err := c.Final(ctx)
+	if err != nil {
+		return err
+	}
+	n := final.Number.Uint64()
+	h, err := c.Header(ctx, n-min(n, uint64(float64(ahead[c.ID])*behind.Hours()/3)))
+	if err != nil {
+		return err
+	}
+	if _, err = c.SlotsAt(ctx, h, map[common.Address][]common.Hash{a: {slot}}); err != nil {
+		return fmt.Errorf("block %s: %w", h.Number, err)
+	}
+	return nil
+}
+
+// stateOf is what one node gives as the proofs of these slots at the block h. Nothing of it is checked here.
+func stateOf(ctx context.Context, r *rpc.Client, h *types.Header, want map[common.Address][]common.Hash) (State, error) {
+	s := State{Header: h}
+	for a, slots := range want {
+		var p struct {
+			AccountProof []hexutil.Bytes `json:"accountProof"`
+			StorageProof []struct {
+				Proof []hexutil.Bytes `json:"proof"`
+			} `json:"storageProof"`
+		}
+		if err := r.CallContext(ctx, &p, "eth_getProof", a, slots, (*hexutil.Big)(new(big.Int).Set(h.Number))); err != nil {
+			return s, err
+		}
+		for _, n := range p.AccountProof {
+			s.Nodes = append(s.Nodes, n)
+		}
+		for _, x := range p.StorageProof {
+			for _, n := range x.Proof {
 				s.Nodes = append(s.Nodes, n)
 			}
-			for _, x := range p.StorageProof {
-				for _, n := range x.Proof {
-					s.Nodes = append(s.Nodes, n)
-				}
-			}
 		}
-		if _, _, err := s.Read(want); err != nil {
-			return s, err // another node may do better
-		}
-		return s, nil
-	}, nil)
+	}
+	return s, nil
 }

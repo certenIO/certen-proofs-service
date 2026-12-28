@@ -122,8 +122,47 @@ func TestWhatCountsForTheRate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if batch(ctx, 5); left(1) != burst-6 {
+	all, asked := Counting(ctx, 0)
+	if batch(all, 5); left(1) != burst-6 || asked.Load() != 4 { // the list itself is counted when it goes out
 		t.Fatalf("%d are left after a list of 5", left(1))
+	}
+	c, _ = counted(t, &counter{}, &counter{})
+	if err := c.Rate(lowestRate); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Headers(context.Background(), 1, 5); err == nil { // these nodes know no lists; what was sent counts all the same
+		t.Fatal("headers from a node that has none")
+	}
+	if left(0) != burst-5 || left(1) != burst-5 {
+		t.Fatalf("%d and %d are left after 5 headers", left(0), left(1))
+	}
+}
+
+// A context that allows no more questions asks no further node, says so, and takes nothing off the rate for the ones that were not sent.
+func TestNoMoreThanAreAllowed(t *testing.T) {
+	t.Parallel()
+	for most, sent := range map[int]int{0: 5, 3: 3} {
+		for _, rate := range []float64{0, 10} {
+			nodes := []*counter{{}, {}, {}, {}, {}}
+			c, _ := counted(t, nodes...)
+			if rate > 0 {
+				if err := c.Rate(rate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, asked := Counting(context.Background(), most)
+			_, err := anyOf(ctx, c, "x", func(ctx context.Context, r *rpc.Client) (string, error) {
+				var s string
+				return s, errors.Join(r.CallContext(ctx, &s, "eth_x"), errors.New("it does not fit"))
+			}, nil)
+			total := 0
+			for _, n := range nodes {
+				total += n.count()
+			}
+			if err == nil || errors.Is(err, ErrSpent) != (most > 0) || total != sent || int(asked.Load()) != sent {
+				t.Errorf("%d allowed at a rate of %v: %d are sent and %d counted, want %d: %v", most, rate, total, asked.Load(), sent, err)
+			}
+		}
 	}
 }
 
@@ -137,9 +176,9 @@ func TestAWaitIsNoFailure(t *testing.T) {
 	for i := range 2 {
 		c.nodes[i].pace.pay(burst + patience.Seconds()) // so it waits one second longer than the patience with a slow node
 	}
-	alive := 0
+	alive, waited := 0, time.Duration(0)
 	var mu sync.Mutex
-	ctx, stop := Within(context.Background(), time.Second, func() { mu.Lock(); alive++; mu.Unlock() })
+	ctx, stop := Within(context.Background(), time.Second, func(d time.Duration) { mu.Lock(); alive++; waited = max(waited, d); mu.Unlock() })
 	defer stop()
 	start := time.Now()
 	_, err := agree(ctx, c, "x", func(ctx context.Context, r *rpc.Client) (int, error) {
@@ -149,7 +188,7 @@ func TestAWaitIsNoFailure(t *testing.T) {
 		var s string
 		return 1, r.CallContext(ctx, &s, "eth_chainId")
 	})
-	if took := time.Since(start); err != nil || took < patience || spare.count() != 0 || alive != 2 {
+	if took := time.Since(start); err != nil || took < patience || spare.count() != 0 || alive != 2 || waited < patience || waited > took {
 		t.Fatalf("after %s: %v; the third node was asked %d times, alive %d", took, err, spare.count(), alive)
 	}
 	if end, ok := ctx.Deadline(); !ok || time.Until(end) < time.Second/2 {
@@ -167,6 +206,22 @@ func TestAWaitIsNoFailure(t *testing.T) {
 	defer cancel()
 	if child.Err() == nil {
 		<-child.Done()
+	}
+}
+
+// A timer that went off just as a wait began finds a round with time left, when the wait has ended meanwhile. The round goes on, and still has an end.
+func TestTheTimerComesTooEarly(t *testing.T) {
+	ctx, stop := Within(context.Background(), time.Hour, nil)
+	defer stop()
+	c := ctx.(round).c
+	c.stand()
+	c.goOn()
+	if c.out(); ctx.Err() != nil {
+		t.Fatal(ctx.Err())
+	}
+	c.left = 0
+	if c.out(); !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatal(ctx.Err())
 	}
 }
 
@@ -194,6 +249,10 @@ func TestRateOfTheConfig(t *testing.T) {
 		if c.Rate(x) == nil {
 			t.Error(x, "was taken")
 		}
+	}
+	adiri := &Chain{ID: Adiri, nodes: []node{{pace: &pace{}}}} // a block each second, and every header is read
+	if adiri.Rate(1.9) == nil || adiri.Rate(2) != nil {
+		t.Error("a rate at which Adiri is never caught up")
 	}
 	for id := range ahead {
 		if err := c.Rate(DefaultRate(id)); err != nil {

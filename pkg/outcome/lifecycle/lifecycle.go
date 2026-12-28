@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,7 +49,9 @@ type Leg struct {
 	WriteBackTx string `json:"write_back_tx,omitempty"`
 	CoreSHA256  string `json:"core_sha256,omitempty"`
 	FileSHA256  string `json:"file_sha256,omitempty"`
-	Final       bool   `json:"-"` // the block that decides is certain
+	// Effects is what the evidence says of the effects that the batch declared. Like the hashes it is set only once the leg is proven.
+	Effects *Effects `json:"effects,omitempty"`
+	Final   bool     `json:"-"` // the block that decides is certain
 	// Corrections are what the worker found out after the evidence was finished, the last one at the end. The fields above say what holds now: the newest outcome
 	// of the lines, with its own evidence, and write_back_tx is the entry that says it, or empty while there is none.
 	Corrections []Correction `json:"corrections,omitempty"`
@@ -56,6 +59,31 @@ type Leg struct {
 	First *Outcome `json:"first_outcome,omitempty"`
 	// Unsettled: the chain has replaced a block that the outcome above rests on, and the worker does not know yet what holds.
 	Unsettled bool `json:"unsettled,omitempty"`
+}
+
+// Effects is a verdict on declared effects. Unmet are the places of those in the declaration, from 0, that the chain does not show.
+type Effects struct {
+	Verdict     string `json:"verdict"`
+	Declaration string `json:"declaration,omitempty"` // its hash
+	Unmet       []int  `json:"unmet,omitempty"`
+	Why         string `json:"why,omitempty"` // nothing can be said
+}
+
+func effects(s store.State) (*Effects, error) {
+	if s.Effect == "" {
+		return nil, nil
+	}
+	out := &Effects{Verdict: s.Effect, Declaration: s.Declaration, Why: s.Why}
+	if s.Unmet != "" {
+		for _, x := range strings.Split(s.Unmet, ",") {
+			n, err := strconv.Atoi(x)
+			if err != nil {
+				return nil, fmt.Errorf("the unmet effects of a leg cannot be read: %.100q", s.Unmet)
+			}
+			out.Unmet = append(out.Unmet, n)
+		}
+	}
+	return out, nil
 }
 
 // Outcome is an outcome of a leg with its proof.

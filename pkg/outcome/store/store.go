@@ -151,6 +151,8 @@ type Store interface {
 	AddLeg(context.Context, Leg) error   // a leg without finished evidence takes the newer record, unless fewer operators gave it
 	Legs(context.Context) ([]Leg, error) // those without finished evidence, oldest first
 	All(context.Context) ([]Leg, error)  // every leg, oldest first
+	// LegsOf are those of these transactions, oldest first.
+	LegsOf(ctx context.Context, txs []string) ([]Leg, error)
 	State(context.Context, Key) (State, error)
 	SetState(ctx context.Context, k Key, s State, pushes ...[]byte) error // all or nothing; never back, see ErrDecided
 	// PutStates puts rebuilt states into the rows of their legs, all or none, also back: see the package rebuild. No worker may run meanwhile.
@@ -209,6 +211,27 @@ type Store interface {
 	PutAddition(ctx context.Context, chainID, number uint64, block string, level uint8, raw []byte) error
 	Captures() finality.CaptureStore
 
+	// Of the storage slots that were asked about, by core: see slots.go.
+	SlotProof(ctx context.Context, core string) ([]byte, error)
+	PutSlotProof(ctx context.Context, core, was string, raw []byte) error
+	SlotProofs(ctx context.Context) (map[string]string, error)
+
+	// Of the slots that a customer has named beforehand, and their proof while the block of the leg is not final yet: see early.go.
+	NameSlots(ctx context.Context, k Key, until uint64, want map[common.Address][]common.Hash) error
+	NamedSlots(ctx context.Context, chainID, since uint64) ([]Named, error)
+	KeepEarly(ctx context.Context, k Key, e Early) error
+	DropEarly(ctx context.Context, k Key, block common.Hash) error
+	EarlyAt(ctx context.Context, k Key, block common.Hash) (Early, error)
+	// MissSlots says why the slots of a leg could not be proven early, and Unproven are the legs for which that stands.
+	MissSlots(ctx context.Context, k Key, reason string) error
+	Unproven(ctx context.Context, settled uint64) ([]Unproven, error)
+
+	// Of who approved a payment, by the file that shows it: see approvers.go.
+	AskApprovers(ctx context.Context, file string) (question int64, err error)
+	SetApprovers(ctx context.Context, file string, question int64, by string, a *Approvers) error
+	UnansweredApprovers(ctx context.Context, by string, most int) ([]Unanswered, error)
+	Approvers(ctx context.Context, file string) (Approvers, error)
+
 	// Of what is said of finished legs afterwards: see corrections.go. Lines are only ever added.
 	Correct(ctx context.Context, c Correction, pushes ...[]byte) error
 	Corrections(context.Context) ([]Correction, error)
@@ -219,7 +242,7 @@ type Store interface {
 	Fixes(context.Context) ([]WriteBack, error)
 }
 
-// ErrMoved: another writer has moved the cursor, or has added a line under the leg.
+// ErrMoved: another writer has moved the cursor, or has added a line under the leg, or has kept other storage slots of the core.
 var ErrMoved = errors.New("another writer was faster")
 
 type place struct {
@@ -234,41 +257,64 @@ type progress struct {
 
 // Memory is a store without a disk, for one leg at a time and for tests.
 type Memory struct {
-	mu       sync.Mutex
-	legs     []Leg
-	states   map[Key]State
-	pushes   []Push
-	files    map[string][]byte // files, hops and transactions, by a name with their kind
-	progress map[place]progress
-	troubles map[[2]string]*trouble
-	claims   []WriteBack
-	rulings  []Ruling
-	closed   map[string]bool // subjects that never have a trouble again
-	finality map[string]Finality
-	accepted map[string]string // every file with finality that was accepted -> its core
-	proofs   map[string][]byte
-	captures *finality.MemCaptureStore
+	// Now is the clock of the questions about approvers; nil is the real one.
+	Now func() time.Time
+
+	mu        sync.Mutex
+	legs      []Leg
+	states    map[Key]State
+	pushes    []Push
+	files     map[string][]byte // files, hops and transactions, by a name with their kind
+	progress  map[place]progress
+	troubles  map[[2]string]*trouble
+	claims    []WriteBack
+	rulings   []Ruling
+	closed    map[string]bool // subjects that never have a trouble again
+	finality  map[string]Finality
+	accepted  map[string]string // every file with finality that was accepted -> its core
+	proofs    map[string][]byte
+	slots     map[string][]byte    // by core
+	approvers map[string]*question // by file
+	wishes    map[Key]wish         // what slots were named
+	early     map[Key][]Early
+	missed    map[Key]string // why the slots of a leg could not be proven early
+	captures  *finality.MemCaptureStore
 
 	corrections []Correction
 	fixes       []WriteBack // of corrections, on the account
+
+	found map[Key]time.Time // when a leg came in
+	wrote time.Time         // when an entry that was claimed here was last read back
 }
 
 type trouble struct{ since, alarmed time.Time }
 
 // NewMemory is an empty one.
 func NewMemory() *Memory {
-	return &Memory{accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
-		finality: map[string]Finality{}, proofs: map[string][]byte{}, captures: finality.NewMemCaptureStore()}
+	return &Memory{found: map[Key]time.Time{}, accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
+		finality: map[string]Finality{}, proofs: map[string][]byte{}, slots: map[string][]byte{}, approvers: map[string]*question{}, wishes: map[Key]wish{}, early: map[Key][]Early{}, missed: map[Key]string{}, captures: finality.NewMemCaptureStore()}
 }
 
 func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }
+
+// LegsOf are the legs of these transactions, oldest first.
+func (m *Memory) LegsOf(_ context.Context, txs []string) (out []Leg, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, l := range m.legs {
+		if slices.Contains(txs, l.TxHash) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
 
 func (m *Memory) AddLeg(_ context.Context, l Leg) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	was, ok := m.states[l.Key]
 	if !ok {
-		m.legs, m.states[l.Key] = append(m.legs, l), State{}
+		m.legs, m.states[l.Key], m.found[l.Key] = append(m.legs, l), State{}, now()
 	} else if i := slices.IndexFunc(m.legs, func(x Leg) bool { return x.Key == l.Key }); unfinished(was.Phase) && l.Operators >= m.legs[i].Operators {
 		m.legs[i] = l
 	}
