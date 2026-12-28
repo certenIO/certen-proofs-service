@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -190,6 +191,28 @@ func TestShown(t *testing.T) {
 		}
 		if got, _, err := n.Main(context.Background(), "acc://a.acme/x", 1, nil); err == nil || got != nil {
 			t.Errorf("%s: Main takes it: %+v", x.body, got)
+		}
+	}
+}
+
+// A header of 64 bytes: nothing of ours is written with one, and none is an intent, though the bytes are in order.
+func TestAHeaderOf64Bytes(t *testing.T) {
+	key := ed25519.NewKeyFromSeed(make([]byte, 32))
+	for name, narrow := range map[string]bool{"acc://a234567890.acme": true, "acc://a2345678901.acme": false} { // with an end the header has 43 bytes and the name
+		_, _, err := Sign(Write{Account: name, Page: "acc://a.acme/book/1", Version: 1, Timestamp: 1, Expire: 1 << 32, Data: []byte("x")}, key)
+		if (err != nil) != narrow {
+			t.Errorf("%d letters: %v", len(name), err)
+		}
+	}
+	for letters, narrow := range map[int]bool{28: false, 29: true, 30: false} {
+		head := field(nil, 1, []byte("acc://"+strings.Repeat("a", letters-6)))
+		head = append(append(head, 2), make([]byte, 32)...)
+		raw := field(field(nil, 1, head), 2, field([]byte{1, 5}, 2, field([]byte{1, 3}, 2, []byte("x"))))
+		if _, _, is, err := open(raw); err != nil || is != narrow || (len(head) == 64) != narrow {
+			t.Fatal(letters, len(head), is, err)
+		}
+		if _, _, err := intent(raw); errors.Is(err, errForm) != narrow {
+			t.Errorf("an intent, %d letters: %v", letters, err)
 		}
 	}
 }
