@@ -142,17 +142,26 @@ func (r *Reader) read(ctx context.Context, is state) (state, error) {
 		if !more {
 			return is, nil
 		}
-		var hash [32]byte
-		var them []shown
-		for h, xs := range by {
-			if operators(xs, func(x shown) string { return x.node.Operator }) >= r.Need {
-				hash, them = h, xs
-			}
-		}
-		if them == nil {
+		of := func(x shown) string { return x.node.Operator }
+		hash, them, found := agreed(by, r.Need, of)
+		if found == 0 {
 			return is, fmt.Errorf("fewer than %d operators show the same entry %d", r.Need, is.Next)
 		}
-		if entry := them[0].list[i]; entry.Data != nil {
+		if found > 1 {
+			return is, fmt.Errorf("the operators show %d different entries %d, and each from as many operators as are wanted", found, is.Next)
+		}
+		entry := them[0].list[i]
+		for _, x := range them { // what one node says that it cannot be opened, another may open: its hash then shows that it is right
+			if x.list[i].Unread == "" {
+				entry = x.list[i]
+				break
+			}
+		}
+		if entry.Entry && entry.Unread != "" {
+			tx := hex.EncodeToString(hash[:])
+			is.Void = append(is.Void[:len(is.Void):len(is.Void)], Void{tx, entry.Unread, time.Now().Unix()})
+			r.Log("ALERT the served list: the entry %s changes nothing: %s", tx, entry.Unread)
+		} else if entry.Data != nil {
 			if !strings.EqualFold(entry.Principal, r.Account) {
 				return is, fmt.Errorf("entry %d is of another account", is.Next)
 			}
@@ -174,16 +183,13 @@ func (r *Reader) read(ctx context.Context, is state) (state, error) {
 					}
 					times[at.Unix()] = append(times[at.Unix()], x)
 				}
-				at := int64(-1)
-				for t, xs := range times {
-					if operators(xs, func(x shown) string { return x.node.Operator }) >= r.Need {
-						at = t
-					}
-				}
-				if at < 0 {
+				at, _, found := agreed(times, r.Need, of)
+				if found == 0 {
 					return is, errors.Join(append(errs, fmt.Errorf("fewer than %d operators give the same time for entry %s", r.Need, tx))...)
 				}
-
+				if found > 1 {
+					return is, errors.Join(append(errs, fmt.Errorf("the operators give %d different times for entry %s, and each from as many operators as are wanted", found, tx))...)
+				}
 				if is.Versions, err = is.Versions.Add(r.Account, raw, uint64(at), tx); err != nil {
 					return is, err
 				}
@@ -193,6 +199,16 @@ func (r *Reader) read(ctx context.Context, is state) (state, error) {
 		}
 		is.Next++
 	}
+}
+
+// agreed gives what so many operators say, and of how many answers that holds: more than one is no answer.
+func agreed[K comparable, T any](by map[K][]T, need int, of func(T) string) (k K, them []T, found int) {
+	for x, xs := range by {
+		if operators(xs, of) >= need {
+			k, them, found = x, xs, found+1
+		}
+	}
+	return k, them, found
 }
 
 // operators counts whose nodes these are: two nodes of one party are one.

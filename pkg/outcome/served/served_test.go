@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 )
 
@@ -320,6 +321,110 @@ func TestReader(t *testing.T) {
 	r.Look(context.Background())
 	if l, v, err := r.List(); len(l) != 0 || len(v) != 0 || err == nil {
 		t.Fatal(numbers(l), v, err)
+	}
+}
+
+// plain makes the last entry one without an end, as wallets write it: a principal and an initiator, no more.
+func (c *mainChain) plain(t *testing.T) int {
+	t.Helper()
+	m := c.records[len(c.records)-1]
+	tx := m["value"].(map[string]any)["message"].(map[string]any)["transaction"].(map[string]any)
+	h := tx["header"].(map[string]any)
+	delete(h, "expire")
+	head := append([]byte{1, byte(len(c.name))}, c.name...)
+	head = append(append(head, 2), unhex(t, h["initiator"].(string))...)
+	hash := derivation.TxHash(head, []byte{1, 5}, derivation.EntryHash([][]byte{unhex(t, tx["body"].(map[string]any)["entry"].(map[string]any)["data"].([]any)[0].(string))}))
+	old := m["entry"].(string)
+	m["entry"] = hex.EncodeToString(hash[:])
+	c.times[m["entry"].(string)] = c.times[old]
+	return len(head)
+}
+
+// The header of a plain entry has 64 bytes when the account's name has 29 letters, as the one of the vectors has.
+func TestAPlainEntry(t *testing.T) {
+	c := cases(t)
+	for name, bytes := range map[string]int{c.Account: 64, c.Account + "s": 65} {
+		acc := newChain(t, name)
+		acc.write(t, []byte(strings.ReplaceAll(string(unhex(t, *c.Entries[c.Versions[0].Entry].Data)), c.Account, name)), c.Versions[0].Begins+100)
+		if got := acc.plain(t); got != bytes {
+			t.Fatal(got)
+		}
+		r := New(Config{Account: name, File: filepath.Join(t.TempDir(), "s.json")}, []accumulate.Node{acc.node(t, "a", nil), acc.node(t, "b", nil)}, 2, t.Logf)
+		r.Look(context.Background())
+		if l, v, err := r.List(); len(l) != 1 || len(v) != 0 || err != nil {
+			t.Errorf("%s: %s %v %v", name, numbers(l), v, err)
+		}
+	}
+}
+
+// An entry of another kind changes nothing, and what comes after it is read. When only one operator says that it is of another kind, the bytes of the other decide.
+func TestAnEntryOfAnotherKind(t *testing.T) {
+	c := cases(t)
+	first, second := unhex(t, *c.Entries[c.Versions[0].Entry].Data), unhex(t, *c.Entries[c.Versions[1].Entry].Data)
+	for body, voids := range map[string]int{`{"type":"writeData","entry":{"type":"factom","data":["aa"]}}`: 1, `{"type":"writeData","entry":{"type":"accumulate","data":["aa"]}}`: 1,
+		`{"type":"writeData","entry":{"type":"doubleHash"}}`: 1, `{"type":"burnCredits"}`: 0} {
+		acc := newChain(t, c.Account)
+		acc.write(t, first, c.Versions[0].Begins+100)
+		acc.write(t, []byte("x"), c.Versions[0].Begins+110)
+		acc.write(t, second, c.Versions[0].Begins+120)
+		at := 2
+		odd := func(_, answer map[string]any) {
+			for _, x := range append([]any{}, answer["records"].([]any)...) {
+				m := x.(map[string]any)
+				if v, ok := m["value"].(map[string]any); ok && m["index"] == at {
+					tx := v["message"].(map[string]any)["transaction"].(map[string]any)
+					v["message"] = map[string]any{"transaction": map[string]any{"header": tx["header"], "body": json.RawMessage(body)}}
+				}
+			}
+		}
+		// the answers are made from the same maps, so each operator gets its own copy
+		node := func(operator string, edit bool) accumulate.Node {
+			raw, _ := json.Marshal(acc.records)
+			mine := &mainChain{acc.name, nil, acc.times}
+			_ = json.Unmarshal(raw, &mine.records)
+			return mine.node(t, operator, func(q, a map[string]any) {
+				if edit && a["records"] != nil {
+					odd(q, a)
+				}
+			})
+		}
+		look := func(nodes ...accumulate.Node) (List, []Void, error) {
+			r := New(Config{Account: c.Account, File: filepath.Join(t.TempDir(), "s.json")}, nodes, 2, t.Logf)
+			r.Look(context.Background())
+			return r.List()
+		}
+		if l, v, err := look(node("a", true), node("b", true)); len(l) != 2 || len(v) != voids || err != nil {
+			t.Errorf("%s: %s %v %v", body, numbers(l), v, err)
+		}
+		at = 1
+		for _, nodes := range [][]accumulate.Node{{node("a", true), node("b", false)}, {node("a", false), node("b", true)}} {
+			if l, v, err := look(nodes...); len(l) != 2 || len(v) != 1 || v[0].Why != "it is no JSON" || err != nil {
+				t.Errorf("%s: one operator hides the first version: %s %v %v", body, numbers(l), v, err)
+			}
+		}
+	}
+}
+
+// With one operator wanted and two that show different things, neither is believed.
+func TestTwoAnswersAreNone(t *testing.T) {
+	c := cases(t)
+	first := unhex(t, *c.Entries[c.Versions[0].Entry].Data)
+	x, y := newChain(t, c.Account), newChain(t, c.Account)
+	x.write(t, first, c.Versions[0].Begins+100)
+	y.write(t, []byte("forged"), c.Versions[0].Begins+100)
+	late := x.node(t, "b", func(_, answer map[string]any) {
+		if r, ok := answer["receipt"].(map[string]any); ok {
+			r["localBlockTime"] = time.Unix(int64(c.Versions[0].Begins)+101, 0).UTC()
+		}
+	})
+	for i := range 20 {
+		for name, other := range map[string]accumulate.Node{"entry": y.node(t, "b", nil), "time": late} {
+			r := New(Config{Account: c.Account, File: filepath.Join(t.TempDir(), "s.json")}, []accumulate.Node{x.node(t, "a", nil), other}, 1, func(string, ...any) {})
+			r.Look(context.Background())
+			if l, v, err := r.List(); len(l) != 0 || len(v) != 0 || err == nil {
+				t.Fatalf("%s, %d: %s %v %v", name, i, numbers(l), v, err)
+			}
+		}
 	}
 }
 

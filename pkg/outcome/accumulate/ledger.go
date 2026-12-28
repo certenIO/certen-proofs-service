@@ -24,8 +24,15 @@ type Written struct {
 	// in Hash. Without that the node may have left out who signed.
 	Signatures []Signature
 	Shown      bool
-	narrow     bool
+	// Unread is why the transaction could not be opened: it is of a kind that is not known here. Its hash is then only what the node says. Entry says that it is a WriteData all the same. Only Shown
+	// gives such a one.
+	Unread string
+	Entry  bool
+	narrow bool
 }
+
+// errKind: a transaction that is not known here in its kind. Without an answer to what it is, a scan has a hole.
+var errKind = errors.New("a transaction of a kind that is not known here")
 
 // Signature is an ed25519 signature that holds.
 type Signature struct {
@@ -39,12 +46,12 @@ type Signature struct {
 // A header of 64 bytes could be two hashes of the chain's own tree, so that a node might show fewer entries than there are. Such a transaction is
 // refused, but for those in pinned, at which a person has looked.
 func (n Node) Main(ctx context.Context, account string, from uint64, pinned map[[32]byte]bool) (list []Written, at time.Time, err error) {
-	return n.main(ctx, account, from, func(hash [32]byte) bool { return pinned[hash] })
+	return n.main(ctx, account, from, false, func(hash [32]byte) bool { return pinned[hash] })
 }
 
-// Shown is Main without the refusal of a header of 64 bytes: for a reader who believes only what several operators show in the same place.
+// Shown is Main without the refusal of a header of 64 bytes and of a kind that is not known: for a reader who believes only what several operators show in the same place.
 func (n Node) Shown(ctx context.Context, account string, from uint64) ([]Written, error) {
-	list, _, err := n.main(ctx, account, from, func([32]byte) bool { return true })
+	list, _, err := n.main(ctx, account, from, true, func([32]byte) bool { return true })
 	return list, err
 }
 
@@ -57,7 +64,7 @@ func (n Node) Executed(ctx context.Context, account string, txHash [32]byte) (ti
 	return at, err
 }
 
-func (n Node) main(ctx context.Context, account string, from uint64, pinned func([32]byte) bool) (list []Written, at time.Time, err error) {
+func (n Node) main(ctx context.Context, account string, from uint64, unknown bool, pinned func([32]byte) bool) (list []Written, at time.Time, err error) {
 	page := func(count int, expand bool) (records []json.RawMessage, total uint64, at time.Time, err error) {
 		var a struct {
 			Records       []json.RawMessage
@@ -83,6 +90,9 @@ func (n Node) main(ctx context.Context, account string, from uint64, pinned func
 		}
 		for _, raw := range records {
 			x, err := written(raw, from+uint64(len(list)))
+			if unknown && x.Unread != "" && errors.Is(err, errKind) {
+				err = nil
+			}
 			if err == nil && x.narrow && !pinned(x.Hash) {
 				err = fmt.Errorf("the header of transaction %x has 64 bytes, so it could be a pair of hashes, and nobody has pinned it", x.Hash)
 			}
@@ -125,6 +135,11 @@ func written(raw json.RawMessage, index uint64) (Written, error) {
 		return Written{}, errors.New("it has another place in the answer")
 	}
 	x, initiator, err := identify(r.Value.Message.Transaction)
+	if errors.Is(err, errKind) {
+		if h, bad := hex.DecodeString(r.Entry); bad == nil && len(h) == 32 {
+			return Written{Hash: [32]byte(h), Principal: x.Principal, Entry: x.Entry, Unread: err.Error()}, err
+		}
+	}
 	if err != nil {
 		return Written{}, err
 	}
@@ -155,7 +170,11 @@ func identify(raw json.RawMessage) (x Written, initiator [32]byte, err error) {
 	var t struct {
 		Header header `json:"header"`
 		Body   struct {
-			Type        string   `json:"type"`
+			Type  string `json:"type"`
+			Entry struct {
+				Type string   `json:"type"`
+				Data []string `json:"data"`
+			} `json:"entry"`
 			URL         string   `json:"url"`
 			Authorities []string `json:"authorities"`
 			Operations  []struct {
@@ -174,12 +193,16 @@ func identify(raw json.RawMessage) (x Written, initiator [32]byte, err error) {
 	copy(initiator[:], i)
 	x.Principal = t.Header.Principal
 	if t.Body.Type == "writeData" {
+		x.Entry = true
+		if e := t.Body.Entry; e.Type != "doubleHash" || len(e.Data) == 0 {
+			return x, initiator, fmt.Errorf("%w: a write of %d items of the type %.40q", errKind, len(e.Data), e.Type)
+		}
 		all, err := encode(raw)
 		if err != nil {
 			return x, initiator, err
 		}
-		in, items, err := open(all)
-		x.Hash, x.Data = in.TxHash, items
+		in, items, narrow, err := open(all)
+		x.Hash, x.Data, x.narrow = in.TxHash, items, narrow
 		return x, initiator, err
 	}
 	head, err := t.Header.bytes()
@@ -199,12 +222,12 @@ func identify(raw json.RawMessage) (x Written, initiator [32]byte, err error) {
 		for _, o := range t.Body.Operations {
 			kind := map[string]byte{"enable": 1, "disable": 2, "addAuthority": 3, "removeAuthority": 4}[o.Type]
 			if kind == 0 {
-				return x, initiator, fmt.Errorf("a change of authorities that is not known here: %.40q", o.Type)
+				return x, initiator, fmt.Errorf("%w: a change of authorities %.40q", errKind, o.Type)
 			}
 			body = field(body, 2, field([]byte{1, kind}, 2, []byte(o.Authority)))
 		}
 	default:
-		return x, initiator, fmt.Errorf("a transaction of a kind that is not known here: %.40q", t.Body.Type)
+		return x, initiator, fmt.Errorf("%w: %.40q", errKind, t.Body.Type)
 	}
 	h, b := sha256.Sum256(head), sha256.Sum256(body)
 	x.Hash = sha256.Sum256(append(h[:], b[:]...))
@@ -271,6 +294,9 @@ func Sign(w Write, key ed25519.PrivateKey) (envelope []byte, hash [32]byte, err 
 		return nil, hash, err
 	}
 	x, _, err := identify(raw)
+	if err == nil && x.narrow {
+		err = errForm // whoever scans the account would stop at it
+	}
 	if err != nil {
 		return nil, hash, err
 	}
