@@ -17,6 +17,7 @@ type indexLeg struct {
 
 type intent struct {
 	principal string
+	approvers [][]byte // field 7 of the header, each entry as it stands
 	hash      word
 	entryHash word
 	items     [][]byte
@@ -72,39 +73,42 @@ func (r *varReader) field(n uint64) {
 	}
 }
 
-func parseTransactionHeader(b []byte) (principal string, ok bool) {
+func parseTransactionHeader(b []byte) (principal string, approvers [][]byte, ok bool) {
 	if len(b) == 64 {
-		return "", false
+		return "", nil, false
 	}
 	r := &varReader{b: b}
 	last := uint64(0)
 	for len(r.b) > 0 && !r.bad {
 		n := r.uv()
 		if r.bad || n < 1 || n > 8 || n < last || (n == last && n != 7) {
-			return "", false
+			return "", nil, false
 		}
 		last = n
 		if n == 2 {
 			w := r.take(32)
 			if r.bad || isZero(word(w)) {
-				return "", false
+				return "", nil, false
 			}
 			continue
 		}
 		v := r.lv()
 		if r.bad || len(v) == 0 {
-			return "", false
+			return "", nil, false
+		}
+		if n == 7 {
+			approvers = append(approvers, v)
 		}
 		if n == 1 {
 			principal = string(v)
 			for _, x := range v {
 				if x >= 0x80 {
-					return "", false
+					return "", nil, false
 				}
 			}
 		}
 	}
-	return principal, !r.bad && principal != ""
+	return principal, approvers, !r.bad && principal != ""
 }
 
 func parseIntent(raw []byte) (*intent, error) {
@@ -119,7 +123,7 @@ func parseIntent(raw []byte) (*intent, error) {
 	}
 	in := &intent{}
 	var ok bool
-	if in.principal, ok = parseTransactionHeader(head); !ok {
+	if in.principal, in.approvers, ok = parseTransactionHeader(head); !ok {
 		return nil, bad
 	}
 	r = &varReader{b: body}
