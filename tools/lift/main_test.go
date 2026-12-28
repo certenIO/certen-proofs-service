@@ -66,3 +66,31 @@ func TestALiftDoesNotCopyTheValidatorCatalog(t *testing.T) {
 		t.Fatalf("a lift took %v, want only iv:db/runner.go and the file that was not changed here", got)
 	}
 }
+
+// The row of a file that was changed here is made by no lift, so a lift checks that it names the true source.
+func TestTheSourceOfAChangedFile(t *testing.T) {
+	src := t.TempDir()
+	const p = "pkg/finality/basefinal/live.go"
+	if err := os.MkdirAll(filepath.Join(src, "pkg/finality/basefinal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, p), []byte("package basefinal\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	good := liftcheck.Row{Path: p, Kind: liftcheck.Different, Repo: "iv", Source: p, Commit: commits["iv"], SourceSHA256: liftcheck.Sum([]byte("package basefinal\n")), SHA256: strings.Repeat("a", 64)}
+	for name, x := range map[string]struct {
+		change func(*liftcheck.Row)
+		ok     bool
+	}{
+		"as it is":       {func(*liftcheck.Row) {}, true},
+		"another hash":   {func(r *liftcheck.Row) { r.SourceSHA256 = strings.Repeat("b", 64) }, false},
+		"another commit": {func(r *liftcheck.Row) { r.Commit = strings.Repeat("c", 40) }, false},
+		"another path":   {func(r *liftcheck.Row) { r.Source = "pkg/other.go" }, false},
+	} {
+		r := good
+		x.change(&r)
+		if err := changedFrom(map[string]string{"iv": src}, liftcheck.Format([]liftcheck.Row{r})); (err == nil) != x.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
