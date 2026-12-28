@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/certen/proofs-service/pkg/outcome/authority"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/lights"
@@ -31,6 +32,8 @@ type path struct {
 	headers  map[uint64]rules.Header // what the light client's events say
 	proof    types.Log               // the first IntentProven, whose words the anchor's record holds
 	time     uint64                  // of the header under which the leg was proven
+	chainID  string                  // of the partition's consensus
+	heads    []authority.Head        // under which the accounts of the approvers may be taken, the newest first
 }
 
 // checkRecord says whether the anchor's record of the leg at W holds what its first proof said (zkev/1, rule 17 of a leg that did not run). Later
@@ -248,6 +251,14 @@ func (p *pass) proven(ctx context.Context, a *evidence.Authorization, row releas
 	}
 	if t := x.time; t != p.rule.Time {
 		return nil, held("providers_disagree", "the light client has time %d for the leg's header, Accumulate's nodes said %d", t, p.rule.Time)
+	}
+	x.chainID = lc.ChainID
+	// A node serves past state only for a while: the newest header that the light client has is tried first, then the one of the statement.
+	if head, onward, err := rules.Onward(lc, events, x.named); err == nil {
+		x.heads = append(x.heads, authority.Head{Height: head.Height, Hash: common.HexToHash(head.Hash), Steps: onward})
+	}
+	if h, ok := x.headers[x.named[0]]; ok && (len(x.heads) == 0 || x.heads[0].Height != h.Height) {
+		x.heads = append(x.heads, authority.Head{Height: h.Height, Hash: common.HexToHash(h.Hash)})
 	}
 	a.Steps = &x.steps
 	return &x, x.wraps()

@@ -456,3 +456,36 @@ func isHex(s string) bool {
 	raw, err := hex.DecodeString(strings.TrimPrefix(s, "0x"))
 	return err == nil && s == "0x"+hex.EncodeToString(raw)
 }
+
+// Onward gives the newest header that the light client has by these events, and the steps to it from the last one that the paths of StepsOf reach
+// for these heights: none when they reach it already.
+func Onward(lc LightClient, events []HeaderEvent, named []uint64) (Header, []Step, error) {
+	var updates []Step
+	place := map[uint64]int{lc.Checkpoint.Height: 0}
+	back := map[uint64]HeaderEvent{}
+	head := lc.Checkpoint
+	for _, e := range events {
+		if e.Backfill {
+			back[e.To.Height] = e
+			continue
+		}
+		if e.To.Height <= head.Height {
+			return Header{}, nil, ErrFacts
+		}
+		updates = append(updates, lc.step(e, head.Height))
+		head = e.To
+		place[head.Height] = len(updates)
+	}
+	last := 0
+	for _, h := range named {
+		for e, ok := back[h]; ok; e, ok = back[h] {
+			h = e.From
+		}
+		n, ok := place[h]
+		if !ok {
+			return Header{}, nil, ErrFacts
+		}
+		last = max(last, n)
+	}
+	return head, append([]Step{}, updates[last:]...), nil
+}

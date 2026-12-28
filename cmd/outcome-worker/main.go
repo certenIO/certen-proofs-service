@@ -45,6 +45,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/accwrite"
+	"github.com/certen/proofs-service/pkg/outcome/authority"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/effects"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
@@ -895,6 +896,9 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 		Build: fmt.Sprintf("%s, releases %s, verifier %s", build(), evidence.Hash(raw), verifier), // the release list judges as well
 		Payload: func(ctx context.Context, txHash [32]byte) ([]byte, error) {
 			return accumulate.Transaction(ctx, c.Accumulate, txHash)
+		},
+		Capture: func(ctx context.Context, want authority.Want, heads []authority.Head) ([]byte, error) {
+			return authority.Capture(ctx, approverNodes(c.Accumulate), want, heads)
 		}}
 	read := release.Parse
 	switch c.DraftEffects {
@@ -1063,4 +1067,12 @@ func one(ctx context.Context, w *worker.Worker, l store.Leg, dir string, out io.
 	}
 	fmt.Fprintf(out, "%s: %d files in %s\n", was.Status, len(files), dir)
 	return nil
+}
+
+// approverNodes are the Accumulate nodes as who approved a leg is read from them.
+func approverNodes(nodes []accumulate.Node) (out []authority.Node) {
+	for _, n := range nodes {
+		out = append(out, authority.Node{Name: n.Operator, Query: n.Query, Commit: n.CommitAnswer})
+	}
+	return out
 }

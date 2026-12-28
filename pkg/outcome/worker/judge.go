@@ -21,6 +21,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/ethproof"
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/authority"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/lights"
@@ -103,6 +104,8 @@ type Worker struct {
 	DraftEffects bool
 	// Payload gives the bytes of a transaction on Accumulate, where the salt of a CONTROL stands.
 	Payload func(ctx context.Context, txHash [32]byte) ([]byte, error)
+	// Capture makes the addition that shows who approved a leg (authority.Capture over the Accumulate nodes). nil: files name no approver.
+	Capture func(ctx context.Context, want authority.Want, heads []authority.Head) ([]byte, error)
 	// Operators is how many operators' Accumulate nodes must have given a leg. One with fewer is left alone, and an operator hears of it.
 	Operators int
 	// Build names the versions of this worker and of the verifier behind the gate. What the gate has refused waits for another one.
@@ -644,6 +647,9 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 				return held("awaiting_committee", "no certificate covers block %d yet", h.Number)
 			}
 		}
+	}
+	if way != nil {
+		p.files.authority = p.whoApproved(ctx, name, kernel.PrincipalURL, way)
 	}
 	file, err := p.bundle(raw, way)
 	if err != nil {

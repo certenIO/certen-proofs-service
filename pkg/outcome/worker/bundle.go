@@ -17,6 +17,7 @@ type files struct {
 	epochs         []string           // the CONTROLs that the core and the state name
 	hops           []hop
 	records, state []byte
+	authority      []byte // who approved; nil when it could not be taken
 }
 
 type receipt struct {
@@ -46,7 +47,7 @@ func (p *pass) bundle(core []byte, way *path) ([]byte, error) {
 	for _, h := range slices.CompactFunc(p.files.hops, func(a, b hop) bool { return bytes.Equal(a.raw, b.raw) }) {
 		out.Additions = append(out.Additions, h.raw)
 	}
-	for _, raw := range [][]byte{p.files.records, p.files.state} {
+	for _, raw := range [][]byte{p.files.records, p.files.state, p.files.authority} {
 		if raw != nil {
 			out.Additions = append(out.Additions, raw)
 		}

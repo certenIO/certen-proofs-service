@@ -155,3 +155,27 @@ func (n Node) CometOnNetwork(ctx context.Context) error {
 	}
 	return nil
 }
+
+// Query is one query of the API, as the node answers it. It is not believed: whoever takes it checks what it rests on.
+func (n Node) Query(ctx context.Context, scope string, query map[string]any) (out json.RawMessage, err error) {
+	err = n.query(ctx, scope, query, &out)
+	return out, err
+}
+
+// CommitAnswer is the /commit of a height, whole, from the first consensus node that gives one.
+func (n Node) CommitAnswer(ctx context.Context, height uint64) ([]byte, error) {
+	var errs []error
+	for _, url := range n.Comet {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/commit?height=%d", strings.TrimRight(url, "/"), height), nil)
+		if err != nil {
+			return nil, ethrpc.RedactError(err)
+		}
+		var out json.RawMessage
+		if err := call(req, &out); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		return json.Marshal(map[string]any{"result": out})
+	}
+	return nil, errors.Join(errors.New("no consensus node gave the header"), errors.Join(errs...))
+}
