@@ -122,7 +122,7 @@ func TestWhatCountsForTheRate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	all, asked := Counting(ctx)
+	all, asked := Counting(ctx, 0)
 	if batch(all, 5); left(1) != burst-6 || asked.Load() != 4 { // the list itself is counted when it goes out
 		t.Fatalf("%d are left after a list of 5", left(1))
 	}
@@ -135,6 +135,34 @@ func TestWhatCountsForTheRate(t *testing.T) {
 	}
 	if left(0) != burst-5 || left(1) != burst-5 {
 		t.Fatalf("%d and %d are left after 5 headers", left(0), left(1))
+	}
+}
+
+// A context that allows no more questions asks no further node, says so, and takes nothing off the rate for the ones that were not sent.
+func TestNoMoreThanAreAllowed(t *testing.T) {
+	t.Parallel()
+	for most, sent := range map[int]int{0: 5, 3: 3} {
+		for _, rate := range []float64{0, 10} {
+			nodes := []*counter{{}, {}, {}, {}, {}}
+			c, _ := counted(t, nodes...)
+			if rate > 0 {
+				if err := c.Rate(rate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, asked := Counting(context.Background(), most)
+			_, err := anyOf(ctx, c, "x", func(ctx context.Context, r *rpc.Client) (string, error) {
+				var s string
+				return s, errors.Join(r.CallContext(ctx, &s, "eth_x"), errors.New("it does not fit"))
+			}, nil)
+			total := 0
+			for _, n := range nodes {
+				total += n.count()
+			}
+			if err == nil || errors.Is(err, ErrSpent) != (most > 0) || total != sent || int(asked.Load()) != sent {
+				t.Errorf("%d allowed at a rate of %v: %d are sent and %d counted, want %d: %v", most, rate, total, asked.Load(), sent, err)
+			}
+		}
 	}
 }
 
