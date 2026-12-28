@@ -54,6 +54,7 @@ type looks struct {
 	large bool                // what is owed was sent for a proof that no glance can take
 	small bool                // a leg waits that a glance can take
 	debt  bool                // the next look is a glance
+	more  int                 // what a look costs beyond perLook, for the many accounts that wait
 	tips  map[int]common.Hash // by node, the newest block up to which nothing is left to do
 	legs  map[store.Key]bool  // for which that is so
 	time  uint64              // of the newest block that was seen
@@ -120,7 +121,8 @@ func (m *looks) pay(share float64, now time.Time) time.Duration {
 		m.left = min(credit, m.left+now.Sub(m.since).Seconds()*share)
 	}
 	m.left, m.since = m.left-float64(m.asked), now
-	between := float64(paidBetween)
+	// With many accounts a look sends so much more: else each one would be a new debt, and the glances would never end.
+	between := float64(paidBetween + m.more)
 	if m.debt { // this was a glance, and one that has sent more than it should is paid like the others: what is owed gets less with each
 		between = max(between, float64(m.asked+paidBetween-mostGlanced))
 	}
@@ -167,6 +169,7 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 		}
 	}
 	more := chain.LookTakes(len(kernels)) - perLook
+	m.more = more
 	most := 0
 	if m.debt {
 		most = mostGlanced + more
