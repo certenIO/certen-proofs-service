@@ -137,7 +137,7 @@ func TestNothingTheWorkerIsMadeOfNeedsAValidator(t *testing.T) {
 	}
 }
 
-// anotherRepository says that a folder directly under the root holds the Go module of another repository: CI checks certen-validator out there (schema.yml).
+// anotherRepository says that a folder directly under the root holds the Go module of another repository, as a checkout that somebody has there for a comparison.
 // The other modules of this repository (the simulator's tests, the genesis tool) are read like everything else in it.
 func anotherRepository(root, dir string) bool {
 	rel, err := filepath.Rel(root, dir)

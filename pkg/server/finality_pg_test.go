@@ -19,7 +19,7 @@ import (
 	"github.com/certen/proofs-service/pkg/database"
 )
 
-// End to end over the real repository and the validators' real DDL (the migration copies under pkg/database/testdata/validator,
+// End to end over the real repository and the real DDL (migrations 00027 and 00028 of lift/db/migrations,
 // pointed at a private schema of CERTEN_PG_SCRATCH_DB): GET /v2 serves the finality member the stored rows compose to, and GET
 // /finality summarises the same rows. Opt-in by build tag; fails, not skips, when the database is not named.
 func TestFinalityEndToEndOverTheValidatorsTables(t *testing.T) {
@@ -57,7 +57,7 @@ func TestFinalityEndToEndOverTheValidatorsTables(t *testing.T) {
 			record text NOT NULL, recorded_at timestamp with time zone DEFAULT now() NOT NULL)`,
 	}
 	for _, name := range []string{"00027_proof_finality_addenda.sql", "00028_proof_finality_status_capture.sql"} {
-		b, err := os.ReadFile(filepath.Join("..", "database", "testdata", "validator", name))
+		b, err := os.ReadFile(filepath.Join("..", "..", "lift", "db", "migrations", name))
 		if err != nil {
 			t.Fatal(err)
 		}

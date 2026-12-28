@@ -2,201 +2,134 @@ package main
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
 	schema "github.com/certen/proofs-service/lift/db"
 )
 
-// catalogFile is one migration: its file name (version and slug, which fix the order) and the SHA-256 of its bytes.
-type catalogFile struct{ Name, SHA256 string }
+// This repository owns the schema, and there is no second copy that anything here reads (T-283): the validators, which held one, are switched off since 2026-12-26.
 
-func readCatalogDir(dir string) ([]catalogFile, error) {
-	names, err := filepath.Glob(filepath.Join(dir, "*.sql"))
+// The binary holds the files of the catalog, each of them, byte for byte and in their order.
+func TestTheBinaryHoldsTheWholeCatalog(t *testing.T) {
+	names, err := filepath.Glob("../../lift/db/migrations/*.sql")
 	if err != nil {
-		return nil, err
+		t.Fatal(err)
 	}
 	sort.Strings(names)
-	var out []catalogFile
-	for _, n := range names {
-		b, err := os.ReadFile(n)
-		if err != nil {
-			return nil, err
-		}
-		sum := sha256.Sum256(b)
-		out = append(out, catalogFile{filepath.Base(n), hex.EncodeToString(sum[:])})
-	}
-	return out, nil
-}
-
-// compareCopy returns every way a copy of the catalog differs from this one, the owner's. The copy may be behind (the
-// owner applies a migration first); it may not hold a file the owner lacks, nor differ in a name, an order or a byte.
-func compareCopy(owner, copy []catalogFile) []string {
-	if len(owner) == 0 || len(copy) == 0 {
-		return []string{fmt.Sprintf("empty catalog: %d at the owner, %d in the copy", len(owner), len(copy))}
-	}
-	var bad []string
-	for i, c := range copy {
-		if i >= len(owner) {
-			bad = append(bad, fmt.Sprintf("%s is only in the copy: its holder would demand a schema the owner never applies", c.Name))
-			continue
-		}
-		if c.Name != owner[i].Name {
-			bad = append(bad, fmt.Sprintf("position %d: %s at the owner, %s in the copy", i, owner[i].Name, c.Name))
-			continue
-		}
-		if c.SHA256 != owner[i].SHA256 {
-			bad = append(bad, fmt.Sprintf("%s: SHA-256 %s at the owner, %s in the copy", c.Name, owner[i].SHA256, c.SHA256))
-		}
-	}
-	return bad
-}
-
-// ValidatorEnv names a checkout of certen-validator, whose db/migrations is a copy of this catalog that its verify-only
-// start checks against.
-const ValidatorEnv = "CERTEN_VALIDATOR_DIR"
-
-// The validator's copy of the catalog is this one, file for file, byte for byte, in the same order.
-func TestTheValidatorCatalogIsACopyOfThisOne(t *testing.T) {
-	dir := strings.TrimSpace(os.Getenv(ValidatorEnv))
-	if dir == "" {
-		t.Fatalf("%s is required: it names a checkout of certen-validator, whose catalog copy is checked here (a skipped gate is not a green gate)", ValidatorEnv)
-	}
-	owner, err := readCatalogDir("../../lift/db/migrations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cp, err := readCatalogDir(filepath.Join(dir, "db", "migrations"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, b := range compareCopy(owner, cp) {
-		t.Error(b)
-	}
 	embedded, err := schema.Migrations()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(embedded) != len(owner) {
-		t.Fatalf("the binary embeds %d migrations, the directory holds %d", len(embedded), len(owner))
+	if len(names) == 0 || len(embedded) != len(names) {
+		t.Fatalf("the binary embeds %d migrations, the directory holds %d", len(embedded), len(names))
 	}
 	for i, m := range embedded {
-		if m.Name != owner[i].Name || hex.EncodeToString(m.SHA256[:]) != owner[i].SHA256 {
-			t.Errorf("embedded %s differs from the file %s", m.Name, owner[i].Name)
+		b, err := os.ReadFile(names[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Name != filepath.Base(names[i]) || m.SHA256 != sha256.Sum256(b) {
+			t.Errorf("embedded %s differs from the file %s", m.Name, names[i])
 		}
 	}
-	// T-44: a copy that holds every migration holds this catalog's fingerprints too, one per reviewed PostgreSQL major and
-	// the baseline, file for file and byte for byte.
-	if len(cp) == len(owner) {
-		for _, b := range compareCopyFingerprints("../../lift/db", filepath.Join(dir, "db")) {
-			t.Error(b)
-		}
-	}
-	t.Logf("the validator's %d migrations equal the first %d of the owner's %d", len(cp), len(cp), len(owner))
 }
 
-// compareCopyFingerprints returns every way the *.fingerprint files of a copy's catalog directory differ from the owner's:
-// a name on one side only, a different byte, or none at all.
-func compareCopyFingerprints(ownerDir, copyDir string) []string {
-	read := func(dir string) (map[string]string, error) {
-		names, err := filepath.Glob(filepath.Join(dir, "*.fingerprint"))
-		out := map[string]string{}
-		for _, n := range names {
-			b, rerr := os.ReadFile(n)
-			if rerr != nil {
-				return nil, rerr
+// theOldCopy are the ways in which a file can lead to the validators' copy of the catalog: its path, the variable that named a checkout of it, the folder of the copies that were taken from it, and
+// a workflow that checks that repository out.
+var theOldCopy = regexp.MustCompile(`CERTEN_VALIDATOR_DIR|(certen-|independant[-_])validator['"]?[/\\ ,]+['"]?db[/\\]|testdata[/\\", ]+validator\b|repository:\s*['"]?certenIO/certen-validator`)
+
+// pinsJob may check the validators' repository out: it compares the finality pins there with the published ones, and reads nothing of the schema.
+const pinsJob = ".github/workflows/lifted-scripts.yml"
+
+// readersOfTheOldCopy gives each line below root that leads to the validators' copy.
+func readersOfTheOldCopy(t *testing.T, root string) (files int, found []string) {
+	t.Helper()
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if n := d.Name(); n == ".git" || n == "node_modules" || rel == "pkg/database/testdata/validator" {
+				if n == "validator" {
+					found = append(found, rel+": a copy of the validators' migrations")
+				}
+				return filepath.SkipDir
 			}
-			sum := sha256.Sum256(b)
-			out[filepath.Base(n)] = hex.EncodeToString(sum[:])
+			return nil
 		}
-		return out, err
-	}
-	owner, err := read(ownerDir)
+		// this file has the words in it, and lift/PROVENANCE.tsv says where each lifted file came from
+		if rel == "cmd/schemamigrate/owner_test.go" || rel == "lift/PROVENANCE.tsv" {
+			return nil
+		}
+		switch filepath.Ext(rel) {
+		case ".go", ".yml", ".yaml", ".sh", ".mjs", ".js", ".ts", ".py", ".md", "":
+		default:
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		files++
+		for i, line := range strings.Split(string(b), "\n") {
+			if theOldCopy.MatchString(line) && !(rel == pinsJob && strings.Contains(line, "repository:") && strings.Contains(line, "path: validator")) {
+				found = append(found, rel+":"+strconv.Itoa(i+1)+": "+strings.TrimSpace(line))
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		return []string{err.Error()}
+		t.Fatal(err)
 	}
-	cp, err := read(copyDir)
-	if err != nil {
-		return []string{err.Error()}
-	}
-	if len(owner) == 0 || len(cp) == 0 {
-		return []string{fmt.Sprintf("no fingerprint files: %d at the owner, %d in the copy", len(owner), len(cp))}
-	}
-	var bad []string
-	for n, sum := range owner {
-		if c, ok := cp[n]; !ok {
-			bad = append(bad, fmt.Sprintf("fingerprint %s is missing from the copy", n))
-		} else if c != sum {
-			bad = append(bad, fmt.Sprintf("fingerprint %s: SHA-256 %s at the owner, %s in the copy", n, sum, c))
-		}
-	}
-	for n := range cp {
-		if _, ok := owner[n]; !ok {
-			bad = append(bad, fmt.Sprintf("fingerprint %s is only in the copy", n))
-		}
-	}
-	sort.Strings(bad)
-	return bad
+	return files, found
 }
 
-func TestCopyFingerprintComparisonReportsEachDrift(t *testing.T) {
-	files := map[string]string{"schema.fingerprint": "aa\n", "schema.pg16.fingerprint": "bb\n", "baseline.fingerprint": "cc\n"}
-	write := func(t *testing.T, f map[string]string) string {
+func TestNobodyReadsTheValidatorsCopyOfTheCatalog(t *testing.T) {
+	files, found := readersOfTheOldCopy(t, "../..")
+	for _, f := range found {
+		t.Error(f)
+	}
+	if files < 500 {
+		t.Fatalf("only %d files read", files)
+	}
+}
+
+func TestAReaderOfTheOldCopyIsSeen(t *testing.T) {
+	for name, c := range map[string]struct {
+		file, text string
+		seen       bool
+	}{
+		"a checkout in a workflow":    {".github/workflows/x.yml", "        with:\n          repository: certenIO/certen-validator\n", true},
+		"the variable":                {"cmd/x/x_test.go", `os.Getenv("CERTEN_VALIDATOR_DIR")`, true},
+		"the path":                    {"x.sh", "cmp a certen-validator/db/migrations/00027.sql", true},
+		"the path in parts":           {"x.go", `filepath.Join("..", "testdata", "validator", name)`, true},
+		"the schema in the pins' job": {pinsJob, "cat certen-validator/db/migrations/00027.sql", true},
+		"a second checkout there":     {pinsJob, "        with: { repository: certenIO/certen-validator, path: other }", true},
+		"the pins' own checkout":      {pinsJob, "        with: { repository: certenIO/certen-validator, ref: main, path: validator }", false},
+		"the catalog of this one":     {"x.go", `os.ReadFile("../../lift/db/migrations/00027.sql")`, false},
+	} {
 		dir := t.TempDir()
-		for n, b := range f {
-			if err := os.WriteFile(filepath.Join(dir, n), []byte(b), 0o644); err != nil {
-				t.Fatal(err)
-			}
+		p := filepath.Join(dir, filepath.FromSlash(c.file))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		return dir
-	}
-	owner := write(t, files)
-	if bad := compareCopyFingerprints(owner, write(t, files)); len(bad) != 0 {
-		t.Fatalf("equal fingerprints were reported: %v", bad)
-	}
-	for name, tc := range map[string]struct {
-		change func(map[string]string)
-		want   string
-	}{
-		"a changed byte":         {func(f map[string]string) { f["schema.pg16.fingerprint"] = "bX\n" }, "SHA-256"},
-		"a major missing":        {func(f map[string]string) { delete(f, "schema.pg16.fingerprint") }, "missing from the copy"},
-		"a major only in a copy": {func(f map[string]string) { f["schema.pg17.fingerprint"] = "dd\n" }, "only in the copy"},
-		"no fingerprints at all": {func(f map[string]string) { clear(f) }, "no fingerprint files"},
-	} {
-		f := map[string]string{}
-		for n, b := range files {
-			f[n] = b
+		if err := os.WriteFile(p, []byte(c.text), 0o644); err != nil {
+			t.Fatal(err)
 		}
-		tc.change(f)
-		if bad := strings.Join(compareCopyFingerprints(owner, write(t, f)), "\n"); !strings.Contains(bad, tc.want) {
-			t.Errorf("%s: got %q, want a report containing %q", name, bad, tc.want)
-		}
-	}
-}
-
-func TestCatalogCopyComparisonReportsEachDrift(t *testing.T) {
-	owner := []catalogFile{{"00000_a.sql", "aa"}, {"00001_b.sql", "bb"}, {"00002_c.sql", "cc"}}
-	if bad := compareCopy(owner, owner[:2]); len(bad) != 0 {
-		t.Fatalf("a copy behind the owner was refused: %v", bad)
-	}
-	for name, tc := range map[string]struct {
-		copy []catalogFile
-		want string
-	}{
-		"a changed byte":               {[]catalogFile{{"00000_a.sql", "aa"}, {"00001_b.sql", "bX"}}, "SHA-256"},
-		"a migration only in the copy": {append(append([]catalogFile{}, owner...), catalogFile{"00003_d.sql", "dd"}), "only in the copy"},
-		"a renamed migration":          {[]catalogFile{{"00000_a.sql", "aa"}, {"00001_x.sql", "bb"}}, "position 1"},
-		"a swapped order":              {[]catalogFile{{"00001_b.sql", "bb"}, {"00000_a.sql", "aa"}}, "position 0"},
-		"an empty copy":                {nil, "empty catalog"},
-	} {
-		bad := compareCopy(owner, tc.copy)
-		if len(bad) == 0 || !strings.Contains(strings.Join(bad, "\n"), tc.want) {
-			t.Errorf("%s: got %v, want a report containing %q", name, bad, tc.want)
+		if _, found := readersOfTheOldCopy(t, dir); (len(found) > 0) != c.seen {
+			t.Errorf("%s: %v", name, found)
 		}
 	}
 }

@@ -224,12 +224,12 @@ install -m 644 monitoring/prometheus/targets/block-proof-monitor.yml.example mon
 
 This repository owns the shared schema of `certen_proofs` (VR C14 WP3). Its one migration stream is
 `lift/db/migrations`, applied by `cmd/schemamigrate` (the `schema-migrate` one-shot in `docker-compose.yml`) before
-the API and before the validators roll. `certen-validator` keeps a byte-identical copy in `db/migrations` and only
-verifies it; `cmd/schemamigrate/owner_test.go` (with `CERTEN_VALIDATOR_DIR`) fails when the copy differs.
-`lift/db/OWNERS.tsv` names, for every table, its owner after the validators retire or the label `archive`.
+the API. The validators had a copy of it; they are switched off since 2026-12-26, and nothing here reads that copy
+(`cmd/schemamigrate/owner_test.go`).
+`lift/db/OWNERS.tsv` names, for every table, its owner now that the validators are retired, or the label `archive`.
 A new migration: add the file and its `owned` row in `lift/PROVENANCE.tsv`, update the approved fingerprint of each reviewed
 PostgreSQL major (`lift/db/schema.fingerprint` for 15, `lift/db/schema.pg16.fingerprint` for 16; any other major is refused by name),
-deploy and run schemamigrate, then copy the file to the validator. At startup the API service checks `certen_schema_history` for every migration in
+deploy and run schemamigrate. At startup the API service checks `certen_schema_history` for every migration in
 `database.RequiredSchema`, by version and SHA-256, and exits if any is missing or different.
 
 Messages to the gateway. `tools/gateway-replay/run.sh`, with `CERTEN_GATEWAY_DIR` (a checkout of the gateway, only read) and `GATEWAY_DATABASE_URL`

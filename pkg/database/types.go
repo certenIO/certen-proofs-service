@@ -1,7 +1,7 @@
 // Copyright 2025 Certen Protocol
 //
 // Database Types for Certen Proof Artifact Storage
-// These types map to the shared PostgreSQL schema owned by certen-validator db/migrations
+// These types map to the shared PostgreSQL schema of lift/db/migrations
 //
 // Per Technical Whitepaper Section 3.4:
 // - Proof Architecture (3.4.1)

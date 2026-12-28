@@ -2,9 +2,8 @@
 //
 // The catalog used to be applied by the validators, and this service refused to start without them. It is owned here now
 // (VR C14 WP3), with the same files, order and checksums: the runner writes each history row with the SHA-256 of the
-// file, so a database the validators migrated and one this command migrated cannot be told apart. The validators keep a
-// copy of the catalog (certen-validator db/migrations, checked against this one by owner_test.go) and only verify it.
-// A new migration is added here first, applied by this command, and copied to the validator after.
+// file, so a database the validators migrated and one this command migrated cannot be told apart. The validators are
+// switched off since 2026-12-26, and nothing reads the copy of the catalog that they had (T-283, owner_test.go).
 //
 //	DATABASE_URL=... schemamigrate            # apply pending migrations
 //	DATABASE_URL=... schemamigrate -verify    # report the gap, change nothing

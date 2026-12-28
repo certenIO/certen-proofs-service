@@ -3,10 +3,8 @@ name: Shared schema and database tests
 # This repository owns the shared schema of certen_proofs (VR C14 WP3): lift/db/migrations, applied by cmd/schemamigrate.
 # The tests run against a database this repository's own runner built, so a statement here that references a table or
 # column the schema lacks fails CI, not a production request.
-#
-# certen-validator is checked out at main because it holds a copy of the catalog that its verify-only start checks:
-# cmd/schemamigrate/owner_test.go (CERTEN_VALIDATOR_DIR) fails when that copy differs from this catalog by a name, an
-# order or a byte, or holds a migration this catalog lacks.
+# No other repository is checked out: the validators had a copy of the catalog, and they are switched off. That nothing here
+# reads that copy any more is held by cmd/schemamigrate/owner_test.go (T-283).
 
 on:
   pull_request:
@@ -36,13 +34,8 @@ jobs:
     env:
       CI: "true"
       CERTEN_TEST_DB: postgres://postgres:postgres@localhost:5432/certen_test?sslmode=disable
-      CERTEN_VALIDATOR_DIR: ${{ github.workspace }}/certen-validator
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: certenIO/certen-validator
-          path: certen-validator
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
@@ -50,18 +43,6 @@ jobs:
         env:
           DATABASE_URL: ${{ env.CERTEN_TEST_DB }}
         run: go run ./cmd/schemamigrate -applied-by proofs-service-ci
-      - name: The migration copies equal the validator's files
-        # pkg/database/testdata/validator/* mirror certen-validator migrations 00027 and 00028 (the staged finality tables). A
-        # change of the validator's file after the copy was taken fails here, not on a production request. Compared with line
-        # endings removed, as the copies are pinned to their LF form.
-        run: |
-          set -eu
-          for name in 00027_proof_finality_addenda 00028_proof_finality_status_capture; do
-            if ! cmp <(tr -d '\r' < "pkg/database/testdata/validator/${name}.sql") <(tr -d '\r' < "certen-validator/db/migrations/${name}.sql"); then
-              echo "::error::pkg/database/testdata/validator/${name}.sql differs from certen-validator db/migrations/${name}.sql"
-              exit 1
-            fi
-          done
       - run: go vet ./...
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2: anvil, the EVM node pkg/outcome and pkg/chaingate are tested against
         with:
