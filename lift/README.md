@@ -12,7 +12,9 @@ for that is the validator's. It is copied here so the worker needs no validator 
   columns name the validator file it began as, or are empty for a migration that began here. The validator's
   `db/migrations` is the copy (`cmd/schemamigrate/owner_test.go`); `owned_test.go` checks the kind and `db/OWNERS.tsv`
   (`owners_test.go`) gives every table an owner or the label `archive`.
-- Do not edit a lifted file. Change the source, then run the tool at the new commit and review the diff:
+- A `changed` file began as a copy and was changed here, because the validator's repository is retired and its code is not changed any more. `liftcheck.ChangedHere` names each with the reason, its row
+  names the source as a copy's does, and a new lift leaves it alone.
+- Do not edit a lifted file without that. If its source still lives, change the source, then run the tool at the new commit and review the diff:
   `go run ./tools/lift -iv <validator checkout> -ma <attestor checkout>`. With `-check` it only compares.
 - `deps_test.go` fails when any package but `cmd/proof-service` and `pkg/server` brings in the validator module,
   CometBFT or a BLS library. `writers_test.go` pins which tables each writer changes.
