@@ -112,6 +112,9 @@ func (v *verifier) fillSummary() {
 		say("NOT VERIFIED (" + *a.Reason + "). What follows holds only if the missing part is as the file has it.")
 	}
 	say(v.headline())
+	for _, line := range a.FurtherApprovers.lines(a.Verdict == Verified && a.IntentProven != nil && *a.IntentProven) {
+		say(line)
+	}
 	for _, f := range a.Finality {
 		rests := f.RestsOn
 		if rests == "" {

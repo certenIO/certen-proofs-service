@@ -103,3 +103,5 @@ follow the text. The numbers are those of the first round.
     the steps.
 47. **Flags above 64 bits (6.1a).** Where the proof and the event say the same, there is no contradiction, and word 12 is `flags_unknown`.
     This verifier said `intent_proven_log` until it ran the shared files.
+48. **`furtherApprovers` (8)** is told for every file that names a leg. This program does not judge the addition `authority`, so it says `not_shown` for each name,
+    where the verifier in TypeScript can name the page. The names, and what is unreadable, are the same (`testdata/further-approvers.json`).

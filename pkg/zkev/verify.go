@@ -743,6 +743,7 @@ func (v *verifier) fillOutcome() {
 	a, c := v.a, v.c
 	a.ActionKey = &ActionKey{ChainID: c.chainID, Kernel: hexOf(c.kernel[:]), Kind: c.kind, LegIndex: c.legIndex,
 		TxHash: hexOf(c.txHash[:])}
+	a.FurtherApprovers = readFurther(v.in.approvers)
 	o := &Outcome{Status: c.outcome, Block: BlockName{hexOf(v.d.hash[:]), dec(v.d.number), dec(v.d.time)},
 		Leaf: hexOf(v.leaf[:]), Authorization: c.status}
 	a.Effects = &Effects{Verdict: "not_executed", Which: []string{}}

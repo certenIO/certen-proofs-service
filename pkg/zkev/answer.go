@@ -32,11 +32,13 @@ type Answer struct {
 	Blocks        []BlockAnswer  `json:"blocks"`
 	Finality      []FinalityFact `json:"finality"`
 	Approvers     string         `json:"approvers"`
-	ExpectedState []SlotAnswer   `json:"expectedState"`
-	Checks        []Check        `json:"checks"`
-	Trust         []string       `json:"trust"`
-	NotShown      []string       `json:"notShown"`
-	Summary       []string       `json:"summary"`
+	// FurtherApprovers is who has to approve this payment besides the authorities of its account; nil where ActionKey is.
+	FurtherApprovers *FurtherApprovers `json:"furtherApprovers"`
+	ExpectedState    []SlotAnswer      `json:"expectedState"`
+	Checks           []Check           `json:"checks"`
+	Trust            []string          `json:"trust"`
+	NotShown         []string          `json:"notShown"`
+	Summary          []string          `json:"summary"`
 
 	kernelCall string
 	missing    []string

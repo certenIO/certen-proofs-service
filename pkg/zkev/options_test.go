@@ -487,7 +487,7 @@ func TestAnswerKeys(t *testing.T) {
 		}
 	}
 	want := strings.Fields("verdict reason detail evidenceHash evidenceSize release releaseList verifyingKeys intentProven actionKey" +
-		" outcome effects block blocks finality approvers expectedState checks trust notShown summary")
+		" outcome effects block blocks finality approvers furtherApprovers expectedState checks trust notShown summary")
 	if !reflect.DeepEqual(keys, want) {
 		t.Errorf("the keys are %v", keys)
 	}
