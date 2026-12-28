@@ -95,15 +95,21 @@ func (f *FurtherApprovers) lines(proven bool) []string {
 	return out
 }
 
-// quotedName puts a name that could be taken for a part of the sentence into quotes, in printable ASCII.
+// quotedName puts a name that could be taken for a part of the sentence into quotes, in printable ASCII: letter for letter as the verifier in TypeScript.
 func quotedName(s string) string {
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("_.~/@:%-", c) >= 0) {
-			q, _ := json.Marshal(s) // a string always encodes
-			return asciiLine(string(q))
-		}
+	plain := len(s) > len("acc://")
+	for i := 0; plain && i < len(s); i++ {
+		c := s[i]
+		plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("_.~/@:%-", c) >= 0
 	}
-	return s
+	if plain {
+		return s
+	}
+	var b strings.Builder
+	e := json.NewEncoder(&b)
+	e.SetEscapeHTML(false)
+	_ = e.Encode(s) // a string always encodes
+	return asciiLine(strings.TrimSuffix(b.String(), "\n"))
 }
 
 func asciiLine(s string) string {
