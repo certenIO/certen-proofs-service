@@ -23,6 +23,9 @@ import (
 //go:embed testdata/ledger.json
 var ledger []byte
 
+//go:embed testdata/hash_locks.txt
+var hashLocks string
+
 const narrow = "0fea01949e0e95b697993005b9aa49bb80d0e9abfc23fe94d32ec5ed4b9e314f"
 
 // chainOf serves records as the main chain of any account, page by page. edit changes an answer.
@@ -161,6 +164,56 @@ func TestMain4(t *testing.T) {
 		if got, _, err := chainOf(t, list, 50, x.edit).Main(ctx, "acc://a.acme/x", 0, x.pinned); err == nil || got != nil || !strings.Contains(err.Error(), x.want) {
 			t.Errorf("%s: %d entries, %v", name, len(got), err)
 		}
+	}
+}
+
+// Main trusts one node, so that it takes no entry of 64 bytes that nobody has pinned, also when it is a data write; and nothing is read of an unknown one but a whole hash.
+func TestWhatIsNotTaken(t *testing.T) {
+	list, _ := kermitLedger(t)
+	head := map[string]any{"principal": "acc://" + strings.Repeat("a", 23), "initiator": strings.Repeat("11", 32)}
+	tx := map[string]any{"header": head, "body": map[string]any{"type": "writeData", "entry": map[string]any{"type": "doubleHash", "data": []string{"aa"}}}}
+	raw, _ := json.Marshal(tx)
+	x, _, err := identify(raw)
+	if err != nil || !x.narrow {
+		t.Fatal(x, err)
+	}
+	put := func(hash string, tx any) Node {
+		return chainOf(t, list, 50, func(asked int, a map[string]any) {
+			if asked%2 == 1 {
+				r := a["records"].([]any)[0].(map[string]any)
+				r["entry"], r["value"] = hash, map[string]any{"message": map[string]any{"transaction": tx}}
+			}
+		})
+	}
+	n := put(hex.EncodeToString(x.Hash[:]), tx)
+	if _, _, err := n.Main(context.Background(), "acc://a.acme/x", 1, nil); err == nil || !strings.Contains(err.Error(), "64 bytes") {
+		t.Error("a data write with a header of 64 bytes: ", err)
+	}
+	if got, _, err := n.Main(context.Background(), "acc://a.acme/x", 1, map[[32]byte]bool{x.Hash: true}); err != nil || len(got) != 3 {
+		t.Error("pinned: ", len(got), err)
+	}
+	strange := map[string]any{"header": head, "body": map[string]any{"type": "burnCredits"}}
+	for hash, good := range map[string]bool{strings.Repeat("ab", 32): true, strings.Repeat("ab", 31): false, strings.Repeat("ab", 33): false, "": false, "zz": false} {
+		if got, err := put(hash, strange).Shown(context.Background(), "acc://a.acme/x", 1); (err == nil) != good || good && got[0].Unread == "" {
+			t.Errorf("an unknown one with the hash %q: %v", hash, err)
+		}
+	}
+}
+
+// The vectors are of Accumulate's own code (protocol.Transaction at 3236228f2): a lock does not hinder a data write, so a reader of the chain must be able to name it.
+func TestAHashLock(t *testing.T) {
+	for _, line := range strings.Split(strings.TrimSpace(hashLocks), "\n") {
+		hash, raw, _ := strings.Cut(strings.TrimSpace(line), " ")
+		x, _, err := identify([]byte(raw))
+		if err != nil || hex.EncodeToString(x.Hash[:]) != hash || len(x.Data) != 1 {
+			t.Errorf("%x %v: %s", x.Hash, err, raw)
+		}
+		if _, err := encode([]byte(raw)); !errors.Is(err, errLock) {
+			t.Errorf("as a payment: %v", err)
+		}
+	}
+	if _, _, err := identify([]byte(`{"header":{"principal":"acc://a.acme/l","hashLock":{"hashAlgorithm":"md5"}},"body":{"type":"writeData","entry":{"type":"doubleHash","data":["01"]}}}`)); err == nil || !strings.Contains(err.Error(), "md5") {
+		t.Error("an unknown algorithm: ", err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
@@ -25,7 +26,7 @@ type Intent struct {
 var errForm = errors.New("not a WriteData of a double hash entry in its own encoding")
 
 // errLock: Accumulate executes such a data write like any other (only a transfer of tokens reads the lock), so it is no answer to whether there is a payment.
-var errLock = errors.New("a data write whose header has a hash lock, which cannot be read here")
+var errLock = errors.New("a data write whose header has a hash lock, and no proof is made of such a one")
 
 // Open reads the bytes of an intent.
 func Open(raw []byte) (Intent, error) {
@@ -140,7 +141,14 @@ type header struct {
 	Expire      *struct{ AtTime *time.Time } `json:"expire"`
 	HoldUntil   *struct{ MinorBlock uint64 } `json:"holdUntil"`
 	Authorities []string                     `json:"authorities"`
-	HashLock    json.RawMessage              `json:"hashLock"`
+	HashLock    *hashLock                    `json:"hashLock"`
+}
+
+// hashLock holds back a transfer of tokens until somebody shows what makes the hash. Accumulate does not read it in any other transaction, but it is in the hash.
+type hashLock struct {
+	HashAlgorithm string     `json:"hashAlgorithm"`
+	Hash          string     `json:"hash"`
+	Expiration    *time.Time `json:"expiration"`
 }
 
 // field adds bytes with their number and length.
@@ -190,12 +198,38 @@ func (h header) bytes() ([]byte, error) {
 	for _, a := range h.Authorities {
 		head = field(head, 7, []byte(a))
 	}
+	if x := h.HashLock; x != nil {
+		var b []byte
+		kind, known := map[string]byte{"": 0, "unknown": 0, "sha256": 1, "sha256d": 2, "hash160": 3}[strings.ToLower(x.HashAlgorithm)]
+		if !known {
+			bad = errors.Join(bad, fmt.Errorf("a hash lock of the kind %.40q", x.HashAlgorithm))
+		}
+		if kind != 0 {
+			b = append(b, 1, kind)
+		}
+		if x.Hash != "" {
+			b = field(b, 2, unhex(x.Hash))
+		}
+		if x.Expiration != nil {
+			b = binary.AppendVarint(append(b, 3), x.Expiration.Unix())
+		}
+		head = nested(head, 8, b)
+	}
 	return head, bad
 }
 
 // encode gives the bytes of a transaction that an API shows as JSON. A node cannot be believed about them: the caller opens the result and
 // compares its hash with the one he asked for. A field that this does not know makes another hash, never another transaction.
 func encode(raw json.RawMessage) ([]byte, error) {
+	all, locked, err := encodeAny(raw)
+	if err == nil && locked {
+		return nil, errLock
+	}
+	return all, err
+}
+
+// encodeAny is encode without the refusal of a hash lock, for a reader of an account's chain, who wants to know no more than which transactions there are.
+func encodeAny(raw json.RawMessage) (all []byte, locked bool, err error) {
 	var t struct {
 		Header header `json:"header"`
 		Body   struct {
@@ -208,14 +242,12 @@ func encode(raw json.RawMessage) ([]byte, error) {
 		} `json:"body"`
 	}
 	if err := json.Unmarshal(raw, &t); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if t.Body.Type != "writeData" || t.Body.Entry.Type != "doubleHash" {
-		return nil, errForm
+		return nil, false, errForm
 	}
-	if t.Header.HashLock != nil {
-		return nil, errLock
-	}
+	locked = t.Header.HashLock != nil
 	head, bad := t.Header.bytes()
 	unhex := func(s string) []byte {
 		b, err := hex.DecodeString(s)
@@ -231,7 +263,7 @@ func encode(raw json.RawMessage) ([]byte, error) {
 		body = append(body, 4, 1)
 	}
 	if bad != nil {
-		return nil, fmt.Errorf("the node's transaction: %w", bad)
+		return nil, locked, fmt.Errorf("the node's transaction: %w", bad)
 	}
-	return field(field(nil, 1, head), 2, body), nil
+	return field(field(nil, 1, head), 2, body), locked, nil
 }

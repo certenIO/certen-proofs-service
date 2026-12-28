@@ -100,7 +100,8 @@ type Config struct {
 	// named in the report and otherwise left alone. A chain that stands neither here nor in chains is refused, with an alarm.
 	ServedElsewhere []feed.Other `json:"servedElsewhere"`
 	// ServedList is the list of who is served, as it is written on Accumulate (certen-served-list/1, package served): {"account", "file"}. The nodes and the number of
-	// operators are those above. A payment that ran through a verifier which no version in force while it was under way has is held, with an alarm. Missing: every
+	// operators are those above. A payment that ran through a verifier which no version in force while it was under way has is held, with an alarm, until a person names it in "accepted"
+	// ({"chainId", "txHash", "why"}). Missing: every
 	// verifier of the releases counts.
 	ServedList *listed.Config `json:"servedList"`
 	// Payments are the lists that say which payments there are. Without one, legs come in by "add" only.

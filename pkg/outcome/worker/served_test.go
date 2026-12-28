@@ -100,6 +100,14 @@ func TestTheListOfWhoIsServed(t *testing.T) {
 				return
 			}
 			wantHold(t, s, x.hold)
+			if x.hold == notServed { // a person has looked at it; another payment's word does not count
+				k.Served = w.reader(x.list)
+				k.Served.Accepted = []served.Accepted{{ChainID: base + 1, TxHash: strings.TrimPrefix(w.leg(cfdc, cfdcTime).TxHash, "0x"), Why: "w"}, {ChainID: base, TxHash: strings.Repeat("ab", 32), Why: "w"}}
+				wantHold(t, judge(t, k, w.leg(cfdc, cfdcTime)), x.hold)
+				k.Served.Accepted = append(k.Served.Accepted, served.Accepted{ChainID: base, TxHash: strings.TrimPrefix(w.leg(cfdc, cfdcTime).TxHash, "0x"), Why: "w"})
+				built(t, k, judge(t, k, w.leg(cfdc, cfdcTime)), rules.Executed, "", rules.ProvenOnChain, run)
+				return
+			}
 			k.Served = w.reader(w.version(nil, 1, true, "")) // the held leg goes on by itself
 			built(t, k, judge(t, k, w.leg(cfdc, cfdcTime)), rules.Executed, "", rules.ProvenOnChain, run)
 		})

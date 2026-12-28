@@ -22,12 +22,37 @@ const patience = 2 * time.Minute
 type Config struct {
 	Account string `json:"account"`
 	File    string `json:"file"` // what was read is kept there, so that it stays in force while Accumulate is silent, also after a start
+	// Accepted are payments that a person has looked at: they are written down although no version of the list has their verifier. Such a payment comes about when the
+	// gateway and the relayer kept an old version for more than an hour, since their nodes were silent or did not agree.
+	Accepted []Accepted `json:"accepted"`
+}
+
+// Accepted is one payment on one chain, and why it is right.
+type Accepted struct {
+	ChainID uint64 `json:"chainId"`
+	TxHash  string `json:"txHash"`
+	Why     string `json:"why"`
+}
+
+// Accepts gives the reason of a person who let this payment through.
+func (c Config) Accepts(chainID uint64, txHash string) (why string, ok bool) {
+	for _, x := range c.Accepted {
+		if x.ChainID == chainID && x.TxHash == strings.TrimPrefix(strings.ToLower(txHash), "0x") {
+			return x.Why, true
+		}
+	}
+	return "", false
 }
 
 // Check refuses a config that names no list.
 func (c Config) Check() error {
 	if !Account(c.Account) || c.File == "" {
 		return errors.New("servedList wants an account, acc://.. in small letters, and a file in which what was read is kept")
+	}
+	for _, x := range c.Accepted {
+		if h, err := hex.DecodeString(x.TxHash); err != nil || len(h) != 32 || x.TxHash != strings.ToLower(x.TxHash) || x.ChainID == 0 || strings.TrimSpace(x.Why) == "" {
+			return errors.New("servedList.accepted wants of each payment chainId, txHash in 64 small hex digits, and why it is right")
+		}
 	}
 	return nil
 }

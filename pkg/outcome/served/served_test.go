@@ -429,11 +429,14 @@ func TestTwoAnswersAreNone(t *testing.T) {
 }
 
 func TestConfig(t *testing.T) {
-	good := Config{"acc://a.acme/list", "f"}
+	tx := strings.Repeat("ab", 32)
+	good := Config{"acc://a.acme/list", "f", []Accepted{{1, tx, "looked at"}}}
 	if err := good.Check(); err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []Config{{}, {"acc://a.acme/list", ""}, {"a.acme/list", "f"}, {"acc://A.acme/list", "f"}} {
+	for _, c := range []Config{{}, {"acc://a.acme/list", "", nil}, {"a.acme/list", "f", nil}, {"acc://A.acme/list", "f", nil},
+		{good.Account, "f", []Accepted{{0, tx, "w"}}}, {good.Account, "f", []Accepted{{1, tx, " "}}}, {good.Account, "f", []Accepted{{1, tx[2:], "w"}}}, {good.Account, "f", []Accepted{{1, "0x" + tx[2:], "w"}}},
+		{good.Account, "f", []Accepted{{1, strings.ToUpper(tx), "w"}}}} {
 		if c.Check() == nil {
 			t.Errorf("%+v", c)
 		}

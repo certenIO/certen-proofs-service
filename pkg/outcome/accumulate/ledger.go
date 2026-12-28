@@ -197,7 +197,7 @@ func identify(raw json.RawMessage) (x Written, initiator [32]byte, err error) {
 		if e := t.Body.Entry; e.Type != "doubleHash" || len(e.Data) == 0 {
 			return x, initiator, fmt.Errorf("%w: a write of %d items of the type %.40q", errKind, len(e.Data), e.Type)
 		}
-		all, err := encode(raw)
+		all, _, err := encodeAny(raw)
 		if err != nil {
 			return x, initiator, err
 		}
@@ -206,8 +206,8 @@ func identify(raw json.RawMessage) (x Written, initiator [32]byte, err error) {
 		return x, initiator, err
 	}
 	head, err := t.Header.bytes()
-	if err != nil || t.Header.HashLock != nil {
-		return x, initiator, errors.New("a transaction whose header is in no known form")
+	if err != nil {
+		return x, initiator, fmt.Errorf("a transaction whose header is in no known form: %w", err)
 	}
 	x.narrow = len(head) == 64
 	var body []byte
