@@ -24,11 +24,14 @@ type Recent struct {
 	Same     bool // the node has given this tip before, so it was not asked for logs
 }
 
+// mostAddresses is how many addresses one question names: publicnode refuses more, with words that read like too many blocks (28 December 2026).
+const mostAddresses = 10
+
 // back is how many blocks Recent looks through: those of five minutes, and no fewer than the 128 of which the nodes of Ethereum keep the state. What is older was looked at before,
 // and no free node proves its state any more.
 func back(id uint64) uint64 { return max(128, ahead[id]/36) }
 
-// Recent asks one node for its newest block and the logs of these addresses, with this first topic, in the blocks before it: two requests. The nodes take turns by the number
+// Recent asks one node for its newest block and the logs of these addresses, with this first topic, in the blocks before it: two requests, and one more for each further ten addresses. The nodes take turns by the number
 // `turn`, and another one is asked where one fails. seen are the tips of which the logs are known, by node.
 func (c *Chain) Recent(ctx context.Context, turn int, seen map[int]common.Hash, addresses []common.Address, kind common.Hash) (Recent, error) {
 	got, err := askFrom(ctx, c, turn%len(c.nodes), 1, func(ctx context.Context, r *rpc.Client) (Recent, error) {
@@ -48,7 +51,14 @@ func (c *Chain) Recent(ctx context.Context, turn int, seen map[int]common.Hash, 
 			blocks = min(blocks, n.most())
 			c.spans.Unlock()
 			out.From, out.Logs = top+1-blocks, nil
-			err := r.CallContext(ctx, &out.Logs, "eth_getLogs", map[string]any{"fromBlock": hexutil.Uint64(out.From), "toBlock": hexutil.Uint64(top), "address": addresses, "topics": [][]common.Hash{{kind}}})
+			var err error
+			for some := range slices.Chunk(addresses, mostAddresses) {
+				var logs []types.Log
+				if err = r.CallContext(ctx, &logs, "eth_getLogs", map[string]any{"fromBlock": hexutil.Uint64(out.From), "toBlock": hexutil.Uint64(top), "address": some, "topics": [][]common.Hash{{kind}}}); err != nil {
+					break
+				}
+				out.Logs = append(out.Logs, logs...)
+			}
 			if err == nil {
 				break
 			}
