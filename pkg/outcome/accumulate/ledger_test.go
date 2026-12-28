@@ -163,6 +163,37 @@ func TestMain4(t *testing.T) {
 	}
 }
 
+// Several operators are asked by whoever takes a header of 64 bytes and a kind that is not known.
+func TestShown(t *testing.T) {
+	list, _ := kermitLedger(t)
+	for _, x := range []struct {
+		body  string
+		entry bool
+	}{
+		{`{"type":"burnCredits"}`, false},
+		{`{"type":"updateAccountAuth","operations":[{"type":"new"}]}`, false},
+		{`{"type":"writeData","entry":{"type":"factom","data":["aa"]}}`, true},
+		{`{"type":"writeData","entry":{"type":"doubleHash"}}`, true},
+	} {
+		n := chainOf(t, list, 50, func(asked int, a map[string]any) {
+			if asked%2 == 1 {
+				m := a["records"].([]any)[1].(map[string]any)["value"].(map[string]any)["message"].(map[string]any)["transaction"].(map[string]any)
+				_ = json.Unmarshal([]byte(x.body), &m)
+				m["body"] = json.RawMessage(x.body)
+			}
+		})
+		got, err := n.Shown(context.Background(), "acc://a.acme/x", 0)
+		var r struct{ Entry string }
+		_ = json.Unmarshal(list[1], &r)
+		if err != nil || len(got) != 4 || got[1].Unread == "" || got[1].Entry != x.entry || got[1].Data != nil || hex.EncodeToString(got[1].Hash[:]) != r.Entry || got[2].Unread != "" || len(got[2].Data) < 2 {
+			t.Errorf("%s: %+v, %v", x.body, got, err)
+		}
+		if got, _, err := n.Main(context.Background(), "acc://a.acme/x", 1, nil); err == nil || got != nil {
+			t.Errorf("%s: Main takes it: %+v", x.body, got)
+		}
+	}
+}
+
 // Who signed is not in the hash. A signature that does not hold is none, and without the one in the header the node has not shown who began it.
 func TestSignaturesAreChecked(t *testing.T) {
 	list, _ := kermitLedger(t)

@@ -29,7 +29,7 @@ var errLock = errors.New("a data write whose header has a hash lock, which canno
 
 // Open reads the bytes of an intent.
 func Open(raw []byte) (Intent, error) {
-	in, items, err := open(raw)
+	in, items, err := intent(raw)
 	if err != nil {
 		return Intent{}, err
 	}
@@ -43,7 +43,7 @@ func Open(raw []byte) (Intent, error) {
 
 // Payload is the item of a leg: what its signers signed the hash of, if the transaction is what it should be.
 func Payload(raw []byte, leg int) ([]byte, error) {
-	in, items, err := open(raw)
+	in, items, err := intent(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -53,13 +53,25 @@ func Payload(raw []byte, leg int) ([]byte, error) {
 	return items[leg+1], nil
 }
 
-// open reads the bytes of a transaction: 01 header, 02 body, each with its length. It gives the items of the entry.
-func open(raw []byte) (Intent, [][]byte, error) {
+// intent is open, but refuses a header of 64 bytes: it could be a pair of hashes, and the light client takes none.
+func intent(raw []byte) (Intent, [][]byte, error) {
+	in, items, narrow, err := open(raw)
+	if err == nil && narrow {
+		err = errForm
+	}
+	if err != nil {
+		return Intent{}, nil, err
+	}
+	return in, items, nil
+}
+
+// open reads the bytes of a transaction: 01 header, 02 body, each with its length. It gives the items of the entry. narrow says that the header has 64 bytes.
+func open(raw []byte) (in Intent, items [][]byte, narrow bool, err error) {
 	r := reader{b: raw}
 	head := r.field(1).bytes()
 	body := reader{b: r.field(2).bytes()}
 	if r.bad || len(r.b) > 0 {
-		return Intent{}, nil, errForm
+		return Intent{}, nil, false, errForm
 	}
 	h := reader{b: head}
 	principal := string(h.field(1).bytes()) // what follows is hashed and not read
@@ -69,19 +81,18 @@ func open(raw []byte) (Intent, [][]byte, error) {
 	entry := reader{b: body.field(2).bytes()}
 	if len(body.b) > 0 {
 		if body.field(4).uvarint() != 1 {
-			return Intent{}, nil, errForm
+			return Intent{}, nil, false, errForm
 		}
 		plain = append(plain, 4, 1)
 	}
 	double := entry.field(1).uvarint()
-	var items [][]byte
 	for len(entry.b) > 0 && !entry.bad {
 		items = append(items, entry.field(2).bytes())
 	}
-	if h.bad || body.bad || entry.bad || len(body.b) > 0 || kind != 5 || double != 3 || len(items) == 0 || len(head) == 64 {
-		return Intent{}, nil, errForm
+	if h.bad || body.bad || entry.bad || len(body.b) > 0 || kind != 5 || double != 3 || len(items) == 0 {
+		return Intent{}, nil, false, errForm
 	}
-	return Intent{TxHash: derivation.TxHash(head, plain, derivation.EntryHash(items)), Principal: principal}, items, nil
+	return Intent{TxHash: derivation.TxHash(head, plain, derivation.EntryHash(items)), Principal: principal}, items, len(head) == 64, nil
 }
 
 // reader takes fields off the front. Once something does not fit, bad stays set.

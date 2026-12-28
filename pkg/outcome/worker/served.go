@@ -21,7 +21,10 @@ const (
 	entryVoid           = "served_entry_void"
 )
 
-// listed holds a payment that ran through a verifier which no version of the list had while the leg was under way: from its time on Accumulate to the block that decided it.
+// servedGrace: the gateway and the relayer read the list every five minutes, so for a while after a verifier has left it they still take a payment on in good faith. What has run then is written down.
+const servedGrace = time.Hour
+
+// listed holds a payment that ran through a verifier which no version of the list had while the leg was under way: from servedGrace before its time on Accumulate to the block that decided it.
 // Where none had begun yet at some of that time, everything that is configured was served.
 func (p *pass) listed(rel release.Release, adapter string, decided uint64) error {
 	if p.w.Served == nil {
@@ -31,7 +34,9 @@ func (p *pass) listed(rel release.Release, adapter string, decided uint64) error
 	if len(list) == 0 {
 		return held(servedUnread, "the served list has never been read: %v", err)
 	}
-	for _, v := range list.Between(p.leg.Record.Time, decided) {
+	first := p.leg.Record.Time
+	first -= min(first, uint64(servedGrace/time.Second))
+	for _, v := range list.Between(first, decided) {
 		if v == nil {
 			return nil
 		}
@@ -86,11 +91,13 @@ func (w *Worker) servedTroubles(ctx context.Context) error {
 		say(now.Sub(time.Unix(x.Seen, 0)) < 7*24*time.Hour, "entry "+x.Tx+" of the served list", entryVoid, "%s", x.Why)
 	}
 	v, at := list.InForce(uint64(now.Unix())), uint64(now.Unix())
-	differs := map[string]bool{}
+	differs, inForce := map[string]bool{}, map[string]bool{}
 	for id := range w.Chains {
 		rel := w.Releases.InForce(id, at)
 		for _, r := range rel.On(id) {
-			say(v != nil && !v.Lists(strconv.FormatUint(id, 10), r.Adapter, r.AdapterCodeHash), fmt.Sprintf("verifier %s on chain %d", r.Adapter, id), configuredNotServed,
+			subject := fmt.Sprintf("verifier %s on chain %d", r.Adapter, id)
+			inForce[subject] = true
+			say(v != nil && !v.Lists(strconv.FormatUint(id, 10), r.Adapter, r.AdapterCodeHash), subject, configuredNotServed,
 				"release %s has it, and the served list does not", rel.ID)
 		}
 		if v != nil {
@@ -99,7 +106,16 @@ func (w *Worker) servedTroubles(ctx context.Context) error {
 		}
 	}
 	for id, is := range differs {
+		inForce["release "+id] = true
 		say(is, "release "+id, releaseDiffers, "the served list has a release of this name with another hash, and this worker judges by its own file")
+	}
+	// What was told of a release that is no longer in force is over.
+	told, err := w.Store.Troubles(ctx)
+	errs = append(errs, err)
+	for _, x := range told {
+		if (x.Kind == configuredNotServed || x.Kind == releaseDiffers) && !inForce[x.Subject] {
+			errs = append(errs, w.Store.TroubleOver(ctx, x.Subject))
+		}
 	}
 	return errors.Join(errs...)
 }

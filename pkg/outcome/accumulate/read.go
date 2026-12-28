@@ -151,7 +151,7 @@ func (n Node) transaction(ctx context.Context, txHash [32]byte) (raw []byte, pen
 	if raw, err = encode(m.Message.Transaction); err != nil {
 		return nil, false, err
 	}
-	in, _, err := open(raw)
+	in, _, err := intent(raw)
 	if err == nil && in.TxHash != txHash {
 		err = errOther
 	}

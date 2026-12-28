@@ -83,9 +83,11 @@ func TestTheListOfWhoIsServed(t *testing.T) {
 		"it does not":                              {w.version(nil, 1, false, ""), notServed},
 		"nothing was read":                         {nil, servedUnread},
 		"none had begun at the start of the leg":   {w.version(nil, cfdcTime+1, false, ""), ""},
-		"one began with the leg":                   {w.version(nil, cfdcTime, false, ""), notServed},
+		"one began an hour before the leg":         {w.version(nil, cfdcTime-3600, false, ""), notServed},
+		"one began less than an hour before":       {w.version(nil, cfdcTime-3599, false, ""), ""},
 		"taken out while the leg was under way":    {w.version(w.version(nil, 1, true, ""), cfdcTime+1, false, ""), ""},
-		"taken out before the leg":                 {w.version(w.version(nil, 1, true, ""), cfdcTime, false, ""), notServed},
+		"taken out an hour before the leg":         {w.version(w.version(nil, 1, true, ""), cfdcTime-3600, false, ""), notServed},
+		"taken out less than an hour before":       {w.version(w.version(nil, 1, true, ""), cfdcTime-3599, false, ""), ""},
 		"taken in while it was under way":          {w.version(w.version(nil, 1, false, ""), decided, true, ""), ""},
 		"taken in after the block that decided it": {w.version(w.version(nil, 1, false, ""), decided+1, true, ""), notServed},
 	} {
@@ -183,5 +185,16 @@ func TestWhatAPersonHearsOfTheList(t *testing.T) {
 	k.ReadServed(ctx)
 	if got := raised(); got != servedSilent+" urgent" {
 		t.Fatalf("all is well but the nodes: %q", got)
+	}
+	// What was told of a release and its verifiers ends with the release, and nothing else does.
+	for _, x := range [][2]string{{"verifier 0x01 on chain 1", configuredNotServed}, {"release gone", releaseDiffers}, {"someone else", "gate_refusal"}} {
+		if err := k.trouble(ctx, x[0], x[1], "of before"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k.ReadServed(ctx)
+	left, err := k.Store.Troubles(ctx)
+	if err != nil || len(left) != 2 || left[0].Subject != "someone else" || left[1].Kind != servedSilent {
+		t.Fatalf("%+v %v", left, err)
 	}
 }
