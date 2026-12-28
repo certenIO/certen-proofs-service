@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -18,6 +19,7 @@ import (
 func TestTheNewestBlocksOfMoreAccountsThanANodeTakes(t *testing.T) {
 	tip, kind := &types.Header{Number: big.NewInt(5000), Difficulty: new(big.Int)}, common.Hash{7}
 	var asked []int
+	var mu sync.Mutex
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
 			ID     json.RawMessage
@@ -36,7 +38,9 @@ func TestTheNewestBlocksOfMoreAccountsThanANodeTakes(t *testing.T) {
 		}
 		var f struct{ Address []common.Address }
 		_ = json.Unmarshal(q.Params[0], &f)
+		mu.Lock()
 		asked = append(asked, len(f.Address))
+		mu.Unlock()
 		if len(f.Address) > 10 {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32602,"message":"A maximum of 10 addresses is allowed. No limit on a dedicated node"},"id":1}`))
@@ -44,7 +48,7 @@ func TestTheNewestBlocksOfMoreAccountsThanANodeTakes(t *testing.T) {
 		}
 		logs := []types.Log{}
 		for _, a := range f.Address {
-			logs = append(logs, types.Log{Address: a, Topics: []common.Hash{kind}, Data: hexutil.Bytes{}, BlockNumber: 4990, BlockHash: common.Hash{9}, TxHash: common.Hash{8}})
+			logs = append(logs, types.Log{Address: a, Topics: []common.Hash{kind}, Data: hexutil.Bytes{}, BlockNumber: 4990, Index: uint(a[19]), BlockHash: common.Hash{9}, TxHash: common.Hash{8}})
 		}
 		answer(logs)
 	}))
@@ -60,5 +64,18 @@ func TestTheNewestBlocksOfMoreAccountsThanANodeTakes(t *testing.T) {
 	}
 	if len(asked) != 3 || asked[2] != 3 {
 		t.Fatalf("asked for %v addresses", asked)
+	}
+	// and the rounds, which ask for a range
+	logs, err := c.Logs(context.Background(), 4990, 4990, accounts, kind)
+	if err != nil || len(logs) != 23 {
+		t.Fatalf("%d logs of a range, asked %v: %v", len(logs), asked, err)
+	}
+}
+
+func TestWhatALookTakes(t *testing.T) {
+	for n, want := range map[int]int{0: 2, 1: 2, 10: 2, 11: 3, 20: 3, 21: 4, 81: 10} {
+		if got := LookTakes(n); got != want {
+			t.Errorf("%d accounts: %d requests, not %d", n, got, want)
+		}
 	}
 }

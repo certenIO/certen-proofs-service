@@ -798,7 +798,7 @@ func TestAKeptBlockWithoutAnAnswerKeepsNoOther(t *testing.T) {
 			}
 			later(n.x, time.Hour)
 			asked.Store(0)
-			_ = n.x.room(counted, n.x.Chains[base], n.m, &legs[0], who, asked)
+			_ = n.x.room(counted, n.x.Chains[base], n.m, &legs[0], who, asked, mostAsked)
 		}
 	}
 }
@@ -824,7 +824,7 @@ func TestTheQuestionAboutKeptBlocksGoesOn(t *testing.T) {
 	at, looks, sum := early{leg: n.l.Key}, 0, int64(0)
 	for ; n.m.again[at].tried == 0 && looks < 20; looks++ {
 		counted, asked := chain.Counting(ctx, 0)
-		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked); err == nil || len(legs[0].Kept) != 2*mostForks {
+		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked, mostAsked); err == nil || len(legs[0].Kept) != 2*mostForks {
 			t.Fatal("a block of the chain was thrown away: ", err, len(legs[0].Kept))
 		}
 		if sum += asked.Load(); asked.Load() > mostAsked+6 {
@@ -835,7 +835,7 @@ func TestTheQuestionAboutKeptBlocksGoesOn(t *testing.T) {
 		t.Errorf("the question about %d blocks took %d looks", 2*mostForks, looks)
 	}
 	counted, asked := chain.Counting(ctx, 0)
-	if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked); err == nil || asked.Load() != 0 {
+	if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked, mostAsked); err == nil || asked.Load() != 0 {
 		t.Errorf("all are asked about, and it asks %d times again at once: %v", asked.Load(), err)
 	}
 
@@ -847,7 +847,7 @@ func TestTheQuestionAboutKeptBlocksGoesOn(t *testing.T) {
 		return r, nil
 	})
 	later(n.x, time.Hour)
-	if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked); err != nil || len(legs[0].Kept) >= 2*mostForks {
+	if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked, mostAsked); err != nil || len(legs[0].Kept) >= 2*mostForks {
 		t.Errorf("the chain has changed, and there is no room: %v, %d are kept", err, len(legs[0].Kept))
 	}
 }
@@ -885,7 +885,7 @@ func TestOneNodeDoesNotThrowAProofAway(t *testing.T) {
 			t.Fatal(err)
 		}
 		counted, asked := chain.Counting(ctx, 0)
-		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], who, asked); err != nil || len(legs[0].Kept) >= mostForks {
+		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], who, asked, mostAsked); err != nil || len(legs[0].Kept) >= mostForks {
 			t.Error("there is no room: ", err, len(legs[0].Kept))
 		}
 		n.made(who, 100, mostForks-len(legs[0].Kept), 1<<40)

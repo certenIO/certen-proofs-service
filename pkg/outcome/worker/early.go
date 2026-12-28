@@ -23,7 +23,8 @@ import (
 // the one in the verified evidence. Nothing here is evidence, tells anybody anything, or changes a leg.
 
 const (
-	// perLook is how many requests one look at the newest blocks takes.
+	// perLook is how many requests one look at the newest blocks takes, for up to ten accounts. Each further ten take one more (chain.LookTakes). That one is allowed on top of every bound below, or many
+	// accounts would leave no room for a proof; the share pays for it like for the others, so the looks get rarer.
 	perLook = 2
 	// lookTime bounds one look, with the proofs that it asks for.
 	lookTime = time.Minute
@@ -159,9 +160,16 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 	}
 	ctx, stop := chain.Within(all, lookTime, func(time.Duration) { w.Beat("named slots") }) // who waits for his turn at the nodes does not stand still
 	defer stop()
+	var kernels []common.Address
+	for _, l := range legs {
+		if a := common.HexToAddress(l.Kernel); !slices.Contains(kernels, a) {
+			kernels = append(kernels, a)
+		}
+	}
+	more := chain.LookTakes(len(kernels)) - perLook
 	most := 0
 	if m.debt {
-		most = mostGlanced
+		most = mostGlanced + more
 	}
 	ctx, asked := chain.Counting(ctx, most)
 	defer func() {
@@ -170,12 +178,6 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 			return len(l.Kept) == 0 && glanced(len(l.Want)) && !slices.ContainsFunc(slices.Collect(maps.Keys(m.again)), func(k early) bool { return k.leg == l.Key })
 		})
 	}()
-	var kernels []common.Address
-	for _, l := range legs {
-		if a := common.HexToAddress(l.Kernel); !slices.Contains(kernels, a) {
-			kernels = append(kernels, a)
-		}
-	}
 	m.turn++ // another node each time: one that leaves out a log, or is on another branch, is not the only one that is heard
 	seen, err := c.Recent(ctx, m.turn, m.tips, kernels, executed)
 	if err != nil || seen.Same {
@@ -203,14 +205,14 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 	headers := map[common.Hash]*types.Header{seen.Tip.Hash(): seen.Tip}
 	for _, x := range runs {
 		before := m.again[x.key()]
-		if w.now().Before(before.at) || failed >= mostFailed || asked.Load() >= mostAsked || m.debt && asked.Load()+int64(len(x.leg.Want))+unread(headers, x.hash) > mostGlanced {
+		if w.now().Before(before.at) || failed >= mostFailed || asked.Load() >= int64(mostAsked+more) || m.debt && asked.Load()+int64(len(x.leg.Want))+unread(headers, x.hash) > int64(most) {
 			done = false
 			continue
 		}
 		m.large = m.large || !glanced(len(x.leg.Want))
 		err, reason := error(nil), store.StateGone
 		if x.block > gone { // else no node has the state of a later block, and each has just said so
-			err = w.room(ctx, c, m, x.leg, seen.Operator, asked)
+			err = w.room(ctx, c, m, x.leg, seen.Operator, asked, int64(mostAsked+more))
 			if reason = store.TooManyBlocks; err == nil {
 				err, reason = w.takeEarly(ctx, c, x, seen.Operator, headers), store.NoAnswer
 			}
@@ -254,7 +256,7 @@ func unread(headers map[common.Hash]*types.Header, hash common.Hash) int64 {
 
 // room makes room for one more block that this operator has shown. A block that is kept is thrown away only here, for a chain may come back to one that it has left. The operators are
 // asked about all of them, as many as one look may ask for, and what is not on the chain goes. Who has room again waits for no more of it. What he has made up fills his own room and that of nobody else.
-func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, operator string, asked *atomic.Int64) (err error) {
+func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, operator string, asked *atomic.Int64, most int64) (err error) {
 	full := func() bool {
 		n := 0
 		for _, e := range l.Kept {
@@ -295,7 +297,7 @@ func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, o
 			if m.been[this] {
 				continue
 			}
-			if asked.Load() >= mostAsked { // the next look goes on with the others
+			if asked.Load() >= most { // the next look goes on with the others
 				over = false
 				break
 			}
