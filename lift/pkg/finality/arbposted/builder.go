@@ -14,6 +14,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/lift/pkg/finality/arbposted/capture"
 	"github.com/certen/proofs-service/lift/pkg/finality/ethl1"
+	"github.com/certen/proofs-service/lift/pkg/finality/olderhead"
 	"github.com/certen/proofs-service/lift/pkg/metrics"
 )
 
@@ -218,6 +219,24 @@ func (b *Builder) BuildFor(ctx context.Context, ref finality.BlockRef) (*finalit
 		blocks := proof.ProofBlock - top.Number
 		return nil, pending(b.Chain(), PendingAwaitingL1Finality, b.now().Add(time.Duration(blocks)*l1BlockInterval),
 			map[string]any{"l1_block": proof.ProofBlock, "finalized_exec_number": top.Number}), nil
+	}
+	// a batch too far below the newest head is proven under the oldest finalized head that still covers it
+	older, _, err := olderhead.For(l1p, olderhead.Head{LC: lc, Fin: fh, Number: top.Number}, proof.ProofBlock, proof.ProofBlock, func(hash [32]byte) (uint64, error) {
+		raw, err := b.L1.HeaderRLPByHash(ctx, hash)
+		if err != nil {
+			return 0, err
+		}
+		h, err := finality.ReadHeader(raw)
+		return h.Number, err
+	})
+	if err == nil && older.Fin.ExecHash != fh.ExecHash {
+		lc = older.LC
+		if topRLP, err = b.L1.HeaderRLPByHash(ctx, older.Fin.ExecHash); err == nil {
+			top, err = finality.ReadHeader(topRLP)
+		}
+	}
+	if err != nil {
+		return nil, l1StatePending(b.Chain(), 0, err), nil
 	}
 	spine := [][]byte{topRLP}
 	for n := top.Number; n > proof.ProofBlock; {

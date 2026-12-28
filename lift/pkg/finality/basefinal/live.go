@@ -210,7 +210,11 @@ func (s *RPC) L1HeaderByNumber(ctx context.Context, n uint64) (HeaderInfo, error
 	return s.header(ctx, s.BlockURLs, "eth_getBlockByNumber", fmt.Sprintf("0x%x", n))
 }
 func (s *RPC) L1HeaderByHash(ctx context.Context, h [32]byte) (HeaderInfo, error) {
-	return s.header(ctx, s.BlockURLs, "eth_getBlockByHash", "0x"+hex.EncodeToString(h[:]))
+	out, err := s.header(ctx, s.BlockURLs, "eth_getBlockByHash", "0x"+hex.EncodeToString(h[:]))
+	if err == nil && out.Hash != h {
+		return HeaderInfo{}, fmt.Errorf("the provider gave another block than the one asked for")
+	}
+	return out, err
 }
 func (s *RPC) L2HeaderByNumber(ctx context.Context, n uint64) (HeaderInfo, error) {
 	return s.header(ctx, s.L2URLs, "eth_getBlockByNumber", fmt.Sprintf("0x%x", n))

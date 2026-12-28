@@ -109,6 +109,77 @@ func TestHeadersReadBeforeTheTimeRanOutAreNotReadAgain(t *testing.T) {
 	}
 }
 
+// slowL1 is Ethereum for both provers, as slowL2 is their chain.
+type slowL1 struct {
+	arbbuild.L1
+	slowL2
+}
+
+func (s *slowL1) Headers(ctx context.Context, from, to uint64) ([][]byte, error) {
+	return s.slowL2.Headers(ctx, from, to)
+}
+
+type slowBaseL1 struct {
+	basefinal.L1Source
+	slowL2
+}
+
+func (s *slowBaseL1) L1HeaderByHash(ctx context.Context, h [32]byte) (basefinal.HeaderInfo, error) {
+	return s.L2HeaderByNumber(ctx, uint64(h[0])<<8|uint64(h[1]))
+}
+
+// T-330: the finalized head is further away at each attempt. What the attempts before have read is not asked for again, or the proof is never made.
+func TestTheHeadersOfEthereumAreReadOnce(t *testing.T) {
+	ctx := context.Background()
+	one := &slowL1{slowL2: slowL2{left: 1000}}
+	two := &slowBaseL1{slowL2: slowL2{left: 1000}}
+	arb, base := &arbbuild.Prover{L1: one}, &basefinal.Builder{L1: two}
+	forget := remember([]any{arb, base}, time.Now)
+	attempt := func(head uint64) (int, error) {
+		hs, err := arb.L1.Headers(ctx, 1, head)
+		for i, h := range hs {
+			if string(h) != fmt.Sprintf("%d/%d", i+1, one.fork) {
+				t.Fatalf("header %d is %q", i+1, h)
+			}
+		}
+		return len(hs), err
+	}
+	for i, head := range []uint64{2500, 2600, 2700} {
+		one.left = 1000
+		n, err := attempt(head)
+		if last := i == 2; last != (err == nil) || last && n != 2700 {
+			t.Fatalf("attempt %d: %d headers, %v", i, n, err)
+		}
+	}
+	if one.asked > 2700+2*l1Chunk {
+		t.Fatalf("%d headers were asked for, 2700 are needed", one.asked)
+	}
+	walk := func(head int) error {
+		for n := head; n > 0; n-- {
+			if _, err := base.L1.L1HeaderByHash(ctx, [32]byte{byte(n >> 8), byte(n)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(1500); !errors.Is(err, errTime) {
+		t.Fatal(err)
+	}
+	two.left = 1000
+	if err := walk(1600); err != nil || two.asked != 1600 {
+		t.Fatalf("%v, %d headers were asked for, 1600 are needed", err, two.asked)
+	}
+	one.fork, one.left, two.asked, two.left = 1, 5000, 0, 5000 // the judgement of a proof was no
+	forget(arb)
+	forget(base)
+	if n, err := attempt(2700); err != nil || n != 2700 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if err := walk(1600); err != nil || two.asked != 1600 {
+		t.Fatalf("%v, %d", err, two.asked)
+	}
+}
+
 func TestOnlyAJudgementEndsTheMemory(t *testing.T) {
 	over, stop := context.WithCancel(context.Background())
 	stop()
@@ -125,6 +196,9 @@ func TestOnlyAJudgementEndsTheMemory(t *testing.T) {
 		{context.Background(), lift.LevelL1Posted, errors.New("header chain broken"), false},
 		{context.Background(), lift.LevelFinalized, nil, false},
 		{context.Background(), lift.LevelFinalized, lift.NewState("game_not_resolved"), true},
+		{context.Background(), lift.LevelFinalized, lift.NewState("finality_evidence_too_large"), false},
+		{context.Background(), lift.LevelFinalized, lift.NewState("confirmation_path_unproven"), false},
+		{context.Background(), lift.LevelFinalized, lift.NewState("game_challenger_wins"), false},
 	} {
 		if got := spoiled(x.ctx, x.level, x.err); got != x.want {
 			t.Errorf("level %d, %v: %v", x.level, x.err, got)
@@ -133,7 +207,7 @@ func TestOnlyAJudgementEndsTheMemory(t *testing.T) {
 }
 
 func TestTheHeadersKeptAreBounded(t *testing.T) {
-	c := newHeaderCache[[]byte](time.Now)
+	c := newHeaderCache[uint64, []byte](time.Now)
 	at := time.Unix(0, 0)
 	c.now = func() time.Time { return at }
 	for n := uint64(0); n < headersKept+500; n++ {
@@ -157,11 +231,13 @@ func TestTheLibraryKeepsHeaders(t *testing.T) {
 		for _, p := range l.reg.Provers(id) {
 			switch p := p.(type) {
 			case *basefinal.Builder:
-				if _, ok := p.L2.(*baseHeaders); ok {
+				_, l1 := p.L1.(*baseL1)
+				if _, ok := p.L2.(*baseHeaders); ok && l1 {
 					found++
 				}
 			case *arbbuild.Prover:
-				if _, ok := p.L2.(*arbHeaders); ok {
+				_, l1 := p.L1.(*arbL1)
+				if _, ok := p.L2.(*arbHeaders); ok && l1 {
 					found++
 				}
 			}
@@ -194,5 +270,45 @@ func TestOnlyItsOwnProofEndsAChainsMemory(t *testing.T) {
 	forget(base)
 	if read() != 1 {
 		t.Fatal("the headers of Base are still there")
+	}
+}
+
+// A header that was replaced, or that a node gave wrongly, must not hold up a leg until it is old: the block of a confirmation and the finalized head are asked
+// for at each attempt, and when they are others than those kept, nothing that was read stays.
+func TestAnotherBlockAtTheEndOfARangeEndsTheMemory(t *testing.T) {
+	node := &slowL1{slowL2: slowL2{left: 10_000}}
+	arb := &arbbuild.Prover{L1: node, L2: node}
+	remember([]any{arb}, time.Now)
+	ctx := context.Background()
+	all := func(from, to uint64, fork byte, asked int) {
+		t.Helper()
+		node.asked = 0
+		hs, err := arb.L1.Headers(ctx, from, to)
+		if err != nil || uint64(len(hs)) != to-from+1 || node.asked != asked {
+			t.Fatalf("%d headers, %v, %d asked for, not %d", len(hs), err, node.asked, asked)
+		}
+		for i, h := range hs {
+			if string(h) != fmt.Sprintf("%d/%d", from+uint64(i), fork) {
+				t.Fatalf("header %d is %q", from+uint64(i), h)
+			}
+		}
+	}
+	if _, err := arb.L2.Headers(ctx, 1, 100); err != nil {
+		t.Fatal(err)
+	}
+	all(1, 500, 0, 500)
+	all(1, 500, 0, 1)
+	node.fork = 1
+	all(300, 300, 1, 1) // the block of the confirmation alone
+	all(1, 500, 1, 499) // all but that one
+	node.fork = 2
+	all(1, 500, 2, 500) // the finalized head
+	node.asked = 0
+	if hs, err := arb.L2.Headers(ctx, 1, 100); err != nil || node.asked != 0 || string(hs[0]) != "1/0" {
+		t.Fatalf("the headers of Arbitrum itself went too: %v, %d asked for", err, node.asked)
+	}
+	node.left = 0
+	if hs, err := arb.L1.Headers(ctx, 1, 500); !errors.Is(err, errTime) || hs != nil {
+		t.Fatalf("a node that gives nothing: %d headers, %v", len(hs), err)
 	}
 }

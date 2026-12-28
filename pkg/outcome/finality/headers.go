@@ -1,7 +1,9 @@
 package finality
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -17,13 +19,14 @@ import (
 const (
 	headersKept = 40_000 // of each of the two chains, about 40 MB
 	headerAge   = 12 * time.Hour
-	headerChunk = 40 // as many as the library asks for in one call
+	headerChunk = 40  // as many as the library asks for in one call
+	l1Chunk     = 100 // and of Ethereum
 )
 
-type headerCache[H any] struct {
+type headerCache[K comparable, H any] struct {
 	mu   sync.Mutex
 	now  func() time.Time
-	have map[uint64]keptHeader[H]
+	have map[K]keptHeader[H]
 }
 
 type keptHeader[H any] struct {
@@ -31,7 +34,7 @@ type keptHeader[H any] struct {
 	h  H
 }
 
-func (c *headerCache[H]) get(n uint64) (H, bool) {
+func (c *headerCache[K, H]) get(n K) (H, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	k, ok := c.have[n]
@@ -42,12 +45,12 @@ func (c *headerCache[H]) get(n uint64) (H, bool) {
 	return k.h, true
 }
 
-func (c *headerCache[H]) put(n uint64, h H) {
+func (c *headerCache[K, H]) put(n K, h H) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.have) >= headersKept {
 		// The oldest quarter goes at once, so that not every new one looks through all. What an attempt has just read is the newest.
-		order := slices.SortedFunc(maps.Keys(c.have), func(a, b uint64) int { return c.have[a].at.Compare(c.have[b].at) })
+		order := slices.SortedFunc(maps.Keys(c.have), func(a, b K) int { return c.have[a].at.Compare(c.have[b].at) })
 		for _, k := range order[:len(order)/4] {
 			delete(c.have, k)
 		}
@@ -55,20 +58,20 @@ func (c *headerCache[H]) put(n uint64, h H) {
 	c.have[n] = keptHeader[H]{c.now(), h}
 }
 
-func (c *headerCache[H]) forget() {
+func (c *headerCache[K, H]) forget() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(c.have)
 }
 
-func newHeaderCache[H any](now func() time.Time) *headerCache[H] {
-	return &headerCache[H]{now: now, have: map[uint64]keptHeader[H]{}}
+func newHeaderCache[K comparable, H any](now func() time.Time) *headerCache[K, H] {
+	return &headerCache[K, H]{now: now, have: map[K]keptHeader[H]{}}
 }
 
 // baseHeaders is the L2 of Base's prover with a memory.
 type baseHeaders struct {
 	basefinal.L2Source
-	*headerCache[basefinal.HeaderInfo]
+	*headerCache[uint64, basefinal.HeaderInfo]
 }
 
 func (b *baseHeaders) L2HeaderByNumber(ctx context.Context, n uint64) (basefinal.HeaderInfo, error) {
@@ -82,15 +85,60 @@ func (b *baseHeaders) L2HeaderByNumber(ctx context.Context, n uint64) (basefinal
 	return h, err
 }
 
+// baseL1 is Base's view of Ethereum with a memory: its prover walks from the finalized head down to its block, one header in one question.
+type baseL1 struct {
+	basefinal.L1Source
+	*headerCache[[32]byte, basefinal.HeaderInfo]
+}
+
+func (b *baseL1) L1HeaderByHash(ctx context.Context, hash [32]byte) (basefinal.HeaderInfo, error) {
+	if h, ok := b.get(hash); ok {
+		return h, nil
+	}
+	h, err := b.L1Source.L1HeaderByHash(ctx, hash)
+	if err == nil {
+		b.put(hash, h)
+	}
+	return h, err
+}
+
 // arbHeaders is the L2 of Arbitrum's prover with a memory. It asks for the headers it lacks in chunks, so that a chunk that came is kept.
 type arbHeaders struct {
 	arbbuild.L2
-	*headerCache[[]byte]
+	*headerCache[uint64, []byte]
 }
 
 func (a *arbHeaders) Headers(ctx context.Context, from, to uint64) ([][]byte, error) {
+	return inChunks(ctx, a.headerCache, a.L2.Headers, from, to, headerChunk)
+}
+
+// arbL1 is Arbitrum's view of Ethereum with a memory. Its proof holds each header of Ethereum from the confirmation to the finalized head, 300 more in each
+// hour: a proof that did not fit into the time of one attempt fitted into none after it (T-330).
+type arbL1 struct {
+	arbbuild.L1
+	*headerCache[uint64, []byte]
+}
+
+// The last header of a range is always asked for again. It is the finalized head, or the one block of a confirmation, and when it does not fit the proofs the
+// prover waits and says no error by which the memory would end: another block at that height now ends it here.
+func (a *arbL1) Headers(ctx context.Context, from, to uint64) ([][]byte, error) {
+	if to >= from {
+		last, err := a.L1.Headers(ctx, to, to)
+		if err != nil || len(last) != 1 {
+			return nil, errors.Join(err, errors.New("the last header of the range was not given"))
+		}
+		if kept, ok := a.get(to); ok && !bytes.Equal(kept, last[0]) {
+			a.forget()
+		}
+		a.put(to, last[0])
+	}
+	return inChunks(ctx, a.headerCache, a.L1.Headers, from, to, l1Chunk)
+}
+
+// inChunks gives the headers from..to: those that are kept, and the others from ask, at most chunk in one call, each kept when it came.
+func inChunks(ctx context.Context, a *headerCache[uint64, []byte], ask func(context.Context, uint64, uint64) ([][]byte, error), from, to, chunk uint64) ([][]byte, error) {
 	if to < from {
-		return a.L2.Headers(ctx, from, to)
+		return ask(ctx, from, to)
 	}
 	var out [][]byte
 	for n := from; n <= to; {
@@ -100,13 +148,13 @@ func (a *arbHeaders) Headers(ctx context.Context, from, to uint64) ([][]byte, er
 			continue
 		}
 		end := n // the last one of this gap, and of this chunk
-		for end < to && end-n+1 < headerChunk {
+		for end < to && end-n+1 < chunk {
 			if _, ok := a.get(end + 1); ok {
 				break
 			}
 			end++
 		}
-		hs, err := a.L2.Headers(ctx, n, end)
+		hs, err := ask(ctx, n, end)
 		if err != nil {
 			return nil, err
 		}
@@ -128,13 +176,17 @@ func remember(provers []any, now func() time.Time) (forget func(prover any)) {
 	for _, p := range provers {
 		switch p := p.(type) {
 		case *basefinal.Builder:
-			c := newHeaderCache[basefinal.HeaderInfo](now)
+			c := newHeaderCache[uint64, basefinal.HeaderInfo](now)
 			p.L2 = &baseHeaders{p.L2, c}
-			all[p] = c.forget
+			l1 := newHeaderCache[[32]byte, basefinal.HeaderInfo](now)
+			p.L1 = &baseL1{p.L1, l1}
+			all[p] = func() { c.forget(); l1.forget() }
 		case *arbbuild.Prover:
-			c := newHeaderCache[[]byte](now)
+			c := newHeaderCache[uint64, []byte](now)
 			p.L2 = &arbHeaders{p.L2, c}
-			all[p] = c.forget
+			l1 := newHeaderCache[uint64, []byte](now)
+			p.L1 = &arbL1{p.L1, l1}
+			all[p] = func() { c.forget(); l1.forget() }
 		}
 	}
 	return func(p any) {

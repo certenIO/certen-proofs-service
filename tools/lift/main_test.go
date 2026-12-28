@@ -16,6 +16,7 @@ func TestALiftCarriesTheOwnedCatalogOver(t *testing.T) {
 	current := liftcheck.Format([]liftcheck.Row{
 		{Path: "db/migrations/00000_a.sql", Kind: liftcheck.Owned, Repo: "iv", Source: "db/migrations/00000_a.sql", Commit: c, SourceSHA256: s, SHA256: s},
 		{Path: "db/migrations/00099_new.sql", Kind: liftcheck.Owned, SHA256: s},
+		{Path: "pkg/finality/basefinal/live.go", Kind: liftcheck.Different, Repo: "iv", Source: "pkg/finality/basefinal/live.go", Commit: c, SourceSHA256: s, SHA256: s},
 		{Path: "pkg/old/x.go", Kind: liftcheck.Copy, Repo: "iv", Source: "pkg/old/x.go", Commit: c, SourceSHA256: s, SHA256: s},
 	})
 	lifted := []liftcheck.Row{{Path: "pkg/new/y.go", Kind: liftcheck.Copy, Repo: "iv", Source: "pkg/new/y.go", Commit: c, SourceSHA256: s, SHA256: s}}
@@ -27,7 +28,7 @@ func TestALiftCarriesTheOwnedCatalogOver(t *testing.T) {
 	for _, r := range got {
 		paths = append(paths, r.Path+"="+r.Kind)
 	}
-	want := "db/migrations/00000_a.sql=owned db/migrations/00099_new.sql=owned pkg/new/y.go=copy"
+	want := "db/migrations/00000_a.sql=owned db/migrations/00099_new.sql=owned pkg/finality/basefinal/live.go=changed pkg/new/y.go=copy"
 	if strings.Join(paths, " ") != want {
 		t.Fatalf("got %v, want %s", paths, want)
 	}
@@ -42,6 +43,8 @@ func TestALiftDoesNotCopyTheValidatorCatalog(t *testing.T) {
 		"db/baseline.fingerprint":                strings.Repeat("b", 64) + "\n",
 		"db/migrations/00000_baseline.sql":       "CREATE TABLE a (x int);\n",
 		"db/migrations/00035_from_validator.sql": "CREATE TABLE b (x int);\n",
+		"pkg/finality/basefinal/live.go":         "package basefinal\n", // changed here
+		"pkg/finality/basefinal/other.go":        "package basefinal\n",
 	} {
 		full := filepath.Join(src, filepath.FromSlash(p))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -52,14 +55,14 @@ func TestALiftDoesNotCopyTheValidatorCatalog(t *testing.T) {
 		}
 	}
 	var got []string
-	err := walkDirs(map[string]string{"iv": src}, []item{{"iv", "db"}}, func(repo, p string) error {
+	err := walkDirs(map[string]string{"iv": src}, []item{{"iv", "db"}, {"iv", "pkg/finality/basefinal"}}, func(repo, p string) error {
 		got = append(got, repo+":"+p)
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(got, " ") != "iv:db/runner.go" {
-		t.Fatalf("a lift of db/ took %v, want only iv:db/runner.go", got)
+	if strings.Join(got, " ") != "iv:db/runner.go iv:pkg/finality/basefinal/other.go" {
+		t.Fatalf("a lift took %v, want only iv:db/runner.go and the file that was not changed here", got)
 	}
 }
