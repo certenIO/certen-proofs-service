@@ -22,7 +22,7 @@ import (
 // leg, or holds it.
 
 const (
-	captureTime   = time.Minute
+	captureTime   = 5 * time.Minute
 	captureTries  = 40 // some three hours, with the waits below
 	captureSpace  = 10 * time.Second
 	captureMost   = 5 * time.Minute // the longest wait between two tries
