@@ -104,6 +104,13 @@ func TestDirect(t *testing.T) {
 	bytesOf := func(n int) *masked { m := maskedBytes(n); return &m }
 	fields := maskedValue(4, 32, 32, 8, 8, 32)
 	calls, none := maskedCalls(31, 0, 32), maskedCalls()
+	// Two steps leave two bits for their sides, and two sections one bit for the index.
+	var sides, index masked
+	last := func(m *masked, bits byte) {
+		m.add(make([]byte, 32), func(i int) byte { return byte(i/31) * bits })
+	}
+	last(&sides, 3)
+	last(&index, 1)
 	for _, c := range []struct {
 		name     string
 		selector []byte
@@ -120,6 +127,10 @@ func TestDirect(t *testing.T) {
 			func(b []byte) bool { return parseProofCall(b, 4) != nil }},
 		{"prove-5", selectorProve5, withTails([]any{bytesOf(64), list(32, 32), bytesOf(31), bytesOf(32)}),
 			func(b []byte) bool { return parseProofCall(b, 5) != nil }},
+		{"record-leaf", selectorRecordLeaf, withTails([]any{bytesOf(416), bytesOf(320), list(32, 32), sides}),
+			func(b []byte) bool { return parseLeafCall(b) != nil }},
+		{"prove-batch", selectorProveBatch, withTails([]any{bytesOf(96), list(32, 32), bytesOf(832), index, bytesOf(356), bytesOf(260)}),
+			func(b []byte) bool { return parseBatchCall(b) != nil }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			input := append(append([]byte{}, c.selector...), c.args.b...)

@@ -576,7 +576,7 @@ func (x *vector) runSteps(out *VectorResult) error {
 			return errVector
 		}
 		w := wordText(hash)
-		named = append(named, namedHeader{n, &w})
+		named = append(named, namedHeader{height: n, hash: &w})
 	}
 	sort.Slice(named, func(i, j int) bool { return named[i].height < named[j].height })
 	if err := w.run(&updates, backfills, named); err != nil || w.gap {
