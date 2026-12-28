@@ -39,6 +39,25 @@ type Signature struct {
 // A header of 64 bytes could be two hashes of the chain's own tree, so that a node might show fewer entries than there are. Such a transaction is
 // refused, but for those in pinned, at which a person has looked.
 func (n Node) Main(ctx context.Context, account string, from uint64, pinned map[[32]byte]bool) (list []Written, at time.Time, err error) {
+	return n.main(ctx, account, from, func(hash [32]byte) bool { return pinned[hash] })
+}
+
+// Shown is Main without the refusal of a header of 64 bytes: for a reader who believes only what several operators show in the same place.
+func (n Node) Shown(ctx context.Context, account string, from uint64) ([]Written, error) {
+	list, _, err := n.main(ctx, account, from, func([32]byte) bool { return true })
+	return list, err
+}
+
+// Executed is the time of the block that executed a transaction on the main chain of an account.
+func (n Node) Executed(ctx context.Context, account string, txHash [32]byte) (time.Time, error) {
+	_, _, at, err := n.receipt(ctx, account, txHash)
+	if err == nil && at.IsZero() {
+		err = errors.New("the receipt does not say the time of its block")
+	}
+	return at, err
+}
+
+func (n Node) main(ctx context.Context, account string, from uint64, pinned func([32]byte) bool) (list []Written, at time.Time, err error) {
 	page := func(count int, expand bool) (records []json.RawMessage, total uint64, at time.Time, err error) {
 		var a struct {
 			Records       []json.RawMessage
@@ -64,7 +83,7 @@ func (n Node) Main(ctx context.Context, account string, from uint64, pinned map[
 		}
 		for _, raw := range records {
 			x, err := written(raw, from+uint64(len(list)))
-			if err == nil && x.narrow && !pinned[x.Hash] {
+			if err == nil && x.narrow && !pinned(x.Hash) {
 				err = fmt.Errorf("the header of transaction %x has 64 bytes, so it could be a pair of hashes, and nobody has pinned it", x.Hash)
 			}
 			if err != nil {
