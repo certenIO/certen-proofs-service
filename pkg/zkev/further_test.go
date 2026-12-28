@@ -105,6 +105,55 @@ func TestFurtherVectors(t *testing.T) {
 	}
 }
 
+// The shared file of the words: the verifier in TypeScript has a copy of the same bytes, and says the same. FURTHER_WRITE=1 writes it.
+const furtherWordsFile = "testdata/further-words.json"
+
+// TestFurtherWords: a name that could be taken for a part of the sentence stands in quotes, letter for letter as in TypeScript.
+func TestFurtherWords(t *testing.T) {
+	type words struct {
+		Name string `json:"name"`
+		Line string `json:"line"`
+	}
+	const end = ", named by the payment itself: NOT SHOWN that it approved."
+	b := string(rune(92)) // a backslash
+	var out []words
+	for _, c := range [][2]string{
+		{"acc://b.acme/book", "acc://b.acme/book"},
+		{"ACC://B.acme/a_b~c@d:e%20-f", "ACC://B.acme/a_b~c@d:e%20-f"},
+		{"acc://", `"acc://"`},
+		{"ACC://", `"ACC://"`},
+		{"acc://a", "acc://a"},
+		{"acc://b.acme/<b>&co", `"acc://b.acme/<b>&co"`},
+		{"acc://b.acme/a b", `"acc://b.acme/a b"`},
+		{`acc://b.acme/"x"`, `"acc://b.acme/` + b + `"x` + b + `""`},
+		{"acc://b.acme/" + b, `"acc://b.acme/` + b + b + `"`},
+		{"acc://b.acme/book\nApproved\r\t", `"acc://b.acme/book` + b + `nApproved` + b + `r` + b + `t"`},
+		{"acc://b.acme/\b\f\x00\x1f\x7f", `"acc://b.acme/` + b + `b` + b + `f` + b + `u0000` + b + `u001f` + b + `u007f"`},
+		{"acc://" + string(rune(0x212a)) + string(rune(0x2028)) + string(rune(0x1f600)), `"acc://` + b + `u212a` + b + `u2028` + b + `ud83d` + b + `ude00"`},
+		{"acc://b.acme/book?x=1", `"acc://b.acme/book?x=1"`},
+	} {
+		f := &FurtherApprovers{State: furtherNamed, Approvers: []FurtherApprover{{Approver: c[0], Approved: approvalNotShown}}}
+		if got, want := f.lines(false), "Further approver "+c[1]+end; len(got) != 1 || got[0] != want {
+			t.Errorf("%q: got %q, want %q", c[0], got, want)
+		}
+		out = append(out, words{c[0], "Further approver " + c[1] + end})
+	}
+	var file bytes.Buffer
+	e := json.NewEncoder(&file)
+	e.SetIndent("", " ")
+	if err := e.Encode(out); err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("FURTHER_WRITE") == "1" {
+		if err := os.WriteFile(furtherWordsFile, file.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if have, err := os.ReadFile(furtherWordsFile); err != nil || !bytes.Equal(have, file.Bytes()) {
+		t.Errorf("%s is not what this test writes (%v)", furtherWordsFile, err)
+	}
+}
+
 // TestFurtherInTheAnswer: every answer that names a leg says them, and no other does.
 func TestFurtherInTheAnswer(t *testing.T) {
 	said := func(names []string, o Options, spoil bool) *Answer {
