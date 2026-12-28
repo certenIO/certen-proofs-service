@@ -15,6 +15,7 @@ import (
 // Commit is a header of a partition's consensus, from the answer of its node to /commit. Hash is computed, never taken from the node.
 type Commit struct {
 	Height  uint64
+	ChainID string
 	AppHash [32]byte
 	Hash    [32]byte
 	Time    time.Time
@@ -80,7 +81,7 @@ func ReadCommit(raw []byte) (c Commit, err error) {
 		return n
 	}
 	bytesOf := func(s string) []byte { b, e := hex.DecodeString(s); err = errors.Join(err, e); return b }
-	c.Height, c.Time = number(h.Height), h.Time
+	c.Height, c.Time, c.ChainID = number(h.Height), h.Time, h.ChainID
 	app := bytesOf(h.App)
 	if len(app) != 32 {
 		return c, errors.New("a header without the hash of a state")

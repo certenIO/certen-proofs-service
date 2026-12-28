@@ -216,6 +216,9 @@ type Store interface {
 	PutSlotProof(ctx context.Context, core, was string, raw []byte) error
 	SlotProofs(ctx context.Context) (map[string]string, error)
 
+	// Who approved a transaction, as it was read right after it ran: see approvals.go.
+	Approval(ctx context.Context, txHash string) ([]byte, error)
+	PutApproval(ctx context.Context, txHash string, raw []byte) error
 	// Of the slots that a customer has named beforehand, and their proof while the block of the leg is not final yet: see early.go.
 	NameSlots(ctx context.Context, k Key, until uint64, want map[common.Address][]common.Hash) error
 	NamedSlots(ctx context.Context, chainID, since uint64) ([]Named, error)
@@ -274,6 +277,7 @@ type Memory struct {
 	accepted  map[string]string // every file with finality that was accepted -> its core
 	proofs    map[string][]byte
 	slots     map[string][]byte    // by core
+	approvals map[string][]byte    // by transaction
 	approvers map[string]*question // by file
 	wishes    map[Key]wish         // what slots were named
 	early     map[Key][]Early
@@ -292,7 +296,7 @@ type trouble struct{ since, alarmed time.Time }
 // NewMemory is an empty one.
 func NewMemory() *Memory {
 	return &Memory{found: map[Key]time.Time{}, accepted: map[string]string{}, states: map[Key]State{}, files: map[string][]byte{}, progress: map[place]progress{}, troubles: map[[2]string]*trouble{},
-		finality: map[string]Finality{}, proofs: map[string][]byte{}, slots: map[string][]byte{}, approvers: map[string]*question{}, wishes: map[Key]wish{}, early: map[Key][]Early{}, missed: map[Key]string{}, captures: finality.NewMemCaptureStore()}
+		finality: map[string]Finality{}, proofs: map[string][]byte{}, slots: map[string][]byte{}, approvals: map[string][]byte{}, approvers: map[string]*question{}, wishes: map[Key]wish{}, early: map[Key][]Early{}, missed: map[Key]string{}, captures: finality.NewMemCaptureStore()}
 }
 
 func unfinished(phase string) bool { return phase == Open || phase == Observed || phase == Held }

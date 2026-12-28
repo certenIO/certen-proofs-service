@@ -1,34 +1,105 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/authority"
+	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
-// captureTime is how long the accounts of the approvers may be read. The answer of a leg is not held for them.
-const captureTime = time.Minute
+// A node keeps the state of the accounts only for a short while, so who approved a payment is read when the worker first sees it, under the
+// header after its block, and kept. The file of the evidence takes the kept copy once the leg is proven. Nothing here says anything against a
+// leg, or holds it.
 
-// whoApproved takes the addition that shows who approved. It says nothing against the leg that it cannot be taken: the outcome does not rest
-// on it (zkev/1, 9.6). It is said in the log, and the file goes without.
-func (p *pass) whoApproved(ctx context.Context, core, account string, way *path) []byte {
-	if p.w.Capture == nil {
-		return nil
+const (
+	captureTime  = time.Minute
+	captureTries = 3
+	captureSpace = 10 * time.Second
+)
+
+// unnamed stands where the name of the core goes: it is not known when the accounts are read.
+var unnamed = []byte(`"core":"0x` + strings.Repeat("0", 64) + `"`)
+
+// taking is the state of reading one transaction's approvers.
+type taking struct {
+	busy  bool
+	tries int
+	last  time.Time
+}
+
+// takeApprovers begins to read who approved a leg, beside the leg, unless that is kept, on its way, or was tried often enough.
+func (w *Worker) takeApprovers(ctx context.Context, l store.Leg) {
+	if w.Capture == nil || w.Store == nil || l.Record.Block == 0 {
+		return
 	}
-	short, stop := context.WithTimeout(ctx, captureTime)
+	now := w.now()
+	w.taken.Lock()
+	defer w.taken.Unlock()
+	if w.taking == nil {
+		w.taking = map[string]*taking{}
+	}
+	t := w.taking[l.TxHash]
+	if t == nil {
+		t = &taking{}
+		w.taking[l.TxHash] = t
+	}
+	if t.busy || t.tries >= captureTries || now.Sub(t.last) < captureSpace {
+		return
+	}
+	t.busy, t.last = true, now
+	w.captured.Add(1)
+	go func() {
+		defer w.captured.Done()
+		err := w.safely(func() error { return w.readApprovers(context.WithoutCancel(ctx), l) })
+		w.taken.Lock()
+		defer w.taken.Unlock()
+		t.busy = false
+		if err == nil {
+			t.tries = captureTries
+			return
+		}
+		if t.tries++; t.tries == captureTries {
+			w.tell("%s: who approved it will not be shown in its evidence: %v", subject(l.Key), err)
+		}
+	}()
+}
+
+func (w *Worker) readApprovers(ctx context.Context, l store.Leg) error {
+	ctx, stop := context.WithTimeout(ctx, captureTime)
 	defer stop()
-	var raw []byte
-	err := p.w.safely(func() (err error) {
-		raw, err = p.w.Capture(short, authority.Want{Core: core, Account: account, Tx: common.HexToHash(p.leg.TxHash), Raw: p.leg.Record.Transaction,
-			Block: p.leg.Record.Block, ChainID: way.chainID}, way.heads)
-		return err
-	})
+	if _, err := w.Store.Approval(ctx, l.TxHash); !errors.Is(err, store.ErrAbsent) {
+		return err // kept already, or the store does not answer
+	}
+	in, err := accumulate.Open(l.Record.Transaction)
 	if err != nil {
-		p.w.tell("%s: who approved it is not shown in its evidence: %v", subject(p.leg.Key), err)
+		return err
+	}
+	raw, err := w.Capture(ctx, authority.Want{Core: "0x" + strings.Repeat("0", 64), Account: in.Principal, Tx: common.HexToHash(l.TxHash),
+		Raw: l.Record.Transaction, Block: l.Record.Block}, []authority.Head{{Height: l.Record.Block + 1}})
+	if err != nil {
+		return err
+	}
+	return w.Store.PutApproval(ctx, l.TxHash, raw)
+}
+
+// whoApproved gives the kept addition under the name of the core, or nil.
+func (p *pass) whoApproved(ctx context.Context, core string) []byte {
+	if p.w.Capture == nil || p.w.Store == nil {
 		return nil
 	}
-	return raw
+	raw, err := p.w.Store.Approval(ctx, p.leg.TxHash)
+	if err != nil || bytes.Count(raw, unnamed) != 1 {
+		if err != nil && !errors.Is(err, store.ErrAbsent) {
+			p.w.tell("%s: who approved it is not read from the store: %v", subject(p.leg.Key), err)
+		}
+		return nil
+	}
+	return bytes.Replace(raw, unnamed, []byte(`"core":"`+core+`"`), 1)
 }

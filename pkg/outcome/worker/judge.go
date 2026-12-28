@@ -106,6 +106,9 @@ type Worker struct {
 	Payload func(ctx context.Context, txHash [32]byte) ([]byte, error)
 	// Capture makes the addition that shows who approved a leg (authority.Capture over the Accumulate nodes). nil: files name no approver.
 	Capture func(ctx context.Context, want authority.Want, heads []authority.Head) ([]byte, error)
+	taken    sync.Mutex
+	taking   map[string]*taking // by transaction: who approved it is being read, see who.go
+	captured sync.WaitGroup
 	// Operators is how many operators' Accumulate nodes must have given a leg. One with fewer is left alone, and an operator hears of it.
 	Operators int
 	// Build names the versions of this worker and of the verifier behind the gate. What the gate has refused waits for another one.
@@ -192,6 +195,7 @@ type pass struct {
 // is not an answer, such as a node that is down; the leg then stays as it was.
 func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) {
 	p := &pass{w: w, leg: leg, headers: map[uint64]*types.Header{}, blocks: map[uint64]*ethproof.Block{}, controls: map[string]rules.Log{}}
+	w.takeApprovers(ctx, leg)
 	c := w.Chains[leg.ChainID]
 	if c != nil {
 		if b, ok := c.begun[leg.Key]; ok {
@@ -649,7 +653,7 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 		}
 	}
 	if way != nil {
-		p.files.authority = p.whoApproved(ctx, name, kernel.PrincipalURL, way)
+		p.files.authority = p.whoApproved(ctx, name)
 	}
 	file, err := p.bundle(raw, way)
 	if err != nil {
