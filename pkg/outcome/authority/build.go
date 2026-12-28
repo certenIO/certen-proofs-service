@@ -1,7 +1,9 @@
 package authority
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"gitlab.com/accumulatenetwork/accumulate/protocol"
 
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
@@ -25,7 +29,9 @@ var ErrState = errors.New("the state of the account under this root is not serve
 // word on what comes out.
 func Build(ctx context.Context, s Source, f Facts, h Commit, steps []rules.Step) (*evidence.Authority, error) {
 	network, _, _ := cutLast(f.ChainID, ".")
-	b := &builder{s: s, h: h, c: &checker{f: f, network: network}, by: map[string]*draft{}}
+	_, partition, _ := cutLast(f.ChainID, ".")
+	own := &place{id: partitionURL(partition), hash: h.AppHash, block: h.Height - 1}
+	b := &builder{s: s, c: &checker{f: f, network: network}, by: map[string]*draft{}, own: own, places: map[string]*place{own.id: own}}
 	if err := b.principal(ctx); err != nil {
 		return nil, err
 	}
@@ -33,7 +39,7 @@ func Build(ctx context.Context, s Source, f Facts, h Commit, steps []rules.Step)
 	if a.Header.Steps = steps; steps == nil {
 		a.Header.Steps = []rules.Step{}
 	}
-	slices.SortFunc(b.drafts, func(x, y *draft) int { return strings.Compare(x.url, y.url) })
+	slices.SortFunc(b.drafts, func(x, y *draft) int { return cmp.Or(cmp.Compare(x.root, y.root), strings.Compare(x.url, y.url)) })
 	for _, d := range b.drafts {
 		x, err := d.finish(ctx)
 		if err != nil {
@@ -41,27 +47,33 @@ func Build(ctx context.Context, s Source, f Facts, h Commit, steps []rules.Step)
 		}
 		a.Accounts = append(a.Accounts, x)
 	}
+	for _, r := range b.roots {
+		a.Roots = append(a.Roots, evidence.AuthorityRoot{Account: slices.Index(b.drafts, r.from), Chain: r.chain, Hash: evidence.Hex(r.hash[:])})
+	}
 	return a, nil
 }
 
 type builder struct {
 	s      Source
-	h      Commit
 	c      *checker // counts the votes as the check will
 	by     map[string]*draft
 	drafts []*draft
+	own    *place            // of the paying account: its state is the header's
+	places map[string]*place // by the identity of the partition
+	roots  []*place          // the further ones, root 1 first
 }
 
 // draft is an account that goes into the file, as of the block of the header.
 type draft struct {
 	account
-	b    *builder
-	name string // the URL as its state writes it
-	raw  []byte
-	e1   [32]byte
-	e23  [32]byte
-	path []evidence.AuthorityHop
-	all  []*series
+	b         *builder
+	partition string // whose root it stands under
+	name      string // the URL as its state writes it
+	raw       []byte
+	e1        [32]byte
+	e23       [32]byte
+	path      []evidence.AuthorityHop
+	all       []*series
 }
 
 // series is a chain with what was read of it.
@@ -69,6 +81,7 @@ type series struct {
 	d     *draft
 	name  string
 	count uint64
+	open_ bool // it has no index chain
 	known map[uint64]*known
 	want  map[uint64]*item // the entries that stand by themselves in the file
 }
@@ -82,8 +95,8 @@ type known struct {
 }
 
 type receipt struct {
-	Anchor  string
-	Entries []struct {
+	Partition string
+	Entries   []struct {
 		Right bool
 		Hash  string
 	}
@@ -98,59 +111,129 @@ func bytes32(s string) (h [32]byte, err error) {
 	return h, err
 }
 
-// account reads an account as of the header's block: by its present state if nothing changed on the partition since, else by the past one,
-// which a node keeps for a while.
+// answer is what a node gives of an account with a receipt.
+type answer struct {
+	Account json.RawMessage
+	Receipt receipt
+}
+
+// account reads an account under the state root of its partition. Its present receipt names the partition.
 func (b *builder) account(ctx context.Context, url string) (*draft, error) {
 	if d := b.by[lower(url)]; d != nil {
 		return d, nil
 	}
-	block := b.h.Height - 1
-	var last error
-	for _, with := range []any{true, map[string]any{"forHeight": block}} {
-		raw, err := b.s(ctx, url, map[string]any{"queryType": "default", "includeReceipt": with})
-		if err != nil {
-			last = errors.Join(last, err)
+	now, err := b.ask(ctx, url, true)
+	at := b.own
+	if err == nil && now.Receipt.Partition != "" {
+		if at, err = b.place(ctx, partitionURL(now.Receipt.Partition)); err != nil {
+			return nil, fmt.Errorf("%s: %w", url, err)
+		}
+	}
+	return b.under(ctx, url, at, now, err)
+}
+
+func (b *builder) ask(ctx context.Context, url string, receipt any) (x answer, err error) {
+	raw, err := b.s(ctx, url, map[string]any{"queryType": "default", "includeReceipt": receipt})
+	if err == nil {
+		err = json.Unmarshal(raw, &x)
+	}
+	return x, err
+}
+
+// under reads an account as of the block of a root: by its present state if nothing changed on the partition since, else by the past one,
+// which a node keeps only where it is set to. A past receipt goes through the past root on to the present one, so it is cut at the past one.
+func (b *builder) under(ctx context.Context, url string, at *place, now answer, nowErr error) (*draft, error) {
+	if d := b.by[lower(url)]; d != nil {
+		return d, nil
+	}
+	last := nowErr
+	for _, past := range []bool{false, true} {
+		x := now
+		if past {
+			var err error
+			if x, err = b.ask(ctx, url, map[string]any{"forHeight": at.block}); err != nil {
+				last = errors.Join(last, err)
+				continue
+			}
+		} else if nowErr != nil {
 			continue
 		}
-		var in struct {
-			Account json.RawMessage
-			Receipt receipt
+		if len(x.Account) == 0 || string(x.Account) == "null" || len(x.Receipt.Entries) < 2 {
+			continue // without the state of that block
 		}
-		if err := json.Unmarshal(raw, &in); err != nil {
+		d := &draft{b: b, partition: at.id, account: account{url: lower(url), root: at.index, chains: map[string]*opened{}}}
+		if err := d.decode(x.Account); err != nil {
 			return nil, err
 		}
-		root, err := bytes32(in.Receipt.Anchor)
-		if err != nil || root != b.h.AppHash || len(in.Receipt.Entries) < 2 {
+		if ok, err := d.reaches(x.Receipt, at.hash); err != nil {
+			return nil, err
+		} else if !ok {
 			continue
 		}
-		d := &draft{b: b, account: account{url: lower(url), chains: map[string]*opened{}}}
-		if d.state, err = fromJSON("account", in.Account); err != nil {
-			return nil, err
-		}
-		if d.raw, err = encodeUnion("account", d.state); err != nil {
-			return nil, err
-		}
-		d.kind, d.name = d.state.num("type"), d.state.text("url")
-		hashes := [][32]byte{}
-		for _, e := range in.Receipt.Entries {
-			h, err := bytes32(e.Hash)
-			if err != nil {
-				return nil, err
-			}
-			hashes = append(hashes, h)
-			if len(hashes) > 2 {
-				d.path = append(d.path, evidence.AuthorityHop{Hash: evidence.Hex(h[:]), Right: e.Right})
-			}
-		}
-		d.e1, d.e23 = hashes[0], hashes[1]
-		if err := d.chainsAt(ctx, block); err != nil {
+		if err := d.chainsAt(ctx, at.block); err != nil {
 			return nil, fmt.Errorf("%s: %w", url, err)
 		}
 		b.by[d.url] = d
 		b.drafts = append(b.drafts, d)
 		return d, nil
 	}
-	return nil, errors.Join(fmt.Errorf("%w: %s at block %d", ErrState, url, block), last)
+	err := fmt.Errorf("%w: %s on %s at block %d", ErrState, url, at.id, at.block)
+	if at != b.own {
+		err = fmt.Errorf("%w; this is another partition than the payment's, and where no node keeps past state, its accounts would have to be read while their roots are current, "+
+			"under a later header of %s that the light client has proven", err, b.own.id)
+	}
+	return nil, errors.Join(err, last)
+}
+
+// decode reads the state of an account and encodes it again.
+func (d *draft) decode(raw json.RawMessage) (err error) {
+	var t struct{ Type string }
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return err
+	}
+	if t.Type == "anchorLedger" {
+		x, err := protocol.UnmarshalAccountJSON(raw)
+		if err != nil {
+			return err
+		}
+		if d.raw, err = x.MarshalBinary(); err != nil {
+			return err
+		}
+		d.name, d.kind, d.index, d.partitions, err = systemAccount(d.raw)
+		return err
+	}
+	if d.state, err = fromJSON("account", raw); err != nil {
+		return err
+	}
+	if d.raw, err = encodeUnion("account", d.state); err != nil {
+		return err
+	}
+	d.kind, d.name = d.state.num("type"), d.state.text("url")
+	return nil
+}
+
+// reaches finds how much of a receipt leads from the account to the root, and keeps that.
+func (d *draft) reaches(r receipt, root [32]byte) (bool, error) {
+	var hashes [][32]byte
+	for _, e := range r.Entries {
+		h, err := bytes32(e.Hash)
+		if err != nil {
+			return false, err
+		}
+		hashes = append(hashes, h)
+	}
+	d.e1, d.e23 = hashes[0], hashes[1]
+	v, key := pair(pair(sha256.Sum256(d.raw), d.e1), d.e23), accountKey(d.url)
+	d.path = nil
+	for i := 2; ; i++ {
+		if underRoot(v, key, d.path, root) {
+			return true, nil
+		}
+		if i == len(hashes) || len(d.path) == mostHops {
+			return false, nil
+		}
+		d.path = append(d.path, evidence.AuthorityHop{Hash: evidence.Hex(hashes[i][:]), Right: r.Entries[i].Right})
+	}
 }
 
 // chainsAt finds how long each chain was at the end of a block, by its index chain.
@@ -172,16 +255,27 @@ func (d *draft) chainsAt(ctx context.Context, block uint64) error {
 	for _, r := range in.Records {
 		counts[r.Name] = r.Count
 	}
-	names := fourChains
-	if _, ok := counts["scratch"]; ok {
-		names = sixChains
+	var names []string
+	for _, l := range chainLists(&d.account) {
+		if len(l) == len(counts) && !slices.ContainsFunc(l, func(n string) bool { _, ok := counts[n]; return !ok }) {
+			names = l
+		}
 	}
-	if len(counts) != len(names) {
+	if names == nil {
 		return fmt.Errorf("chains that are not known here: %v", counts)
 	}
-	for i := 0; i < len(names); i += 2 {
-		index := &series{d: d, name: names[i+1], count: counts[names[i+1]], known: map[uint64]*known{}, want: map[uint64]*item{}}
-		base := &series{d: d, name: names[i], known: map[uint64]*known{}, want: map[uint64]*item{}}
+	for _, name := range names {
+		if strings.HasSuffix(name, "-index") {
+			continue
+		}
+		base := &series{d: d, name: name, known: map[uint64]*known{}, want: map[uint64]*item{}}
+		if !slices.Contains(names, name+"-index") {
+			// Its length at the block is not to be had: finish finds it by the account's hash, from the present one down.
+			base.count, base.open_ = counts[name], true
+			d.all = append(d.all, base)
+			continue
+		}
+		index := &series{d: d, name: name + "-index", count: counts[name+"-index"], known: map[uint64]*known{}, want: map[uint64]*item{}}
 		n, err := index.search(ctx, func(_, at uint64) bool { return at > block })
 		if err != nil {
 			return err
@@ -446,7 +540,8 @@ func (d *draft) view() {
 
 // principal reads the account that wrote the transaction, and from it every authority that voted.
 func (b *builder) principal(ctx context.Context) error {
-	d, err := b.account(ctx, b.c.f.Account)
+	now, err := b.ask(ctx, b.c.f.Account, true)
+	d, err := b.under(ctx, b.c.f.Account, b.own, now, err)
 	if err != nil {
 		return err
 	}
@@ -513,6 +608,9 @@ func (b *builder) page(ctx context.Context, vote one, way []string, depth int) e
 	states := []*page{{version: 1, accept: 1}}
 	if d.kind == keyPage {
 		main, index := d.series("main"), d.series("main-index")
+		if main.count == 0 {
+			return fmt.Errorf("%s had no entry by block %d", d.url, d.b.places[d.partition].block)
+		}
 		if err := main.open(ctx, 0, main.count); err != nil {
 			return err
 		}
@@ -591,25 +689,37 @@ func (b *builder) page(ctx context.Context, vote one, way []string, depth int) e
 
 // finish writes the account: what is wanted stands by itself, and the rest is closed into subtrees.
 func (d *draft) finish(ctx context.Context) (a evidence.AuthorityAccount, err error) {
-	anchors := [][32]byte{}
-	for _, s := range d.all {
-		nodes, anchor, err := s.finish(ctx)
-		if err != nil {
-			return a, fmt.Errorf("%s: %w", s.name, err)
-		}
-		a.Chains = append(a.Chains, evidence.AuthorityChain{Name: s.name, Nodes: nodes})
-		anchors = append(anchors, anchor)
-	}
 	var e3 [32]byte
-	if pair(list(anchors), e3) != d.e23 {
-		return a, errPending
+	for try := 0; ; try++ {
+		anchors := [][32]byte{}
+		a.Chains = nil
+		for _, s := range d.all {
+			nodes, anchor, err := s.finish(ctx)
+			if err != nil {
+				return a, fmt.Errorf("%s: %w", s.name, err)
+			}
+			a.Chains = append(a.Chains, evidence.AuthorityChain{Name: s.name, Nodes: nodes})
+			anchors = append(anchors, anchor)
+		}
+		if pair(list(anchors), e3) == d.e23 {
+			break
+		}
+		// a chain without an index may have grown since the block (a ledger's main chain and an anchors account's major blocks)
+		i := slices.IndexFunc(d.all, func(s *series) bool { return s.open_ && s.count > 1 })
+		if i < 0 || try == grown {
+			return a, errPending
+		}
+		d.all[i].count--
 	}
-	a.State, a.E1, a.E3, a.Path = evidence.Hex(d.raw), evidence.Hex(d.e1[:]), evidence.Hex(e3[:]), d.path
+	a.Root, a.State, a.E1, a.E3, a.Path = d.root, evidence.Hex(d.raw), evidence.Hex(d.e1[:]), evidence.Hex(e3[:]), d.path
 	if a.Path == nil {
 		a.Path = []evidence.AuthorityHop{}
 	}
 	return a, nil
 }
+
+// grown is how far back the length of a chain without an index is looked for: a major block comes twice a day.
+const grown = 4
 
 var errPending = errors.New("the chains do not make the state: something is pending on the account, or a node shows it wrongly")
 

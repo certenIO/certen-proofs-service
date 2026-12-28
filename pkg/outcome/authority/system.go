@@ -38,13 +38,18 @@ func systemAccount(raw []byte) (url string, kind uint64, index uint64, partition
 
 // chainsKnown says whether an account of this kind has these chains. Their names are not under the root, so the list is a rule.
 func chainsKnown(x *account, names []string) bool {
-	is := func(l ...[]string) bool { return slices.Equal(names, slices.Concat(l...)) }
+	return slices.ContainsFunc(chainLists(x), func(l []string) bool { return slices.Equal(names, l) })
+}
+
+// chainLists are the lists that an account of this kind and URL may have.
+func chainLists(x *account) [][]string {
+	of := func(l ...[]string) []string { return slices.Concat(l...) }
 	switch x.kind {
 	case systemLedger:
 		// KourouPatch1 adds the hash of every block, and the outcomes from the first transaction on
 		bpt, end := []string{"bpt", "bpt-index", "main"}, []string{"root", "root-index"}
 		blocks := append([]string{"block-hash", "block-hash-index"}, bpt...)
-		return is(bpt, end) || is(blocks, end) || is(blocks, []string{"outcome", "outcome-index"}, end)
+		return [][]string{of(bpt, end), of(blocks, end), of(blocks, []string{"outcome", "outcome-index"}, end)}
 	case anchorLedger:
 		parts := []string{"directory"}
 		if x.url == "acc://dn.acme/anchors" {
@@ -63,9 +68,9 @@ func chainsKnown(x *account, names []string) bool {
 				want = append(want, "anchor("+p+")"+e)
 			}
 		}
-		return is(want, []string{"anchor-sequence", "anchor-sequence-index", "main", "main-index", "major-block", "signature", "signature-index"})
+		return [][]string{of(want, []string{"anchor-sequence", "anchor-sequence-index", "main", "main-index", "major-block", "signature", "signature-index"})}
 	}
-	return is(fourChains) || is(sixChains)
+	return [][]string{fourChains, sixChains}
 }
 
 // another checks root k (from 1): an entry that only the system writes, of an account that is open already. It gives the partition whose state root it is.
