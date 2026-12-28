@@ -26,6 +26,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/lights"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/served"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
@@ -117,6 +118,8 @@ type Worker struct {
 	// Keep is a file with evidence whose core is to stay: what stands beside it is made anew, on the blocks that the chain has now. Such a worker judges the leg of that
 	// file and no other, with a store of its own (ErrCore). nil: the chain gives the core.
 	Keep []byte
+	// Served is the list of who is served, as it is written on Accumulate; nil: whatever the releases have.
+	Served *served.Reader
 	// Others gives the legs that another writer serves, for the report; nil: nobody knows them.
 	Others func() []store.Elsewhere
 
@@ -506,6 +509,11 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 			rel, err = stays.release(p.w.Releases)
 		}
 		if err != nil {
+			return err
+		}
+	}
+	if stays == nil && d.Authorization == rules.ProvenOnChain && p.rule.Kind == 1 { // a CONTROL that only removes may run through a verifier that is out
+		if err := p.listed(rel, d.Adapter, at.Time); err != nil {
 			return err
 		}
 	}

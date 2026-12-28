@@ -35,6 +35,7 @@ var patience = map[string]time.Duration{
 	"contradictory_entry": 3 * time.Hour,
 	// These are no holds, but standstills.
 	pinsUnread: 24 * time.Hour, outcomeLate: 10 * time.Minute, poolWaits: 5 * time.Minute, lockWaits: 5 * time.Minute,
+	servedSilent: time.Hour, configuredNotServed: 24 * time.Hour,
 	unexplained: time.Hour, // the payment may still be on its way
 	Unanswered:  3 * time.Hour, noAnswer: time.Hour, legReset: time.Hour, stillOpen: 3 * time.Hour, stillFinal: 3 * time.Hour, stillHeld: 24 * time.Hour,
 }
