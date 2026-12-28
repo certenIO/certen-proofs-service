@@ -19,7 +19,7 @@ const (
 	names     = "-- Who approved a payment"
 	held      = "-- What storage slots held"
 	early     = "-- What storage slots a customer has named"
-	approved = "\n-- Who approved a transaction"
+	approved  = "\n-- Who approved a transaction"
 )
 
 // earlySlots is true for a database with all that the last part of schema.sql makes.

@@ -3,7 +3,9 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/authority"
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
 
@@ -19,9 +22,12 @@ import (
 // leg, or holds it.
 
 const (
-	captureTime  = time.Minute
-	captureTries = 3
-	captureSpace = 10 * time.Second
+	captureTime   = time.Minute
+	captureTries  = 40 // some three hours, with the waits below
+	captureSpace  = 10 * time.Second
+	captureMost   = 5 * time.Minute // the longest wait between two tries
+	captureAtOnce = 3               // the nodes serve the rest of the worker too
+	captureKept   = 24 * time.Hour  // how long a transaction is remembered here
 )
 
 // unnamed stands where the name of the core goes: it is not known when the accounts are read.
@@ -47,13 +53,20 @@ func (w *Worker) takeApprovers(ctx context.Context, l store.Leg) {
 	}
 	t := w.taking[l.TxHash]
 	if t == nil {
+		for tx, old := range w.taking {
+			if !old.busy && now.Sub(old.last) > captureKept {
+				delete(w.taking, tx)
+			}
+		}
 		t = &taking{}
 		w.taking[l.TxHash] = t
 	}
-	if t.busy || t.tries >= captureTries || now.Sub(t.last) < captureSpace {
+	wait := min(captureSpace<<min(t.tries, 10), captureMost)
+	if t.busy || t.tries >= captureTries || !t.last.IsZero() && now.Sub(t.last) < wait || w.reading >= captureAtOnce {
 		return
 	}
 	t.busy, t.last = true, now
+	w.reading++
 	w.captured.Add(1)
 	go func() {
 		defer w.captured.Done()
@@ -61,6 +74,7 @@ func (w *Worker) takeApprovers(ctx context.Context, l store.Leg) {
 		w.taken.Lock()
 		defer w.taken.Unlock()
 		t.busy = false
+		w.reading--
 		if err == nil {
 			t.tries = captureTries
 			return
@@ -102,4 +116,33 @@ func (p *pass) whoApproved(ctx context.Context, core string) []byte {
 		return nil
 	}
 	return bytes.Replace(raw, unnamed, []byte(`"core":"`+core+`"`), 1)
+}
+
+// unapproved is a file without who approved, when it has that.
+func unapproved(file []byte) ([]byte, bool) {
+	var f evidence.File
+	if json.Unmarshal(file, &f) != nil {
+		return nil, false
+	}
+	had := len(f.Additions)
+	f.Additions = slices.DeleteFunc(f.Additions, func(a json.RawMessage) bool {
+		var x struct{ Kind string }
+		return json.Unmarshal(a, &x) == nil && x.Kind == "authority"
+	})
+	if len(f.Additions) == had {
+		return nil, false
+	}
+	raw, err := evidence.Bytes(&f)
+	return raw, err == nil
+}
+
+// why is what the verifier said against a file.
+func why(a verdict, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	if a.Reason != nil && plain.MatchString(*a.Reason) {
+		return *a.Reason
+	}
+	return a.Verdict
 }

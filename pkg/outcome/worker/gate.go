@@ -162,6 +162,21 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 			w.approved(ctx, hash, number, leg, s, line, a)
 		}
 	}
+	// Who approved says nothing about the outcome. A file that the verifier does not take with it, and takes without, goes without.
+	if err != nil || a.Verdict != "verified" {
+		if bare, ok := unapproved(file); ok {
+			if said, e := v.Verify(ctx, bytes.Clone(bare)); e == nil {
+				var b verdict
+				if b.read(said) == nil && b.Verdict == "verified" && b.says(leg, s) {
+					if err := w.Store.PutFile(ctx, evidence.Hash(bare), bare); err != nil {
+						return nil, err
+					}
+					w.tell("%s: the verifier does not take who approved it (%s), so its file names no approver", subject(leg.Key), why(a, err))
+					file, s.File, a, err = bare, evidence.Hash(bare), b, nil
+				}
+			}
+		}
+	}
 	switch {
 	case err != nil:
 		detail = err.Error()

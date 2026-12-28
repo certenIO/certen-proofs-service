@@ -18,7 +18,8 @@ type Node struct {
 }
 
 // Head is a header, with the steps to it from one that the core reaches; without steps the core reaches it itself. A Hash of zeros takes the
-// node's: that is for the block after the payment's, whose header the payment's proof binds, and the verifier of the file judges it.
+// one that two nodes give (the only one, where there is one): that is for the block after the payment's, whose header the payment's proof
+// binds, and the verifier of the file judges it.
 type Head struct {
 	Height uint64
 	Hash   [32]byte
@@ -40,6 +41,13 @@ type Want struct {
 func Capture(ctx context.Context, nodes []Node, w Want, heads []Head) ([]byte, error) {
 	var errs []error
 	for _, h := range heads {
+		if h.Hash == ([32]byte{}) {
+			var err error
+			if h.Hash, err = agreed(ctx, nodes, h.Height); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
 		for _, n := range nodes {
 			raw, err := capture(ctx, n, w, h)
 			if err == nil {
@@ -74,10 +82,9 @@ func capture(ctx context.Context, n Node, w Want, h Head) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.Height != h.Height || h.Hash != ([32]byte{}) && c.Hash != h.Hash {
+	if c.Height != h.Height || c.Hash != h.Hash {
 		return nil, errors.New("the node's header is not the light client's")
 	}
-	h.Hash = c.Hash
 	if w.ChainID == "" {
 		w.ChainID = c.ChainID
 	}
@@ -97,4 +104,28 @@ func capture(ctx context.Context, n Node, w Want, h Head) ([]byte, error) {
 		return nil, err
 	}
 	return raw, nil
+}
+
+// agreed is the hash of a header as two nodes give it, so that one node alone cannot have a false one kept.
+func agreed(ctx context.Context, nodes []Node, height uint64) (hash [32]byte, err error) {
+	said, need := map[[32]byte]int{}, min(2, len(nodes))
+	var errs []error
+	for _, n := range nodes {
+		answer, err := n.Commit(ctx, height)
+		var c Commit
+		if err == nil {
+			c, err = ReadCommit(answer)
+		}
+		if err == nil && c.Height != height {
+			err = errors.New("another header than asked for")
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", n.Name, err))
+			continue
+		}
+		if said[c.Hash]++; said[c.Hash] == need {
+			return c.Hash, nil
+		}
+	}
+	return hash, errors.Join(fmt.Errorf("fewer than %d nodes give the same header %d", need, height), errors.Join(errs...))
 }

@@ -33,7 +33,7 @@ func TestApproversAreReadAtTheFirstSightAndKept(t *testing.T) {
 	for range 3 {
 		w.takeApprovers(context.Background(), leg)
 		w.captured.Wait()
-		now = now.Add(time.Minute)
+		now = now.Add(captureMost)
 	}
 	if asked != 1 {
 		t.Fatalf("asked %d times", asked)
@@ -45,10 +45,10 @@ func TestApproversAreReadAtTheFirstSightAndKept(t *testing.T) {
 	}
 	other := leg
 	other.TxHash, fail, asked = "0x"+strings.Repeat("cd", 32), true, 0
-	for range 9 {
+	for range captureTries + 20 {
 		w.takeApprovers(context.Background(), other)
 		w.captured.Wait()
-		now = now.Add(time.Minute)
+		now = now.Add(captureMost)
 	}
 	if asked != captureTries || (&pass{w: w, leg: other}).whoApproved(context.Background(), core) != nil {
 		t.Fatalf("a node that fails was asked %d times", asked)

@@ -250,8 +250,26 @@ func decode(form string, raw []byte) (one, error) {
 	return same(x, raw, func() ([]byte, error) { return encode(form, x) })
 }
 
+// mostDelegations is how many delegations a signature may have around it: Accumulate takes no more, and the time to read one grows with the square and more.
+const mostDelegations = 64
+
+// tooDeep counts the delegated signatures that stand around one another, without reading them.
+func tooDeep(raw []byte) bool {
+	for depth := 0; len(raw) > 3 && raw[0] == 1 && raw[1] == 11 && raw[2] == 2; depth++ {
+		if depth == mostDelegations {
+			return true
+		}
+		_, n := binary.Uvarint(raw[3:])
+		if n <= 0 {
+			return false
+		}
+		raw = raw[3+n:]
+	}
+	return false
+}
+
 func decodeUnion(kind string, raw []byte) (one, error) {
-	if len(raw) < 2 || raw[0] != 1 {
+	if len(raw) < 2 || raw[0] != 1 || kind == "signature" && tooDeep(raw) {
 		return nil, errWire
 	}
 	t, n := binary.Uvarint(raw[1:])
@@ -370,6 +388,11 @@ func numbered(raw json.RawMessage) (v map[string]any, err error) {
 }
 
 func unionJSON(kind string, v map[string]any) (one, error) {
+	for x, depth := v, 0; kind == "signature" && x != nil; depth++ {
+		if x, _ = x["signature"].(map[string]any); depth > mostDelegations {
+			return nil, fmt.Errorf("%w: a signature delegated more than %d times", errWire, mostDelegations)
+		}
+	}
 	name, _ := v["type"].(string)
 	for _, m := range unions[kind] {
 		if strings.EqualFold(m.name, name) {

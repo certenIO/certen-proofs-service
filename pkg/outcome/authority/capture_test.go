@@ -22,7 +22,9 @@ func TestCaptureFromKermit(t *testing.T) {
 			return json.RawMessage(fmt.Sprintf(`{"entry":%q,"index":%d}`, x.tx, x.index)), nil
 		}
 		return k.source(ctx, scope, q)
-	}, Commit: func(context.Context, uint64) ([]byte, error) { return os.ReadFile(fmt.Sprintf("testdata/commit-%d.json", x.commit)) }}
+	}, Commit: func(context.Context, uint64) ([]byte, error) {
+		return os.ReadFile(fmt.Sprintf("testdata/commit-%d.json", x.commit))
+	}}
 	want := Want{Core: f.Core, Account: x.account, Tx: f.Tx, Raw: f.Raw, Block: x.height - 1, ChainID: x.chain}
 	raw, err := Capture(context.Background(), []Node{node}, want, []Head{{Height: c.Height, Hash: c.Hash, Steps: []rules.Step{}}})
 	if err != nil {

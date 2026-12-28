@@ -269,7 +269,7 @@ func (c *checker) header(h evidence.AuthorityHeader) error {
 type account struct {
 	url        string
 	kind       uint64
-	state      one // of a page or a data account
+	state      one      // of a page or a data account
 	index      uint64   // of a ledger
 	partitions []string // that an anchors account knows
 	root       int
