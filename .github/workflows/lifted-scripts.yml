@@ -2,8 +2,8 @@ name: lifted scripts
 
 # lift/pr/* are byte-exact copies of the validator repository's scripts (lift/PROVENANCE.tsv). Nothing ran them here. The two reports for the operator need no
 # secret. The comparison of the finality pins reads certenIO/certen-contracts (private) with the read-only secret FINALITY_PINS_SYNC_TOKEN, and without
-# that secret it FAILS: nothing was compared then. finality-pins.yml compares this repository's own pins with the published ones; this job compares the copies
-# in certen-validator and certen-sdk, which is where the customers' verifier has them from.
+# that secret it FAILS: nothing was compared then. finality-pins.yml compares this repository's own pins with the published ones; this job compares those
+# in certen-sdk, which is where the customers' verifier has them from.
 on:
   pull_request:
     paths: ['lift/pr/**', 'lift/db/migrations/**', '.github/workflows/lifted-scripts.yml', '.github/scripts/**']
@@ -44,7 +44,7 @@ jobs:
       - name: The report of the capture gaps tells a whole store from one with holes
         run: bash .github/scripts/capture-gaps-test.sh
 
-  # This job stays red until the branches with the new pins are merged, in this order: certen-contracts, certen-validator, certen-sdk, and this repository.
+  # This job stays red until the branches with the new pins are merged, in this order: certen-contracts, certen-sdk, and this repository.
   # On main certen-sdk still has the pins of before, and certen-contracts has not published the light client links 1379 to 1445. That is what it is to say.
   pins:
     runs-on: ubuntu-latest
@@ -57,7 +57,5 @@ jobs:
       - uses: actions/checkout@v4
         with: { repository: certenIO/certen-contracts, ref: main, path: contracts, token: '${{ secrets.FINALITY_PINS_SYNC_TOKEN }}', persist-credentials: false }
       - uses: actions/checkout@v4
-        with: { repository: certenIO/certen-validator, ref: main, path: validator, persist-credentials: false }
-      - uses: actions/checkout@v4
         with: { repository: certenIO/certen-sdk, ref: main, path: sdk, persist-credentials: false }
-      - run: node lift/pr/finality-pins-sync.mjs --validator validator --sdk sdk --contracts contracts
+      - run: node .github/scripts/sdk-pins.mjs sdk contracts

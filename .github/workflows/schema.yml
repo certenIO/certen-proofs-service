@@ -49,6 +49,13 @@ jobs:
           version: v1.5.1
       # pkg/outcome/worker takes minutes and pkg/chaingate waits on a real node for four to nine; the default limit for one package is ten
       - run: go test ./... -count=1 -timeout 30m
+      - name: The database tests that make their own tables (tag pgtest), in a database of their own
+        env:
+          CERTEN_PG_SCRATCH_DB: postgres://postgres:postgres@localhost:5432/certen_scratch?sslmode=disable
+        run: |
+          psql "$CERTEN_TEST_DB" -c 'CREATE DATABASE certen_scratch'
+          go vet -tags pgtest ./pkg/database ./pkg/server
+          go test -tags pgtest ./pkg/database ./pkg/server -count=1 -timeout 15m
       # The writer of the entries against Accumulate's own executor: a module of its own, because the simulator brings CometBFT with it
       - run: go test ./... -count=1 -timeout 20m
         working-directory: pkg/outcome/accwrite/simtest
