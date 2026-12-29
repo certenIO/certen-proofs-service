@@ -1,6 +1,7 @@
 package finality
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -48,6 +49,8 @@ type Keeper struct {
 	done  map[store.Key]ready
 	slots map[string]string // by core: the hash of the slots addition that its file has, or has to do without
 	bare  map[string]string // and of the one that this verifier does not take
+	owed  map[string]bool   // by core: its file may lack who approved it, and nobody has refused that
+	plain map[string]string // by core: the leg's own file whose approvers this verifier does not take beside the finality, or that have no room there
 	until time.Time         // no more questions of prepare about kept files begin in this pass after that
 	fresh time.Time         // and none about new ones after that
 }
@@ -131,7 +134,7 @@ type job struct {
 func (k *Keeper) Pass(ctx context.Context) error {
 	if k.units == nil {
 		k.units, k.files, k.done = map[unit]*progress{}, map[string]*progress{}, map[store.Key]ready{}
-		k.slots, k.bare = map[string]string{}, map[string]string{}
+		k.slots, k.bare, k.owed, k.plain = map[string]string{}, map[string]string{}, map[string]bool{}, map[string]string{}
 	}
 	k.until = k.now().Add(asking)
 	k.fresh = k.until.Add(asking) // after an update every kept file is asked about again; a new leg does not wait for them
@@ -181,9 +184,12 @@ func (k *Keeper) Pass(ctx context.Context) error {
 			k.Log("the storage slots of %s: %v", worker.Subject(l.Key), err)
 			bad[l.ChainID] = true
 		}
+		if err := k.name(ctx, w); err != nil && ctx.Err() == nil {
+			k.Log("who approved %s: %v", worker.Subject(l.Key), err)
+		}
 		if w.row.Level >= w.top || len(w.row.Blocks) == 0 {
-			bad[l.ChainID] = bad[l.ChainID] || k.file(s.Evidence).wait > 0
-			if w.row.Level >= w.top && k.now().Sub(k.file(s.Evidence).check) < audit {
+			bad[l.ChainID] = bad[l.ChainID] || k.file(s.Evidence).wait > 0 || k.file(overSlots(s.Evidence)).wait > 0
+			if w.row.Level >= w.top && !k.owed[s.Evidence] && k.now().Sub(k.file(s.Evidence).check) < audit {
 				k.done[l.Key] = ready{k.now(), s.Evidence}
 			}
 			continue
@@ -214,7 +220,7 @@ func (k *Keeper) Pass(ctx context.Context) error {
 		}
 	}
 	for _, w := range wants { // what failed is tried again later, and until then it is a fault
-		bad[w.leg.ChainID] = bad[w.leg.ChainID] || k.file(w.is.Evidence).wait > 0
+		bad[w.leg.ChainID] = bad[w.leg.ChainID] || k.file(w.is.Evidence).wait > 0 || k.file(overSlots(w.is.Evidence)).wait > 0
 		for _, b := range w.row.Blocks {
 			for _, u := range k.missing(w.leg.ChainID, b.Hash, k.Maker.Levels(w.leg.ChainID)) {
 				bad[w.leg.ChainID] = bad[w.leg.ChainID] || k.of(u).wait > 0
@@ -248,6 +254,10 @@ func (k *Keeper) file(core string) *progress {
 	}
 	return p
 }
+
+// What a file can do without has a pause of its own, so that finality does not wait for it.
+func overSlots(core string) string     { return "the slots of " + core }
+func overApprovers(core string) string { return "the approvers of " + core }
 
 // missing are the proofs that a block still needs: none below a level that it has.
 func (k *Keeper) missing(chain uint64, block string, levels []lift.Level) []unit {
@@ -337,7 +347,7 @@ func isHash(s string) bool {
 }
 
 // look says what is wrong with a kept file, or nil. An error is no answer. A file that the separate verifier takes only without its approvers goes on without them, at
-// the level that it has, and the row names that one.
+// the level that it has, and the row names that one. So does one over whose storage slots it gives no answer; join asks about them again.
 func (k *Keeper) look(ctx context.Context, w *want, row *store.Finality) (wrong, err error) {
 	file, err := k.Store.File(ctx, row.File)
 	if errors.Is(err, store.ErrAbsent) {
@@ -349,9 +359,12 @@ func (k *Keeper) look(ctx context.Context, w *want, row *store.Finality) (wrong,
 	if evidence.Hash(file) != row.File {
 		return errors.New("the bytes have another hash"), nil
 	}
-	_, _, final, err := open(file, row.Core)
+	_, others, final, err := open(file, row.Core)
 	if err != nil {
 		return err, nil
+	}
+	if !slices.ContainsFunc(others, func(a other) bool { return a.kind == "authority" }) && k.plain[row.Core] != w.is.File {
+		k.owed[row.Core] = true // perhaps they were lost before this start: see name
 	}
 	if len(row.Blocks) == 0 {
 		return errors.New("the row has no blocks"), nil
@@ -372,14 +385,27 @@ func (k *Keeper) look(ctx context.Context, w *want, row *store.Finality) (wrong,
 		return nil, nil // the separate verifier has confirmed these very bytes
 	}
 	taken, rests, against, err := k.taken(ctx, file, w)
+	slotless := false
+	if err != nil && !errors.Is(err, worker.ErrOther) && ctx.Err() == nil {
+		if less, ok := without(file, "slots"); ok {
+			no := err
+			if taken, rests, against, err = k.taken(ctx, less, w); err == nil {
+				slotless = true
+				k.unanswered(w, no)
+			}
+		}
+	}
 	if errors.Is(err, worker.ErrOther) {
 		return err, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if wrong := short(rests, row.Level); wrong != nil || against == nil {
+	if wrong := short(rests, row.Level); wrong != nil || against == nil && !slotless {
 		return wrong, nil
+	}
+	if against != nil {
+		k.lost(w, against)
 	}
 	if err := k.Store.PutFile(ctx, evidence.Hash(taken), taken); err != nil {
 		return nil, err
@@ -403,8 +429,10 @@ func short(rests []worker.Rests, level uint8) error {
 	return nil
 }
 
-func (p *progress) later(now time.Time) {
-	p.wait = min(max(2*p.wait, first), longest)
+func (p *progress) later(now time.Time) { p.pause(now, longest) }
+
+func (p *progress) pause(now time.Time, most time.Duration) {
+	p.wait = min(max(2*p.wait, first), most)
 	p.next = now.Add(p.wait)
 }
 
@@ -596,9 +624,13 @@ func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[st
 	if err != nil && !errors.Is(err, store.ErrAbsent) {
 		return err
 	}
-	if err == nil && k.bare[w.is.Evidence] != evidence.Hash(added) {
-		if err := k.beside(ctx, w, file, added, level); !errors.Is(err, errNoSlots) {
+	if err == nil && k.bare[w.is.Evidence] != evidence.Hash(added) && !k.now().Before(k.file(overSlots(w.is.Evidence)).next) {
+		err := k.safely(func() error { return k.beside(ctx, w, file, added, level) })
+		if err == nil || ctx.Err() != nil {
 			return err
+		}
+		if !errors.Is(err, errNoSlots) {
+			k.unanswered(w, err)
 		}
 	}
 	return k.confirm(ctx, w, file, level)
@@ -606,7 +638,7 @@ func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[st
 
 // confirm has a file checked by the separate verifier, and keeps it as that of the leg.
 func (k *Keeper) confirm(ctx context.Context, w *want, file []byte, level uint8) error {
-	file, rests, _, err := k.taken(ctx, file, w)
+	file, rests, against, err := k.taken(ctx, file, w)
 	if err != nil {
 		return err
 	}
@@ -618,7 +650,75 @@ func (k *Keeper) confirm(ctx context.Context, w *want, file []byte, level uint8)
 		return err
 	}
 	w.row.Level, w.row.File, w.row.By = level, hash, k.Build
+	k.lost(w, against)
 	return nil
+}
+
+// lost keeps in mind what was said against the approvers of a file that goes without them. A refusal ends it for this verifier. After no answer they are asked about again.
+func (k *Keeper) lost(w *want, against error) {
+	core := w.is.Evidence
+	if delete(k.owed, core); errors.Is(against, worker.ErrOther) {
+		k.plain[core] = w.is.File
+	} else if against != nil {
+		k.owed[core] = true
+		k.file(overApprovers(core)).pause(k.now(), audit)
+	}
+}
+
+// name puts who approved it, by the leg's own file, back into a kept file that lost it when the verifier gave no answer. The file keeps its level, whatever is said now.
+func (k *Keeper) name(ctx context.Context, w *want) error {
+	core := w.is.Evidence
+	p := k.file(overApprovers(core))
+	if !k.owed[core] || w.row.File == "" || w.row.By != k.Build || k.now().Before(p.next) {
+		return nil
+	}
+	err := k.safely(func() error {
+		file, err := k.Store.File(ctx, w.row.File)
+		if err != nil {
+			return err
+		}
+		own, err := k.Store.File(ctx, w.is.File)
+		if err != nil {
+			return err
+		}
+		whole, err := approvedAs(file, own, core)
+		if err != nil {
+			return fmt.Errorf("%w: %w", worker.ErrOther, err)
+		}
+		if whole == nil {
+			delete(k.owed, core)
+			return nil
+		}
+		if k.now().After(k.until) {
+			return nil
+		}
+		rests, err := k.Rests(ctx, bytes.Clone(whole), w.leg, w.is)
+		k.beat()
+		if err != nil {
+			return err
+		}
+		if wrong := short(rests, w.row.Level); wrong != nil {
+			return fmt.Errorf("%w: %w", worker.ErrOther, wrong)
+		}
+		row := w.row
+		row.File = evidence.Hash(whole)
+		if err := errors.Join(k.Store.PutFile(ctx, row.File, whole), k.Store.SetFinality(ctx, row)); err != nil {
+			return err
+		}
+		w.row = row
+		delete(k.owed, core)
+		return nil
+	})
+	if errors.Is(err, worker.ErrOther) {
+		k.lost(w, err)
+	} else if err != nil {
+		p.pause(k.now(), audit)
+		return err
+	}
+	if !k.owed[core] {
+		*p = progress{}
+	}
+	return err
 }
 
 // taken asks the separate verifier about a file, and gives the one that it takes: see worker.Taken.
@@ -635,8 +735,16 @@ func (k *Keeper) taken(ctx context.Context, file []byte, w *want) (taken []byte,
 
 var errNoSlots = errors.New("the file cannot have its storage slots")
 
+// unanswered lets the file go without its storage slots for now: join asks about them again after a pause.
+func (k *Keeper) unanswered(w *want, err error) {
+	core := w.is.Evidence
+	k.Log("the evidence of %s goes without the proof of its storage slots for now: %v", worker.Subject(w.leg.Key), err)
+	delete(k.slots, core)
+	k.file(overSlots(core)).pause(k.now(), audit)
+}
+
 // beside keeps the file with its storage slots (ZKEV1 9.8). errNoSlots: the separate verifier does not take it so, as one of before that addition does not, or it is too large.
-// Then the file goes without them, as its finality must not wait for them, and this program does not try the same again.
+// Then the file goes without them, as its finality must not wait for them, and this program does not try the same again. Any other error is no answer.
 func (k *Keeper) beside(ctx context.Context, w *want, file, added []byte, level uint8) error {
 	core := w.is.Evidence
 	whole, err := evidence.WithSlots(file, added)
@@ -648,6 +756,7 @@ func (k *Keeper) beside(ctx context.Context, w *want, file, added []byte, level 
 		}
 	}
 	k.slots[core] = evidence.Hash(added)
+	*k.file(overSlots(core)) = progress{}
 	if err != nil {
 		k.bare[core] = evidence.Hash(added)
 		k.Log("the evidence of %s goes without the proof of its storage slots: %v", worker.Subject(w.leg.Key), err)
@@ -659,11 +768,11 @@ func (k *Keeper) beside(ctx context.Context, w *want, file, added []byte, level 
 // join puts storage slots that were asked about later into a file that is there already. newest is the hash of their addition. A file that is not there yet gets them when it is made.
 func (k *Keeper) join(ctx context.Context, w *want, newest string) error {
 	core := w.is.Evidence
-	p := k.file(core)
+	p := k.file(overSlots(core))
 	if newest == "" || k.slots[core] == newest || w.row.File == "" || w.row.By != k.Build || k.now().Before(p.next) || k.now().After(k.until) {
 		return nil
 	}
-	err := func() error {
+	err := k.safely(func() error {
 		file, err := k.Store.File(ctx, w.row.File)
 		if err != nil {
 			return err
@@ -686,12 +795,12 @@ func (k *Keeper) join(ctx context.Context, w *want, newest string) error {
 			return err
 		}
 		return k.Store.SetFinality(ctx, w.row)
-	}()
+	})
 	if errors.Is(err, errNoSlots) {
 		return nil
 	}
 	if err != nil {
-		p.later(k.now())
+		p.pause(k.now(), audit)
 	}
 	return err
 }
