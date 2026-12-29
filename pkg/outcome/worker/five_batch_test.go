@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/certen/proofs-service/pkg/outcome/chain"
@@ -82,6 +83,51 @@ func TestBatchPayment(t *testing.T) {
 			f.s.Finish()
 			x := f.worker(nil)
 			f.batched(x, judge(t, x, f.leg(cfdc, cfdcTime)), rules.Executed, in, proof)
+		})
+	}
+}
+
+// A payment that names further approvers has the flag 64 beside 13, and only a batch proves it (STATEMENTS.md 20.4). Its leg is judged like every other,
+// whether it ran, did not run, or was proven too late, and the reference verifier takes its evidence.
+func TestBatchFurtherApprovers(t *testing.T) {
+	t.Parallel()
+	const at = 1796881705
+	t.Run("proven alone", func(t *testing.T) { // the anchor's own code takes no such proof, so no event without a batch says 77
+		f := startFive(t, simchain.ProveCfdc, release.Payments)
+		for flags, takes := range map[uint32]bool{1: true, 64 + 1: false} {
+			c := f.s.ProofFive(base, f.proof, level2, flags)
+			var out hexutil.Bytes
+			if err := f.s.RPC.Call(&out, "eth_call", map[string]any{"to": c.To, "data": hexutil.Bytes(c.Data)}, "latest"); (err == nil) != takes {
+				t.Errorf("flags %d: %v", flags, err)
+			}
+		}
+	})
+	for name, status := range map[string]string{"ran": rules.Executed, "did not run": rules.NotExecuted, "proven too late": rules.NotExecuted} {
+		t.Run(name, func(t *testing.T) {
+			f := startFive(t, simchain.ProveCfdc, release.Payments)
+			section, leaf := f.s.BatchFive(base, f.proof, cfdcTime, level2, 64+1)
+			in := f.s.Calls(at, section)
+			var proof uint64
+			if name != "proven too late" {
+				proof = f.s.Calls(at+1, leaf)
+			}
+			if name == "ran" {
+				f.run(at+100, simchain.RunCfdc)
+			} else {
+				f.s.Mine(cfdcEnd+1, 0)
+			}
+			if proof == 0 {
+				in = 0
+				f.s.Calls(cfdcEnd+2, leaf)
+			}
+			f.s.Finish()
+			x := f.worker(nil)
+			f.batched(x, judge(t, x, f.leg(cfdc, cfdcTime)), status, in, proof)
+			var logs []types.Log
+			f.s.Do(&logs, "eth_getLogs", map[string]any{"fromBlock": "0x1", "toBlock": "latest", "address": f.anchor, "topics": []any{intentProven}})
+			if len(logs) == 0 || recordIn(logs[len(logs)-1]).flags != 77 {
+				t.Fatalf("the anchor's record is not the one meant: %+v", logs)
+			}
 		})
 	}
 }
