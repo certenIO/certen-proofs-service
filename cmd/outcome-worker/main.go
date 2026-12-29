@@ -569,6 +569,14 @@ func reconciler(c Config, w *worker.Worker, v worker.Verifier, s store.Store, sa
 			ctx, stop := context.WithCancel(ctx) // ends the connections of open
 			defer stop()
 			empty := store.NewMemory() // nothing that was kept has a say
+			// Who approved says nothing about the outcome, and was read while the nodes had the state: it goes into the new file.
+			if raw, err := s.Approval(ctx, l.TxHash); err == nil {
+				if err := empty.PutApproval(ctx, l.TxHash, raw); err != nil {
+					return store.State{}, nil, err
+				}
+			} else if !errors.Is(err, store.ErrAbsent) {
+				say("%s: who approved it is not read from the store: %v", worker.Subject(l.Key), err)
+			}
 			x, err := open(ctx, c, empty, l.ChainID, say)
 			if err != nil {
 				return store.State{}, nil, err
