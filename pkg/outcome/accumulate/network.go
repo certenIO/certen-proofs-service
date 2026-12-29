@@ -162,8 +162,21 @@ func (n Node) Query(ctx context.Context, scope string, query map[string]any) (ou
 	return out, err
 }
 
-// CommitAnswer is the /commit of a height, whole, from the first consensus node that gives one.
-func (n Node) CommitAnswer(ctx context.Context, height uint64) ([]byte, error) {
+// PartitionOf is the partition of an account, as the node's receipt for it names it.
+func (n Node) PartitionOf(ctx context.Context, account string) (string, error) {
+	var x struct{ Receipt struct{ Partition string } }
+	if err := n.query(ctx, account, map[string]any{"queryType": "default", "includeReceipt": true}, &x); err != nil {
+		return "", err
+	}
+	if x.Receipt.Partition == "" {
+		return "", errors.New("the node does not name the partition of the account")
+	}
+	return x.Receipt.Partition, nil
+}
+
+// CommitAnswer is the /commit of a height of a partition, whole. The consensus nodes stand in any order and the heights of the partitions are near each
+// other, so a header says of which one it is.
+func (n Node) CommitAnswer(ctx context.Context, partition string, height uint64) ([]byte, error) {
 	var errs []error
 	for _, url := range n.Comet {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/commit?height=%d", strings.TrimRight(url, "/"), height), nil)
@@ -175,7 +188,21 @@ func (n Node) CommitAnswer(ctx context.Context, height uint64) ([]byte, error) {
 			errs = append(errs, err)
 			continue
 		}
+		var x struct {
+			SignedHeader struct {
+				Header struct {
+					ChainID string `json:"chain_id"`
+				}
+			} `json:"signed_header"`
+		}
+		if err := json.Unmarshal(out, &x); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if id := x.SignedHeader.Header.ChainID; !strings.EqualFold(id[strings.LastIndex(id, ".")+1:], partition) {
+			continue // another partition's
+		}
 		return json.Marshal(map[string]any{"result": out})
 	}
-	return nil, errors.Join(errors.New("no consensus node gave the header"), errors.Join(errs...))
+	return nil, errors.Join(fmt.Errorf("no consensus node gave header %d of %.40q", height, partition), errors.Join(errs...))
 }

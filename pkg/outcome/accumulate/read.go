@@ -308,7 +308,10 @@ func call(req *http.Request, out any) error {
 	if err != nil {
 		return ethrpc.RedactError(err)
 	}
-	defer res.Body.Close()
+	defer func() {
+		_, _ = io.CopyN(io.Discard, res.Body, 4096) // what ends the answer: a connection is used again only when it was read to the end
+		_ = res.Body.Close()
+	}()
 	var answer struct {
 		Result json.RawMessage
 		Error  *struct {

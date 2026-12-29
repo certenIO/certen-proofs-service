@@ -28,10 +28,23 @@ var ErrState = errors.New("the state of the account under this root is not serve
 // Build makes the addition from what a source shows, under the state of one proven header. It believes the source nothing: Check has the last
 // word on what comes out.
 func Build(ctx context.Context, s Source, f Facts, h Commit, steps []rules.Step) (*evidence.Authority, error) {
+	return BuildKept(ctx, s, nil, f, h, steps)
+}
+
+// Kept is what was saved of accounts while it was new, for nodes that serve only their present state. It is believed as little as a node.
+type Kept interface {
+	// Roots are the state roots under which an account (its URL in lower case) was saved, the newest first.
+	Roots(ctx context.Context, account string) [][32]byte
+	// State is the answer of a node for the account whose receipt goes through this root; nil: there is none.
+	State(ctx context.Context, account string, root [32]byte) json.RawMessage
+}
+
+// BuildKept is Build that takes a kept state, where there is one, before it asks the source for the state of a past block.
+func BuildKept(ctx context.Context, s Source, kept Kept, f Facts, h Commit, steps []rules.Step) (*evidence.Authority, error) {
 	network, _, _ := cutLast(f.ChainID, ".")
 	_, partition, _ := cutLast(f.ChainID, ".")
 	own := &place{id: partitionURL(partition), hash: h.AppHash, block: h.Height - 1}
-	b := &builder{s: s, c: &checker{f: f, network: network}, by: map[string]*draft{}, own: own, places: map[string]*place{own.id: own}}
+	b := &builder{s: s, kept: kept, c: &checker{f: f, network: network}, by: map[string]*draft{}, own: own, places: map[string][]*place{own.id: {own}}}
 	if err := b.principal(ctx); err != nil {
 		return nil, err
 	}
@@ -55,12 +68,14 @@ func Build(ctx context.Context, s Source, f Facts, h Commit, steps []rules.Step)
 
 type builder struct {
 	s      Source
+	kept   Kept
 	c      *checker // counts the votes as the check will
 	by     map[string]*draft
 	drafts []*draft
-	own    *place            // of the paying account: its state is the header's
-	places map[string]*place // by the identity of the partition
-	roots  []*place          // the further ones, root 1 first
+	own    *place                     // of the paying account: its state is the header's
+	places map[string][]*place        // by the identity of the partition
+	roots  []*place                   // the further ones, root 1 first
+	asked  map[string]json.RawMessage // the pending transactions that were read, by id
 }
 
 // draft is an account that goes into the file, as of the block of the header.
@@ -68,12 +83,16 @@ type draft struct {
 	account
 	b         *builder
 	partition string // whose root it stands under
+	block     uint64 // of that partition, whose state it is
 	name      string // the URL as its state writes it
 	raw       []byte
 	e1        [32]byte
 	e23       [32]byte
 	path      []evidence.AuthorityHop
 	all       []*series
+	at        *place       // whose root it stands under
+	listing   *pendingList // what the answer said that is pending; nil: it did not
+	states    []*page      // of a page whose history was read
 }
 
 // series is a chain with what was read of it.
@@ -81,7 +100,8 @@ type series struct {
 	d     *draft
 	name  string
 	count uint64
-	open_ bool // it has no index chain
+	now   uint64 // its present length
+	open_ bool   // it has no index chain
 	known map[uint64]*known
 	want  map[uint64]*item // the entries that stand by themselves in the file
 }
@@ -115,6 +135,7 @@ func bytes32(s string) (h [32]byte, err error) {
 type answer struct {
 	Account json.RawMessage
 	Receipt receipt
+	Pending *pendingList
 }
 
 // account reads an account under the state root of its partition. Its present receipt names the partition.
@@ -123,13 +144,12 @@ func (b *builder) account(ctx context.Context, url string) (*draft, error) {
 		return d, nil
 	}
 	now, err := b.ask(ctx, url, true)
-	at := b.own
 	if err == nil && now.Receipt.Partition != "" {
-		if at, err = b.place(ctx, partitionURL(now.Receipt.Partition)); err != nil {
-			return nil, fmt.Errorf("%s: %w", url, err)
+		if id := partitionURL(now.Receipt.Partition); id != b.own.id {
+			return b.elsewhere(ctx, id, url, now)
 		}
 	}
-	return b.under(ctx, url, at, now, err)
+	return b.under(ctx, url, b.own, now, err)
 }
 
 func (b *builder) ask(ctx context.Context, url string, receipt any) (x answer, err error) {
@@ -140,16 +160,20 @@ func (b *builder) ask(ctx context.Context, url string, receipt any) (x answer, e
 	return x, err
 }
 
-// under reads an account as of the block of a root: by its present state if nothing changed on the partition since, else by the past one,
-// which a node keeps only where it is set to. A past receipt goes through the past root on to the present one, so it is cut at the past one.
+// under reads an account as of the block of a root: by its present state if nothing changed on the partition since, else by what was kept when it was
+// new, else by the past one, which a node keeps only where it is set to. A past receipt goes through the past root on to the present one, so it is cut at the past one.
 func (b *builder) under(ctx context.Context, url string, at *place, now answer, nowErr error) (*draft, error) {
 	if d := b.by[lower(url)]; d != nil {
 		return d, nil
 	}
 	last := nowErr
-	for _, past := range []bool{false, true} {
+	for _, from := range []string{"now", "kept", "past"} {
 		x := now
-		if past {
+		if from == "kept" {
+			if x = (answer{}); b.kept == nil || json.Unmarshal(b.kept.State(ctx, lower(url), at.hash), &x) != nil {
+				continue
+			}
+		} else if from == "past" {
 			var err error
 			if x, err = b.ask(ctx, url, map[string]any{"forHeight": at.block}); err != nil {
 				last = errors.Join(last, err)
@@ -161,13 +185,18 @@ func (b *builder) under(ctx context.Context, url string, at *place, now answer, 
 		if len(x.Account) == 0 || string(x.Account) == "null" || len(x.Receipt.Entries) < 2 {
 			continue // without the state of that block
 		}
-		d := &draft{b: b, partition: at.id, account: account{url: lower(url), root: at.index, chains: map[string]*opened{}}}
-		if err := d.decode(x.Account); err != nil {
+		d := &draft{b: b, partition: at.id, block: at.block, at: at, listing: x.Pending, account: account{url: lower(url), root: at.index, chains: map[string]*opened{}}}
+		ok, err := false, d.decode(x.Account)
+		if err == nil {
+			ok, err = d.reaches(x.Receipt, at.hash)
+		}
+		if from == "kept" && (!ok || d.url != lower(d.name)) {
+			continue // the kept one is of no use, and a node may do better
+		}
+		if err != nil {
 			return nil, err
 		}
-		if ok, err := d.reaches(x.Receipt, at.hash); err != nil {
-			return nil, err
-		} else if !ok {
+		if !ok {
 			continue
 		}
 		if err := d.chainsAt(ctx, at.block); err != nil {
@@ -225,7 +254,11 @@ func (d *draft) reaches(r receipt, root [32]byte) (bool, error) {
 	d.e1, d.e23 = hashes[0], hashes[1]
 	v, key := pair(pair(sha256.Sum256(d.raw), d.e1), d.e23), accountKey(d.url)
 	d.path = nil
-	for i := 2; ; i++ {
+	first := 2
+	if len(hashes) > 2 && hashes[2] == key {
+		first = 3 // the tree of KourouPatch2 has the account's key in its leaf, and the receipt names it as a step; underRoot puts it in by itself
+	}
+	for i := first; ; i++ {
 		if underRoot(v, key, d.path, root) {
 			return true, nil
 		}
@@ -268,7 +301,7 @@ func (d *draft) chainsAt(ctx context.Context, block uint64) error {
 		if strings.HasSuffix(name, "-index") {
 			continue
 		}
-		base := &series{d: d, name: name, known: map[uint64]*known{}, want: map[uint64]*item{}}
+		base := &series{d: d, name: name, now: counts[name], known: map[uint64]*known{}, want: map[uint64]*item{}}
 		if !slices.Contains(names, name+"-index") {
 			// Its length at the block is not to be had: finish finds it by the account's hash, from the present one down.
 			base.count, base.open_ = counts[name], true
@@ -609,7 +642,7 @@ func (b *builder) page(ctx context.Context, vote one, way []string, depth int) e
 	if d.kind == keyPage {
 		main, index := d.series("main"), d.series("main-index")
 		if main.count == 0 {
-			return fmt.Errorf("%s had no entry by block %d", d.url, d.b.places[d.partition].block)
+			return fmt.Errorf("%s had no entry by block %d", d.url, d.block)
 		}
 		if err := main.open(ctx, 0, main.count); err != nil {
 			return err
@@ -627,6 +660,7 @@ func (b *builder) page(ctx context.Context, vote one, way []string, depth int) e
 			}
 			states = nil // the file says so
 		}
+		d.states = states
 	}
 	signatures := d.series("signature")
 	cause, _ := txOf(vote.text("cause"))
@@ -706,7 +740,13 @@ func (d *draft) finish(ctx context.Context) (a evidence.AuthorityAccount, err er
 		}
 		// a chain without an index may have grown since the block (a ledger's main chain and an anchors account's major blocks)
 		i := slices.IndexFunc(d.all, func(s *series) bool { return s.open_ && s.count > 1 })
-		if i < 0 || try == grown {
+		if i < 0 {
+			if e3, err = d.pending(ctx, func(e3 [32]byte) bool { return pair(list(anchors), e3) == d.e23 }); err != nil {
+				return a, err
+			}
+			break
+		}
+		if try == grown {
 			return a, errPending
 		}
 		d.all[i].count--
@@ -721,7 +761,7 @@ func (d *draft) finish(ctx context.Context) (a evidence.AuthorityAccount, err er
 // grown is how far back the length of a chain without an index is looked for: a major block comes twice a day.
 const grown = 4
 
-var errPending = errors.New("the chains do not make the state: something is pending on the account, or a node shows it wrongly")
+var errPending = errors.New("the chains and what is pending do not make the state: a node shows one of them wrongly, or something changed between two questions")
 
 func (s *series) finish(ctx context.Context) ([]evidence.AuthorityNode, [32]byte, error) {
 	nodes := []evidence.AuthorityNode{}
