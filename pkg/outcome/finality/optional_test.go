@@ -349,7 +349,8 @@ func TestTheLevelIsTheVerifiersWord(t *testing.T) {
 	}
 }
 
-// A crash over the approvers of a kept file after an update: they are not asked about again at once, and come back after a pause.
+// A crash over the approvers of a kept file after an update: they are asked about a second time at once, as a crash may pass, and
+// then after a pause, when they come back.
 func TestApproversOfAKeptFileComeBack(t *testing.T) {
 	w := named(t)
 	w.minutes(w.keeper("one"), 2)
@@ -357,7 +358,7 @@ func TestApproversOfAKeptFileComeBack(t *testing.T) {
 	k := w.keeper("two")
 	s := w.sick(k, "authority")
 	w.pass(k)
-	if w.says(3, "control", "hop"); s.asked != 1 {
+	if w.says(3, "control", "hop"); s.asked != 2 {
 		t.Fatalf("asked %d times at once", s.asked)
 	}
 	s.ill, w.now = false, w.now.Add(time.Minute)

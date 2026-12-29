@@ -65,7 +65,11 @@ func Serve(ctx context.Context, l net.Listener, p Program, log func(string, ...a
 				if r.Context().Err() == nil {
 					log("no answer: %v", err)
 				}
-				http.Error(w, err.Error(), http.StatusBadGateway)
+				code := http.StatusBadGateway
+				if errors.Is(err, context.DeadlineExceeded) {
+					code = http.StatusGatewayTimeout // the worker asks a second time after a crash, and not after this
+				}
+				http.Error(w, err.Error(), code)
 				return
 			}
 			_, _ = w.Write(line)
@@ -125,6 +129,9 @@ func (r Remote) Verify(ctx context.Context, file []byte) ([]byte, error) {
 	}
 	if a.StatusCode == http.StatusConflict {
 		return nil, fmt.Errorf("%w: %.300s", errOther, line)
+	}
+	if a.StatusCode == http.StatusGatewayTimeout {
+		return nil, fmt.Errorf("%w: %.300s: %w", errAnswered, line, context.DeadlineExceeded)
 	}
 	if a.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%w: %.300s", errAnswered, line)

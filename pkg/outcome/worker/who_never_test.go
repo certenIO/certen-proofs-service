@@ -140,10 +140,11 @@ func TestTheFileWithoutApproversDecidesWhatIsReported(t *testing.T) {
 		with, bare answering
 		other      bool
 		says       string
+		asked      int // for one answer: after a crash over the approvers it is asked about them twice
 	}{
-		"refused, then a crash": {sayings["it refuses"], crashes, false, "crash of the bare file"},
-		"a crash, then refused": {sayings["it crashes"], refuses, true, `"core"`},
-		"two crashes":           {sayings["it crashes"], crashes, false, "crash of the bare file"},
+		"refused, then a crash": {sayings["it refuses"], crashes, false, "crash of the bare file", 2},
+		"a crash, then refused": {sayings["it crashes"], refuses, true, `"core"`, 3},
+		"two crashes":           {sayings["it crashes"], crashes, false, "crash of the bare file", 3},
 	} {
 		asked := 0
 		v := verifier(func(file []byte) ([]byte, error) {
@@ -159,7 +160,7 @@ func TestTheFileWithoutApproversDecidesWhatIsReported(t *testing.T) {
 				t.Errorf("%s, %s: %v", name, what, err)
 			}
 		}
-		if asked != 4 {
+		if asked != 2*c.asked {
 			t.Errorf("%s: %d questions for two answers", name, asked)
 		}
 		if _, err := x.Gate(ctx, v, l); err == nil {

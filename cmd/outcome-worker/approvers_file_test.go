@@ -64,16 +64,16 @@ func TestTheNewFileNamesTheKeptApprovers(t *testing.T) {
 	}
 }
 
-// once is a verifier that crashes the first time that it sees an approver, and then never again.
-type once struct {
+// twice is a verifier that crashes the first two times that it sees an approver, and then never again. After one crash the approvers stay: it is asked a second time.
+type twice struct {
 	worker.Verifier
-	crashed *bool
+	crashed *int
 	last    *[]byte // about which it was asked
 }
 
-func (v once) Verify(ctx context.Context, file []byte) ([]byte, error) {
-	if *v.last = bytes.Clone(file); bytes.Contains(file, []byte(`"kind":"authority"`)) && !*v.crashed {
-		*v.crashed = true
+func (v twice) Verify(ctx context.Context, file []byte) ([]byte, error) {
+	if *v.last = bytes.Clone(file); bytes.Contains(file, []byte(`"kind":"authority"`)) && *v.crashed < 2 {
+		*v.crashed++
 		return nil, errors.New("it ended with 134")
 	}
 	return v.Verifier.Verify(ctx, file)
@@ -119,9 +119,9 @@ func TestARulingNamesTheBytesThatWereTaken(t *testing.T) {
 	if err := errors.Join(s.AddLeg(ctx, l), s.PutFile(ctx, was.File, old), s.PutFile(ctx, now.File, with), s.SetState(ctx, l.Key, was), w.Trouble(ctx, about, kind, "x")); err != nil {
 		t.Fatal(err)
 	}
-	crashed, last := false, []byte(nil)
-	v := once{withBlocks{echo{l, func() store.State { return now }}}, &crashed, &last}
-	if err := decide(ctx, c, s, v, l.Key, now.Evidence, "", "eva", "the first node lied", t.Logf); err != nil || !crashed {
+	crashed, last := 0, []byte(nil)
+	v := twice{withBlocks{echo{l, func() store.State { return now }}}, &crashed, &last}
+	if err := decide(ctx, c, s, v, l.Key, now.Evidence, "", "eva", "the first node lied", t.Logf); err != nil || crashed != 2 {
 		t.Fatal("the ruling is held by the approvers: ", err)
 	}
 	if !bytes.Equal(last, bare) {

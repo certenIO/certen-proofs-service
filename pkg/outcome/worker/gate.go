@@ -151,21 +151,33 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 	}
 	hash := evidence.Hash(file)
 	number := w.ask(ctx, hash, leg.Key)
-	line, err := v.Verify(ctx, bytes.Clone(file)) // what is written later must be what was read here
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
 	name, detail := crashed, ""
 	var a verdict
-	if err == nil {
-		if err = a.read(line); err == nil {
+	ask := func() error {
+		a = verdict{}
+		line, err := v.Verify(ctx, bytes.Clone(file)) // what is written later must be what was read here
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			err = a.read(line)
+		}
+		if err == nil {
 			w.approved(ctx, hash, number, leg, s, line, a)
 		}
+		return err
+	}
+	bare, named := unapproved(file)
+	if err = ask(); named && ctx.Err() == nil && mayPass(err) {
+		err = ask()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	// Who approved says nothing about the outcome, and never holds a payment: unless a file with it is taken, what the verifier says of the
 	// same file without it is what counts, also when that is no answer. A file that is taken only without it goes without.
 	if err != nil || a.Verdict != "verified" || !a.says(leg, s) {
-		if bare, ok := unapproved(file); ok {
+		if named {
 			said, e := v.Verify(ctx, bytes.Clone(bare))
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

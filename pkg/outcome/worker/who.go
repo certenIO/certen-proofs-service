@@ -141,7 +141,8 @@ func unapproved(file []byte) ([]byte, bool) {
 // Taken asks the verifier about a file. When that gives an error of any kind (a refusal, a crash, a timeout), and the file names approvers, it asks about the
 // file without them: who approved never decides. taken is the file that counts from then on, and the hash that names it is that of these bytes; against is what
 // was said against the approvers when it goes without them. When neither file is taken, err is what was said of the one without them, so that no answer
-// stays no answer. After the end of ctx nobody is asked. A verifier that hangs has two of its times so, and no more.
+// stays no answer. After the end of ctx nobody is asked. A crash over the file with approvers may pass, so it is asked about a second time at once: see mayPass.
+// A verifier that hangs has two of its times so, and no more.
 func Taken[T any](ctx context.Context, file []byte, ask func(file []byte) (T, error)) (taken []byte, out T, against, err error) {
 	if out, err = ask(bytes.Clone(file)); err == nil || ctx.Err() != nil {
 		return file, out, nil, err
@@ -150,11 +151,22 @@ func Taken[T any](ctx context.Context, file []byte, ask func(file []byte) (T, er
 	if !ok {
 		return file, out, nil, err
 	}
+	if mayPass(err) {
+		if out, err = ask(bytes.Clone(file)); err == nil || ctx.Err() != nil {
+			return file, out, nil, err
+		}
+	}
 	against = err
 	if out, err = ask(bytes.Clone(bare)); err != nil {
 		return file, out, nil, err
 	}
 	return bare, out, against, nil
+}
+
+// mayPass is whether the verifier is asked a second time at once: after a crash, a broken pipe or an answer that nobody can read. A refusal is an answer, and a
+// verifier that took all its time would take it again, while others wait.
+func mayPass(err error) bool {
+	return err != nil && !errors.Is(err, ErrOther) && !errors.Is(err, context.DeadlineExceeded)
 }
 
 // without keeps the file that Taken gave in the place of one with approvers, before anything names it.
