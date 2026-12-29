@@ -5,8 +5,8 @@
 The directory holds <name>.json, beside it <name>.list when the test made the file with a release list of its own, and <name>.want with all that the worker said of it and that its gate compares (section 8 of ZKEV1.md). Each file is verified once to learn
 which blocks it needs, and once with those blocks trusted, as a caller does who has its own node. Two things of the simulated chains are no part
 of zkev/1, and are allowed for here (three with the proofs, below): anvil keeps the slot that was cleared in a storage trie, with an empty value, and a history that was signed for
-Base Sepolia stands in for Adiri's. And there is no real proof of version 5 for a history of version 4: simchain/five.go invents both, all bytes the same.
-Exactly those two, and only for the program ids that simchain invents with them, are not calculated; whatever else the file says of them is judged.
+Base Sepolia stands in for Adiri's. And there is no real proof of version 5 for a history of version 4: simchain/five.go invents both, and those of a batch, all bytes the same.
+Exactly those, and only for the program ids that simchain invents with them, are not calculated; whatever else the file says of them is judged.
 """
 import glob, json, os, sys
 
@@ -24,7 +24,8 @@ for c in list(vars(zkev_lib).values()):
             empty = account is not None and self.nodes.get(account["storage"], zkev_lib.keccak(zkev_lib.word(key))) == b"\x80"
             return bytes(32) if empty else real(self, account, key)
         c.slot = slot
-invented = {bytes([0xA1]) * 356: bytes([0xA5]) * 32, bytes([0xB1]) * 260: bytes([0xB5]) * 32}  # simchain.IntentProgramA and B
+invented = {bytes([0xA1]) * 356: bytes([0xA5]) * 32, bytes([0xB1]) * 260: bytes([0xB5]) * 32,  # simchain.IntentProgramA and B
+            bytes([0xA2]) * 356: bytes([0xBA]) * 32, bytes([0xB2]) * 260: bytes([0xBB]) * 32}  # simchain.BatchProgramA and B
 for name in ("check_a", "check_b"):
     def check(program, public_values, proof, real=getattr(zkev_ref.bn254, name)):
         return None if invented.get(bytes(proof)) == bytes(program) else real(program, public_values, proof)

@@ -16,6 +16,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/finality/adiri"
 	arbbuild "github.com/certen/proofs-service/lift/pkg/finality/arbfinal/build"
 	"github.com/certen/proofs-service/lift/pkg/finality/arbposted"
+	"github.com/certen/proofs-service/lift/pkg/finality/basefinal"
 	"github.com/certen/proofs-service/lift/pkg/finality/baseposted"
 	"github.com/certen/proofs-service/lift/pkg/finality/ethsepolia"
 	"github.com/certen/proofs-service/lift/pkg/finality/runtime"
@@ -212,6 +213,11 @@ func (l *Library) Make(ctx context.Context, h *types.Header, b lift.BlockRef, le
 				}
 			}
 			a, waits, err = p.Build(ctx, s, have, level)
+		}
+		if base, ok := p.(*basefinal.Builder); ok && waits != nil && strings.HasSuffix(waits.Reason, "_unavailable") {
+			if m, ok := base.L1.(*baseL1); ok { // a walk that goes on in the next try, and no missing block: the number says which
+				l.log("finality: block %d on chain %d, level %d: %d headers of Ethereum are read so far", b.Number, b.Chain, level, m.size())
+			}
 		}
 		if l.forget != nil && spoiled(ctx, level, err) {
 			l.forget(p) // the prover judges what it made: its headers can be of blocks that were replaced

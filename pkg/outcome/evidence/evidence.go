@@ -69,6 +69,7 @@ type Authorization struct {
 	AccumulateReceipt *accumulate.Receipt `json:"accumulateReceipt"`
 	Adapter           *string             `json:"adapter"`
 	Anchor            *string             `json:"anchor"`
+	Batch             *Inclusion          `json:"batch,omitempty"` // of a payment that was proven in a batch: the event that shows its section (zkev/1, 6.1b)
 	Event             *Inclusion          `json:"event"`
 	LightClient       *string             `json:"lightClient"`
 	Status            string              `json:"status"`
@@ -176,6 +177,126 @@ type Records struct {
 	Nodes  []string `json:"nodes"`
 }
 
+// Authority shows who approved the leg (ZKEV1.md 9.6).
+type Authority struct {
+	Accounts []AuthorityAccount `json:"accounts"`
+	Core     string             `json:"core"`
+	Format   string             `json:"format"`
+	Header   AuthorityHeader    `json:"header"`
+	Kind     string             `json:"kind"`
+	Roots    []AuthorityRoot    `json:"roots"`
+}
+
+// AuthorityHeader is an Accumulate header, and its app_hash with the way to it.
+type AuthorityHeader struct {
+	AppHash string       `json:"appHash"`
+	Aunts   []string     `json:"aunts"`
+	Height  string       `json:"height"`
+	Steps   []rules.Step `json:"steps"`
+}
+
+// AuthorityRoot is another state root: an entry of a chain of an account that only the system writes.
+type AuthorityRoot struct {
+	Account int    `json:"account"`
+	Chain   string `json:"chain"`
+	Hash    string `json:"hash"`
+}
+
+// AuthorityAccount is an account with all its chains, under a state root: 0 is the header's, k the k-th of the roots.
+type AuthorityAccount struct {
+	Chains []AuthorityChain `json:"chains"`
+	E1     string           `json:"e1"`
+	E3     string           `json:"e3"`
+	Path   []AuthorityHop   `json:"path"`
+	Root   int              `json:"root"`
+	State  string           `json:"state"`
+}
+
+type AuthorityHop struct {
+	Hash  string `json:"hash"`
+	Right bool   `json:"right"`
+}
+
+type AuthorityChain struct {
+	Name  string          `json:"name"`
+	Nodes []AuthorityNode `json:"nodes"`
+}
+
+// AuthorityNode is a part of a chain: 2^Height entries as one hash, or one entry that is opened, a message (Data) or a transaction.
+type AuthorityNode struct {
+	Hash      string
+	Height    int
+	Data      string
+	Body      string
+	Header    string
+	Signature string // the one that began an updateKey
+}
+
+type closedNode struct {
+	Hash   string `json:"hash"`
+	Height int    `json:"height"`
+}
+
+type messageNode struct {
+	Data string `json:"data"`
+}
+
+type transactionNode struct {
+	Body      string  `json:"body"`
+	Header    string  `json:"header"`
+	Signature *string `json:"signature"`
+}
+
+func (n AuthorityNode) MarshalJSON() ([]byte, error) {
+	switch {
+	case n.Hash != "":
+		return json.Marshal(closedNode{n.Hash, n.Height})
+	case n.Data != "":
+		return json.Marshal(messageNode{n.Data})
+	}
+	t := transactionNode{Body: n.Body, Header: n.Header}
+	if n.Signature != "" {
+		t.Signature = &n.Signature
+	}
+	return json.Marshal(t)
+}
+
+func (n *AuthorityNode) UnmarshalJSON(raw []byte) error {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return err
+	}
+	strict := json.NewDecoder(bytes.NewReader(raw))
+	strict.DisallowUnknownFields()
+	switch {
+	case keys["hash"] != nil:
+		var c closedNode
+		if len(keys) != 2 {
+			return errNode
+		}
+		err := strict.Decode(&c)
+		*n = AuthorityNode{Hash: c.Hash, Height: c.Height}
+		return err
+	case keys["data"] != nil:
+		var m messageNode
+		err := strict.Decode(&m)
+		*n = AuthorityNode{Data: m.Data}
+		return err
+	}
+	var t transactionNode
+	if len(keys) != 3 {
+		return errNode
+	}
+	err := strict.Decode(&t)
+	*n = AuthorityNode{Body: t.Body, Header: t.Header}
+	if t.Signature != nil {
+		n.Signature = *t.Signature
+	}
+	return err
+}
+
+var errNode = errors.New("a node of a chain in no known form")
+
 // SlotAccount names storage slots of one account.
 type SlotAccount struct {
 	Address string   `json:"address"`
@@ -214,6 +335,8 @@ func Bytes(v any) ([]byte, error) {
 		x.Format, x.Kind = additionFormat, "hop"
 	case *Records:
 		x.Format, x.Kind = additionFormat, "records"
+	case *Authority:
+		x.Format, x.Kind = additionFormat, "authority"
 	case *Slots:
 		x.Format, x.Kind = additionFormat, "slots"
 	case *File:

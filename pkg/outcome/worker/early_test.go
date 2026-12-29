@@ -785,7 +785,7 @@ func TestAKeptBlockWithoutAnAnswerKeepsNoOther(t *testing.T) {
 		t.Error("a block for which nobody answers was thrown away")
 	}
 	n.nodes(nil)
-	counted, asked := chain.Counting(ctx)
+	counted, asked := chain.Counting(ctx, 0)
 	for who, h := range hidden {
 		for tries := 0; slices.Contains(n.blocks(), h); tries++ {
 			if tries == 10 {
@@ -798,7 +798,7 @@ func TestAKeptBlockWithoutAnAnswerKeepsNoOther(t *testing.T) {
 			}
 			later(n.x, time.Hour)
 			asked.Store(0)
-			_ = n.x.room(counted, n.x.Chains[base], n.m, &legs[0], who, asked)
+			_ = n.x.room(counted, n.x.Chains[base], n.m, &legs[0], who, asked, mostAsked)
 		}
 	}
 }
@@ -823,8 +823,8 @@ func TestTheQuestionAboutKeptBlocksGoesOn(t *testing.T) {
 	}
 	at, looks, sum := early{leg: n.l.Key}, 0, int64(0)
 	for ; n.m.again[at].tried == 0 && looks < 20; looks++ {
-		counted, asked := chain.Counting(ctx)
-		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked); err == nil || len(legs[0].Kept) != 2*mostForks {
+		counted, asked := chain.Counting(ctx, 0)
+		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked, mostAsked); err == nil || len(legs[0].Kept) != 2*mostForks {
 			t.Fatal("a block of the chain was thrown away: ", err, len(legs[0].Kept))
 		}
 		if sum += asked.Load(); asked.Load() > mostAsked+6 {
@@ -834,8 +834,8 @@ func TestTheQuestionAboutKeptBlocksGoesOn(t *testing.T) {
 	if t.Logf("%d looks, %d requests", looks, sum); looks < 2 || looks == 20 {
 		t.Errorf("the question about %d blocks took %d looks", 2*mostForks, looks)
 	}
-	counted, asked := chain.Counting(ctx)
-	if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked); err == nil || asked.Load() != 0 {
+	counted, asked := chain.Counting(ctx, 0)
+	if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked, mostAsked); err == nil || asked.Load() != 0 {
 		t.Errorf("all are asked about, and it asks %d times again at once: %v", asked.Load(), err)
 	}
 
@@ -847,7 +847,7 @@ func TestTheQuestionAboutKeptBlocksGoesOn(t *testing.T) {
 		return r, nil
 	})
 	later(n.x, time.Hour)
-	if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked); err != nil || len(legs[0].Kept) >= 2*mostForks {
+	if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], "a", asked, mostAsked); err != nil || len(legs[0].Kept) >= 2*mostForks {
 		t.Errorf("the chain has changed, and there is no room: %v, %d are kept", err, len(legs[0].Kept))
 	}
 }
@@ -884,8 +884,8 @@ func TestOneNodeDoesNotThrowAProofAway(t *testing.T) {
 		if legs, err = n.x.Store.NamedSlots(ctx, base, 0); err != nil {
 			t.Fatal(err)
 		}
-		counted, asked := chain.Counting(ctx)
-		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], who, asked); err != nil || len(legs[0].Kept) >= mostForks {
+		counted, asked := chain.Counting(ctx, 0)
+		if err := n.x.room(counted, n.x.Chains[base], n.m, &legs[0], who, asked, mostAsked); err != nil || len(legs[0].Kept) >= mostForks {
 			t.Error("there is no room: ", err, len(legs[0].Kept))
 		}
 		n.made(who, 100, mostForks-len(legs[0].Kept), 1<<40)
@@ -1181,18 +1181,105 @@ func TestALegThatFailsKeepsNoOtherOut(t *testing.T) {
 	n.keeps("the others fail", n.s.BlockHash(ran))
 }
 
+// A node that fails lets no glance send as much as was paid for it: else what is owed would stand still, and no proof of many accounts would have its turn.
+func TestAGlanceStaysWithinWhatIsPaid(t *testing.T) {
+	t.Parallel()
+	for name, fails := range map[string][]string{"no proof": {"eth_getProof"}, "no header": {"eth_getBlockByHash"}, "no logs": {"eth_getLogs"}, "nothing": {"eth_getProof", "eth_getBlockByHash", "eth_getLogs", "eth_getBlockByNumber"}, "no room": {}, "all is well": nil} {
+		n := start(t).naming(nil)
+		n.s.Until(simchain.RunCfdc, false)
+		n.run(0)
+		n.s.Mine(n.s.Time()+1, 0)
+		x := n.worker(nil)
+		for i, accounts := range []int{1, 2, 4} {
+			l, want := n.l, map[common.Address][]common.Hash{}
+			l.TxHash = common.Hash{31: byte(i + 1)}.Hex()
+			for a := range accounts {
+				want[common.Address{18: 1, 19: byte(a)}] = []common.Hash{{}}
+			}
+			if err := errors.Join(x.Store.AddLeg(ctx, l), x.Store.NameSlots(ctx, l.Key, cfdcEnd, want)); err != nil {
+				t.Fatal(err)
+			}
+			for f := range mostForks * len(n.world.nodes) { // each operator has shown the first leg in as many blocks as are kept
+				e := store.Early{Block: 1, Hash: common.Hash{30: 9, 31: byte(f)}, Operator: []string{"a", "b"}[f/mostForks]}
+				if name != "no room" || i > 0 {
+					break
+				}
+				if err := x.Store.KeepEarly(ctx, l.Key, e); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		n.nodes(func(m string, _ []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+			if slices.Contains(fails, m) {
+				return nil, errors.New("internal error")
+			}
+			var all, out []map[string]any
+			if m != "eth_getLogs" || json.Unmarshal(r, &all) != nil || len(all) == 0 {
+				return r, nil
+			}
+			for i := range 3 {
+				l := maps.Clone(all[len(all)-1])
+				l["topics"] = []any{l["topics"].([]any)[0], common.Hash{31: byte(i + 1)}.Hex()}
+				out = append(out, l)
+			}
+			return json.Marshal(out)
+		})
+		m, begun := &looks{}, x.now()
+		for i := range 4 {
+			x.Now = func() time.Time { return begun.Add(time.Duration(i) * time.Hour) }
+			m.debt = true
+			if _, _ = x.look(ctx, x.Chains[base], m); m.asked == 0 || m.asked >= paidBetween {
+				t.Errorf("%s: glance %d has sent %d requests, and %d are paid for it", name, i, m.asked, paidBetween)
+			}
+		}
+		legs, err := x.Store.NamedSlots(ctx, base, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range legs {
+			if proven := slices.ContainsFunc(l.Kept, func(e store.Early) bool { return e.Hash[30] != 9 }); proven != (len(fails) == 0 && len(l.Want) < 4 && (name != "no room" || len(l.Want) == 2)) {
+				t.Errorf("%s: the leg of %d accounts is proven in the glances: %v", name, len(l.Want), proven)
+			}
+		}
+	}
+}
+
+// A busy node is asked again and again, and that is not in the hand of the look. A glance that has sent too much so is paid for before the next one: what is owed gets less with each.
+func TestAGlanceIsPaidFor(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1, 0)
+	m := &looks{debt: true, large: true, small: true, left: -60, since: now}
+	for i, before := 0, 0.0; i < 5; i++ {
+		m.asked = 10
+		now = now.Add(m.pay(1, now))
+		if owed := -m.left; !m.debt || i > 0 && owed >= before {
+			t.Fatalf("glance %d of ten requests: %v are owed after it, and before it were %v; the next look is a glance: %v", i, owed, before, m.debt)
+		}
+		before = -m.left
+	}
+	// Without a leg that a glance can take, or for what other proofs have cost, there is none: then the account is even before anything is asked.
+	for _, m := range []*looks{{large: true, left: -20, since: now}, {small: true, left: -20, since: now}} {
+		if pause := m.pay(1, now); m.debt || pause != 20*time.Second {
+			t.Errorf("large %v and small %v: a glance %v, after %s", m.large, m.small, m.debt, pause)
+		}
+	}
+}
+
 // A look that has sent more than its share is followed by a longer pause, also in the loop that the program runs.
 // A steady customer names 16 accounts in each payment. Beside him a payment of one account runs every 23 seconds, on a chain whose nodes keep a state for 34. One proof of his takes 40 seconds of the
-// share at two requests a second, and 16 at five, which is the setting for Arbitrum: there every payment of one account has its proof, and he has all of his as long as the share has room for them.
-// At two, one that runs in the first seconds of his 40 is lost still.
+// share at two requests a second, and 16 at five, which is the setting for Arbitrum. At both every payment of one account has its proof, for the looks glance at the newest blocks while they pay for his
+// (T-298), and he has all of his as long as the share has room for them. The glances are paid too: what is owed never grows beyond one look.
+// Beside payments of four accounts, which no glance can take, there is none: it would cost him his proofs, and help nobody.
 func TestASteadyCustomerCostsNoOtherTheirProofs(t *testing.T) {
 	t.Parallel()
 	const small, keep, end = 23 * time.Second, 34 * time.Second, 15 * time.Minute
 	for _, c := range []struct {
+		small        int // accounts of the other payments
 		rate         float64
 		every        time.Duration // his payments
 		ones, others int           // proven at least: those of one account, and his
-	}{{2, 120 * time.Second, 33, 8}, {2, 40 * time.Second, 23, 12}, {2, 10 * time.Second, 20, 12}, {5, 120 * time.Second, 40, 8}, {5, 40 * time.Second, 40, 23}, {5, 10 * time.Second, 40, 35}} {
+	}{{1, 2, 120 * time.Second, 40, 8}, {1, 2, 40 * time.Second, 40, 12}, {1, 2, 10 * time.Second, 40, 12}, {1, 5, 120 * time.Second, 40, 8}, {1, 5, 40 * time.Second, 40, 23}, {1, 5, 10 * time.Second, 40, 35},
+		{4, 2, 120 * time.Second, 33, 8}, {4, 2, 40 * time.Second, 25, 9}, {4, 5, 120 * time.Second, 40, 8}} {
 		n := start(t).naming(nil)
 		n.s.Until(simchain.RunCfdc, false)
 		n.run(0)
@@ -1218,7 +1305,7 @@ func TestASteadyCustomerCostsNoOtherTheirProofs(t *testing.T) {
 		slices.SortStableFunc(all, func(a, b payment) int { return cmp.Compare(a.at, b.at) })
 		for _, p := range all {
 			want := map[common.Address][]common.Hash{{19: 1}: {{}}}
-			for a := 0; a < 15 && p.large; a++ {
+			for a := range map[bool]int{false: c.small, true: 16}[p.large] - 1 {
 				want[common.Address{18: 1, 19: byte(a)}] = []common.Hash{{}}
 			}
 			l := n.l
@@ -1254,6 +1341,7 @@ func TestASteadyCustomerCostsNoOtherTheirProofs(t *testing.T) {
 		begun, m, share := x.now(), &looks{}, c.rate/5
 		rhythm := time.Duration(perLook / share * float64(time.Second))
 		tried := map[early]int{}
+		owed := 0.0
 		for i := 0; now < end+keep; {
 			block := n.s.Mine(n.s.Time()+1, 0) // there is always a newer one
 			mu.Lock()
@@ -1277,6 +1365,10 @@ func TestASteadyCustomerCostsNoOtherTheirProofs(t *testing.T) {
 			mu.Lock()
 			now += max(m.pay(share, x.now()), rhythm)
 			mu.Unlock()
+			owed = max(owed, -m.left)
+		}
+		if owed > mostAsked+16 { // a look may begin with nothing, and go beyond what it may ask for by one proof of 16 accounts
+			t.Errorf("%v a second, 16 accounts every %s: %v requests were owed at once", c.rate, c.every, owed)
 		}
 		legs, err := x.Store.NamedSlots(ctx, base, 0)
 		if err != nil {
@@ -1288,7 +1380,7 @@ func TestASteadyCustomerCostsNoOtherTheirProofs(t *testing.T) {
 				proven[common.HexToHash(l.TxHash)[30]-1]++
 			}
 		}
-		t.Logf("%v a second, 16 accounts every %s: proven %d of %d payments of one account, and %d of his %d", c.rate, c.every, proven[0], ones, proven[1], len(all)-ones)
+		t.Logf("%v a second, 16 accounts every %s: proven %d of %d payments of %d accounts, and %d of his %d", c.rate, c.every, proven[0], ones, c.small, proven[1], len(all)-ones)
 		if proven[0] < c.ones || proven[1] < c.others {
 			t.Errorf("%v a second, 16 accounts every %s: proven %d and %d, want %d and %d at least", c.rate, c.every, proven[0], proven[1], c.ones, c.others)
 		}

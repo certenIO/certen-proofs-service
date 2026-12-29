@@ -124,6 +124,7 @@ func (f *five) release(two []release.Row) {
 			accepts := crypto.Keccak256Hash(simchain.Accepts).Hex()
 			now["verifierACodeHash"], now["verifierBCodeHash"] = accepts, accepts
 			now["intentProgramA"], now["intentProgramB"] = simchain.IntentProgramA.Hex(), simchain.IntentProgramB.Hex()
+			now["batchProgramA"], now["batchProgramB"] = simchain.BatchProgramA.Hex(), simchain.BatchProgramB.Hex()
 			rows = append(rows, now)
 		}
 	}
@@ -454,6 +455,10 @@ func TestMayBecome(t *testing.T) {
 		{record{12, level2}, record{12, level3}, false},
 		{record{12, level2}, record{8, level2}, false},
 		{record{44, level2}, record{45, level2}, true},
+		{record{76, level2}, record{77, level2}, true},
+		{record{108, level3}, record{77, level2}, true},
+		{record{13, level2}, record{77, level2}, false}, // a payment names its further approvers from the beginning or never
+		{record{77, level2}, record{13, level2}, false},
 	} {
 		if got := c.was.mayBecome(c.now); got != c.may {
 			t.Errorf("%+v to %+v: %v", c.was, c.now, got)

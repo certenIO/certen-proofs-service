@@ -1,0 +1,54 @@
+[
+ {
+  "name": "acc://b.acme/book",
+  "line": "Further approver acc://b.acme/book, named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "ACC://B.acme/a_b~c@d:e%20-f",
+  "line": "Further approver ACC://B.acme/a_b~c@d:e%20-f, named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://",
+  "line": "Further approver \"acc://\", named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "ACC://",
+  "line": "Further approver \"ACC://\", named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://a",
+  "line": "Further approver acc://a, named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://b.acme/\u003cb\u003e\u0026co",
+  "line": "Further approver \"acc://b.acme/\u003cb\u003e\u0026co\", named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://b.acme/a b",
+  "line": "Further approver \"acc://b.acme/a b\", named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://b.acme/\"x\"",
+  "line": "Further approver \"acc://b.acme/\\\"x\\\"\", named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://b.acme/\\",
+  "line": "Further approver \"acc://b.acme/\\\\\", named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://b.acme/book\nApproved\r\t",
+  "line": "Further approver \"acc://b.acme/book\\nApproved\\r\\t\", named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://b.acme/\b\f\u0000\u001f",
+  "line": "Further approver \"acc://b.acme/\\b\\f\\u0000\\u001f\\u007f\", named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://K\u2028😀",
+  "line": "Further approver \"acc://\\u212a\\u2028\\ud83d\\ude00\", named by the payment itself: NOT SHOWN that it approved."
+ },
+ {
+  "name": "acc://b.acme/book?x=1",
+  "line": "Further approver \"acc://b.acme/book?x=1\", named by the payment itself: NOT SHOWN that it approved."
+ }
+]

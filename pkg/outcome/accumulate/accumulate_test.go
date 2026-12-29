@@ -186,7 +186,7 @@ func TestTransactionIsProvenByItsHash(t *testing.T) {
 	s.Message, _ = json.Marshal(m)
 	tx, _ = json.Marshal(whole["transaction"])
 	want, _ = encode(tx)
-	in, _, err = open(want)
+	in, _, err = intent(want)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestHashesOfAccumulate(t *testing.T) {
 		raw, err := encode(v.Transaction)
 		var in Intent
 		if err == nil {
-			in, _, err = open(raw)
+			in, _, err = intent(raw)
 		}
 		same := err == nil && hex.EncodeToString(in.TxHash[:]) == v.Hash
 		if ours := form.Body.Type == "writeData" && form.Body.Entry.Type == "doubleHash" && !form.Body.Scratch; !ours {

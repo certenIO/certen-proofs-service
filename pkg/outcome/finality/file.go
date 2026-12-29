@@ -95,3 +95,51 @@ func open(file []byte, core string) (*evidence.File, []other, []evidence.Final, 
 	}
 	return &f, others, final, nil
 }
+
+// without is a file without its additions of a kind, when it has any.
+func without(file []byte, kind string) ([]byte, bool) {
+	var f evidence.File
+	if json.Unmarshal(file, &f) != nil {
+		return nil, false
+	}
+	had := len(f.Additions)
+	f.Additions = slices.DeleteFunc(f.Additions, func(a json.RawMessage) bool {
+		var x struct{ Kind string }
+		return json.Unmarshal(a, &x) == nil && x.Kind == kind
+	})
+	if len(f.Additions) == had {
+		return nil, false
+	}
+	out, err := evidence.Bytes(&f)
+	return out, err == nil
+}
+
+// approvedAs is a file with who approved it as another file of the same core says it, or nil when it says so itself or the other one does not say it.
+func approvedAs(file, own []byte, core string) ([]byte, error) {
+	f, others, _, err := open(file, core)
+	if err != nil {
+		return nil, err
+	}
+	_, ours, _, err := open(own, core)
+	if err != nil {
+		return nil, err
+	}
+	if slices.ContainsFunc(others, func(a other) bool { return a.kind == "authority" }) {
+		return nil, nil
+	}
+	var who []json.RawMessage
+	for _, a := range ours {
+		if a.kind == "authority" {
+			who = append(who, a.raw)
+		}
+	}
+	if len(who) == 0 {
+		return nil, nil
+	}
+	f.Additions = append(who, f.Additions...) // by kind they are the first
+	out, err := evidence.Bytes(f)
+	if err == nil && len(out) > most {
+		err = errLarge
+	}
+	return out, err
+}

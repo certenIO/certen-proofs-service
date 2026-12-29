@@ -31,7 +31,7 @@ ROW_4 = {**{k: ADDR for k in ("adapter", "anchor", "lightClient", "verifierA", "
        "checkpoint": {"height": num(64), "headerHash": H32, "nextValsHash": H32, "timeSeconds": num(64), "timeNanos": num(64)}}
 # 5.1: a deployment for P_intent version 5
 ROW_5 = {**{k: x for k, x in ROW_4.items() if k not in ("requiredFlags", "allowedExecutorVersions")}, "statementVersion": small(5, 5), "role": oneof("payments", "control"),
-         "rules": [{"version": small(9, 65534), "level": small(0, 65534)}]}
+         "rules": [{"version": small(9, 65534), "level": small(0, 65534)}], "batchProgramA": H32, "batchProgramB": H32}
 ROW = Either(ROW_4, ROW_5)
 # release.schema.json. An asserter has a void reason of its own
 RELEASE = {"id": text, "validFrom": num(64), "deployments": [ROW], "effectAsserter": lambda v: True,
@@ -52,10 +52,11 @@ def usable(r):
         pairs = [(p["version"], p["level"]) for p in x["rules"]]
         if not 1 <= len(pairs) <= 4 or pairs[0] < (9, 2) or any(a >= b for a, b in zip(pairs, pairs[1:])):
             return False
-        if x["intentProgramA"] == x["intentProgramB"] or int(x["minHeaderHeight"]) == 0 or x["anchor"] == x["lightClient"]:
+        mine = [x[k] for k in ("intentProgramA", "intentProgramB", "batchProgramA", "batchProgramB")]
+        if len(set(mine)) != 4 or int(x["minHeaderHeight"]) == 0 or x["anchor"] == x["lightClient"]:
             return False
         for j, y in enumerate(rows):
-            if "rules" not in y and {y["intentProgramA"], y["intentProgramB"]} & {x["intentProgramA"], x["intentProgramB"]}:
+            if "rules" not in y and {y["intentProgramA"], y["intentProgramB"]} & set(mine):
                 return False
             if i != j and y["chainId"] == x["chainId"] and (y["adapter"] == x["adapter"] or (y["anchor"] == x["anchor"] and of_anchor(y) != of_anchor(x))):
                 return False

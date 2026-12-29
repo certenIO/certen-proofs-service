@@ -62,8 +62,9 @@ follow the text. The numbers are those of the first round.
 
 27. **`authority` (9.6, annex B)** is out of its scope. A file with it gets `approvers: not_shown`, a line under `checks`, and
     `authority_not_given` under `notShown`.
-28. **Version 5 of the statement** has no vector. It is tested with files made in `synth_test.go`, on which both verifiers agree. No true
-    proof of version 5 exists here, so a direct call is tested up to the pairing.
+28. **Version 5 of the statement** is tested with the files that the other verifiers share (`testdata/v5.zip`, from the commit 7ff4580 of
+    the verifier in TypeScript) and with files made in `synth_test.go` and `batch_cases_test.go`. No true proof of version 5 or of a batch
+    exists here, so a stand-in takes the proofs of the invented programs. The proofs of the steps are real.
 
 ## F. From the comparison
 
@@ -84,3 +85,24 @@ follow the text. The numbers are those of the first round.
 37. **The elements of `epochs` against D (7.4, 9.3).** In the replay an element is below D's number or carries D's hash. That number and hash
     belong together is judged with its receipt.
 38. **`finality_not_judged` (9.1).** A check names it only when nobody else speaks for the block. `notShown` has it in any case.
+
+## G. A payment of a batch (6.1b)
+
+39. **A log that is `IntentInBatch` in its name only.** With another number of topics or words, another address or another transaction it is
+    not that event, so the payment is not one of a batch, and a key `batch` is `authorization_form`.
+40. **Where the key `batch` is judged.** After all rules for the event of the proof, also in a row for version 4. For a leg that is not
+    proven it is judged with the other keys, in step 8.
+41. **The proofs of a batch come before the words of the payment.** Step 10 of section 8 has the words first, 6.1b the proofs. 6.1b is the
+    rule for a batch.
+42. **`blocks` (8)** does not say where `batch` stands. Here it is the last one, directly after `the proof`: that is when it is first needed.
+43. **`checked_by_contract` (8)** is there for every payment of a batch, also when the leg did not run, as 6.1b says. The table of section 8
+    names only legs that ran.
+44. **Word 7 of the section** has no rule in 6.1b, so nothing is judged of it, not even its width.
+45. **The time of the payment above 64 bits** is `leg_time`, as no `leg.time` can be equal to it.
+46. **A missing segment (6.4).** `leg_time` and `time_rule` are not judged then, though the time of a payment of a batch does not come from
+    the steps.
+47. **Flags above 64 bits (6.1a).** Where the proof and the event say the same, there is no contradiction, and word 12 is `flags_unknown`.
+    This verifier said `intent_proven_log` until it ran the shared files.
+48. **`furtherApprovers` (8)** is told for every file that names a leg. This program does not judge the addition `authority`, so it says `not_shown` for each name,
+    where the verifier in TypeScript can name the page. The names, and what is unreadable, are the same (`testdata/further-approvers.json`),
+    and so are the words for a name (`testdata/further-words.json`).

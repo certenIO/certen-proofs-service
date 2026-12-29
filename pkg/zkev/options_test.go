@@ -325,6 +325,7 @@ func TestReleaseLists(t *testing.T) {
 		o["statementVersion"], o["role"] = 5, "payments"
 		o["rules"] = []any{object{"level": 2, "version": 9}}
 		o["intentProgramA"], o["intentProgramB"] = seven("01"), seven("02")
+		o["batchProgramA"], o["batchProgramB"] = seven("ba"), seven("bb")
 		o["anchor"], o["adapter"] = "0x"+strings.Repeat("0a", 20), "0x"+strings.Repeat("0b", 20)
 		return o
 	}
@@ -486,7 +487,7 @@ func TestAnswerKeys(t *testing.T) {
 		}
 	}
 	want := strings.Fields("verdict reason detail evidenceHash evidenceSize release releaseList verifyingKeys intentProven actionKey" +
-		" outcome effects block blocks finality approvers expectedState checks trust notShown summary")
+		" outcome effects block blocks finality approvers furtherApprovers expectedState checks trust notShown summary")
 	if !reflect.DeepEqual(keys, want) {
 		t.Errorf("the keys are %v", keys)
 	}

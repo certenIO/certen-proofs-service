@@ -488,12 +488,12 @@ func (c *Chain) Logs(ctx context.Context, from, to uint64, addresses []common.Ad
 		if blocks > most { // it is not asked, so as not to be refused again
 			return nil, fmt.Errorf("it has refused to give the logs of so many blocks, and %d are asked for", blocks)
 		}
-		logs := []types.Log{}
-		q := map[string]any{"fromBlock": hexutil.Uint64(from), "toBlock": hexutil.Uint64(to), "address": addresses}
+		q := map[string]any{"fromBlock": hexutil.Uint64(from), "toBlock": hexutil.Uint64(to)}
 		if len(kinds) > 0 {
 			q["topics"] = [][]common.Hash{kinds}
 		}
-		if err := r.CallContext(ctx, &logs, "eth_getLogs", q); err != nil {
+		logs, err := logsOf(ctx, r, q, addresses)
+		if err != nil {
 			c.narrow(n, blocks, err)
 			return nil, err
 		}

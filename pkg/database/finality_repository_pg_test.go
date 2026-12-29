@@ -15,8 +15,8 @@ import (
 	"github.com/lib/pq"
 )
 
-// These tests run the repository's queries against the validators' real DDL (migrations 00027 and 00028, copied under
-// testdata/validator) in a PRIVATE schema of the scratch database named by CERTEN_PG_SCRATCH_DB, so they never touch rows other
+// These tests run the repository's queries against the real DDL (migrations 00027 and 00028 of lift/db/migrations)
+// in a PRIVATE schema of the scratch database named by CERTEN_PG_SCRATCH_DB, so they never touch rows other
 // tests read. The scratch database is deliberately not CERTEN_TEST_DB: TestMain requires that one to be the migrated shared
 // catalog, which does not carry the migrations of the unmerged validator branch these tests mirror. They are opt-in by build tag
 // (go test -tags pgtest) and fail, not skip, when the database is not named; the untagged finality_ddl_test.go pins the same
@@ -57,9 +57,9 @@ func finalityTestDB(t *testing.T) *sql.DB {
 	db.SetMaxOpenConns(1)
 	ddl := []string{
 		`CREATE TABLE proof_artifacts (proof_id uuid PRIMARY KEY, intent_id character varying(256))`,
-		// the validators' migrations, with their public. qualifier pointed at the private schema
-		strings.ReplaceAll(normalizedLF(validatorMigration00027), "public.", schema+"."),
-		strings.ReplaceAll(normalizedLF(validatorMigration00028), "public.", schema+"."),
+		// the migrations, with their public. qualifier pointed at the private schema
+		strings.ReplaceAll(normalizedLF(migrationSQL(t, "00027")), "public.", schema+"."),
+		strings.ReplaceAll(normalizedLF(migrationSQL(t, "00028")), "public.", schema+"."),
 	}
 	for _, q := range ddl {
 		if _, err := db.ExecContext(ctx, q); err != nil {
@@ -188,7 +188,7 @@ func TestFinalityRepositoryAgainstTheValidatorsTables(t *testing.T) {
 	}
 }
 
-// The copied DDL is the validators' append-only table: a service bug must not be able to rewrite evidence, and the test proves the
+// The DDL is that of an append-only table: a service bug must not be able to rewrite evidence, and the test proves the
 // guard is in the DDL the queries were run against.
 func TestTheValidatorsTriggerRefusesWhatThisServiceNeverDoes(t *testing.T) {
 	db := finalityTestDB(t)

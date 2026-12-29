@@ -16,7 +16,7 @@ func (v *verifier) fillTrust(end *failure) {
 			trust["block_from_caller"] = true
 		}
 	}
-	trust["checked_by_contract"] = v.executed()
+	trust["checked_by_contract"] = v.executed() || (v.stmt != nil && v.stmt.batch != nil)
 	for _, s := range v.states {
 		if s.foreign {
 			trust["kernel_other_verifiers"] = true
@@ -24,7 +24,7 @@ func (v *verifier) fillTrust(end *failure) {
 	}
 	if v.proven() {
 		trust["proof_systems"] = true
-		trust["proof_checked_by_contract"] = v.stmt.call == nil || v.stmt.behind
+		trust["proof_checked_by_contract"] = v.stmt.wrapped() || v.stmt.behind
 		trust["rules_not_examined"] = !v.normal()
 	}
 	a.Trust = nil
@@ -66,7 +66,7 @@ var trustText = map[string]trustLine{
 	"target_chain_consensus":    {true, "the consensus of the target chain."},
 	"release_list":              {true, ""},
 	"block_from_caller":         {false, "you, for the blocks that you named: that they are on the chain is not checked here."},
-	"checked_by_contract":       {false, "the contracts of the target chain: the kernel, its verifier and the anchor checked before the run what this program cannot see. Which other verifiers the account accepts is not said."},
+	"checked_by_contract":       {false, "the contracts of the target chain: the kernel, its verifier and the anchor checked what this program cannot see. Which other verifiers the account accepts is not said."},
 	"kernel_other_verifiers":    {false, "whoever holds a verifier of this account that is not in the release: that party can also move this account."},
 	"proof_checked_by_contract": {false, "the code of the anchor, which checked a proof whose bytes are not shown here."},
 	"proof_systems":             {false, "that nobody can forge a proof of SP1 and of RISC Zero (two Groth16 circuits, the setups behind them, the curve BN254); that the programs named in the release list do what their specification says; and that the two verifying keys, which are built into this program and are not in the release list, are the right ones. The two are two proof systems and not two programs: here they share the code for the field, the curve and SHA-256. They are two implementations only together with the other verifier, in TypeScript."},
@@ -112,6 +112,9 @@ func (v *verifier) fillSummary() {
 		say("NOT VERIFIED (" + *a.Reason + "). What follows holds only if the missing part is as the file has it.")
 	}
 	say(v.headline())
+	for _, line := range a.FurtherApprovers.lines(a.Verdict == Verified && a.IntentProven != nil && *a.IntentProven) {
+		say(line)
+	}
 	for _, f := range a.Finality {
 		rests := f.RestsOn
 		if rests == "" {

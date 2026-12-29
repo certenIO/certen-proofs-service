@@ -529,20 +529,14 @@ func explain(ctx context.Context, db *sql.DB, q string) error {
 	return rows.Close()
 }
 
-// Every query of the proofs service and of the validators that the superuser can plan, the runtime login can plan too:
-// they need no right the runtime role lacks.
+// Every query of the proofs service that the superuser can plan, the runtime login can plan too: they need no right the runtime role lacks. Those of the validators were checked here as long as
+// they ran (T-283).
 func TestEveryServiceQueryRunsUnderTheRuntimeRole(t *testing.T) {
-	ivDir := strings.TrimSpace(os.Getenv(ValidatorEnv))
-	if ivDir == "" {
-		t.Fatalf("%s is required: the validators' queries are checked too", ValidatorEnv)
-	}
 	w := newRolesWorld(t)
 	ctx := context.Background()
 	skip := map[string]bool{"testdata": true, ".git": true, "node_modules": true, "accumulate-lite-client-2": true}
 	sets := map[string]map[string]string{
 		"proofs service": statements(t, []string{"../../pkg", "../../cmd", "../../lift/pkg"}, skip),
-		"validator": statements(t, []string{ivDir}, map[string]bool{"testdata": true, ".git": true, "node_modules": true,
-			"accumulate-lite-client-2": true, "db": true, "docs": true}),
 	}
 	for name, stmts := range sets {
 		keys := make([]string, 0, len(stmts))

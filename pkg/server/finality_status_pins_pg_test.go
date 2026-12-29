@@ -50,7 +50,7 @@ func TestStatusRowsOfTheNewShapesOverTheValidatorsTables(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	ddl := []string{`CREATE TABLE proof_artifacts (proof_id uuid PRIMARY KEY, intent_id character varying(256))`}
 	for _, name := range []string{"00027_proof_finality_addenda.sql", "00028_proof_finality_status_capture.sql"} {
-		b, err := os.ReadFile(filepath.Join("..", "database", "testdata", "validator", name))
+		b, err := os.ReadFile(filepath.Join("..", "..", "lift", "db", "migrations", name))
 		if err != nil {
 			t.Fatal(err)
 		}

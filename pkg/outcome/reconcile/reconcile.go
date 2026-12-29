@@ -417,7 +417,7 @@ func (r *Reconciler) Judge(all context.Context, l Leg) (err error) {
 	}
 	var c store.Correction
 	if first == nil {
-		c, err = r.outcome(ctx, l.Leg, is, file, false)
+		c, file, err = r.outcome(ctx, l.Leg, is, file, false)
 	} else if c, file, err = r.anew(ctx, l.Leg, *first); err != nil && c.State != nil && !before.Stands { // a person has decided for it, and it holds again
 		r.Log("%s: its evidence rests on a block that is gone, and is not made again yet: %v", worker.Subject(l.Key), ethrpc.RedactError(err))
 		err = nil
@@ -442,7 +442,7 @@ func (r *Reconciler) anew(ctx context.Context, l store.Leg, is store.State) (c s
 	if file, err = r.Store.File(ctx, is.File); err != nil {
 		return c, nil, err
 	}
-	if c, err = r.outcome(ctx, l, is, file, true); err != nil {
+	if c, file, err = r.outcome(ctx, l, is, file, true); err != nil {
 		return store.Correction{}, nil, err
 	}
 	if !slices.ContainsFunc(c.Blocks, func(b store.Block) bool { return b.Gone }) {
@@ -456,7 +456,7 @@ func (r *Reconciler) anew(ctx context.Context, l store.Leg, is store.State) (c s
 		return c, file, errors.New("the file that was made again holds another core")
 	}
 	is.File = now.File
-	x, err := r.outcome(ctx, l, is, raw, false)
+	x, raw, err := r.outcome(ctx, l, is, raw, false)
 	if err != nil {
 		return c, file, err
 	}
@@ -490,33 +490,38 @@ func (r *Reconciler) has(ctx context.Context, chain, number uint64, hash string)
 
 // outcome makes the line that this outcome holds, when the separate verifier confirms it and the chain has the blocks that it rests on. person: he has decided for this
 // evidence. Then it holds also when the chain has replaced one of them that is not the deciding one, and the line says of that block that it is gone.
-func (r *Reconciler) outcome(ctx context.Context, l store.Leg, is store.State, file []byte, person bool) (c store.Correction, err error) {
-	rests, err := r.Rests(ctx, file, l, is)
+// The file of the line is the one that the verifier takes (worker.Taken), which is given too: it is to be kept with the line.
+func (r *Reconciler) outcome(ctx context.Context, l store.Leg, is store.State, file []byte, person bool) (c store.Correction, taken []byte, err error) {
+	taken, rests, against, err := worker.Taken(ctx, file, func(file []byte) ([]worker.Rests, error) { return r.Rests(ctx, file, l, is) })
 	if err != nil {
-		return c, err
+		return c, nil, err
+	}
+	if against != nil {
+		r.Log("%s: the verifier does not take who approved it (%v), so its file names no approver", worker.Subject(l.Key), against)
+		is.File = evidence.Hash(taken)
 	}
 	c = store.Correction{Key: l.Key, About: store.Outcome, Number: is.Block, Hash: is.BlockHash}
 	if still, err := r.has(ctx, l.ChainID, is.Block, is.BlockHash); err != nil {
-		return c, err
+		return c, nil, err
 	} else if !still {
-		return c, fmt.Errorf("the chain does not have block %d (%s), which decides this outcome", is.Block, is.BlockHash)
+		return c, nil, fmt.Errorf("the chain does not have block %d (%s), which decides this outcome", is.Block, is.BlockHash)
 	}
 	for _, b := range rests {
 		number, err := strconv.ParseUint(b.Number, 10, 64)
 		if err != nil || !strings.HasPrefix(b.Hash, "0x") {
-			return c, errors.New("the separate verifier names a block that is none")
+			return c, nil, errors.New("the separate verifier names a block that is none")
 		}
 		if still, err := r.has(ctx, l.ChainID, number, b.Hash); err != nil {
-			return c, err
+			return c, nil, err
 		} else if !still && !person {
-			return c, fmt.Errorf("the chain has another block %d again than the one on which the new evidence rests", number)
+			return c, nil, fmt.Errorf("the chain has another block %d again than the one on which the new evidence rests", number)
 		} else {
 			c.Blocks = append(c.Blocks, store.Block{Hash: b.Hash, Number: b.Number, Role: b.Role, Gone: !still})
 		}
 	}
 	is.Phase, is.Hold, is.Detail, is.Refused, is.Retry, is.EntryHash, is.EntryTx, is.EntryPosition = store.Verified, "", "", "", 0, "", "", 0
 	c.State = &is
-	return c, nil
+	return c, taken, nil
 }
 
 // contradiction calls a person. Nothing is corrected. goesOn: he has ended this one before, or ruled against the new outcome, so the first one stands.

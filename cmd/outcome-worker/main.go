@@ -45,6 +45,7 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
 	"github.com/certen/proofs-service/pkg/outcome/accwrite"
+	"github.com/certen/proofs-service/pkg/outcome/authority"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/effects"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
@@ -55,6 +56,7 @@ import (
 	"github.com/certen/proofs-service/pkg/outcome/reconcile"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/serve"
+	listed "github.com/certen/proofs-service/pkg/outcome/served"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 	"github.com/certen/proofs-service/pkg/outcome/verify"
@@ -77,7 +79,11 @@ type Config struct {
 	// AccumulateOperators is how many operators' nodes must give the same transaction and time before a leg goes into the database. Missing: 2.
 	// 1 is for a network whose nodes all belong to one party, where a second address of the same party shows nothing more.
 	AccumulateOperators *int `json:"accumulateOperators"`
-	Chains              []struct {
+	// ApproversFrom are the addresses of savers (approvers_live.py serve), such as "http://approvers:8093". They hold the states of the accounts that approvals rest on, which an
+	// Accumulate node without state history shows for about a second only. They are asked before the nodes, and nothing that they say is believed. Missing: only the nodes are asked, and
+	// where these keep no past state the evidence does not name who approved.
+	ApproversFrom []string `json:"approversFrom"`
+	Chains        []struct {
 		ID uint64 `json:"chainId"`
 		// From is a block not after the first kernel, anchor and light client of the releases.
 		From uint64 `json:"from"`
@@ -98,6 +104,11 @@ type Config struct {
 	// ServedElsewhere are the chains whose legs another writer serves: {"chainId": 6436001, "by": "midnight-attestor-writer"}. A leg on one of them is
 	// named in the report and otherwise left alone. A chain that stands neither here nor in chains is refused, with an alarm.
 	ServedElsewhere []feed.Other `json:"servedElsewhere"`
+	// ServedList is the list of who is served, as it is written on Accumulate (certen-served-list/1, package served): {"account", "file"}. The nodes and the number of
+	// operators are those above. A payment that ran through a verifier which no version in force while it was under way has is held, with an alarm, until a person names it in "accepted"
+	// ({"chainId", "txHash", "why"}). Missing: every
+	// verifier of the releases counts.
+	ServedList *listed.Config `json:"servedList"`
 	// Payments are the lists that say which payments there are. Without one, legs come in by "add" only.
 	Payments []feed.List `json:"payments"`
 	// Verifier is the file of the separate verifier's program. Its hash is a part of the version: what one verifier has refused waits for another one.
@@ -200,6 +211,14 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		fmt.Fprintln(out, "NOTE: the config takes the word of one Accumulate operator for a leg's transaction and time.")
 	}
 	if err := accumulate.Check(c.Accumulate); err != nil {
+		return fmt.Errorf("the config: %w", err)
+	}
+	if c.ServedList != nil {
+		if err := c.ServedList.Check(); err != nil {
+			return fmt.Errorf("the config: %w", err)
+		}
+	}
+	if err := authority.CheckSavers(c.ApproversFrom); err != nil {
 		return fmt.Errorf("the config: %w", err)
 	}
 	if err := feed.Check(c.Payments, c.Gateway != ""); err != nil {
@@ -404,6 +423,24 @@ func run(ctx context.Context, c Config, s store.Store, out io.Writer, every time
 			say("chain %d: nobody watches when its legs get evidence of finality level 3 (finalityHours)", x.ID)
 		}
 	}
+	if c.ServedList != nil {
+		w.Served = listed.New(*c.ServedList, c.Accumulate, operators(c), say)
+		w.ReadServed(ctx) // before the first leg is judged
+		reading, stop := context.WithCancel(ctx)
+		read := make(chan struct{})
+		go func() {
+			defer close(read)
+			for {
+				select {
+				case <-reading.Done():
+					return
+				case <-time.After(10 * every): // five minutes
+					w.ReadServed(reading)
+				}
+			}
+		}()
+		defer func() { stop(); <-read }() // before the store is closed
+	}
 	w.Level3 = final.Level3(s)
 	source, ok := s.(numbers.Source)
 	if !ok {
@@ -539,6 +576,14 @@ func reconciler(c Config, w *worker.Worker, v worker.Verifier, s store.Store, sa
 			ctx, stop := context.WithCancel(ctx) // ends the connections of open
 			defer stop()
 			empty := store.NewMemory() // nothing that was kept has a say
+			// Who approved says nothing about the outcome, and was read while the nodes had the state: it goes into the new file.
+			if raw, err := s.Approval(ctx, l.TxHash); err == nil {
+				if err := empty.PutApproval(ctx, l.TxHash, raw); err != nil {
+					return store.State{}, nil, err
+				}
+			} else if !errors.Is(err, store.ErrAbsent) {
+				say("%s: who approved it is not read from the store: %v", worker.Subject(l.Key), err)
+			}
 			x, err := open(ctx, c, empty, l.ChainID, say)
 			if err != nil {
 				return store.State{}, nil, err
@@ -732,12 +777,16 @@ func decide(ctx context.Context, c Config, s store.Store, v worker.Verifier, k s
 		return errors.New("the database has no such leg")
 	}
 	err = reconciler(c, w, v, s, say, every).Rule(ctx, legs[i], evidence, rival, operator, reason, func(ctx context.Context, core string) (store.State, []byte, error) {
-		name, file, err := w.FileOf(ctx, core)
+		_, file, err := w.FileOf(ctx, core)
 		if err != nil {
 			return store.State{}, nil, err
 		}
 		is, err := w.Reread(ctx, v, legs[i], file)
-		is.File, is.Final = name, true
+		if err != nil {
+			return store.State{}, nil, err
+		}
+		is.Final = true
+		file, err = s.File(ctx, is.File) // the one that the verifier has taken
 		return is, file, err
 	})
 	if err != nil {
@@ -866,7 +915,8 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 		Build: fmt.Sprintf("%s, releases %s, verifier %s", build(), evidence.Hash(raw), verifier), // the release list judges as well
 		Payload: func(ctx context.Context, txHash [32]byte) ([]byte, error) {
 			return accumulate.Transaction(ctx, c.Accumulate, txHash)
-		}}
+		},
+		Capture: approvals(c)}
 	read := release.Parse
 	switch c.DraftEffects {
 	case "":

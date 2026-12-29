@@ -23,7 +23,8 @@ import (
 // the one in the verified evidence. Nothing here is evidence, tells anybody anything, or changes a leg.
 
 const (
-	// perLook is how many requests one look at the newest blocks takes.
+	// perLook is how many requests one look at the newest blocks takes, for up to ten accounts. Each further ten take one more (chain.LookTakes). That one is allowed on top of every bound below, or many
+	// accounts would leave no room for a proof; the share pays for it like for the others, so the looks get rarer.
 	perLook = 2
 	// lookTime bounds one look, with the proofs that it asks for.
 	lookTime = time.Minute
@@ -38,6 +39,10 @@ const (
 	// After so many requests, and after so many proofs that failed, a look asks for no other proof. What is left over has its turn in the next one. More than the credit would be a debt, and whoever
 	// comes meanwhile waits until it is paid: nodes of Arbitrum keep a state for 34 seconds, and 40 requests take 100 at the default rate. The last proof may go beyond it, by its 16 accounts.
 	mostAsked, mostFailed = credit, 2
+	// The proof of a leg with many accounts is asked for in one piece, while the state is there, and may leave a debt that takes longer to pay than a node keeps the state for whoever runs meanwhile.
+	// So each time that so many requests are paid there is a glance: a look that begins no proof which makes it send more than mostGlanced, and asks no further node once it has sent so many. So a glance
+	// sends less than was paid for it, also where nodes fail, and the debt still ends (T-298). One that a busy node was asked again and again in is paid for before the next. There is one only while a leg waits that a glance can take: any other would cost, and help nobody.
+	paidBetween, mostGlanced = 8, 5
 )
 
 // looks is what the looks at one chain remember. It is lost with the process, and that costs a few requests.
@@ -46,6 +51,10 @@ type looks struct {
 	asked int                 // requests of the last look
 	left  float64             // requests that may be sent now; below 0: more were sent than the share allows
 	since time.Time           // when left was so
+	large bool                // what is owed was sent for a proof that no glance can take
+	small bool                // a leg waits that a glance can take
+	debt  bool                // the next look is a glance
+	more  int                 // what a look costs beyond perLook, for the many accounts that wait
 	tips  map[int]common.Hash // by node, the newest block up to which nothing is left to do
 	legs  map[store.Key]bool  // for which that is so
 	time  uint64              // of the newest block that was seen
@@ -97,7 +106,11 @@ func (w *Worker) EarlySlots(ctx context.Context) {
 	wait.Wait()
 }
 
-// pay takes what the last look has sent off the share of the looks, which is so many requests a second, and gives how long it is until the account is even.
+// glanced says whether a glance can take the proof of a leg with so many accounts: two requests show the run, and a third one its block.
+func glanced(accounts int) bool { return perLook+1+accounts <= mostGlanced }
+
+// pay takes what the last look has sent off the share of the looks, which is so many requests a second, and gives how long it is until the account is even, or until the next glance is paid.
+// Only a proof that no glance can take is worked off with glances. Whatever else was sent is paid before anything is asked again, so without such a proof the looks never go beyond their share.
 func (m *looks) pay(share float64, now time.Time) time.Duration {
 	if share == 0 {
 		return 0
@@ -108,7 +121,17 @@ func (m *looks) pay(share float64, now time.Time) time.Duration {
 		m.left = min(credit, m.left+now.Sub(m.since).Seconds()*share)
 	}
 	m.left, m.since = m.left-float64(m.asked), now
-	return time.Duration(max(0, -m.left) / share * float64(time.Second))
+	// With many accounts a look sends so much more: else each one would be a new debt, and the glances would never end.
+	between := float64(paidBetween + m.more)
+	if m.debt { // this was a glance, and one that has sent more than it should is paid like the others: what is owed gets less with each
+		between = max(between, float64(m.asked+paidBetween-mostGlanced))
+	}
+	owed := max(0, -m.left)
+	m.large = m.large && owed > 0
+	if m.debt = m.large && m.small && owed > between; m.debt {
+		owed = between
+	}
+	return time.Duration(owed / share * float64(time.Second))
 }
 
 // run is a block in which a node shows the run of a leg.
@@ -128,7 +151,7 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 		return false, err
 	}
 	if len(legs) == 0 {
-		m.tips, m.legs, m.again, m.been = nil, nil, nil, nil
+		m.tips, m.legs, m.again, m.been, m.small = nil, nil, nil, nil, false
 		return true, nil
 	}
 	if slices.ContainsFunc(legs, func(l store.Named) bool { return !m.legs[l.Key] }) || m.legs == nil {
@@ -139,14 +162,25 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 	}
 	ctx, stop := chain.Within(all, lookTime, func(time.Duration) { w.Beat("named slots") }) // who waits for his turn at the nodes does not stand still
 	defer stop()
-	ctx, asked := chain.Counting(ctx)
-	defer func() { m.asked = int(asked.Load()) }()
 	var kernels []common.Address
 	for _, l := range legs {
 		if a := common.HexToAddress(l.Kernel); !slices.Contains(kernels, a) {
 			kernels = append(kernels, a)
 		}
 	}
+	more := chain.LookTakes(len(kernels)) - perLook
+	m.more = more
+	most := 0
+	if m.debt {
+		most = mostGlanced + more
+	}
+	ctx, asked := chain.Counting(ctx, most)
+	defer func() {
+		m.asked = int(asked.Load())
+		m.small = slices.ContainsFunc(legs, func(l store.Named) bool { // its accounts are known since it was named, long before it runs
+			return len(l.Kept) == 0 && glanced(len(l.Want)) && !slices.ContainsFunc(slices.Collect(maps.Keys(m.again)), func(k early) bool { return k.leg == l.Key })
+		})
+	}()
 	m.turn++ // another node each time: one that leaves out a log, or is on another branch, is not the only one that is heard
 	seen, err := c.Recent(ctx, m.turn, m.tips, kernels, executed)
 	if err != nil || seen.Same {
@@ -174,18 +208,23 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 	headers := map[common.Hash]*types.Header{seen.Tip.Hash(): seen.Tip}
 	for _, x := range runs {
 		before := m.again[x.key()]
-		if w.now().Before(before.at) || failed >= mostFailed || asked.Load() >= mostAsked {
+		if w.now().Before(before.at) || failed >= mostFailed || asked.Load() >= int64(mostAsked+more) || m.debt && asked.Load()+int64(len(x.leg.Want))+unread(headers, x.hash) > int64(most) {
 			done = false
 			continue
 		}
+		m.large = m.large || !glanced(len(x.leg.Want))
 		err, reason := error(nil), store.StateGone
 		if x.block > gone { // else no node has the state of a later block, and each has just said so
-			err = w.room(ctx, c, m, x.leg, seen.Operator, asked)
+			err = w.room(ctx, c, m, x.leg, seen.Operator, asked, int64(mostAsked+more))
 			if reason = store.TooManyBlocks; err == nil {
 				err, reason = w.takeEarly(ctx, c, x, seen.Operator, headers), store.NoAnswer
 			}
 			if err == nil {
 				delete(m.again, x.key())
+				continue
+			}
+			if errors.Is(err, chain.ErrSpent) { // it has not had its turn at every node, so this was no try
+				done, bad = false, errors.Join(bad, err)
 				continue
 			}
 			if failed++; errors.Is(err, chain.ErrStateGone) {
@@ -210,9 +249,17 @@ func (w *Worker) look(all context.Context, c *Chain, m *looks) (idle bool, err e
 	return false, bad
 }
 
+// unread is how many requests it takes to have the header of a block.
+func unread(headers map[common.Hash]*types.Header, hash common.Hash) int64 {
+	if headers[hash] != nil {
+		return 0
+	}
+	return 1
+}
+
 // room makes room for one more block that this operator has shown. A block that is kept is thrown away only here, for a chain may come back to one that it has left. The operators are
 // asked about all of them, as many as one look may ask for, and what is not on the chain goes. Who has room again waits for no more of it. What he has made up fills his own room and that of nobody else.
-func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, operator string, asked *atomic.Int64) (err error) {
+func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, operator string, asked *atomic.Int64, most int64) (err error) {
 	full := func() bool {
 		n := 0
 		for _, e := range l.Kept {
@@ -224,6 +271,9 @@ func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, o
 	}
 	if !full() {
 		return nil
+	}
+	if m.debt { // the questions are more than a glance may send
+		return chain.ErrSpent
 	}
 	at := early{leg: l.Key} // once for all blocks that he shows
 	before := m.again[at]
@@ -250,7 +300,7 @@ func (w *Worker) room(ctx context.Context, c *Chain, m *looks, l *store.Named, o
 			if m.been[this] {
 				continue
 			}
-			if asked.Load() >= mostAsked { // the next look goes on with the others
+			if asked.Load() >= most { // the next look goes on with the others
 				over = false
 				break
 			}

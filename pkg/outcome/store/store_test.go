@@ -169,6 +169,30 @@ func TestPostgres(t *testing.T) {
 		}
 	}
 	do("DELETE FROM kernel_early_slots; DELETE FROM kernel_named_slots")
+	// The newest table of all: a database without it takes it, and until then no worker starts.
+	do("DROP TABLE kernel_approvals")
+	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {
+		t.Fatalf("a database without who approved: %v", err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx, as); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if q, err := open(login); err != nil {
+		t.Fatal(err)
+	} else {
+		tx := "0x" + strings.Repeat("ef", 32)
+		for _, raw := range []string{"first", "second"} {
+			if err := q.PutApproval(ctx, tx, []byte(raw)); err != nil {
+				t.Fatal("the worker may not keep who approved: ", err)
+			}
+		}
+		if raw, err := q.Approval(ctx, tx); err != nil || string(raw) != "first" {
+			t.Fatalf("who approved is %q %v", raw, err)
+		}
+		q.Close()
+	}
 	do("DELETE FROM kernel_slot_proofs")
 	do("DROP TABLE kernel_slot_proofs")
 	if _, err := open(login); err == nil || !strings.Contains(err.Error(), "schemamigrate -outcome") {

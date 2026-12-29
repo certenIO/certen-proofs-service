@@ -38,6 +38,14 @@ var (
 var blsImporters = regexp.MustCompile(`^(github\.com/(ethereum|consensys|crate-crypto|supranational)/` +
 	`|github\.com/certen/proofs-service/lift/pkg/finality/(ethl1|adiri|arbfinal/synthworld)(_test)?(/|$))`)
 
+// The reader of who approved a payment (pkg/outcome/authority) decodes transactions with Accumulate's own library, whose logging takes these helpers of
+// CometBFT: its logger, its settings file and what these two are made of. None of them talks to a node or takes part in a consensus, and no package of
+// ours may import one itself. Anything else of CometBFT (consensus, node, p2p, rpc, abci, types, ..) stays refused, whoever brings it.
+var (
+	cometHelpers    = regexp.MustCompile(`^github\.com/cometbft/(cometbft-db|cometbft/(config|version|libs/(bytes|log|os|service)))$`)
+	helperImporters = regexp.MustCompile(`^(github\.com/cometbft/cometbft/(config|libs/(log|os|service))|gitlab\.com/accumulatenetwork/accumulate/(internal/logging|pkg/database/merkle))$`)
+)
+
 type goPackage struct {
 	ImportPath string
 	Imports    []string
@@ -59,6 +67,7 @@ func forbidden(pkgs []goPackage) []string {
 			switch {
 			case validatorModule.MatchString(to):
 				found[from+" imports the validator module: "+to] = true
+			case cometHelpers.MatchString(to) && helperImporters.MatchString(from):
 			case cometBFT.MatchString(to):
 				found[from+" imports CometBFT: "+to] = true
 			case blsLibrary.MatchString(to) && !blsImporters.MatchString(from):
@@ -137,7 +146,7 @@ func TestNothingTheWorkerIsMadeOfNeedsAValidator(t *testing.T) {
 	}
 }
 
-// anotherRepository says that a folder directly under the root holds the Go module of another repository: CI checks certen-validator out there (schema.yml).
+// anotherRepository says that a folder directly under the root holds the Go module of another repository, as a checkout that somebody has there for a comparison.
 // The other modules of this repository (the simulator's tests, the genesis tool) are read like everything else in it.
 func anotherRepository(root, dir string) bool {
 	rel, err := filepath.Rel(root, dir)
@@ -250,5 +259,27 @@ func TestTheScanFailsOnAPlantedImport(t *testing.T) {
 	got := forbidden([]goPackage{{ImportPath: "github.com/certen/proofs-service/pkg/outcome", Imports: []string{"github.com/certen/proofs-service/pkg/server"}}})
 	if len(got) != 1 {
 		t.Errorf("an import of pkg/server was not reported: %v", got)
+	}
+}
+
+func TestOnlyAccumulatesLibraryBringsTheHelpersOfCometBFT(t *testing.T) {
+	const ours, acc, comet = "github.com/certen/proofs-service/pkg/outcome/authority", "gitlab.com/accumulatenetwork/accumulate/", "github.com/cometbft/cometbft/"
+	for _, x := range []struct {
+		from, to string
+		bad      int
+	}{
+		{acc + "internal/logging", comet + "libs/log", 0},
+		{comet + "config", "github.com/cometbft/cometbft-db", 0},
+		{ours, comet + "libs/log", 1},
+		{ours, comet + "config", 1},
+		{acc + "internal/logging", comet + "consensus", 1},
+		{acc + "internal/logging", comet + "libs/logx", 1},
+		{acc + "internal/node", comet + "libs/log", 1},
+		{comet + "config", comet + "types", 1},
+		{comet + "config", comet + "p2p", 1},
+	} {
+		if got := forbidden([]goPackage{{ImportPath: x.from, Imports: []string{x.to}}}); len(got) != x.bad {
+			t.Errorf("%s imports %s: %v", x.from, x.to, got)
+		}
 	}
 }

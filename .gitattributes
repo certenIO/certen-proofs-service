@@ -1,13 +1,14 @@
-# Byte-exact test inputs. gen_goldens.py asserts the sha256 of chains.json (the validator's own vector file) and the migration
-# copies are pinned by sha256: an end-of-line conversion on a checkout (core.autocrlf) would change the bytes and fail both.
+# Byte-exact test inputs. gen_goldens.py asserts the sha256 of chains.json (the validator's own vector file): an end-of-line
+# conversion on a checkout (core.autocrlf) would change the bytes and fail that.
 pkg/server/testdata/finality/* -text
-pkg/database/testdata/validator/* -text
 pkg/server/testdata/governance/* -text
 pkg/server/testdata/governance/vectors/* -text
 # Lifted code and fixtures keep their source bytes: lift/PROVENANCE.tsv pins them by SHA-256.
 lift/** -text
 # The rule vectors are shared with the TypeScript verifier: the same bytes on every checkout.
 pkg/outcome/rules/testdata/* -text
+# The versions of the served list are judged by their bytes, the same in the relayer, the gateway and here.
+pkg/outcome/served/testdata/* -text
 pkg/outcome/rules/testdata/kernel/* -text
 pkg/outcome/simchain/testdata/* -text
 pkg/outcome/accumulate/testdata/* -text

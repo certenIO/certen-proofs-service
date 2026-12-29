@@ -58,6 +58,12 @@ func (c *headerCache[K, H]) put(n K, h H) {
 	c.have[n] = keptHeader[H]{c.now(), h}
 }
 
+func (c *headerCache[K, H]) size() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.have)
+}
+
 func (c *headerCache[K, H]) forget() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -179,6 +185,9 @@ func remember(provers []any, now func() time.Time) (forget func(prover any)) {
 			c := newHeaderCache[uint64, basefinal.HeaderInfo](now)
 			p.L2 = &baseHeaders{p.L2, c}
 			l1 := newHeaderCache[[32]byte, basefinal.HeaderInfo](now)
+			if r, ok := p.L1.(*basefinal.RPC); ok {
+				p.L1 = newQuickest(r)
+			}
 			p.L1 = &baseL1{p.L1, l1}
 			all[p] = func() { c.forget(); l1.forget() }
 		case *arbbuild.Prover:

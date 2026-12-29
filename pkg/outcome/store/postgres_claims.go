@@ -19,6 +19,7 @@ const (
 	names     = "-- Who approved a payment"
 	held      = "-- What storage slots held"
 	early     = "-- What storage slots a customer has named"
+	approved  = "\n-- Who approved a transaction"
 )
 
 // earlySlots is true for a database with all that the last part of schema.sql makes.
@@ -45,13 +46,14 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	corrections, rest, some := strings.Cut(rest, given)
 	files, rest, who := strings.Cut(rest, names)
 	approvers, rest, last := strings.Cut(rest, held)
-	slots, named, ahead := strings.Cut(rest, early)
-	if !ok || !more || !lines || !some || !who || !last || !ahead {
+	slots, rest, ahead := strings.Cut(rest, early)
+	named, approvals, taken := strings.Cut(rest, approved)
+	if !ok || !more || !lines || !some || !who || !last || !ahead || !taken {
 		return errors.New("schema.sql has lost a line at which its additions begin")
 	}
 	for _, x := range []struct{ table, sql string }{{"kernel_leg_outcomes", before}, {"kernel_write_backs", "--" + writer}, {"kernel_leg_finality", "--" + final},
 		{"kernel_outcome_corrections", "--" + corrections}, {"kernel_accepted_files", "--" + files}, {"kernel_file_approvers", "--" + approvers},
-		{"kernel_slot_proofs", "--" + slots}, {"kernel_named_slots", "--" + named}} {
+		{"kernel_slot_proofs", "--" + slots}, {"kernel_named_slots", "--" + named}, {"kernel_approvals", "--" + approvals}} {
 		var there bool
 		if err := c.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, x.table).Scan(&there); err != nil {
 			return err

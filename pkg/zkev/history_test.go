@@ -313,6 +313,7 @@ func TestReleaseTwins(t *testing.T) {
 			o["statementVersion"], o["role"], o["rules"] = 5, role, []any{object{"level": 2, "version": 9}, object{"level": 0, "version": 10}}
 			o["adapter"], o["anchor"] = "0x"+strings.Repeat(map[string]string{"payments": "0a", "control": "0b"}[role], 20), "0x"+strings.Repeat("0c", 20)
 			o["intentProgramA"], o["intentProgramB"] = "0x"+strings.Repeat("01", 32), "0x"+strings.Repeat("02", 32)
+			o["batchProgramA"], o["batchProgramB"] = "0x"+strings.Repeat("ba", 32), "0x"+strings.Repeat("bb", 32)
 			rows = append(rows, o)
 		}
 		change(rel, rows[1])
@@ -330,7 +331,7 @@ func TestReleaseTwins(t *testing.T) {
 			t.Errorf("%s: %v", k, err)
 		}
 	}
-	for _, k := range []string{"aggProgramA", "aggProgramB", "anchorCodeHash", "chainIdHash", "intentProgramA", "intentProgramB", "lightClientCodeHash",
+	for _, k := range []string{"aggProgramA", "aggProgramB", "anchorCodeHash", "chainIdHash", "intentProgramA", "intentProgramB", "batchProgramA", "batchProgramB", "lightClientCodeHash",
 		"stepProgramA", "stepProgramB", "verifierACodeHash", "verifierBCodeHash"} {
 		if make2(func(_, o object) { o[k] = slotKey(99) }) == nil {
 			t.Errorf("two rows differ in %s", k)

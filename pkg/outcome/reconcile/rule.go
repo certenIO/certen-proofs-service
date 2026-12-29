@@ -130,8 +130,11 @@ func (r *Reconciler) hold(ctx context.Context, l store.Leg, own store.State, lin
 	if err != nil {
 		return fmt.Errorf("the evidence %s: %w", evidence, err)
 	}
-	c, err := r.outcome(ctx, l, is, file, true)
+	c, file, err := r.outcome(ctx, l, is, file, true)
 	if err != nil {
+		return err
+	}
+	if err := r.Store.PutFile(ctx, c.State.File, file); err != nil {
 		return err
 	}
 	c.Found, c.Operator, c.Reason = c.Hash, operator, reason

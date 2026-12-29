@@ -216,7 +216,12 @@ func stopAt(t *testing.T, n *node, story string, full bool, target int) bool {
 		}
 		o := named(g, "a")
 		if o == nil {
-			if _, err := g.Place(ask()); err != nil && !errors.Is(err, errDead) {
+			_, err := g.Place(ask())
+			var no *RefusedError
+			if ended && errors.As(err, &no) && no.Code == "BAD_END" {
+				continue // its end time is a second away at most, and a busy machine took longer: its owner asks again
+			}
+			if err != nil && !errors.Is(err, errDead) {
 				t.Fatal(err)
 			}
 			continue

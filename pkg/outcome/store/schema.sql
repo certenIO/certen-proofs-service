@@ -544,3 +544,26 @@ BEGIN
 END $$;
 
 COMMIT;
+
+-- Who approved a transaction, read right after it ran: an ordinary node keeps the state of the accounts only for a short while (T-446). Everything from here on is run alone on a
+-- database that has the tables above already: Migrate does that, and changes no row.
+BEGIN;
+
+-- The addition `authority` of a core (ZKEV1 9.6) without the core's name, which is not known yet. Written once.
+CREATE TABLE kernel_approvals (
+    tx_hash  text PRIMARY KEY CHECK (tx_hash ~ '^0x[0-9a-f]{64}$'),
+    addition bytea NOT NULL,
+    taken_at timestamptz NOT NULL DEFAULT now()
+);
+
+DO $$
+DECLARE who text;
+BEGIN
+    FOR who IN SELECT DISTINCT r.rolname FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+        WHERE c.oid = to_regclass('kernel_status_pushes') AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT ON kernel_approvals TO %I', who);
+    END LOOP;
+END $$;
+
+COMMIT;

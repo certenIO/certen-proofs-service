@@ -1,7 +1,9 @@
 package chain
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptrace"
 	"net/url"
@@ -85,8 +87,7 @@ func (p *pace) pay(n float64) time.Duration {
 // begin waits for a turn at a node and pays for one request. The context that it gives pays for every further one that is sent with it.
 func (p *pace) begin(ctx context.Context) (context.Context, error) {
 	if p == nil {
-		count(ctx, 1)
-		return ctx, ctx.Err()
+		return ctx, cmp.Or(first(ctx), ctx.Err())
 	}
 	if c, ok := ctx.Value(clockKey{}).(*clock); ok {
 		c.stand()
@@ -108,7 +109,10 @@ func (p *pace) begin(ctx context.Context) (context.Context, error) {
 			return ctx, ctx.Err()
 		}
 	}
-	count(ctx, 1)
+	if err := first(ctx); err != nil {
+		p.pay(-1)
+		return ctx, err
+	}
 	var sent atomic.Int64
 	return httptrace.WithClientTrace(context.WithValue(ctx, paceKey{}, p), &httptrace.ClientTrace{GetConn: func(string) {
 		if sent.Add(1) > 1 {
@@ -122,16 +126,35 @@ type paceKey struct{}
 
 type countKey struct{}
 
-// Counting gives a context whose questions are counted, each as the nodes count it.
-func Counting(ctx context.Context) (context.Context, *atomic.Int64) {
-	n := new(atomic.Int64)
-	return context.WithValue(ctx, countKey{}, n), n
+type tally struct {
+	n    atomic.Int64
+	most int64 // 0: there is no limit
+}
+
+// ErrSpent says that a node was not asked, for the context allows no more questions. It says nothing about the node.
+var ErrSpent = errors.New("no more requests are allowed now")
+
+// Counting gives a context whose questions are counted, each as the nodes count it. most is after how many no further node is asked, and 0 is without end. One that is being asked is asked to the end,
+// so what one question sends to one node may go beyond it.
+func Counting(ctx context.Context, most int) (context.Context, *atomic.Int64) {
+	c := &tally{most: int64(most)}
+	return context.WithValue(ctx, countKey{}, c), &c.n
 }
 
 func count(ctx context.Context, n int) {
-	if c, ok := ctx.Value(countKey{}).(*atomic.Int64); ok {
-		c.Add(int64(n))
+	if c, ok := ctx.Value(countKey{}).(*tally); ok {
+		c.n.Add(int64(n))
 	}
+}
+
+// first counts the first request to a node, unless no more are allowed.
+func first(ctx context.Context) error {
+	c, ok := ctx.Value(countKey{}).(*tally)
+	if ok && c.n.Add(1) > c.most && c.most > 0 {
+		c.n.Add(-1)
+		return ErrSpent
+	}
+	return nil
 }
 
 // batch pays for a list of n questions that goes out as one request. The nodes count each of them.

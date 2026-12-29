@@ -100,6 +100,7 @@ type core struct {
 	anchor       *address
 	lightClient  *address
 	proof        *inclusion
+	batch        *inclusion // nil: the key is not there
 	hasSteps     bool
 	backfills    []path
 	updates      path
@@ -470,6 +471,10 @@ func (r *reader) core() *core {
 	c.adapter = r.addressOrNull()
 	r.lit(`,"anchor":`)
 	c.anchor = r.addressOrNull()
+	if r.peek(`,"batch":`) {
+		r.lit(`,"batch":`)
+		c.batch = r.inclusion()
+	}
 	r.lit(`,"event":`)
 	c.proof = r.inclusionOrNull()
 	r.lit(`,"lightClient":`)

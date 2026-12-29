@@ -21,11 +21,13 @@ import (
 	"github.com/certen/proofs-service/lift/pkg/ethproof"
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
 	"github.com/certen/proofs-service/pkg/outcome/accumulate"
+	"github.com/certen/proofs-service/pkg/outcome/authority"
 	"github.com/certen/proofs-service/pkg/outcome/chain"
 	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"github.com/certen/proofs-service/pkg/outcome/lights"
 	"github.com/certen/proofs-service/pkg/outcome/release"
 	"github.com/certen/proofs-service/pkg/outcome/rules"
+	"github.com/certen/proofs-service/pkg/outcome/served"
 	"github.com/certen/proofs-service/pkg/outcome/status"
 	"github.com/certen/proofs-service/pkg/outcome/store"
 )
@@ -102,6 +104,12 @@ type Worker struct {
 	DraftEffects bool
 	// Payload gives the bytes of a transaction on Accumulate, where the salt of a CONTROL stands.
 	Payload func(ctx context.Context, txHash [32]byte) ([]byte, error)
+	// Capture makes the addition that shows who approved a leg (authority.Capture over the Accumulate nodes). nil: files name no approver.
+	Capture  func(ctx context.Context, want authority.Want, heads []authority.Head) ([]byte, error)
+	taken    sync.Mutex
+	taking   map[string]*taking // by transaction: who approved it is being read, see who.go
+	captured sync.WaitGroup
+	reading  int // how many are being read now
 	// Operators is how many operators' Accumulate nodes must have given a leg. One with fewer is left alone, and an operator hears of it.
 	Operators int
 	// Build names the versions of this worker and of the verifier behind the gate. What the gate has refused waits for another one.
@@ -117,6 +125,8 @@ type Worker struct {
 	// Keep is a file with evidence whose core is to stay: what stands beside it is made anew, on the blocks that the chain has now. Such a worker judges the leg of that
 	// file and no other, with a store of its own (ErrCore). nil: the chain gives the core.
 	Keep []byte
+	// Served is the list of who is served, as it is written on Accumulate; nil: whatever the releases have.
+	Served *served.Reader
 	// Others gives the legs that another writer serves, for the report; nil: nobody knows them.
 	Others func() []store.Elsewhere
 
@@ -171,6 +181,7 @@ type pass struct {
 	kernelLog []logged
 	events    []logged             // the kernel's and the proofs of this leg
 	controls  map[string]rules.Log // what each CONTROL's own receipt says
+	sections  []types.Log          // of batches, that the anchors took
 	sources   []common.Address     // whose logs the answer is made of
 	walked    uint64               // up to this block the header walk has read the logs of the anchors for version 5
 	short     error                // an epoch of the chain that was too short
@@ -185,6 +196,7 @@ type pass struct {
 // is not an answer, such as a node that is down; the leg then stays as it was.
 func (w *Worker) Judge(ctx context.Context, leg store.Leg) (store.State, error) {
 	p := &pass{w: w, leg: leg, headers: map[uint64]*types.Header{}, blocks: map[uint64]*ethproof.Block{}, controls: map[string]rules.Log{}}
+	w.takeApprovers(ctx, leg)
 	c := w.Chains[leg.ChainID]
 	if c != nil {
 		if b, ok := c.begun[leg.Key]; ok {
@@ -387,6 +399,11 @@ func (p *pass) judge(ctx context.Context) error {
 		return err
 	}
 	logs = append(logs, more...)
+	for _, l := range logs {
+		if l.Address != p.kernel && len(l.Topics) == 2 && l.Topics[0] == sectionAccepted {
+			p.sections = append(p.sections, l)
+		}
+	}
 	p.events = append(slices.Clone(p.kernelLog), proofs(slices.DeleteFunc(logs, func(l types.Log) bool { return l.Address == p.kernel }), p.leg.TxHash)...)
 	slices.SortStableFunc(p.events, func(a, b logged) int {
 		if a.before(b.log) {
@@ -500,6 +517,11 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 			rel, err = stays.release(p.w.Releases)
 		}
 		if err != nil {
+			return err
+		}
+	}
+	if stays == nil && d.Authorization == rules.ProvenOnChain && p.rule.Kind == 1 { // a CONTROL that only removes may run through a verifier that is out
+		if err := p.listed(rel, d.Adapter, at.Time); err != nil {
 			return err
 		}
 	}
@@ -631,7 +653,18 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 			}
 		}
 	}
+	if way != nil {
+		p.files.authority = p.whoApproved(ctx, name)
+	}
 	file, err := p.bundle(raw, way)
+	if p.files.authority != nil {
+		// A kept row that makes no file, or that nobody could take out of it again, is damaged or of another build. It holds no payment.
+		if _, ok := unapproved(file); err != nil || !ok {
+			p.w.tell("%s: what is kept of who approved it is no addition, so its file names no approver: %v", subject(p.leg.Key), err)
+			p.files.authority = nil
+			file, err = p.bundle(raw, way)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -748,7 +781,7 @@ func (p *pass) toShow(c rules.Core, rel release.Release, proven string) (map[com
 			continue
 		}
 		rows = append(rows, r)
-		record, a := recordSlots(common.HexToHash(p.leg.TxHash), 0, 4), common.HexToAddress(r.Anchor)
+		record, a := anchorRecord(r, p.leg.TxHash), common.HexToAddress(r.Anchor)
 		if r.Adapter == proven {
 			want[a] = append(want[a], record...)
 			break
@@ -803,7 +836,7 @@ func (p *pass) early(ctx context.Context) {
 			if _, ok := want[a]; ok || !p.knows(row.Adapter) { // the anchor of another verifier may not exist yet
 				continue
 			}
-			want[a] = recordSlots(common.HexToHash(p.leg.TxHash), 0, 4)
+			want[a] = anchorRecord(row, p.leg.TxHash)
 			i := slices.IndexFunc(p.events, func(e logged) bool { return e.event.Proof != nil && e.event.Proof.Anchor == row.Anchor })
 			if i < 0 {
 				continue

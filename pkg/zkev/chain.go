@@ -314,6 +314,9 @@ var (
 	topicIntentProven        = topic("IntentProven(bytes32,bytes32,bytes32,uint64,uint64,uint32,uint32)")
 	topicIntentLedgerHeaders = topic("IntentLedgerHeaders(bytes32,uint64,bytes32,uint64,bytes32)")
 	topicIntentLedgerHeader  = topic("IntentLedgerHeader(bytes32,uint64,bytes32,bool)")
+
+	topicBatchSectionAccepted = topic("BatchSectionAccepted(bytes32,bytes)")
+	topicIntentInBatch        = topic("IntentInBatch(bytes32,bytes32,bytes32,uint64)")
 )
 
 // is says whether the log is this event of this account, with so many topics after the first and at least so many words.

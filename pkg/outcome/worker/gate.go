@@ -151,15 +151,49 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 	}
 	hash := evidence.Hash(file)
 	number := w.ask(ctx, hash, leg.Key)
-	line, err := v.Verify(ctx, bytes.Clone(file)) // what is written later must be what was read here
+	name, detail := crashed, ""
+	var a verdict
+	ask := func() error {
+		a = verdict{}
+		line, err := v.Verify(ctx, bytes.Clone(file)) // what is written later must be what was read here
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			err = a.read(line)
+		}
+		if err == nil {
+			w.approved(ctx, hash, number, leg, s, line, a)
+		}
+		return err
+	}
+	bare, named := unapproved(file)
+	if err = ask(); named && ctx.Err() == nil && mayPass(err) {
+		err = ask()
+	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	name, detail := crashed, ""
-	var a verdict
-	if err == nil {
-		if err = a.read(line); err == nil {
-			w.approved(ctx, hash, number, leg, s, line, a)
+	// Who approved says nothing about the outcome, and never holds a payment: unless a file with it is taken, what the verifier says of the
+	// same file without it is what counts, also when that is no answer. A file that is taken only without it goes without.
+	if err != nil || a.Verdict != "verified" || !a.says(leg, s) {
+		if named {
+			said, e := v.Verify(ctx, bytes.Clone(bare))
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var b verdict
+			if e == nil {
+				e = b.read(said)
+			}
+			if e == nil && b.Verdict == "verified" && b.says(leg, s) {
+				if err := w.Store.PutFile(ctx, evidence.Hash(bare), bare); err != nil {
+					return nil, err
+				}
+				w.tell("%s: the verifier does not take who approved it (%s), so its file names no approver", subject(leg.Key), why(a, err))
+				file, s.File = bare, evidence.Hash(bare)
+			}
+			a, err = b, e
 		}
 	}
 	switch {
@@ -191,20 +225,42 @@ func (w *Worker) Gate(ctx context.Context, v Verifier, leg store.Leg) (*Verified
 }
 
 // Recheck asks the separate verifier about a corrected outcome of a leg, by its own file. It changes nothing of the leg: what it was held for or written with stays.
-// An error of ErrOther is an answer.
+// An error of ErrOther is an answer. When the verifier takes the file only without its approvers, that one is kept, and what is given names it.
 func (w *Worker) Recheck(ctx context.Context, v Verifier, leg store.Leg, s store.State) (*Verified, error) {
 	file, err := w.Store.File(ctx, s.File)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := w.Rests(ctx, v, bytes.Clone(file), leg, s); err != nil {
+	file, _, against, err := Taken(ctx, file, func(file []byte) ([]Rests, error) { return w.Rests(ctx, v, file, leg, s) })
+	if err != nil {
 		return nil, err
+	}
+	if against != nil {
+		if err := w.without(ctx, leg.Key, file, against); err != nil {
+			return nil, err
+		}
+		s.File = evidence.Hash(file)
 	}
 	return &Verified{leg, s, file}, nil
 }
 
-// Reread has the separate verifier read the outcome of a leg out of a file, for a row that was lost. The state has neither phase nor file name.
-func (w *Worker) Reread(ctx context.Context, v Verifier, leg store.Leg, file []byte) (s store.State, err error) {
+// Reread has the separate verifier read the outcome of a leg out of a file, for a row that was lost. The state has no phase. It names the file that the verifier
+// has taken, which is in the store: this one, or the same without its approvers.
+func (w *Worker) Reread(ctx context.Context, v Verifier, leg store.Leg, file []byte) (store.State, error) {
+	taken, s, against, err := Taken(ctx, file, func(file []byte) (store.State, error) { return w.reread(ctx, v, leg, file) })
+	if err != nil {
+		return store.State{}, err
+	}
+	if against != nil {
+		if err := w.without(ctx, leg.Key, taken, against); err != nil {
+			return store.State{}, err
+		}
+	}
+	s.File = evidence.Hash(taken)
+	return s, nil
+}
+
+func (w *Worker) reread(ctx context.Context, v Verifier, leg store.Leg, file []byte) (s store.State, err error) {
 	var f struct{ Core json.RawMessage }
 	if err := json.Unmarshal(file, &f); err != nil {
 		return s, fmt.Errorf("%w: %v", ErrOther, err)
@@ -402,14 +458,14 @@ func Upheld(ctx context.Context, from store.Store, leg store.Leg, is store.State
 }
 
 // SaysTheSame is whether the separate verifier has called a file with this evidence verified, for this leg and with this outcome. It is for an entry
-// whose evidence is not ours: s is our outcome, with the hash that the entry names (DESIGN 4).
+// whose evidence is not ours: s is our outcome, with the hash that the entry names (DESIGN 4). An error of ErrOther is an answer.
 func SaysTheSame(line []byte, leg store.Leg, s store.State) error {
 	var a verdict
 	if err := a.read(line); err != nil {
 		return err
 	}
 	if a.Verdict != "verified" || !a.says(leg, s) {
-		return fmt.Errorf("the separate verifier says %.20q, and not our outcome of that evidence", a.Verdict)
+		return fmt.Errorf("%w: it says %.20q, and not our outcome of that evidence", ErrOther, a.Verdict)
 	}
 	return nil
 }

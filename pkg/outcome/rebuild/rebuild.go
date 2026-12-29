@@ -198,7 +198,7 @@ func (k *kept) row(ctx context.Context, w *worker.Worker, v worker.Verifier, l s
 	} else if err != nil {
 		return is, false, err
 	}
-	is.File, is.Final, is.Phase = name, true, store.Verified
+	is.Final, is.Phase = true, store.Verified
 	if !claimed && stopped != "" { // its row was lost
 		if is.Phase, is.Hold, is.Detail = store.Held, stopped, "made anew from the messages to the gateway"; store.OfWriter(stopped) {
 			is.Retry = 1

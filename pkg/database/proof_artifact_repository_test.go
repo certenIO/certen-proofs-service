@@ -19,8 +19,8 @@ import (
 	_ "github.com/lib/pq" // PostgreSQL driver
 )
 
-// testDB is CERTEN_TEST_DB: a database the shared catalog (certen-validator db/migrations) has been
-// applied to. This service owns no schema, so it cannot build one; it only verifies what it is given.
+// testDB is CERTEN_TEST_DB: a database the shared catalog (lift/db/migrations) has been
+// applied to. cmd/schemamigrate builds it; this package only verifies what it is given.
 var testDB *sql.DB
 
 func TestMain(m *testing.M) {

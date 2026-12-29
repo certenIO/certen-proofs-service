@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/certen/proofs-service/lift/pkg/kernel/derivation"
@@ -25,11 +26,11 @@ type Intent struct {
 var errForm = errors.New("not a WriteData of a double hash entry in its own encoding")
 
 // errLock: Accumulate executes such a data write like any other (only a transfer of tokens reads the lock), so it is no answer to whether there is a payment.
-var errLock = errors.New("a data write whose header has a hash lock, which cannot be read here")
+var errLock = errors.New("a data write whose header has a hash lock, and no proof is made of such a one")
 
 // Open reads the bytes of an intent.
 func Open(raw []byte) (Intent, error) {
-	in, items, err := open(raw)
+	in, items, err := intent(raw)
 	if err != nil {
 		return Intent{}, err
 	}
@@ -43,7 +44,7 @@ func Open(raw []byte) (Intent, error) {
 
 // Payload is the item of a leg: what its signers signed the hash of, if the transaction is what it should be.
 func Payload(raw []byte, leg int) ([]byte, error) {
-	in, items, err := open(raw)
+	in, items, err := intent(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -53,13 +54,25 @@ func Payload(raw []byte, leg int) ([]byte, error) {
 	return items[leg+1], nil
 }
 
-// open reads the bytes of a transaction: 01 header, 02 body, each with its length. It gives the items of the entry.
-func open(raw []byte) (Intent, [][]byte, error) {
+// intent is open, but refuses a header of 64 bytes: it could be a pair of hashes, and the light client takes none.
+func intent(raw []byte) (Intent, [][]byte, error) {
+	in, items, narrow, err := open(raw)
+	if err == nil && narrow {
+		err = errForm
+	}
+	if err != nil {
+		return Intent{}, nil, err
+	}
+	return in, items, nil
+}
+
+// open reads the bytes of a transaction: 01 header, 02 body, each with its length. It gives the items of the entry. narrow says that the header has 64 bytes.
+func open(raw []byte) (in Intent, items [][]byte, narrow bool, err error) {
 	r := reader{b: raw}
 	head := r.field(1).bytes()
 	body := reader{b: r.field(2).bytes()}
 	if r.bad || len(r.b) > 0 {
-		return Intent{}, nil, errForm
+		return Intent{}, nil, false, errForm
 	}
 	h := reader{b: head}
 	principal := string(h.field(1).bytes()) // what follows is hashed and not read
@@ -69,19 +82,18 @@ func open(raw []byte) (Intent, [][]byte, error) {
 	entry := reader{b: body.field(2).bytes()}
 	if len(body.b) > 0 {
 		if body.field(4).uvarint() != 1 {
-			return Intent{}, nil, errForm
+			return Intent{}, nil, false, errForm
 		}
 		plain = append(plain, 4, 1)
 	}
 	double := entry.field(1).uvarint()
-	var items [][]byte
 	for len(entry.b) > 0 && !entry.bad {
 		items = append(items, entry.field(2).bytes())
 	}
-	if h.bad || body.bad || entry.bad || len(body.b) > 0 || kind != 5 || double != 3 || len(items) == 0 || len(head) == 64 {
-		return Intent{}, nil, errForm
+	if h.bad || body.bad || entry.bad || len(body.b) > 0 || kind != 5 || double != 3 || len(items) == 0 {
+		return Intent{}, nil, false, errForm
 	}
-	return Intent{TxHash: derivation.TxHash(head, plain, derivation.EntryHash(items)), Principal: principal}, items, nil
+	return Intent{TxHash: derivation.TxHash(head, plain, derivation.EntryHash(items)), Principal: principal}, items, len(head) == 64, nil
 }
 
 // reader takes fields off the front. Once something does not fit, bad stays set.
@@ -129,7 +141,14 @@ type header struct {
 	Expire      *struct{ AtTime *time.Time } `json:"expire"`
 	HoldUntil   *struct{ MinorBlock uint64 } `json:"holdUntil"`
 	Authorities []string                     `json:"authorities"`
-	HashLock    json.RawMessage              `json:"hashLock"`
+	HashLock    *hashLock                    `json:"hashLock"`
+}
+
+// hashLock holds back a transfer of tokens until somebody shows what makes the hash. Accumulate does not read it in any other transaction, but it is in the hash.
+type hashLock struct {
+	HashAlgorithm string     `json:"hashAlgorithm"`
+	Hash          string     `json:"hash"`
+	Expiration    *time.Time `json:"expiration"`
 }
 
 // field adds bytes with their number and length.
@@ -179,12 +198,38 @@ func (h header) bytes() ([]byte, error) {
 	for _, a := range h.Authorities {
 		head = field(head, 7, []byte(a))
 	}
+	if x := h.HashLock; x != nil {
+		var b []byte
+		kind, known := map[string]byte{"": 0, "unknown": 0, "sha256": 1, "sha256d": 2, "hash160": 3}[strings.ToLower(x.HashAlgorithm)]
+		if !known {
+			bad = errors.Join(bad, fmt.Errorf("a hash lock of the kind %.40q", x.HashAlgorithm))
+		}
+		if kind != 0 {
+			b = append(b, 1, kind)
+		}
+		if x.Hash != "" {
+			b = field(b, 2, unhex(x.Hash))
+		}
+		if x.Expiration != nil {
+			b = binary.AppendVarint(append(b, 3), x.Expiration.Unix())
+		}
+		head = nested(head, 8, b)
+	}
 	return head, bad
 }
 
 // encode gives the bytes of a transaction that an API shows as JSON. A node cannot be believed about them: the caller opens the result and
 // compares its hash with the one he asked for. A field that this does not know makes another hash, never another transaction.
 func encode(raw json.RawMessage) ([]byte, error) {
+	all, locked, err := encodeAny(raw)
+	if err == nil && locked {
+		return nil, errLock
+	}
+	return all, err
+}
+
+// encodeAny is encode without the refusal of a hash lock, for a reader of an account's chain, who wants to know no more than which transactions there are.
+func encodeAny(raw json.RawMessage) (all []byte, locked bool, err error) {
 	var t struct {
 		Header header `json:"header"`
 		Body   struct {
@@ -197,14 +242,12 @@ func encode(raw json.RawMessage) ([]byte, error) {
 		} `json:"body"`
 	}
 	if err := json.Unmarshal(raw, &t); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if t.Body.Type != "writeData" || t.Body.Entry.Type != "doubleHash" {
-		return nil, errForm
+		return nil, false, errForm
 	}
-	if t.Header.HashLock != nil {
-		return nil, errLock
-	}
+	locked = t.Header.HashLock != nil
 	head, bad := t.Header.bytes()
 	unhex := func(s string) []byte {
 		b, err := hex.DecodeString(s)
@@ -220,7 +263,7 @@ func encode(raw json.RawMessage) ([]byte, error) {
 		body = append(body, 4, 1)
 	}
 	if bad != nil {
-		return nil, fmt.Errorf("the node's transaction: %w", bad)
+		return nil, locked, fmt.Errorf("the node's transaction: %w", bad)
 	}
-	return field(field(nil, 1, head), 2, body), nil
+	return field(field(nil, 1, head), 2, body), locked, nil
 }
