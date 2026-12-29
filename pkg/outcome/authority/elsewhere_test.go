@@ -417,15 +417,7 @@ func moved(t *testing.T, x leg, paying, pages string, delegates ...string) (*net
 	n.at[lower(x.account)] = served{partition: paying, block: block, path: accountPath}
 
 	head := Commit{Height: x.commit, ChainID: f.ChainID, AppHash: payingRoot, aunts: [4][32]byte{sum("a"), sum("b"), sum("c"), sum("d")}}
-	v := sha256.Sum256(append([]byte{0, 0x0a, 0x20}, payingRoot[:]...))
-	for i, aunt := range head.aunts {
-		l, r := v, aunt
-		if i == 1 || i == 3 {
-			l, r = aunt, v
-		}
-		v = inner(l, r)
-	}
-	head.Hash = v
+	head.Hash = madeHead(head)
 	f.Headers = map[uint64][32]byte{head.Height: head.Hash}
 	return n, f, head
 }
@@ -583,4 +575,17 @@ func TestAChainWithoutAnIndexThatGrewSince(t *testing.T) {
 		a.chains["major-block"].add(sum("came after"), nil)
 	}
 	built(t, n, f, head)
+}
+
+// madeHead is the hash of a made header.
+func madeHead(c Commit) [32]byte {
+	v := sha256.Sum256(append([]byte{0, 0x0a, 0x20}, c.AppHash[:]...))
+	for i, aunt := range c.aunts {
+		l, r := v, aunt
+		if i == 1 || i == 3 {
+			l, r = aunt, v
+		}
+		v = inner(l, r)
+	}
+	return v
 }

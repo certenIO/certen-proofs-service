@@ -72,9 +72,10 @@ type builder struct {
 	c      *checker // counts the votes as the check will
 	by     map[string]*draft
 	drafts []*draft
-	own    *place              // of the paying account: its state is the header's
-	places map[string][]*place // by the identity of the partition
-	roots  []*place            // the further ones, root 1 first
+	own    *place                     // of the paying account: its state is the header's
+	places map[string][]*place        // by the identity of the partition
+	roots  []*place                   // the further ones, root 1 first
+	asked  map[string]json.RawMessage // the pending transactions that were read, by id
 }
 
 // draft is an account that goes into the file, as of the block of the header.
@@ -89,6 +90,9 @@ type draft struct {
 	e23       [32]byte
 	path      []evidence.AuthorityHop
 	all       []*series
+	at        *place       // whose root it stands under
+	listing   *pendingList // what the answer said that is pending; nil: it did not
+	states    []*page      // of a page whose history was read
 }
 
 // series is a chain with what was read of it.
@@ -96,7 +100,8 @@ type series struct {
 	d     *draft
 	name  string
 	count uint64
-	open_ bool // it has no index chain
+	now   uint64 // its present length
+	open_ bool   // it has no index chain
 	known map[uint64]*known
 	want  map[uint64]*item // the entries that stand by themselves in the file
 }
@@ -130,6 +135,7 @@ func bytes32(s string) (h [32]byte, err error) {
 type answer struct {
 	Account json.RawMessage
 	Receipt receipt
+	Pending *pendingList
 }
 
 // account reads an account under the state root of its partition. Its present receipt names the partition.
@@ -179,7 +185,7 @@ func (b *builder) under(ctx context.Context, url string, at *place, now answer, 
 		if len(x.Account) == 0 || string(x.Account) == "null" || len(x.Receipt.Entries) < 2 {
 			continue // without the state of that block
 		}
-		d := &draft{b: b, partition: at.id, block: at.block, account: account{url: lower(url), root: at.index, chains: map[string]*opened{}}}
+		d := &draft{b: b, partition: at.id, block: at.block, at: at, listing: x.Pending, account: account{url: lower(url), root: at.index, chains: map[string]*opened{}}}
 		ok, err := false, d.decode(x.Account)
 		if err == nil {
 			ok, err = d.reaches(x.Receipt, at.hash)
@@ -248,7 +254,11 @@ func (d *draft) reaches(r receipt, root [32]byte) (bool, error) {
 	d.e1, d.e23 = hashes[0], hashes[1]
 	v, key := pair(pair(sha256.Sum256(d.raw), d.e1), d.e23), accountKey(d.url)
 	d.path = nil
-	for i := 2; ; i++ {
+	first := 2
+	if len(hashes) > 2 && hashes[2] == key {
+		first = 3 // the tree of KourouPatch2 has the account's key in its leaf, and the receipt names it as a step; underRoot puts it in by itself
+	}
+	for i := first; ; i++ {
 		if underRoot(v, key, d.path, root) {
 			return true, nil
 		}
@@ -291,7 +301,7 @@ func (d *draft) chainsAt(ctx context.Context, block uint64) error {
 		if strings.HasSuffix(name, "-index") {
 			continue
 		}
-		base := &series{d: d, name: name, known: map[uint64]*known{}, want: map[uint64]*item{}}
+		base := &series{d: d, name: name, now: counts[name], known: map[uint64]*known{}, want: map[uint64]*item{}}
 		if !slices.Contains(names, name+"-index") {
 			// Its length at the block is not to be had: finish finds it by the account's hash, from the present one down.
 			base.count, base.open_ = counts[name], true
@@ -650,6 +660,7 @@ func (b *builder) page(ctx context.Context, vote one, way []string, depth int) e
 			}
 			states = nil // the file says so
 		}
+		d.states = states
 	}
 	signatures := d.series("signature")
 	cause, _ := txOf(vote.text("cause"))
@@ -729,7 +740,13 @@ func (d *draft) finish(ctx context.Context) (a evidence.AuthorityAccount, err er
 		}
 		// a chain without an index may have grown since the block (a ledger's main chain and an anchors account's major blocks)
 		i := slices.IndexFunc(d.all, func(s *series) bool { return s.open_ && s.count > 1 })
-		if i < 0 || try == grown {
+		if i < 0 {
+			if e3, err = d.pending(ctx, func(e3 [32]byte) bool { return pair(list(anchors), e3) == d.e23 }); err != nil {
+				return a, err
+			}
+			break
+		}
+		if try == grown {
 			return a, errPending
 		}
 		d.all[i].count--
@@ -744,7 +761,7 @@ func (d *draft) finish(ctx context.Context) (a evidence.AuthorityAccount, err er
 // grown is how far back the length of a chain without an index is looked for: a major block comes twice a day.
 const grown = 4
 
-var errPending = errors.New("the chains do not make the state: something is pending on the account, or a node shows it wrongly")
+var errPending = errors.New("the chains and what is pending do not make the state: a node shows one of them wrongly, or something changed between two questions")
 
 func (s *series) finish(ctx context.Context) ([]evidence.AuthorityNode, [32]byte, error) {
 	nodes := []evidence.AuthorityNode{}
