@@ -152,3 +152,21 @@ func TestTheOutcomeThatHoldsNamesTheFileThatWasTaken(t *testing.T) {
 		}
 	}
 }
+
+// New evidence that rests on a block that the chain has replaced again makes no line by itself. A person may decide for it, and then the line says that the block is gone.
+func TestAnOutcomeOnAReplacedBlockNeedsAPerson(t *testing.T) {
+	w := begin(t)
+	is, raw := w.file("executed", 9)
+	w.files = map[string][]worker.Rests{is.File: {{Number: "9", Hash: w.hash(9), Role: "the deciding block"}, {Number: "20", Hash: w.hash(20), Role: "the state"}}}
+	r := w.reconciler()
+	if c, _, err := r.outcome(ctx, w.leg, is, raw, false); err != nil || len(c.Blocks) != 2 || c.Blocks[0].Gone || c.Blocks[1].Gone {
+		t.Fatalf("%+v %v", c, err)
+	}
+	w.branch[20] = "b"
+	if c, _, err := r.outcome(ctx, w.leg, is, raw, false); err == nil {
+		t.Fatalf("it holds, on a block that is gone: %+v", c)
+	}
+	if c, _, err := r.outcome(ctx, w.leg, is, raw, true); err != nil || len(c.Blocks) != 2 || c.Blocks[0].Gone || !c.Blocks[1].Gone {
+		t.Fatalf("%+v %v", c, err)
+	}
+}

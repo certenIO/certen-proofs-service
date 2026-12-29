@@ -242,3 +242,45 @@ func TestARecallNamesTheFileThatWasTaken(t *testing.T) {
 		t.Fatalf("%+v %v", is, err)
 	}
 }
+
+// What is taken is what was asked about, to the byte, whatever is done with the bytes that were given to the verifier.
+func TestTheVerifierGetsBytesOfItsOwn(t *testing.T) {
+	const file, bare = `{"additions":[{"kind":"authority"}],"core":{},"format":"zkev-file/1","segments":[]}`, `{"additions":[],"core":{},"format":"zkev-file/1","segments":[]}`
+	for want, no := range map[string]error{file: nil, bare: errors.New("it crashed")} {
+		given := []byte(file)
+		taken, _, _, err := Taken(ctx, given, func(b []byte) (any, error) {
+			with := names(b)
+			clear(b)
+			if with {
+				return nil, no
+			}
+			return nil, nil
+		})
+		if err != nil || string(taken) != want || string(given) != file {
+			t.Errorf("%s: %v", taken, err)
+		}
+	}
+}
+
+// The gate keeps no file that the verifier has not confirmed for this leg: the hash of a kept file is enough to be given it.
+func TestTheGateKeepsNoFileOfAnotherOutcome(t *testing.T) {
+	t.Parallel()
+	w := start(t)
+	w.s.Until(simchain.RunCfdc, true)
+	w.s.Finish()
+	x, l := captured(t, w, anApproval)
+	st := judge(t, x, l)
+	with, err := x.Store.File(ctx, st.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := st
+	other.Tx = "0x" + strings.Repeat("07", 32)
+	if _, err := x.Gate(ctx, verifier(func(file []byte) ([]byte, error) { return verifiedAs(l, other, file), nil }), l); err == nil {
+		t.Fatal("another outcome passes")
+	}
+	bare, _ := unapproved(with)
+	if _, err := x.Store.File(ctx, evidence.Hash(bare)); !errors.Is(err, store.ErrAbsent) {
+		t.Fatal("it is kept: ", err)
+	}
+}

@@ -95,3 +95,18 @@ func TestTheBuilderFollowsOnlyVotesForThisTransaction(t *testing.T) {
 		}
 	}
 }
+
+// Bytes that Accumulate's library does not know make a body none wherever they stand, also inside a value of the body.
+func TestUnknownBytesInsideAValueMakeABodyNone(t *testing.T) {
+	recipient, err := (&protocol.TokenRecipient{Url: protocol.AccountUrl("a.acme", "tokens")}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, more := range [][]byte{nil, {9, 1}} {
+		value := append(bytes.Clone(recipient), more...)
+		raw := append([]byte{1, byte(protocol.TransactionTypeSendTokens), 4, byte(len(value))}, value...)
+		if _, err := decodeBody(raw); (err == nil) != (more == nil) {
+			t.Errorf("a recipient with % x behind it: %v", more, err)
+		}
+	}
+}
