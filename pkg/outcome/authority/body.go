@@ -33,6 +33,9 @@ func decodeBody(raw []byte) (one, error) {
 	if err != nil {
 		return nil, err
 	}
+	if unknownBytes(j) {
+		return nil, errWire
+	}
 	again, err := protocol.UnmarshalTransactionBodyJSON(j)
 	if err != nil {
 		return nil, err
@@ -41,4 +44,28 @@ func decodeBody(raw []byte) (one, error) {
 		return nil, errWire
 	}
 	return one{"type": t}, nil
+}
+
+// unknownBytes says whether what Accumulate's library read holds bytes that it does not know: it carries them along as "$epilogue", so that
+// writing it again gives them too.
+func unknownBytes(j []byte) bool {
+	var v any
+	if json.Unmarshal(j, &v) != nil {
+		return true
+	}
+	var has func(any) bool
+	has = func(v any) bool {
+		switch v := v.(type) {
+		case map[string]any:
+			for k, x := range v {
+				if k == "$epilogue" || has(x) {
+					return true
+				}
+			}
+		case []any:
+			return slices.ContainsFunc(v, has)
+		}
+		return false
+	}
+	return has(v)
 }

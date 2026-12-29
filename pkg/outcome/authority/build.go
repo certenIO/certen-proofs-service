@@ -583,7 +583,7 @@ func (b *builder) principal(ctx context.Context) error {
 	}
 	for at := first; at <= last.source; at++ {
 		v := signatures.want[at].value
-		if tx, _ := txOf(v.text("txID")); v.num("type") != authorityVote || tx != b.c.f.Tx || v.num("vote") != 0 || len(v.list("delegator")) > 0 {
+		if v.num("type") != authorityVote || !b.c.isTx(v.text("txID")) || v.num("vote") != 0 || len(v.list("delegator")) > 0 {
 			continue
 		}
 		if err := b.page(ctx, v, nil, 0); err != nil {
