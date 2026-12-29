@@ -79,7 +79,11 @@ type Config struct {
 	// AccumulateOperators is how many operators' nodes must give the same transaction and time before a leg goes into the database. Missing: 2.
 	// 1 is for a network whose nodes all belong to one party, where a second address of the same party shows nothing more.
 	AccumulateOperators *int `json:"accumulateOperators"`
-	Chains              []struct {
+	// ApproversFrom are the addresses of savers (approvers_live.py serve), such as "http://approvers:8093". They hold the states of the accounts that approvals rest on, which an
+	// Accumulate node without state history shows for about a second only. They are asked before the nodes, and nothing that they say is believed. Missing: only the nodes are asked, and
+	// where these keep no past state the evidence does not name who approved.
+	ApproversFrom []string `json:"approversFrom"`
+	Chains        []struct {
 		ID uint64 `json:"chainId"`
 		// From is a block not after the first kernel, anchor and light client of the releases.
 		From uint64 `json:"from"`
@@ -213,6 +217,9 @@ func command(ctx context.Context, args []string, out io.Writer, every time.Durat
 		if err := c.ServedList.Check(); err != nil {
 			return fmt.Errorf("the config: %w", err)
 		}
+	}
+	if err := authority.CheckSavers(c.ApproversFrom); err != nil {
+		return fmt.Errorf("the config: %w", err)
 	}
 	if err := feed.Check(c.Payments, c.Gateway != ""); err != nil {
 		return fmt.Errorf("the config: %w", err)
@@ -897,9 +904,7 @@ func open(ctx context.Context, c Config, s store.Store, only uint64, say func(st
 		Payload: func(ctx context.Context, txHash [32]byte) ([]byte, error) {
 			return accumulate.Transaction(ctx, c.Accumulate, txHash)
 		},
-		Capture: func(ctx context.Context, want authority.Want, heads []authority.Head) ([]byte, error) {
-			return authority.Capture(ctx, approverNodes(c.Accumulate), want, heads)
-		}}
+		Capture: approvals(c)}
 	read := release.Parse
 	switch c.DraftEffects {
 	case "":
@@ -1067,12 +1072,4 @@ func one(ctx context.Context, w *worker.Worker, l store.Leg, dir string, out io.
 	}
 	fmt.Fprintf(out, "%s: %d files in %s\n", was.Status, len(files), dir)
 	return nil
-}
-
-// approverNodes are the Accumulate nodes as who approved a leg is read from them.
-func approverNodes(nodes []accumulate.Node) (out []authority.Node) {
-	for _, n := range nodes {
-		out = append(out, authority.Node{Name: n.Operator, Query: n.Query, Commit: n.CommitAnswer})
-	}
-	return out
 }
