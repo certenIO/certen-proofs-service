@@ -657,6 +657,14 @@ func (p *pass) build(ctx context.Context, kernel *evidence.Kernel, run *evidence
 		p.files.authority = p.whoApproved(ctx, name)
 	}
 	file, err := p.bundle(raw, way)
+	if p.files.authority != nil {
+		// A kept row that makes no file, or that nobody could take out of it again, is damaged or of another build. It holds no payment.
+		if _, ok := unapproved(file); err != nil || !ok {
+			p.w.tell("%s: what is kept of who approved it is no addition, so its file names no approver: %v", subject(p.leg.Key), err)
+			p.files.authority = nil
+			file, err = p.bundle(raw, way)
+		}
+	}
 	if err != nil {
 		return err
 	}
