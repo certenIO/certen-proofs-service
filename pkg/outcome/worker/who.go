@@ -136,6 +136,20 @@ func unapproved(file []byte) ([]byte, bool) {
 	return raw, err == nil
 }
 
+// Taken asks rests about a file, and when the verifier does not take it and it names approvers, about the file without them: who approved
+// never decides. It gives the file that the verifier takes, with its answer.
+func Taken(file []byte, rests func([]byte) ([]Rests, error)) ([]byte, []Rests, error) {
+	out, err := rests(file)
+	if errors.Is(err, ErrOther) {
+		if bare, ok := unapproved(file); ok {
+			if out, err = rests(bare); err == nil {
+				return bare, out, nil
+			}
+		}
+	}
+	return file, out, err
+}
+
 // why is what the verifier said against a file.
 func why(a verdict, err error) string {
 	if err != nil {

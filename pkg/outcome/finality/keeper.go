@@ -310,8 +310,7 @@ func (k *Keeper) prepare(ctx context.Context, w *want) error {
 			p.later(k.now())
 			return err
 		}
-		rests, err := k.Rests(ctx, file, w.leg, w.is)
-		k.beat()
+		_, rests, err := k.taken(ctx, file, w)
 		if err != nil {
 			p.later(k.now())
 			return err
@@ -371,8 +370,10 @@ func (k *Keeper) look(ctx context.Context, w *want, row store.Finality) (wrong, 
 	if row.By == k.Build {
 		return nil, nil // the separate verifier has confirmed these very bytes
 	}
-	rests, err := k.Rests(ctx, file, w.leg, w.is)
-	k.beat()
+	taken, rests, err := k.taken(ctx, file, w)
+	if err == nil && evidence.Hash(taken) != row.File {
+		return errors.New("the separate verifier does not take who approved it"), nil
+	}
 	if errors.Is(err, worker.ErrOther) {
 		return err, nil
 	}
@@ -585,8 +586,7 @@ func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[st
 
 // confirm has a file checked by the separate verifier, and keeps it as that of the leg.
 func (k *Keeper) confirm(ctx context.Context, w *want, file []byte, level uint8) error {
-	rests, err := k.Rests(ctx, file, w.leg, w.is)
-	k.beat()
+	file, rests, err := k.taken(ctx, file, w)
 	if err != nil {
 		return err
 	}
@@ -599,6 +599,14 @@ func (k *Keeper) confirm(ctx context.Context, w *want, file []byte, level uint8)
 	}
 	w.row.Level, w.row.File, w.row.By = level, hash, k.Build
 	return nil
+}
+
+// taken asks the separate verifier about a file, and gives the one that it takes: see worker.Taken.
+func (k *Keeper) taken(ctx context.Context, file []byte, w *want) ([]byte, []worker.Rests, error) {
+	return worker.Taken(file, func(file []byte) ([]worker.Rests, error) {
+		defer k.beat()
+		return k.Rests(ctx, file, w.leg, w.is)
+	})
 }
 
 var errNoSlots = errors.New("the file cannot have its storage slots")
