@@ -574,14 +574,22 @@ func TestLongSearchKeepsNoOtherWaiting(t *testing.T) {
 	if err := x.Pass(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// The nodes answer the first questions about the kernel at once, and then take a second for each: 46 seconds in all, and the search has at most half of
+	// the first round's 30. The rest of it is for the other leg. How far the search comes in a round, and in how many rounds it ends, is the machine's affair.
 	var asked atomic.Int64
-	w.set(busyAt(slow.Kernel, 200*time.Millisecond, &asked)) // 13 seconds in all, and a round has 5 for it; as many stay for the other leg
+	quick, busy := busyAt(slow.Kernel, 0, &asked), busyAt(slow.Kernel, time.Second, &asked)
+	w.set(func(m string, p []json.RawMessage, r json.RawMessage) (json.RawMessage, error) {
+		if asked.Load() < 40 {
+			return quick(m, p, r)
+		}
+		return busy(m, p, r)
+	})
 	add(t, x, slow)
 	add(t, x, good)
 	heard := alarms(x)
 	rounds := 0
 	for ; rounds < 12; rounds++ {
-		if err := x.round(ctx, x.Chains[base], 10*time.Second); err != nil {
+		if err := x.round(ctx, x.Chains[base], 30*time.Second); err != nil {
 			t.Fatal(err)
 		}
 		if rounds == 0 {
@@ -591,6 +599,7 @@ func TestLongSearchKeepsNoOtherWaiting(t *testing.T) {
 			if s, _ := x.Store.State(ctx, slow.Key); s != (store.State{}) {
 				t.Fatalf("the test shows too little: %+v", s)
 			}
+			w.set(quick) // a search from the beginning would need all of its questions again
 		}
 		if s, _ := x.Store.State(ctx, slow.Key); s.Hold == "log_gap" {
 			break
