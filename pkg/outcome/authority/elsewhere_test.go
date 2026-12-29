@@ -276,6 +276,15 @@ func (n *network) source(ctx context.Context, scope string, q map[string]any) (j
 
 // moved makes the network for a leg of Kermit: the paying account on partition paying, everything else on partition pages. It gives the
 // facts and the header that the light client would have.
+// quiet is how many anchors of another partition come after the one that brought the page's root: the approver's partition is idle.
+var quiet int
+
+func idle(a *madeAnchors) {
+	for i := range quiet {
+		a.anchored("bvn3", "acc://bvn-BVN3.acme", sum("noise"+strconv.Itoa(i)), uint64(100+i), uint64(6991+i))
+	}
+}
+
 func moved(t *testing.T, x leg, paying, pages string, delegates ...string) (*network, Facts, Commit) {
 	t.Helper()
 	k := newKermit(t)
@@ -358,6 +367,7 @@ func moved(t *testing.T, x leg, paying, pages string, delegates ...string) (*net
 		for _, p := range append([]string{pages}, delegates...) {
 			directory.anchored(lower(p), partitionURL(p), pageRoot, pageBlock, 6990)
 		}
+		idle(directory)
 		directory.close()
 		dnPath := []hop{hopTo(sum("beside the directory's anchors"), true)}
 		dnRoot := climb(directory.v, accountKey(directory.url), dnPath, tagged)
@@ -369,6 +379,9 @@ func moved(t *testing.T, x leg, paying, pages string, delegates ...string) (*net
 	after := "directory"
 	if paying == "Directory" {
 		after = lower(pages)
+	}
+	if pages == "Directory" || paying == "Directory" {
+		idle(mine)
 	}
 	mine.close() // the state of the block: what comes on the chains from here on is not in it
 	mine.anchored(after, "acc://dn.acme", sum("a root that came too late"), 9999, block+4)
@@ -497,6 +510,16 @@ func TestApproversOnAnotherPartition(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// However long the approver's partition has been idle, the anchor that brought its root is found.
+func TestAnIdlePartitionIsFound(t *testing.T) {
+	quiet = 1000
+	defer func() { quiet = 0 }()
+	n, f, head := moved(t, twoOfTwo, "BVN1", "BVN2")
+	if _, got := built(t, n, f, head); got == nil {
+		t.Fatal("nothing")
 	}
 }
 

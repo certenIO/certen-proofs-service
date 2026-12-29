@@ -3,6 +3,7 @@ package authority
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -56,7 +57,7 @@ func (b *builder) place(ctx context.Context, id string) (*place, error) {
 	}
 	p.hash = s.known[s.count-1].hash
 	s.want[s.count-1] = &item{at: s.count - 1, hash: p.hash}
-	if p.block, err = d.anchored(ctx, id, p.hash); err != nil {
+	if p.block, err = d.anchored(ctx, id, p.hash, p.chain, s.count-1); err != nil {
 		return nil, err
 	}
 	b.roots = append(b.roots, p)
@@ -65,15 +66,41 @@ func (b *builder) place(ctx context.Context, id string) (*place, error) {
 	return p, nil
 }
 
-// searched is how far back an anchors account's main chain is read for the anchor that brought a root: each partition's is among the last.
-const searched = 200
-
-// anchored finds the block whose state a root is: the anchor that brought it says so. What it says is only where to look, as the state of
-// that block has to lead to the root.
-func (d *draft) anchored(ctx context.Context, source string, root [32]byte) (uint64, error) {
-	main := d.series("main")
-	for to := main.count; to > 0 && main.count-to < searched; {
-		from := to - min(to, 10)
+// anchored finds the block whose state a root is, by the anchor that brought it, the entry at in the chain of roots. The block of this account's
+// partition in which it came is in that chain's index, and the anchors of one block stand together on the main chain: however long ago it came,
+// only they are read. What an anchor says is only where to look, as the state of that block has to lead to the root.
+func (d *draft) anchored(ctx context.Context, source string, root [32]byte, chain string, at uint64) (uint64, error) {
+	lost := fmt.Errorf("%s shows no anchor of %s that brought its root %x", d.url, source, root[:4])
+	roots, main, blocks := d.series(chain+"-index"), d.series("main"), d.series("main-index")
+	if roots == nil || main == nil || blocks == nil {
+		return 0, lost
+	}
+	k, err := roots.search(ctx, func(entry, _ uint64) bool { return entry >= at })
+	if err != nil || k == roots.count {
+		return 0, errors.Join(lost, err)
+	}
+	came, err := roots.peek(ctx, k)
+	if err != nil {
+		return 0, err
+	}
+	m, err := blocks.search(ctx, func(_, block uint64) bool { return block >= came.block })
+	if err != nil || m == blocks.count {
+		return 0, errors.Join(lost, err)
+	}
+	last, err := blocks.peek(ctx, m)
+	if err != nil {
+		return 0, err
+	}
+	first := uint64(0)
+	if m > 0 {
+		before, err := blocks.peek(ctx, m-1)
+		if err != nil {
+			return 0, err
+		}
+		first = before.source + 1
+	}
+	for to := min(last.source+1, main.count); to > first; {
+		from := to - min(to-first, 10)
 		if err := main.read(ctx, from, to, true); err != nil {
 			return 0, err
 		}
@@ -98,5 +125,5 @@ func (d *draft) anchored(ctx context.Context, source string, root [32]byte) (uin
 			}
 		}
 	}
-	return 0, fmt.Errorf("%s shows no anchor of %s that brought its root %x", d.url, source, root[:4])
+	return 0, lost
 }
