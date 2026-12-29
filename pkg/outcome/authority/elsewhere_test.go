@@ -24,6 +24,8 @@ type hop = evidence.AuthorityHop
 
 func sum(s string) [32]byte { return sha256.Sum256([]byte(s)) }
 
+func sumOf(b []byte) [32]byte { return sha256.Sum256(b) }
+
 // climb folds a value up a path, in one of the two ways of the state tree.
 func climb(v, key [32]byte, path []hop, tagged bool) [32]byte {
 	tag := []byte{}
@@ -266,6 +268,12 @@ func (n *network) source(ctx context.Context, scope string, q map[string]any) (j
 		return json.Marshal(map[string]any{"records": records})
 	}
 	c := a.chains[name]
+	if e, ok := q["entry"].(string); ok {
+		if i := slices.Index(c.entries, e); i >= 0 {
+			return json.Marshal(c.record(i, false))
+		}
+		return nil, errors.New("not found")
+	}
 	r := q["range"].(map[string]any)
 	out := []any{}
 	for i := r["start"].(uint64); i < r["start"].(uint64)+r["count"].(uint64) && i < uint64(len(c.entries)); i++ {
@@ -279,7 +287,17 @@ func (n *network) source(ctx context.Context, scope string, q map[string]any) (j
 // quiet is how many anchors of another partition come after the one that brought the page's root: the approver's partition is idle.
 var quiet int
 
+// fresher: after each root that an account stands under, another one of the same partition came, under which nobody has read anything.
+var fresher bool
+
 func idle(a *madeAnchors) {
+	for _, n := range a.names {
+		if part, ok := strings.CutSuffix(strings.TrimPrefix(n, "anchor("), ")-bpt"); ok && fresher && len(a.chains[n].entries) > 1 {
+			last, _ := bytes32(a.chains[n+"-index"].entries[len(a.chains[n+"-index"].entries)-1])
+			_, block, _ := indexed(last, false)
+			a.anchored(part, partitionURL(part), sum("fresher "+part), 9000, block+1)
+		}
+	}
 	for i := range quiet {
 		a.anchored("bvn3", "acc://bvn-BVN3.acme", sum("noise"+strconv.Itoa(i)), uint64(100+i), uint64(6991+i))
 	}
@@ -380,7 +398,7 @@ func moved(t *testing.T, x leg, paying, pages string, delegates ...string) (*net
 	if paying == "Directory" {
 		after = lower(pages)
 	}
-	if pages == "Directory" || paying == "Directory" {
+	if pages == "Directory" || paying == "Directory" || fresher {
 		idle(mine)
 	}
 	mine.close() // the state of the block: what comes on the chains from here on is not in it

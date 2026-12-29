@@ -10,8 +10,8 @@ import (
 
 // An approver's page on another partition than the paying account's is read under a state root of its own partition that stands in the
 // anchors account of a partition whose root is known (ZKEV1.md 9.6 B.2 step 4): the directory's root on a block partition, a block
-// partition's root on the directory. Each is the newest that had come there by the block, which is after the vote: a vote of another
-// partition reaches the paying one only once the anchor that proves it has.
+// partition's root on the directory. The newest that had come there by the block is after the vote: a vote of another partition reaches the
+// paying one only once the anchor that proves it has.
 
 const directory = "acc://dn.acme"
 
@@ -25,45 +25,84 @@ type place struct {
 	chain string
 }
 
-// place gives the root of a partition, and makes the way to it.
-func (b *builder) place(ctx context.Context, id string) (*place, error) {
-	if p := b.places[id]; p != nil {
-		return p, nil
-	}
-	hub := b.own
-	if b.own.id != directory && id != directory {
-		var err error
-		if hub, err = b.place(ctx, directory); err != nil {
-			return nil, err
+// mostKept is how many roots of a partition are tried for one account, beside the newest.
+const mostKept = 64
+
+// elsewhere reads an account of another partition: under a root that is used already, else under the newest that was anchored by the block, else under
+// any under which the account was kept and that was anchored by then. A page that is too old for the vote is found out by what is read from it.
+func (b *builder) elsewhere(ctx context.Context, id, url string, now answer) (*draft, error) {
+	for _, at := range b.places[id] {
+		if d, err := b.under(ctx, url, at, now, nil); err == nil {
+			return d, nil
 		}
 	}
-	url := hub.id + "/anchors"
-	now, err := b.ask(ctx, url, true)
-	d, err := b.under(ctx, url, hub, now, err)
+	hub, err := b.anchors(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", url, err)
 	}
 	name := "directory"
 	if id != directory {
 		name = strings.TrimSuffix(strings.TrimPrefix(id, "acc://bvn-"), ".acme")
 	}
-	p := &place{id: id, from: d, chain: "anchor(" + name + ")-bpt"}
-	s := d.series(p.chain)
+	chain := "anchor(" + name + ")-bpt"
+	s := hub.series(chain)
 	if s == nil || s.count == 0 {
-		return nil, fmt.Errorf("%s holds no root of %s at block %d", url, id, hub.block)
+		return nil, fmt.Errorf("%s: %s holds no root of %s at block %d", url, hub.url, id, hub.block)
 	}
 	if err := s.read(ctx, s.count-1, s.count, false); err != nil {
 		return nil, err
 	}
-	p.hash = s.known[s.count-1].hash
-	s.want[s.count-1] = &item{at: s.count - 1, hash: p.hash}
-	if p.block, err = d.anchored(ctx, id, p.hash, p.chain, s.count-1); err != nil {
+	d, first := b.at(ctx, hub, id, chain, s.count-1, url, now)
+	if first == nil || b.kept == nil {
+		return d, first
+	}
+	for i, root := range b.kept.Roots(ctx, lower(url)) {
+		if i == mostKept || ctx.Err() != nil {
+			break
+		}
+		at, err := s.at(ctx, root)
+		if err != nil || s.read(ctx, at, at+1, false) != nil || s.known[at].hash != root {
+			continue // it was not anchored by the block, or never
+		}
+		if d, err := b.at(ctx, hub, id, chain, at, url, now); err == nil {
+			return d, nil
+		}
+	}
+	return nil, first
+}
+
+// at reads an account under the root that is an entry of a chain of roots. Only a root that serves stays.
+func (b *builder) at(ctx context.Context, hub *draft, id, chain string, entry uint64, url string, now answer) (*draft, error) {
+	s := hub.series(chain)
+	p := &place{id: id, from: hub, chain: chain, hash: s.known[entry].hash, index: len(b.roots) + 1}
+	var err error
+	if p.block, err = hub.anchored(ctx, id, p.hash, chain, entry); err != nil {
 		return nil, err
 	}
+	d, err := b.under(ctx, url, p, now, nil)
+	if err != nil {
+		return nil, err
+	}
+	s.want[entry] = &item{at: entry, hash: p.hash}
 	b.roots = append(b.roots, p)
-	p.index = len(b.roots)
-	b.places[id] = p
-	return p, nil
+	b.places[id] = append(b.places[id], p)
+	return d, nil
+}
+
+// anchors is the account whose chains hold the roots of a partition: that of the paying partition, or the directory's.
+func (b *builder) anchors(ctx context.Context, id string) (*draft, error) {
+	url := b.own.id + "/anchors"
+	if b.own.id != directory && id != directory {
+		url = directory + "/anchors"
+	}
+	if d := b.by[url]; d != nil {
+		return d, nil
+	}
+	now, err := b.ask(ctx, url, true)
+	if url == b.own.id+"/anchors" {
+		return b.under(ctx, url, b.own, now, err)
+	}
+	return b.elsewhere(ctx, directory, url, now)
 }
 
 // anchored finds the block whose state a root is, by the anchor that brought it, the entry at in the chain of roots. The block of this account's

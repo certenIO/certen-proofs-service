@@ -34,6 +34,7 @@ type Want struct {
 	Raw     []byte   // the transaction's encoding
 	Block   uint64   // that executed it
 	ChainID string   // of the consensus: network and partition; empty takes the node's header's
+	Kept    Kept     // the states that were saved while they were new; may be nil
 }
 
 // Capture makes the addition for a leg. A node serves past state only for a while, so the newest head is given first; the first addition that the
@@ -50,6 +51,15 @@ func Capture(ctx context.Context, nodes []Node, w Want, heads []Head) ([]byte, e
 		}
 		for _, n := range nodes {
 			raw, err := capture(ctx, n, w, h)
+			if err != nil && w.Kept != nil && ctx.Err() == nil { // what was kept may be the fault, and then the node alone has a say
+				bare := w
+				bare.Kept = nil
+				var alone error
+				if raw, alone = capture(ctx, n, bare, h); alone == nil {
+					return raw, nil
+				}
+				err = fmt.Errorf("%w; without what was kept: %w", err, alone)
+			}
 			if err == nil {
 				return raw, nil
 			}
@@ -92,7 +102,7 @@ func capture(ctx context.Context, n Node, w Want, h Head) ([]byte, error) {
 		Headers: map[uint64][32]byte{h.Height: h.Hash},
 		// the light client judged the steps when it took them, and the verifier of the file judges them again
 		Steps: func([]rules.Step, map[uint64][32]byte, uint64) ([32]byte, error) { return h.Hash, nil }}
-	a, err := Build(ctx, n.Query, f, c, h.Steps)
+	a, err := BuildKept(ctx, n.Query, w.Kept, f, c, h.Steps)
 	if err != nil {
 		return nil, err
 	}
