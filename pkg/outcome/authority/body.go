@@ -14,7 +14,13 @@ const writeDataBody = 5
 
 // decodeBody reads the body of a transaction. The kinds that change a page are read field by field; of any other kind only the number is needed, and
 // Accumulate's own library says that the bytes are one: written again from what it says in JSON, which keeps no unknown byte, they are the same.
-func decodeBody(raw []byte) (one, error) {
+// It panics over some bytes that are none, such as an operation of no kind (02 01 00) in an updateAccountAuth.
+func decodeBody(raw []byte) (body one, err error) {
+	defer func() {
+		if recover() != nil {
+			body, err = nil, errWire
+		}
+	}()
 	if len(raw) < 2 || raw[0] != 1 {
 		return nil, errWire
 	}
