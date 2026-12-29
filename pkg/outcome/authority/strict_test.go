@@ -3,8 +3,11 @@ package authority
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"testing"
 
+	"github.com/certen/proofs-service/pkg/outcome/evidence"
 	"gitlab.com/accumulatenetwork/accumulate/pkg/url"
 	"gitlab.com/accumulatenetwork/accumulate/protocol"
 )
@@ -81,6 +84,36 @@ func TestAVoteForTheSameHashOfAnotherAccountIsNoVoteForThis(t *testing.T) {
 		c := &checker{f: Facts{Account: principal.url, Tx: tx, Height: 10}, accounts: []*account{principal}}
 		if _, err := c.votes(); finding(err) != x.want {
 			t.Errorf("%s of another account: %s, not %s", name, finding(err), x.want)
+		}
+	}
+}
+
+// Go's decoder takes a member whose name differs in case for the one it knows. Here no such name is taken, on any level: not even one that keeps the order of the names.
+func TestNoMemberOfAnAdditionIsTakenUnderAnotherSpelling(t *testing.T) {
+	h := "0x" + strings.Repeat("ab", 32)
+	a := &evidence.Authority{Core: h, Header: evidence.AuthorityHeader{AppHash: h, Aunts: []string{h, h, h, h}, Height: "7"}, Roots: []evidence.AuthorityRoot{},
+		Accounts: []evidence.AuthorityAccount{{E1: h, E3: h, State: "0x01", Path: []evidence.AuthorityHop{{Hash: h, Right: true}}, Chains: []evidence.AuthorityChain{{Name: "main",
+			Nodes: []evidence.AuthorityNode{{Hash: h, Height: 1}, {Data: "0x02"}, {Body: "0x03", Header: "0x04"}, {Body: "0x03", Header: "0x04", Signature: "0x05"}}}}}}}
+	raw, err := evidence.Bytes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parse(raw, h); err != nil {
+		t.Fatal("the honest addition: ", err)
+	}
+	names := regexp.MustCompile(`"[A-Za-z0-9]+":`).FindAllIndex(raw, -1)
+	if len(names) != 29 {
+		t.Fatalf("only %d names in %s", len(names), raw)
+	}
+	for _, at := range names {
+		name := string(raw[at[0]:at[1]])
+		for _, other := range []string{strings.ToUpper(name), strings.ToUpper(name[:2]) + name[2:], name[:len(name)-3] + strings.ToUpper(name[len(name)-3:])} {
+			if other == name {
+				continue
+			}
+			if _, err := parse([]byte(string(raw[:at[0]])+other+string(raw[at[1]:])), h); finding(err) != "authority_form" {
+				t.Errorf("%s spelled %s at %d: %v", name, other, at[0], err)
+			}
 		}
 	}
 }

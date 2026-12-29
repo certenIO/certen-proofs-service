@@ -155,6 +155,9 @@ func TestEveryStrictDecodeOfTheServiceIsRegisteredWithItsCaseTest(t *testing.T) 
 		filepath.Join("pkg", "server", "finality_handlers.go"): true,
 		filepath.Join("pkg", "strictjson", "strictjson.go"):    true, // TestWhatDoesNotSayWhatItSeemsToSayIsRefused; the gate and the worker read through it
 		filepath.Join("pkg", "outcome", "rules", "steps.go"):   true, // TestASegmentHasOneEncoding
+		// both by TestNoMemberOfAnAdditionIsTakenUnderAnotherSpelling: the second is read only through the first, which compares all bytes
+		filepath.Join("pkg", "outcome", "authority", "check.go"):   true,
+		filepath.Join("pkg", "outcome", "evidence", "evidence.go"): true,
 	}
 	root := filepath.Join("..", "..")
 	var found []string
