@@ -2,6 +2,8 @@ package authority
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -22,7 +24,7 @@ func systemAccount(raw []byte) (url string, kind uint64, index uint64, partition
 	if again, err := a.MarshalBinary(); err != nil || !bytes.Equal(again, raw) {
 		return "", 0, 0, nil, errWire
 	}
-	if j, err := json.Marshal(a); err != nil || unknownBytes(j) {
+	if j, err := json.Marshal(a); err != nil || unknownBytes(withoutLater(j)) {
 		return "", 0, 0, nil, errWire
 	}
 	switch x := a.(type) {
@@ -38,6 +40,83 @@ func systemAccount(raw []byte) (url string, kind uint64, index uint64, partition
 		return x.Url.String(), anchorLedger, 0, partitions, nil
 	}
 	return "", 0, 0, nil, fmt.Errorf("%w: a %v", errWire, a.Type())
+}
+
+// From KourouPatch1 on an anchors account says of each partition at which of its blocks the last anchor was made: lastBlockIndex, field 6 of an entry of
+// its sequence (PartitionSyntheticLedger). The library linked here is older. It drops the member from a node's JSON, so that the account no longer
+// gives its hash, and carries the bytes along as unknown ones. withLater hands it the field as such bytes; withoutLater takes them away again where they are
+// exactly this field, so that any others still refuse the account.
+const lastBlockIndex, unknownMember = "lastBlockIndex", "$epilogue"
+
+func withLater(raw json.RawMessage) (json.RawMessage, error) {
+	return eachSequence(raw, func(x map[string]json.RawMessage) error {
+		was, there := x[lastBlockIndex]
+		if !there {
+			return nil
+		}
+		var n uint64
+		if err := json.Unmarshal(was, &n); err != nil {
+			return err
+		}
+		if _, there := x[unknownMember]; there {
+			return errWire
+		}
+		delete(x, lastBlockIndex)
+		if n > 0 {
+			x[unknownMember] = json.RawMessage(`"` + hex.EncodeToString(binary.AppendUvarint([]byte{6}, n)) + `"`)
+		}
+		return nil
+	})
+}
+
+func withoutLater(raw json.RawMessage) json.RawMessage {
+	out, err := eachSequence(raw, func(x map[string]json.RawMessage) error {
+		var s string
+		if json.Unmarshal(x[unknownMember], &s) != nil {
+			return nil
+		}
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) < 2 || b[0] != 6 {
+			return nil
+		}
+		if n, _ := binary.Uvarint(b[1:]); n > 0 && bytes.Equal(b, binary.AppendUvarint([]byte{6}, n)) {
+			delete(x, unknownMember)
+		}
+		return nil
+	})
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// eachSequence changes the entries of the sequence of an anchors account in its JSON, and leaves every other account as it is.
+func eachSequence(raw json.RawMessage, change func(map[string]json.RawMessage) error) (json.RawMessage, error) {
+	var top map[string]json.RawMessage
+	var kind string
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, err
+	}
+	if json.Unmarshal(top["type"], &kind) != nil || kind != "anchorLedger" || top["sequence"] == nil {
+		return raw, nil
+	}
+	var l []map[string]json.RawMessage
+	if err := json.Unmarshal(top["sequence"], &l); err != nil {
+		return nil, err
+	}
+	for _, x := range l {
+		if x == nil {
+			continue
+		}
+		if err := change(x); err != nil {
+			return nil, err
+		}
+	}
+	var err error
+	if top["sequence"], err = json.Marshal(l); err != nil {
+		return nil, err
+	}
+	return json.Marshal(top)
 }
 
 // chainsKnown says whether an account of this kind has these chains. Their names are not under the root, so the list is a rule.

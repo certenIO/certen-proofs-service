@@ -221,6 +221,9 @@ func (d *draft) decode(raw json.RawMessage) (err error) {
 		return err
 	}
 	if t.Type == "anchorLedger" {
+		if raw, err = withLater(raw); err != nil {
+			return err
+		}
 		x, err := protocol.UnmarshalAccountJSON(raw)
 		if err != nil {
 			return err
