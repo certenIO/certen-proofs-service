@@ -770,12 +770,16 @@ func decide(ctx context.Context, c Config, s store.Store, v worker.Verifier, k s
 		return errors.New("the database has no such leg")
 	}
 	err = reconciler(c, w, v, s, say, every).Rule(ctx, legs[i], evidence, rival, operator, reason, func(ctx context.Context, core string) (store.State, []byte, error) {
-		name, file, err := w.FileOf(ctx, core)
+		_, file, err := w.FileOf(ctx, core)
 		if err != nil {
 			return store.State{}, nil, err
 		}
 		is, err := w.Reread(ctx, v, legs[i], file)
-		is.File, is.Final = name, true
+		if err != nil {
+			return store.State{}, nil, err
+		}
+		is.Final = true
+		file, err = s.File(ctx, is.File) // the one that the verifier has taken
 		return is, file, err
 	})
 	if err != nil {

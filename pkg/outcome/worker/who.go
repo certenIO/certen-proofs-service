@@ -118,7 +118,9 @@ func (p *pass) whoApproved(ctx context.Context, core string) []byte {
 	return bytes.Replace(raw, unnamed, []byte(`"core":"`+core+`"`), 1)
 }
 
-// unapproved is a file without who approved, when it has that.
+// Unapproved is a file without who approved, when it has that.
+func Unapproved(file []byte) ([]byte, bool) { return unapproved(file) }
+
 func unapproved(file []byte) ([]byte, bool) {
 	var f evidence.File
 	if json.Unmarshal(file, &f) != nil {
@@ -136,24 +138,38 @@ func unapproved(file []byte) ([]byte, bool) {
 	return raw, err == nil
 }
 
-// Taken asks rests about a file, and when the verifier does not take it and it names approvers, about the file without them: who approved
-// never decides. It gives the file that the verifier takes, with its answer.
-func Taken(file []byte, rests func([]byte) ([]Rests, error)) ([]byte, []Rests, error) {
-	out, err := rests(file)
-	if errors.Is(err, ErrOther) {
-		if bare, ok := unapproved(file); ok {
-			if out, err = rests(bare); err == nil {
-				return bare, out, nil
-			}
-		}
+// Taken asks the verifier about a file. When that gives an error of any kind (a refusal, a crash, a timeout), and the file names approvers, it asks about the
+// file without them: who approved never decides. taken is the file that counts from then on, and the hash that names it is that of these bytes; against is what
+// was said against the approvers when it goes without them. When neither file is taken, err is what was said of the one without them, so that no answer
+// stays no answer. After the end of ctx nobody is asked. A verifier that hangs has two of its times so, and no more.
+func Taken[T any](ctx context.Context, file []byte, ask func(file []byte) (T, error)) (taken []byte, out T, against, err error) {
+	if out, err = ask(bytes.Clone(file)); err == nil || ctx.Err() != nil {
+		return file, out, nil, err
 	}
-	return file, out, err
+	bare, ok := unapproved(file)
+	if !ok {
+		return file, out, nil, err
+	}
+	against = err
+	if out, err = ask(bytes.Clone(bare)); err != nil {
+		return file, out, nil, err
+	}
+	return bare, out, against, nil
+}
+
+// without keeps the file that Taken gave in the place of one with approvers, before anything names it.
+func (w *Worker) without(ctx context.Context, k store.Key, bare []byte, against error) error {
+	w.tell("%s: the verifier does not take who approved it (%v), so its file names no approver", subject(k), against)
+	return w.Store.PutFile(ctx, evidence.Hash(bare), bare)
 }
 
 // why is what the verifier said against a file.
 func why(a verdict, err error) string {
 	if err != nil {
 		return err.Error()
+	}
+	if a.Verdict == "verified" {
+		return "it has verified something else than this leg's outcome"
 	}
 	if a.Reason != nil && plain.MatchString(*a.Reason) {
 		return *a.Reason

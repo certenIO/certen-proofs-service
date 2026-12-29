@@ -36,13 +36,18 @@ func (w *Writer) Rule(ctx context.Context, r store.Ruling, verifier worker.Verif
 		same := errors.New("it says something else than this worker")
 		if f.said != nil && f.said.Same(leg.Index, s) {
 			if same = errors.New("its evidence is not given"); evidence != nil {
-				line, err := verifier.Verify(ctx, evidence)
-				if err != nil {
-					return err
-				}
 				theirs := s
 				theirs.Evidence = f.said.State.Evidence
-				same = worker.SaysTheSame(line, leg, theirs)
+				_, _, _, same = worker.Taken(ctx, evidence, func(file []byte) (any, error) {
+					line, err := verifier.Verify(ctx, file)
+					if err != nil {
+						return nil, err
+					}
+					return nil, worker.SaysTheSame(line, leg, theirs)
+				})
+				if same != nil && !errors.Is(same, worker.ErrOther) {
+					return same // no answer, by which no entry is right or wrong
+				}
 			}
 		}
 		switch {

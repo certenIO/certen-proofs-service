@@ -285,7 +285,7 @@ func (k *Keeper) prepare(ctx context.Context, w *want) error {
 			w.row = row
 			return nil
 		}
-		wrong, err := k.look(ctx, w, row)
+		wrong, err := k.look(ctx, w, &row)
 		if err != nil {
 			p.later(k.now())
 			return err
@@ -310,7 +310,7 @@ func (k *Keeper) prepare(ctx context.Context, w *want) error {
 			p.later(k.now())
 			return err
 		}
-		_, rests, err := k.taken(ctx, file, w)
+		_, rests, _, err := k.taken(ctx, file, w)
 		if err != nil {
 			p.later(k.now())
 			return err
@@ -336,8 +336,9 @@ func isHash(s string) bool {
 	return err == nil && len(raw) == 32 && "0x"+hex.EncodeToString(raw) == s
 }
 
-// look says what is wrong with a kept file, or nil. An error is no answer.
-func (k *Keeper) look(ctx context.Context, w *want, row store.Finality) (wrong, err error) {
+// look says what is wrong with a kept file, or nil. An error is no answer. A file that the separate verifier takes only without its approvers goes on without them, at
+// the level that it has, and the row names that one.
+func (k *Keeper) look(ctx context.Context, w *want, row *store.Finality) (wrong, err error) {
 	file, err := k.Store.File(ctx, row.File)
 	if errors.Is(err, store.ErrAbsent) {
 		return err, nil
@@ -370,17 +371,26 @@ func (k *Keeper) look(ctx context.Context, w *want, row store.Finality) (wrong, 
 	if row.By == k.Build {
 		return nil, nil // the separate verifier has confirmed these very bytes
 	}
-	taken, rests, err := k.taken(ctx, file, w)
-	if err == nil && evidence.Hash(taken) != row.File {
-		return errors.New("the separate verifier does not take who approved it"), nil
-	}
+	taken, rests, against, err := k.taken(ctx, file, w)
 	if errors.Is(err, worker.ErrOther) {
 		return err, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return short(rests, row.Level), nil
+	if wrong := short(rests, row.Level); wrong != nil || against == nil {
+		return wrong, nil
+	}
+	if err := k.Store.PutFile(ctx, evidence.Hash(taken), taken); err != nil {
+		return nil, err
+	}
+	if errors.Is(against, worker.ErrOther) { // no answer is no refusal: then the file of before is still given to whoever kept its hash
+		if err := k.Store.Disown(ctx, row.File); err != nil {
+			return nil, err
+		}
+	}
+	row.File = evidence.Hash(taken)
+	return nil, nil
 }
 
 // short names the first block to which the separate verifier does not give the level by a proof in the file.
@@ -558,15 +568,25 @@ func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[st
 		}
 		return out, nil
 	}
-	proofs, err := collect(true)
-	if err != nil {
-		return err
+	fit := func(own []byte) ([]byte, error) {
+		proofs, err := collect(true)
+		if err != nil {
+			return nil, err
+		}
+		file, err := with(own, w.is.Evidence, proofs)
+		if errors.Is(err, errLarge) {
+			k.Log("finality of %s: with every proof the file is too large, so each block has only its highest", worker.Subject(w.leg.Key))
+			if proofs, err = collect(false); err == nil {
+				file, err = with(own, w.is.Evidence, proofs)
+			}
+		}
+		return file, err
 	}
-	file, err := with(own, w.is.Evidence, proofs)
+	file, err := fit(own)
 	if errors.Is(err, errLarge) {
-		k.Log("finality of %s: with every proof the file is too large, so each block has only its highest", worker.Subject(w.leg.Key))
-		if proofs, err = collect(false); err == nil {
-			file, err = with(own, w.is.Evidence, proofs)
+		if bare, ok := worker.Unapproved(own); ok {
+			k.Log("finality of %s: beside who approved it there is no room for its finality, so the file names no approver", worker.Subject(w.leg.Key))
+			file, err = fit(bare)
 		}
 	}
 	if err != nil {
@@ -586,7 +606,7 @@ func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[st
 
 // confirm has a file checked by the separate verifier, and keeps it as that of the leg.
 func (k *Keeper) confirm(ctx context.Context, w *want, file []byte, level uint8) error {
-	file, rests, err := k.taken(ctx, file, w)
+	file, rests, _, err := k.taken(ctx, file, w)
 	if err != nil {
 		return err
 	}
@@ -602,11 +622,15 @@ func (k *Keeper) confirm(ctx context.Context, w *want, file []byte, level uint8)
 }
 
 // taken asks the separate verifier about a file, and gives the one that it takes: see worker.Taken.
-func (k *Keeper) taken(ctx context.Context, file []byte, w *want) ([]byte, []worker.Rests, error) {
-	return worker.Taken(file, func(file []byte) ([]worker.Rests, error) {
+func (k *Keeper) taken(ctx context.Context, file []byte, w *want) (taken []byte, rests []worker.Rests, against, err error) {
+	taken, rests, against, err = worker.Taken(ctx, file, func(file []byte) ([]worker.Rests, error) {
 		defer k.beat()
 		return k.Rests(ctx, file, w.leg, w.is)
 	})
+	if against != nil {
+		k.Log("finality of %s: the verifier does not take who approved it (%v), so its file names no approver", worker.Subject(w.leg.Key), against)
+	}
+	return taken, rests, against, err
 }
 
 var errNoSlots = errors.New("the file cannot have its storage slots")

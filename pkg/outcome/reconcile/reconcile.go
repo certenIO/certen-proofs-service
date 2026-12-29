@@ -492,11 +492,12 @@ func (r *Reconciler) has(ctx context.Context, chain, number uint64, hash string)
 // evidence. Then it holds also when the chain has replaced one of them that is not the deciding one, and the line says of that block that it is gone.
 // The file of the line is the one that the verifier takes (worker.Taken), which is given too: it is to be kept with the line.
 func (r *Reconciler) outcome(ctx context.Context, l store.Leg, is store.State, file []byte, person bool) (c store.Correction, taken []byte, err error) {
-	taken, rests, err := worker.Taken(file, func(file []byte) ([]worker.Rests, error) { return r.Rests(ctx, file, l, is) })
+	taken, rests, against, err := worker.Taken(ctx, file, func(file []byte) ([]worker.Rests, error) { return r.Rests(ctx, file, l, is) })
 	if err != nil {
 		return c, nil, err
 	}
-	if evidence.Hash(taken) != evidence.Hash(file) {
+	if against != nil {
+		r.Log("%s: the verifier does not take who approved it (%v), so its file names no approver", worker.Subject(l.Key), against)
 		is.File = evidence.Hash(taken)
 	}
 	c = store.Correction{Key: l.Key, About: store.Outcome, Number: is.Block, Hash: is.BlockHash}

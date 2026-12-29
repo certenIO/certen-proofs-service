@@ -390,7 +390,7 @@ func (w *Worker) recall(ctx context.Context, v Verifier, l store.Leg, s store.St
 	if err != nil || core == "" {
 		return err
 	}
-	name, file, err := w.FileOf(ctx, core)
+	_, file, err := w.FileOf(ctx, core)
 	if err != nil {
 		return fmt.Errorf("the evidence %s with which its outcome was told: %w", core, err)
 	}
@@ -398,7 +398,7 @@ func (w *Worker) recall(ctx context.Context, v Verifier, l store.Leg, s store.St
 	if err != nil {
 		return err
 	}
-	is.Phase, is.Hold, is.Detail, is.File, is.Final = store.Held, s.Hold, s.Detail, name, true
+	is.Phase, is.Hold, is.Detail, is.Final = store.Held, s.Hold, s.Detail, true
 	return w.note(ctx, l, is)
 }
 
