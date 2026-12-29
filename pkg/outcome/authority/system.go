@@ -2,6 +2,7 @@ package authority
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -19,6 +20,9 @@ func systemAccount(raw []byte) (url string, kind uint64, index uint64, partition
 		return "", 0, 0, nil, err
 	}
 	if again, err := a.MarshalBinary(); err != nil || !bytes.Equal(again, raw) {
+		return "", 0, 0, nil, errWire
+	}
+	if j, err := json.Marshal(a); err != nil || unknownBytes(j) {
 		return "", 0, 0, nil, errWire
 	}
 	switch x := a.(type) {

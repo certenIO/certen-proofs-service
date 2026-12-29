@@ -648,7 +648,7 @@ func (c *checker) votes() (*Approvers, error) {
 	signatures := x.chains["signature"]
 	start, found := uint64(0), false
 	for _, e := range signatures.entries {
-		if tx, _ := txOf(e.value.text("txID")); !found && e.at <= last && e.message && e.value.num("type") == creditPayment && e.value["initiator"] == true && tx == c.f.Tx {
+		if !found && e.at <= last && e.message && e.value.num("type") == creditPayment && e.value["initiator"] == true && c.isTx(e.value.text("txID")) {
 			start, found = e.at, true
 		}
 	}
@@ -668,7 +668,7 @@ func (c *checker) votes() (*Approvers, error) {
 		if e.value.num("type") != authorityVote {
 			return nil, refuse("chain", "entry %d on the signature chain of %s is no vote", at, x.url)
 		}
-		if tx, _ := txOf(e.value.text("txID")); tx != c.f.Tx || len(e.value.list("delegator")) > 0 {
+		if !c.isTx(e.value.text("txID")) || len(e.value.list("delegator")) > 0 {
 			continue
 		}
 		if voted = true; e.value.num("vote") != 0 {
@@ -697,6 +697,11 @@ func (c *checker) votes() (*Approvers, error) {
 		out.Authorities = append(out.Authorities, Approval{s.Delegate, s.Page, s.Version, s.Threshold, s.Signers})
 	}
 	return out, nil
+}
+
+// isTx says whether an id is that of the transaction: its hash and its principal.
+func (c *checker) isTx(id string) bool {
+	return strings.EqualFold(id, fmt.Sprintf("acc://%x@%s", c.f.Tx, strings.TrimPrefix(lower(c.f.Account), "acc://")))
 }
 
 const creditPayment = 7

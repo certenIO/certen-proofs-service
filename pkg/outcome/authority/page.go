@@ -425,14 +425,16 @@ func (c *checker) ballot(x *account, e item, way []string) (b ballot, ok bool, e
 	}
 	v := e.value
 	if v.num("type") == authorityVote {
-		tx, _ := txOf(v.text("txID"))
-		if tx != c.f.Tx || v.num("vote") > 2 || !sameURLs(v.texts("delegator"), append([]string{x.url}, way...)) {
+		if !c.isTx(v.text("txID")) || v.num("vote") > 2 || !sameURLs(v.texts("delegator"), append([]string{x.url}, way...)) {
 			return b, false, nil
 		}
 		return ballot{who: spec{delegate: lower(v.text("authority"))}, vote: v.num("vote"), by: v}, true, nil
 	}
 	inner, its, ok := unwrap(v)
-	if !ok || !x.signs(inner.text("signer")) || !sameURLs(its, way) || inner.num("vote") > 2 {
+	if !ok { // a delegated signature around something else than a key's, or delegated too often: the SDK refuses the chain
+		return b, false, refuse("chain", "entry %d on the signature chain of %s is no signature of a key", e.at, x.url)
+	}
+	if !x.signs(inner.text("signer")) || !sameURLs(its, way) || inner.num("vote") > 2 {
 		return b, false, nil
 	}
 	switch verify(v, c.f.Tx, c.f.Raw, c.network) {
