@@ -130,6 +130,7 @@ type arbL1 struct {
 	arbbuild.L1
 	*headerCache[uint64, []byte]                              // what leads to a finalized head
 	given                        *headerCache[uint64, []byte] // what the running proof is made of
+	doubted                      *headerCache[[32]byte, bool] // blocks of a confirmation in which nothing fitted
 }
 
 // HeadersUpTo is the library's HashedL1. It goes down from the last header, whose hash the light client has proven, by the parents that the headers name: so what is
@@ -217,10 +218,12 @@ func (a *arbL1) HeadersFrom(ctx context.Context, from, to uint64, first [32]byte
 	return hs, nil
 }
 
-// Logs come from a node whose blocks are those that a walk has proven, as far as one has: so the first walk of a leg ends the use of a node that names another
-// confirmation.
+// Logs come from a node whose blocks are those that a walk has proven, as far as one has. No walk comes where the state proofs or the block do not fit the confirmation
+// that a node names, as those of other nodes do not when that one is on another chain of blocks: then that confirmation is taken only when no node names another one
+// (T-513). When all are in doubt it begins anew: a doubt can be wrong.
 func (a *arbL1) Logs(ctx context.Context, addr common.Address, topics [][]common.Hash, from, to uint64) ([]arbbuild.Log, error) {
-	return fitting(ctx, a.L1, false, func(ctx context.Context, n arbbuild.L1) ([]arbbuild.Log, error) {
+	inDoubt := func(l arbbuild.Log) bool { _, ok := a.doubted.get(l.BlockHash); return ok }
+	logs, err := fittest(ctx, a.L1, false, func(ctx context.Context, n arbbuild.L1) ([]arbbuild.Log, error) {
 		return n.Logs(ctx, addr, topics, from, to)
 	},
 		func(logs []arbbuild.Log) error {
@@ -230,21 +233,43 @@ func (a *arbL1) Logs(ctx context.Context, addr common.Address, topics [][]common
 				}
 			}
 			return nil
+		},
+		func(logs []arbbuild.Log) worth {
+			switch {
+			case len(logs) == 0:
+				return empty
+			case slices.ContainsFunc(logs, inDoubt):
+				return doubted
+			}
+			return firm
 		})
+	if slices.ContainsFunc(logs, inDoubt) {
+		a.doubted.forget()
+	}
+	return logs, err
+}
+
+// doubt is called with the answer of all nodes about a block of the running proof. Where one of them spoke of another block, this one may be that of a stray node.
+func (a *arbL1) doubt(n uint64, err error) {
+	if h, ok := a.given.get(n); ok && errors.Is(err, errOther) {
+		a.doubted.put(crypto.Keccak256Hash(h), true)
+	}
 }
 
 func (a *arbL1) Block(ctx context.Context, n uint64) (*arbbuild.L1Block, error) {
-	return fitting(ctx, a.L1, false, func(ctx context.Context, l arbbuild.L1) (*arbbuild.L1Block, error) { return l.Block(ctx, n) },
+	b, err := fitting(ctx, a.L1, false, func(ctx context.Context, l arbbuild.L1) (*arbbuild.L1Block, error) { return l.Block(ctx, n) },
 		func(b *arbbuild.L1Block) error {
 			if h, ok := a.given.get(n); ok && crypto.Keccak256Hash(h) != b.Hash {
 				return fmt.Errorf("its block %d is %w", n, errOther)
 			}
 			return nil
 		})
+	a.doubt(n, err)
+	return b, err
 }
 
 func (a *arbL1) Proof(ctx context.Context, addr common.Address, slots []common.Hash, n uint64) (*arbbuild.StateProof, error) {
-	return fitting(ctx, a.L1, true, func(ctx context.Context, l arbbuild.L1) (*arbbuild.StateProof, error) {
+	p, err := fitting(ctx, a.L1, true, func(ctx context.Context, l arbbuild.L1) (*arbbuild.StateProof, error) {
 		return l.Proof(ctx, addr, slots, n)
 	},
 		func(p *arbbuild.StateProof) error {
@@ -257,10 +282,12 @@ func (a *arbL1) Proof(ctx context.Context, addr common.Address, slots []common.H
 				_, err = ethproof.VerifyAccount(f.StateRoot, addr, p.Account)
 			}
 			if err != nil {
-				return fmt.Errorf("its state proof does not fit block %d: %w", n, err)
+				return fmt.Errorf("its state proof does not fit block %d: it is %w: %w", n, errOther, err)
 			}
 			return nil
 		})
+	a.doubt(n, err)
+	return p, err
 }
 
 // inChunks gives the headers from..to: those that are kept, and the others from ask, at most chunk in one call, each kept when it came.
@@ -320,8 +347,9 @@ func remember(provers []any, now func() time.Time) (forget func(prover any)) {
 				p.L1 = newQuickestArb(r)
 			}
 			given := newHeaderCache[uint64, []byte](now)
-			p.L1 = &arbL1{p.L1, l1, given}
-			all[p] = func() { c.forget(); l1.forget(); given.forget() }
+			doubted := newHeaderCache[[32]byte, bool](now)
+			p.L1 = &arbL1{p.L1, l1, given, doubted}
+			all[p] = func() { c.forget(); l1.forget(); given.forget(); doubted.forget() }
 		case *ethsepolia.Prover: // it has a memory of its own, in the store
 			if r, ok := p.Exec.(*ethsepolia.RPCHeaders); ok {
 				p.Exec = newQuickestSpine(r)

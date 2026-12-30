@@ -34,12 +34,13 @@ const (
 type row[N comparable] struct {
 	patience time.Duration
 	mu       sync.Mutex
-	nodes    []N // each with one address; the quickest first
-	settings []N // the same in the order of the settings
+	nodes    []N             // each with one address; the quickest first
+	settings []N             // the same in the order of the settings
+	idle     map[N]time.Time // until when nobody waits longer than usual for a node that let a question wait for `enough`
 }
 
 func newRow[N comparable](patience time.Duration, nodes []N) row[N] {
-	return row[N]{patience: patience, nodes: nodes, settings: slices.Clone(nodes)}
+	return row[N]{patience: patience, nodes: nodes, settings: slices.Clone(nodes), idle: map[N]time.Time{}}
 }
 
 // strayed is the error of a node whose answer does not lead to the proven hash.
@@ -47,12 +48,33 @@ type strayed struct{ error }
 
 func (s strayed) Unwrap() error { return s.error }
 
+// worth is what an answer that nothing speaks against is worth.
+type worth int
+
+const (
+	firm    worth = iota // it is taken at once
+	empty                // it says that there is nothing, which a node that lags behind says too: taken when no node before it is still being asked
+	doubted              // taken when no node has a firm one. An empty one is none
+)
+
+// enough is how many times its patience a question waits at most when it has only an answer that is not firm.
+const enough = 6
+
 // ask puts one question. held says that `one` holds the answer to a proven hash.
 func ask[N comparable, H any](all context.Context, r *row[N], held bool, one func(context.Context, N) (H, error)) (H, error) {
+	return weigh(all, r, held, one, func(H) worth { return firm })
+}
+
+// weigh is ask for a question whose answers are not all worth the same.
+func weigh[N comparable, H any](all context.Context, r *row[N], held bool, one func(context.Context, N) (H, error), of func(H) worth) (H, error) {
 	r.mu.Lock()
 	nodes := r.settings
 	if held {
 		nodes = slices.Clone(r.nodes)
+	}
+	waited := make([]bool, len(nodes)) // which nodes are being asked, and worth waiting for
+	for i, n := range nodes {
+		waited[i] = time.Now().After(r.idle[n])
 	}
 	r.mu.Unlock()
 	var none H
@@ -62,6 +84,7 @@ func ask[N comparable, H any](all context.Context, r *row[N], held bool, one fun
 	ctx, stop := context.WithCancel(all) // who is still being asked when an answer is there need not go on
 	defer stop()
 	type answer struct {
+		at   int
 		from N
 		h    H
 		err  error
@@ -69,17 +92,21 @@ func ask[N comparable, H any](all context.Context, r *row[N], held bool, one fun
 	answers := make(chan answer, len(nodes))
 	asked := 0
 	ask := func() {
-		n := nodes[asked]
+		i, n := asked, nodes[asked]
 		asked++
 		go func() {
 			h, err := one(ctx, n)
-			answers <- answer{n, h, err}
+			answers <- answer{i, n, h, err}
 		}()
 	}
 	ask()
 	next := time.NewTicker(r.patience)
 	defer next.Stop()
+	limit := time.NewTimer(enough * r.patience)
+	defer limit.Stop()
 	var bad []error
+	best, late, ended := answer{}, false, 0 // the best answer that is not firm; its worth is not firm if there is one
+	has := firm
 	for {
 		select {
 		case <-all.Done():
@@ -88,23 +115,37 @@ func ask[N comparable, H any](all context.Context, r *row[N], held bool, one fun
 			if asked < len(nodes) {
 				ask()
 			}
+		case <-limit.C:
+			late = true
+			if has != firm {
+				r.rest(nodes[:asked], waited)
+			}
 		case a := <-answers:
-			if a.err == nil {
+			ended++
+			waited[a.at] = false
+			if a.err != nil {
+				if errors.As(a.err, new(strayed)) {
+					r.last(a.from)
+				}
+				bad = append(bad, a.err)
+			} else if w := of(a.h); w == firm {
 				if held {
 					r.first(a.from)
 				}
 				return a.h, nil
+			} else if w > has || w == has && a.at < best.at {
+				best, has = a, w
 			}
-			if errors.As(a.err, new(strayed)) {
-				r.last(a.from)
-			}
-			if bad = append(bad, a.err); len(bad) == len(nodes) {
-				return none, together(bad)
-			}
-			if len(bad) == asked {
-				ask()
-				next.Reset(r.patience)
-			}
+		}
+		if has != firm && (late || ended == len(nodes) || has == empty && !slices.Contains(waited[:best.at], true)) {
+			return best.h, nil
+		}
+		if ended == len(nodes) {
+			return none, together(bad)
+		}
+		if ended == asked {
+			ask()
+			next.Reset(r.patience)
 		}
 	}
 }
@@ -115,6 +156,17 @@ func (r *row[N]) first(n N) {
 	defer r.mu.Unlock()
 	if i := slices.Index(r.nodes, n); i > 0 {
 		r.nodes = slices.Insert(slices.Delete(slices.Clone(r.nodes), i, i+1), 0, n)
+	}
+}
+
+// rest notes the nodes that have let a question wait for so long: the next ones of the same proof do not wait for them again.
+func (r *row[N]) rest(asked []N, waited []bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, n := range asked {
+		if waited[i] {
+			r.idle[n] = time.Now().Add(again)
+		}
 	}
 }
 
@@ -328,6 +380,10 @@ func (q *quickestArb) HeadersFrom(ctx context.Context, from, to uint64, first [3
 
 // fitting asks for something that fits. Of an L1 that is no quickestArb there is one node, which is asked as it is.
 func fitting[H any](ctx context.Context, l arbbuild.L1, proof bool, get func(context.Context, arbbuild.L1) (H, error), fits func(H) error) (H, error) {
+	return fittest(ctx, l, proof, get, fits, func(H) worth { return firm })
+}
+
+func fittest[H any](ctx context.Context, l arbbuild.L1, proof bool, get func(context.Context, arbbuild.L1) (H, error), fits func(H) error, of func(H) worth) (H, error) {
 	one := func(ctx context.Context, n arbbuild.L1) (H, error) {
 		h, err := get(ctx, n)
 		if err == nil {
@@ -344,7 +400,7 @@ func fitting[H any](ctx context.Context, l arbbuild.L1, proof bool, get func(con
 		return one(ctx, l)
 	}
 	if proof {
-		return ask(ctx, &q.proofs, false, one)
+		return weigh(ctx, &q.proofs, false, one, of)
 	}
-	return ask(ctx, &q.whole, false, one)
+	return weigh(ctx, &q.whole, false, one, of)
 }
