@@ -67,6 +67,9 @@ type progress struct {
 	next  time.Time
 	wait  time.Duration // 0 but after a fault
 	why   string
+	about string    // why, without what changes with the time
+	since time.Time // when about was first so
+	told  time.Time // when the log last had it
 	check time.Time
 }
 
@@ -76,6 +79,7 @@ const (
 	longest = time.Hour
 	later   = 5 * time.Minute  // what waits, and nobody knows for how long
 	audit   = 24 * time.Hour   // between two looks at a file that is finished
+	daily   = 24 * time.Hour   // between two lines about a proof that is still not there, for the same reason
 	asking  = time.Minute      // of one pass goes to questions about files, however many there are
 	atOnce  = 20               // proofs are tried in one pass, those first that wait the longest
 	making  = 10 * time.Minute // no more of them begin in one pass after that: a new leg is only seen when the next pass begins
@@ -499,13 +503,19 @@ func (k *Keeper) one(ctx context.Context, j job) {
 	if ctx.Err() != nil {
 		return
 	}
-	now, why := k.now(), ""
+	now, why, about := k.now(), "", ""
 	switch {
 	case err != nil:
 		why = ethrpc.RedactError(err).Error()
+		about, _, _ = strings.Cut(why, "eta")
 		p.later(now)
 	case waits != nil:
 		why = ethrpc.RedactText(waits.Error())
+		about, _, _ = strings.Cut(why, "eta")
+		about += waits.Reason // it can stand behind the eta
+		if !waits.ETA.IsZero() && now.After(waits.ETA) {
+			why += " (that eta is past)"
+		}
 		p.wait, p.next = 0, now.Add(later)
 		if at := waits.ETA.Add(30 * time.Second); at.After(p.next) {
 			p.next = at
@@ -517,10 +527,16 @@ func (k *Keeper) one(ctx context.Context, j job) {
 		p.have = true
 		k.Log("finality: block %d on chain %d has a proof of level %d", j.number, j.chain, j.level)
 	}
-	if reason, _, _ := strings.Cut(why, "eta"); why != "" && !strings.HasPrefix(p.why, reason) {
+	switch {
+	case why == "":
+	case about != p.about:
+		p.since, p.told = now, now
 		k.Log("finality: block %d on chain %d, level %d: %s", j.number, j.chain, j.level, why)
+	case now.Sub(p.told) >= daily: // silence would not tell a wait from a leg that is stuck (T-523)
+		p.told = now
+		k.Log("finality: block %d on chain %d, level %d, the same since %s: %s", j.number, j.chain, j.level, p.since.UTC().Format(time.RFC3339), why)
 	}
-	p.why = why
+	p.why, p.about = why, about
 }
 
 // rise makes the file of the highest level that every block of a leg has, has it checked by the separate verifier, and keeps it. The leg's own file stays what it is.

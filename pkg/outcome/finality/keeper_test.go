@@ -2,6 +2,7 @@ package finality
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,9 @@ type world struct {
 	made   map[string]int
 	asked  int
 	blocks []uint64
-	refuse bool // the separate verifier does not believe the proofs
+	refuse bool   // the separate verifier does not believe the proofs
+	reason string // of a wait
+	broken error  // Make gives it
 	leg    store.Leg
 	is     store.State
 	own    []byte
@@ -62,8 +65,11 @@ func (w *world) Make(_ context.Context, h *types.Header, b lift.BlockRef, l lift
 	if h.Hash() != b.Hash || len(b.HeaderRLP) == 0 {
 		w.t.Error("a block without its header")
 	}
+	if w.broken != nil {
+		return nil, nil, w.broken
+	}
 	if !w.open[l] {
-		return nil, &lift.PendingState{Chain: b.Chain, NextLevel: l, Reason: "not_yet", ETA: w.eta}, nil
+		return nil, &lift.PendingState{Chain: b.Chain, NextLevel: l, Reason: cmp.Or(w.reason, "not_yet"), ETA: w.eta}, nil
 	}
 	return word(b, l), nil, nil
 }
@@ -246,6 +252,50 @@ func TestARestartKeepsTheReason(t *testing.T) {
 	w.pass(w.keeper("one"))
 	if now := w.has(1).Waits; !strings.Contains(now, "not_yet") {
 		t.Fatal(now)
+	}
+}
+
+// A leg waited for five hours for a time that was over, and its reason stayed the same, so the log said nothing at all (T-521, T-523).
+func TestAWaitThatStaysTheSameIsToldOnceADay(t *testing.T) {
+	w := begin(t)
+	w.blocks, w.levels, w.reason = []uint64{9}, []lift.Level{3}, "not_yet"
+	k := w.keeper("one")
+	var said []string
+	k.Log = func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }
+	hours := func(n int) []string {
+		t.Helper()
+		said = nil
+		for range n * 4 {
+			w.pass(k)
+			w.now = w.now.Add(15 * time.Minute)
+		}
+		return said
+	}
+	start := w.now
+	w.eta = start.Add(30 * time.Hour)
+	if got := hours(23); len(got) != 1 || !strings.Contains(got[0], "not_yet") || strings.Contains(got[0], "past") {
+		t.Fatalf("the first day: %q", got)
+	}
+	since := "the same since " + start.UTC().Format(time.RFC3339)
+	if got := hours(24); len(got) != 1 || !strings.Contains(got[0], since) || strings.Contains(got[0], "past") {
+		t.Fatalf("the second day: %q", got)
+	}
+	if got := hours(24); len(got) != 1 || !strings.Contains(got[0], since) || !strings.Contains(got[0], "that eta is past") {
+		t.Fatalf("the third day: %q", got)
+	}
+	if row := w.has(1); !strings.Contains(row.Waits, "that eta is past") {
+		t.Fatalf("the row does not say it: %q", row.Waits)
+	}
+	w.reason = "for_another" // it is told at once, although it stands behind the eta in the text
+	if got := hours(1); len(got) != 1 || !strings.Contains(got[0], "for_another") || strings.Contains(got[0], "since") {
+		t.Fatalf("another reason: %q", got)
+	}
+	w.broken = errors.New("no node answers")
+	if got := hours(23); len(got) != 1 {
+		t.Fatalf("a fault: %q", got)
+	}
+	if got := hours(25); len(got) != 1 || !strings.Contains(got[0], "the same since ") || !strings.Contains(got[0], "no node answers") {
+		t.Fatalf("a fault that stays: %q", got)
 	}
 }
 
