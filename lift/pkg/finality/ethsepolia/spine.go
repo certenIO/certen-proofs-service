@@ -833,7 +833,7 @@ func (r *spineRun) fetch(sp Span, want [32]byte, k spineKey) (*spineEntry, error
 	}
 	cctx, ccancel := r.callContext()
 	t0 := r.p.now()
-	hs, err := r.p.Exec.HeadersByNumber(cctx, sp.Start, sp.End)
+	hs, err := headersUpTo(cctx, r.p.Exec, sp.Start, sp.End, want)
 	r.note(t0)
 	outlasted := err != nil && cctx.Err() != nil && r.ctx.Err() == nil
 	ccancel()

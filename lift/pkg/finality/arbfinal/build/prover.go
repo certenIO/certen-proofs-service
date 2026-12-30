@@ -212,7 +212,7 @@ func (p *Prover) BuildLeg(ctx context.Context, leg finality.BlockRef, have final
 	if !fits {
 		return nil, nil, finality.EvidenceTooLarge("l1Spine", top-low+1, uint64(l1p.MaxSpineHeaders))
 	}
-	asc, err := p.L1.Headers(ctx, low, top)
+	asc, err := headersUpTo(ctx, p.L1, low, top, fh.ExecHash)
 	if err != nil || uint64(len(asc)) != top-low+1 {
 		return nil, p.pending(have, PendingL1State, "block", top, "providers", p.L1.Providers()), nil
 	}
@@ -335,12 +335,12 @@ func (p *Prover) capture(ctx context.Context, arb *arbfinal.Pins, a *Assertion, 
 		blocks = append(blocks, S)
 	}
 	for _, x := range blocks {
-		raws, herr := p.L1.Headers(ctx, x, x)
-		if herr != nil || len(raws) != 1 {
+		raw, herr := headerAbove(ctx, p.L1, K, x, conf.BlockHash)
+		if herr != nil {
 			return nil, nil, nil, 0, nil, nil, p.pending(have, PendingL1State, "block", x, "providers", p.L1.Providers()), nil
 		}
-		hdrs[x] = raws[0]
-		hf, rerr := finality.ReadHeader(raws[0])
+		hdrs[x] = raw
+		hf, rerr := finality.ReadHeader(raw)
 		if rerr != nil || hf.Number != x {
 			return nil, nil, nil, 0, nil, nil, p.pending(have, PendingL1State, "block", x, "providers", p.L1.Providers()), nil
 		}

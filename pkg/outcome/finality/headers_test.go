@@ -1,11 +1,17 @@
 package finality
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rlp"
 
 	lift "github.com/certen/proofs-service/lift/pkg/finality"
 	arbbuild "github.com/certen/proofs-service/lift/pkg/finality/arbfinal/build"
@@ -113,10 +119,40 @@ func TestHeadersReadBeforeTheTimeRanOutAreNotReadAgain(t *testing.T) {
 type slowL1 struct {
 	arbbuild.L1
 	slowL2
+	chains [][][]byte // by fork: the headers by their number
 }
 
-func (s *slowL1) Headers(ctx context.Context, from, to uint64) ([][]byte, error) {
-	return s.slowL2.Headers(ctx, from, to)
+func (s *slowL1) Headers(_ context.Context, from, to uint64) (out [][]byte, err error) {
+	for n := from; n <= to; n++ {
+		if _, err := s.one(n); err != nil {
+			return nil, err
+		}
+		out = append(out, s.chains[s.fork][n])
+	}
+	return out, nil
+}
+
+// rawChain are the headers 0..n-1 of a chain; those from `forked` on are its own.
+func rawChain(t *testing.T, n, forked int, of string) (out [][]byte) {
+	t.Helper()
+	h := &types.Header{Number: new(big.Int), Difficulty: new(big.Int), BaseFee: big.NewInt(1), Extra: []byte{}}
+	for i := range n {
+		h.Number = big.NewInt(int64(i))
+		if i == forked {
+			h.Extra = []byte(of)
+		}
+		raw, err := rlp.EncodeToBytes(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, raw)
+		h.ParentHash = h.Hash()
+	}
+	return out
+}
+
+func upTo(l arbbuild.L1, chain [][]byte, from, to uint64) ([][]byte, error) {
+	return l.(arbbuild.HashedL1).HeadersUpTo(context.Background(), from, to, crypto.Keccak256Hash(chain[to]))
 }
 
 type slowBaseL1 struct {
@@ -131,15 +167,15 @@ func (s *slowBaseL1) L1HeaderByHash(ctx context.Context, h [32]byte) (basefinal.
 // T-330: the finalized head is further away at each attempt. What the attempts before have read is not asked for again, or the proof is never made.
 func TestTheHeadersOfEthereumAreReadOnce(t *testing.T) {
 	ctx := context.Background()
-	one := &slowL1{slowL2: slowL2{left: 1000}}
+	one := &slowL1{slowL2: slowL2{left: 1000}, chains: [][][]byte{rawChain(t, 2701, 0, "a"), rawChain(t, 2701, 0, "b")}}
 	two := &slowBaseL1{slowL2: slowL2{left: 1000}}
 	arb, base := &arbbuild.Prover{L1: one}, &basefinal.Builder{L1: two}
 	forget := remember([]any{arb, base}, time.Now)
 	attempt := func(head uint64) (int, error) {
-		hs, err := arb.L1.Headers(ctx, 1, head)
+		hs, err := upTo(arb.L1, one.chains[one.fork], 1, head)
 		for i, h := range hs {
-			if string(h) != fmt.Sprintf("%d/%d", i+1, one.fork) {
-				t.Fatalf("header %d is %q", i+1, h)
+			if !bytes.Equal(h, one.chains[one.fork][i+1]) {
+				t.Fatalf("header %d is another", i+1)
 			}
 		}
 		return len(hs), err
@@ -273,42 +309,49 @@ func TestOnlyItsOwnProofEndsAChainsMemory(t *testing.T) {
 	}
 }
 
-// A header that was replaced, or that a node gave wrongly, must not hold up a leg until it is old: the block of a confirmation and the finalized head are asked
-// for at each attempt, and when they are others than those kept, nothing that was read stays.
+// A header that was replaced, or that a node gave wrongly, must not hold up a leg until it is old: what does not lead to the finalized head is neither used nor kept,
+// what does lead to it stays, and a block that was asked for before it was final is asked for again.
 func TestAnotherBlockAtTheEndOfARangeEndsTheMemory(t *testing.T) {
-	node := &slowL1{slowL2: slowL2{left: 10_000}}
-	arb := &arbbuild.Prover{L1: node, L2: node}
+	node := &slowL1{slowL2: slowL2{left: 10_000}, chains: [][][]byte{rawChain(t, 501, 501, ""), rawChain(t, 501, 300, "b")}}
+	arb := &arbbuild.Prover{L1: node, L2: &slowL2{left: 100}}
 	remember([]any{arb}, time.Now)
-	ctx := context.Background()
-	all := func(from, to uint64, fork byte, asked int) {
+	all := func(from uint64, fork byte, asked int) {
 		t.Helper()
 		node.asked = 0
-		hs, err := arb.L1.Headers(ctx, from, to)
-		if err != nil || uint64(len(hs)) != to-from+1 || node.asked != asked {
+		hs, err := upTo(arb.L1, node.chains[fork], from, 500)
+		if err != nil || uint64(len(hs)) != 501-from || node.asked != asked {
 			t.Fatalf("%d headers, %v, %d asked for, not %d", len(hs), err, node.asked, asked)
 		}
 		for i, h := range hs {
-			if string(h) != fmt.Sprintf("%d/%d", from+uint64(i), fork) {
-				t.Fatalf("header %d is %q", from+uint64(i), h)
+			if !bytes.Equal(h, node.chains[fork][from+uint64(i)]) {
+				t.Fatalf("header %d is another", from+uint64(i))
 			}
 		}
 	}
-	if _, err := arb.L2.Headers(ctx, 1, 100); err != nil {
-		t.Fatal(err)
+	single := func(n uint64, fork byte, asked int) {
+		t.Helper()
+		node.asked = 0
+		hs, err := arb.L1.(arbbuild.HashedL1).HeadersFrom(context.Background(), n, n, crypto.Keccak256Hash(node.chains[fork][n]))
+		if err != nil || len(hs) != 1 || !bytes.Equal(hs[0], node.chains[fork][n]) || node.asked != asked {
+			t.Fatalf("%d headers, %v, %d asked for, not %d", len(hs), err, node.asked, asked)
+		}
 	}
-	all(1, 500, 0, 500)
-	all(1, 500, 0, 1)
+	single(400, 0, 1)
+	single(400, 0, 1) // held to nothing proven, so not kept
+	all(1, 0, 500)
+	all(1, 0, 0)
 	node.fork = 1
-	all(300, 300, 1, 1) // the block of the confirmation alone
-	all(1, 500, 1, 499) // all but that one
-	node.fork = 2
-	all(1, 500, 2, 500) // the finalized head
+	single(400, 0, 0) // the finalized head has proven it, whatever a node says now
 	node.asked = 0
-	if hs, err := arb.L2.Headers(ctx, 1, 100); err != nil || node.asked != 0 || string(hs[0]) != "1/0" {
-		t.Fatalf("the headers of Arbitrum itself went too: %v, %d asked for", err, node.asked)
+	if hs, err := upTo(arb.L1, rawChain(t, 501, 0, "c"), 1, 500); err == nil || hs != nil {
+		t.Fatalf("%d headers of another chain were taken", len(hs))
 	}
+	all(1, 1, 201) // 300..500 are others, those below are the same
 	node.left = 0
-	if hs, err := arb.L1.Headers(ctx, 1, 500); !errors.Is(err, errTime) || hs != nil {
+	if hs, err := upTo(arb.L1, node.chains[0], 1, 500); !errors.Is(err, errTime) || hs != nil {
 		t.Fatalf("a node that gives nothing: %d headers, %v", len(hs), err)
+	}
+	if _, err := upTo(arb.L1, node.chains[0], 5, 4); err == nil {
+		t.Fatal("a range that is none")
 	}
 }

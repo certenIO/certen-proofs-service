@@ -1,16 +1,22 @@
 package finality
 
 import (
-	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/certen/proofs-service/lift/pkg/ethproof"
+	lift "github.com/certen/proofs-service/lift/pkg/finality"
 	arbbuild "github.com/certen/proofs-service/lift/pkg/finality/arbfinal/build"
 	"github.com/certen/proofs-service/lift/pkg/finality/basefinal"
+	"github.com/certen/proofs-service/lift/pkg/finality/ethsepolia"
 )
 
 // A proof of level 3 holds each header of Base or Arbitrum from the leg's block to the one that Ethereum speaks of: up to some thousands, one after the
@@ -19,8 +25,8 @@ import (
 const (
 	headersKept = 40_000 // of each of the two chains, about 40 MB
 	headerAge   = 12 * time.Hour
-	headerChunk = 40  // as many as the library asks for in one call
-	l1Chunk     = 100 // and of Ethereum
+	headerChunk = 40          // as many as the library asks for in one call
+	l1Chunk     = headerBatch // and of Ethereum
 )
 
 type headerCache[K comparable, H any] struct {
@@ -122,23 +128,139 @@ func (a *arbHeaders) Headers(ctx context.Context, from, to uint64) ([][]byte, er
 // hour: a proof that did not fit into the time of one attempt fitted into none after it (T-330).
 type arbL1 struct {
 	arbbuild.L1
-	*headerCache[uint64, []byte]
+	*headerCache[uint64, []byte]                              // what leads to a finalized head
+	given                        *headerCache[uint64, []byte] // what the running proof is made of
 }
 
-// The last header of a range is always asked for again. It is the finalized head, or the one block of a confirmation, and when it does not fit the proofs the
-// prover waits and says no error by which the memory would end: another block at that height now ends it here.
-func (a *arbL1) Headers(ctx context.Context, from, to uint64) ([][]byte, error) {
-	if to >= from {
-		last, err := a.L1.Headers(ctx, to, to)
-		if err != nil || len(last) != 1 {
-			return nil, errors.Join(err, errors.New("the last header of the range was not given"))
-		}
-		if kept, ok := a.get(to); ok && !bytes.Equal(kept, last[0]) {
-			a.forget()
-		}
-		a.put(to, last[0])
+// HeadersUpTo is the library's HashedL1. It goes down from the last header, whose hash the light client has proven, by the parents that the headers name: so what is
+// kept, and what a node gives, is held to that hash one by one, and a header of another chain of blocks is neither used nor kept.
+func (a *arbL1) HeadersUpTo(ctx context.Context, from, to uint64, last [32]byte) ([][]byte, error) {
+	if to < from {
+		return nil, errors.New("no range of headers")
 	}
-	return inChunks(ctx, a.headerCache, a.L1.Headers, from, to, l1Chunk)
+	out := make([][]byte, to-from+1)
+	for n := to; ; n-- {
+		h, ok := a.get(n)
+		f, err := lift.ReadHeader(h)
+		if ok && err == nil && f.Hash == last {
+			out[n-from], last = h, f.ParentHash
+			if n == from {
+				return out, nil
+			}
+			continue
+		}
+		low := n // the first one of this gap, and of this chunk
+		for low > from && n-low+1 < l1Chunk {
+			if _, ok := a.get(low - 1); ok {
+				break
+			}
+			low--
+		}
+		hs, err := a.chunk(ctx, low, n, last)
+		if err != nil {
+			return nil, err
+		}
+		for i, h := range hs {
+			a.put(low+uint64(i), h)
+			out[low-from+uint64(i)] = h
+		}
+		if low == from {
+			return out, nil
+		}
+		if f, err = lift.ReadHeader(hs[0]); err != nil {
+			return nil, err
+		}
+		n, last = low, f.ParentHash
+	}
+}
+
+func (a *arbL1) chunk(ctx context.Context, from, to uint64, last [32]byte) ([][]byte, error) {
+	if l, ok := a.L1.(arbbuild.HashedL1); ok {
+		return l.HeadersUpTo(ctx, from, to, last)
+	}
+	hs, err := a.L1.Headers(ctx, from, to)
+	if err == nil {
+		err = ethsepolia.CheckChain(hs, from, to, last)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return hs, nil
+}
+
+// HeadersFrom gives the block of a confirmation and the one of its state, before the light client has said what is final. The first is held to the hash that the log
+// names, the others follow it. That is no proof, so they are not kept among those that a walk has proven; what comes next of these blocks is held to them.
+func (a *arbL1) HeadersFrom(ctx context.Context, from, to uint64, first [32]byte) ([][]byte, error) {
+	var hs [][]byte
+	for n := from; n <= to; n++ {
+		if h, ok := a.get(n); ok {
+			hs = append(hs, h)
+		}
+	}
+	if arbbuild.CheckFrom(hs, from, to, first) != nil { // a walk has not proven them all
+		var err error
+		if l, ok := a.L1.(arbbuild.HashedL1); ok {
+			hs, err = l.HeadersFrom(ctx, from, to, first)
+		} else {
+			hs, err = a.L1.Headers(ctx, from, to)
+		}
+		if err == nil {
+			err = arbbuild.CheckFrom(hs, from, to, first)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i, h := range hs {
+		a.given.put(from+uint64(i), h)
+	}
+	return hs, nil
+}
+
+// Logs come from a node whose blocks are those that a walk has proven, as far as one has: so the first walk of a leg ends the use of a node that names another
+// confirmation.
+func (a *arbL1) Logs(ctx context.Context, addr common.Address, topics [][]common.Hash, from, to uint64) ([]arbbuild.Log, error) {
+	return fitting(ctx, a.L1, false, func(ctx context.Context, n arbbuild.L1) ([]arbbuild.Log, error) {
+		return n.Logs(ctx, addr, topics, from, to)
+	},
+		func(logs []arbbuild.Log) error {
+			for _, l := range logs {
+				if h, ok := a.get(l.Block); ok && crypto.Keccak256Hash(h) != l.BlockHash {
+					return fmt.Errorf("its log is of a block %d %w", l.Block, errOther)
+				}
+			}
+			return nil
+		})
+}
+
+func (a *arbL1) Block(ctx context.Context, n uint64) (*arbbuild.L1Block, error) {
+	return fitting(ctx, a.L1, false, func(ctx context.Context, l arbbuild.L1) (*arbbuild.L1Block, error) { return l.Block(ctx, n) },
+		func(b *arbbuild.L1Block) error {
+			if h, ok := a.given.get(n); ok && crypto.Keccak256Hash(h) != b.Hash {
+				return fmt.Errorf("its block %d is %w", n, errOther)
+			}
+			return nil
+		})
+}
+
+func (a *arbL1) Proof(ctx context.Context, addr common.Address, slots []common.Hash, n uint64) (*arbbuild.StateProof, error) {
+	return fitting(ctx, a.L1, true, func(ctx context.Context, l arbbuild.L1) (*arbbuild.StateProof, error) {
+		return l.Proof(ctx, addr, slots, n)
+	},
+		func(p *arbbuild.StateProof) error {
+			h, ok := a.given.get(n)
+			if !ok {
+				return nil
+			}
+			f, err := lift.ReadHeader(h)
+			if err == nil {
+				_, err = ethproof.VerifyAccount(f.StateRoot, addr, p.Account)
+			}
+			if err != nil {
+				return fmt.Errorf("its state proof does not fit block %d: %w", n, err)
+			}
+			return nil
+		})
 }
 
 // inChunks gives the headers from..to: those that are kept, and the others from ask, at most chunk in one call, each kept when it came.
@@ -176,7 +298,7 @@ func inChunks(ctx context.Context, a *headerCache[uint64, []byte], ask func(cont
 	return out, nil
 }
 
-// remember gives the provers of Base and Arbitrum a memory for headers, and returns what empties that of one prover.
+// remember gives the provers of Base and Arbitrum a memory for headers, and all three the quickest node of Ethereum, and returns what empties that of one prover.
 func remember(provers []any, now func() time.Time) (forget func(prover any)) {
 	all := map[any]func(){}
 	for _, p := range provers {
@@ -194,8 +316,16 @@ func remember(provers []any, now func() time.Time) (forget func(prover any)) {
 			c := newHeaderCache[uint64, []byte](now)
 			p.L2 = &arbHeaders{p.L2, c}
 			l1 := newHeaderCache[uint64, []byte](now)
-			p.L1 = &arbL1{p.L1, l1}
-			all[p] = func() { c.forget(); l1.forget() }
+			if r, ok := p.L1.(*arbbuild.LiveL1); ok {
+				p.L1 = newQuickestArb(r)
+			}
+			given := newHeaderCache[uint64, []byte](now)
+			p.L1 = &arbL1{p.L1, l1, given}
+			all[p] = func() { c.forget(); l1.forget(); given.forget() }
+		case *ethsepolia.Prover: // it has a memory of its own, in the store
+			if r, ok := p.Exec.(*ethsepolia.RPCHeaders); ok {
+				p.Exec = newQuickestSpine(r)
+			}
 		}
 	}
 	return func(p any) {
