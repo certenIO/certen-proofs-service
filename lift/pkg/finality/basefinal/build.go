@@ -253,10 +253,14 @@ func (b *Builder) build(ctx context.Context, leg finality.BlockRef, have finalit
 		if _, jerr := Judge(bp, a, body, leg, ethl1.FinalizedHead{}); jerr != nil {
 			if n, ok := finality.AsNamed(jerr); ok && (n.Code == CodeGameNotResolved || n.Code == CodeGameWithinDelay) {
 				if n.Code == CodeGameWithinDelay {
+					// a capture is judged by the time of its own block, so this one stays within the delay for ever. It is taken again once the block that
+					// would be captured now is past the delay (T-521)
 					delay, _ := n.Fields["delay"].(uint64)
-					return nil, b.pending(have, "within_finality_delay", time.Unix(int64(resolved+delay), 0)), nil
+					if now, err := b.captureTime(ctx); err != nil || now <= resolved || now-resolved <= delay {
+						return nil, b.pending(have, "within_finality_delay", time.Unix(int64(resolved+delay), 0)), nil
+					}
 				}
-				continue // captured before the game resolved: stale, recapture below
+				continue // captured before the game resolved, or within the delay: stale, recapture below
 			}
 			return nil, nil, jerr
 		}
@@ -269,6 +273,19 @@ func (b *Builder) build(ctx context.Context, leg finality.BlockRef, have finalit
 	}
 	eta := b.now().Add(19 * time.Minute)
 	return nil, b.pending(have, "block_not_yet_covered", eta, "latest_finalized_exec_number", uint64(0), "latest_finalized_slot", uint64(0), "observed_head_slot", uint64(0), "captured_l1_block", c.L1Block), nil
+}
+
+// captureTime is the time of the block that CaptureGame would take now.
+func (b *Builder) captureTime(ctx context.Context) (uint64, error) {
+	head, err := b.L1.ProofHead(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if head < b.back() {
+		return 0, fmt.Errorf("proof provider head %d below the capture offset", head)
+	}
+	h, err := b.L1.L1HeaderByNumber(ctx, head-b.back())
+	return h.Timestamp, err
 }
 
 func (b *Builder) back() uint64 {

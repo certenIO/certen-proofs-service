@@ -34,7 +34,7 @@ var ChangedHere = map[string]string{
 	"pkg/finality/arbfinal/build/prover.go":             olderHead + "; the source of its Ethereum headers is told the hash that they must end with, and the blocks of the confirmation and its state are held to the hash that the log names (T-496)",
 	"pkg/finality/arbfinal/build/prover_test.go":        "a test that builds the block of the confirmation anew names its new hash in the log too (T-496)",
 	"pkg/finality/arbposted/builder.go":                 olderHead,
-	"pkg/finality/basefinal/build.go":                   olderHead,
+	"pkg/finality/basefinal/build.go":                   olderHead + "; a game that was captured within the finality delay is captured again when the delay is over (T-521)",
 	"pkg/finality/basefinal/live.go":                    "a node that answers with another Ethereum block does not lead the proof round for ever (T-363)",
 	"pkg/finality/baseposted/build.go":                  olderHead,
 	"pkg/finality/legacyhdr/isolationtest/isolation.go": "the list of capture items has the kept head of a Sepolia leg (T-496)",
