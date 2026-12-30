@@ -52,6 +52,7 @@ type Prover struct {
 
 	coreOnce sync.Once
 	sc       *spineCore
+	aims     aims // the finalized head each unfinished leg is proven under (aim.go)
 }
 
 var (
@@ -150,6 +151,11 @@ func (p *Prover) BuildLeg(ctx context.Context, leg finality.BlockRef) (*finality
 	lh, err := finality.ReadHeader(leg.HeaderRLP)
 	if err != nil {
 		return nil, nil, err
+	}
+	if c, ok, pend := p.aimed(ctx, e, leg); pend != nil {
+		return nil, pend, nil
+	} else if ok {
+		return p.assemble(ctx, e, leg, c)
 	}
 	// the latest finality update
 	lfBytes, err := p.Source.FinalityUpdate(ctx)
@@ -258,23 +264,16 @@ func (p *Prover) assemble(ctx context.Context, e *finality.EthSepoliaPins, leg f
 	// The spine first: it is the long part, it is resumable, and an attempt that cannot finish it must not spend its time (and the light
 	// client's) on links it would throw away. A finished spine is in hand before the links are fetched.
 	spine, pend, err := p.spineFor(ctx, leg, c)
+	if pend != nil {
+		p.aims.keep(leg.Hash, c) // the next attempt goes on under this head, and not under the newest of then
+	}
 	if err != nil || pend != nil {
 		return nil, pend, err
 	}
-	lc := ethl1.LC{Profile: ethl1.ProfileLC, AnchorPeriod: anchor.Period}
-	if err := p.anchorEvidence(ctx, anchor, &lc); err != nil {
+	lc, err := p.lightClient(ctx, anchor, c)
+	if err != nil {
 		return nil, unavailable(err), nil
 	}
-	if n := int(sigPeriod - anchor.Period); n > 0 {
-		ups, err := p.Source.Updates(ctx, anchor.Period, n)
-		if err != nil {
-			return nil, unavailable(err), nil
-		}
-		for _, up := range ups {
-			lc.Links = append(lc.Links, ethl1.LB{Layout: finality.L1Layout(lcssz.LayoutOfUpdate(up)), SSZ: up})
-		}
-	}
-	lc.FinalUpdate = ethl1.LB{Layout: finality.L1Layout(c.layout), SSZ: c.final}
 
 	// the spine h_0 = the finalized execution head ... h_k = the leg block (spineFor), judged below by the registered verifier exactly
 	// as when it was fetched in one piece
@@ -283,9 +282,30 @@ func (p *Prover) assemble(ctx context.Context, e *finality.EthSepoliaPins, leg f
 		return nil, nil, err
 	}
 	if _, err := p.Verifier.Verify(p.Pins, leg, ev); err != nil {
+		p.aims.drop(leg.Hash)
 		return nil, nil, err
 	}
+	p.aims.done(leg.Hash)
 	return &finality.Addendum{Level: finality.LevelFinalized, Chain: finality.ChainSepolia, Kind: Name, Evidence: ev}, nil, nil
+}
+
+// lightClient is the light-client part of the evidence for the final update c: the anchor, the links up to its signature period, and c itself.
+func (p *Prover) lightClient(ctx context.Context, anchor finality.AnchorPin, c candidate) (ethl1.LC, error) {
+	lc := ethl1.LC{Profile: ethl1.ProfileLC, AnchorPeriod: anchor.Period}
+	if err := p.anchorEvidence(ctx, anchor, &lc); err != nil {
+		return lc, err
+	}
+	if n := int(c.sigSlot/slotsPerPeriod - anchor.Period); n > 0 {
+		ups, err := p.Source.Updates(ctx, anchor.Period, n)
+		if err != nil {
+			return lc, err
+		}
+		for _, up := range ups {
+			lc.Links = append(lc.Links, ethl1.LB{Layout: finality.L1Layout(lcssz.LayoutOfUpdate(up)), SSZ: up})
+		}
+	}
+	lc.FinalUpdate = ethl1.LB{Layout: finality.L1Layout(c.layout), SSZ: c.final}
+	return lc, nil
 }
 
 // anchorEvidence fills the anchor of lc: a committee_root anchor with the committee body (kind 1). The body is the next

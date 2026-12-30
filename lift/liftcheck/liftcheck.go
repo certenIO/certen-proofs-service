@@ -36,6 +36,7 @@ var ChangedHere = map[string]string{
 	"pkg/finality/basefinal/build.go":       olderHead,
 	"pkg/finality/basefinal/live.go":        "a node that answers with another Ethereum block does not lead the proof round for ever (T-363)",
 	"pkg/finality/baseposted/build.go":      olderHead,
+	"pkg/finality/ethsepolia/build.go":      "a leg keeps the finalized head of its first attempt until its proof is made, so a slow node does not hold it up for ever (T-496)",
 }
 
 const olderHead = "a leg is proven under the oldest finalized Ethereum head that covers it, so it stays provable after 54 hours (T-357)"
