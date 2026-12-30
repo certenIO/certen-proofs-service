@@ -26,25 +26,34 @@ const (
 )
 
 // row are the nodes that can answer one question. A node that is slow or refuses is not waited for. An answer that is held to a known hash is as good from any node,
-// and the node that gave it is the first to be asked the next time. An answer that cannot be held to one says nothing for its node: it may be of another chain of
-// blocks, so it changes no order. A node whose answer does not lead to the hash that was named is asked last from then on, and the question goes to the next at once.
+// and the node that gave it is the first to be asked the next time. An answer that is held to nothing proven says nothing for its node: it may be of another chain of
+// blocks. Such a question goes to the nodes in the order of the settings, and changes no order: the quickest node may have left the chain since it came first. A node
+// whose answer does not lead to the proven hash is asked last from then on, and whatever does not fit goes to the next node at once.
 // The library itself asks them in the order of the settings, each time anew: with a slow one in front a proof of thousands of headers was not done in hours (T-439),
 // and with one that refuses in front not at all (T-496).
 type row[N comparable] struct {
 	patience time.Duration
 	mu       sync.Mutex
-	nodes    []N // each with one address
+	nodes    []N // each with one address; the quickest first
+	settings []N // the same in the order of the settings
 }
 
-// strayed is the error of a node whose answer does not lead to the hash that was named.
+func newRow[N comparable](patience time.Duration, nodes []N) row[N] {
+	return row[N]{patience: patience, nodes: nodes, settings: slices.Clone(nodes)}
+}
+
+// strayed is the error of a node whose answer does not lead to the proven hash.
 type strayed struct{ error }
 
 func (s strayed) Unwrap() error { return s.error }
 
-// ask puts one question. held says that `one` holds the answer to a known hash.
+// ask puts one question. held says that `one` holds the answer to a proven hash.
 func ask[N comparable, H any](all context.Context, r *row[N], held bool, one func(context.Context, N) (H, error)) (H, error) {
 	r.mu.Lock()
-	nodes := slices.Clone(r.nodes)
+	nodes := r.settings
+	if held {
+		nodes = slices.Clone(r.nodes)
+	}
 	r.mu.Unlock()
 	var none H
 	if len(nodes) == 0 {
@@ -153,13 +162,13 @@ type quickest struct {
 }
 
 func newQuickest(r *basefinal.RPC) *quickest {
-	q := &quickest{L1Source: r, row: row[*basefinal.RPC]{patience: patience}}
+	var nodes []*basefinal.RPC
 	for _, u := range r.BlockURLs {
 		one := *r
 		one.BlockURLs = []string{u}
-		q.nodes = append(q.nodes, &one)
+		nodes = append(nodes, &one)
 	}
-	return q
+	return &quickest{L1Source: r, row: newRow(patience, nodes)}
 }
 
 func (q *quickest) L1HeaderByHash(ctx context.Context, hash [32]byte) (basefinal.HeaderInfo, error) {
@@ -184,8 +193,9 @@ type headerNode struct {
 	from atomic.Int64  // when that was found out, in Unix seconds
 }
 
-// again is how long a node is asked in smaller batches: one error of another kind must not make a good node slow for ever.
-const again = time.Hour
+// again is how long a node is asked in smaller batches before a full one is tried again: an error of another kind looks the same, and must not make a good node slow
+// for long. A node with a limit is asked in vain once or twice in that time.
+const again = 5 * time.Minute
 
 func (n *headerNode) headers(ctx context.Context, from, to uint64) ([][]byte, error) {
 	var out [][]byte
@@ -229,12 +239,12 @@ func tooMany(err error) bool {
 type quickestSpine struct{ row[*headerNode] }
 
 func newQuickestSpine(r *ethsepolia.RPCHeaders) *quickestSpine {
-	q := &quickestSpine{row[*headerNode]{patience: batchPatience}}
+	var nodes []*headerNode
 	for _, u := range r.Endpoints {
-		q.nodes = append(q.nodes, &headerNode{RPCHeaders: &ethsepolia.RPCHeaders{Endpoints: []string{u}, Client: r.Client, BatchSize: headerBatch, MinGap: r.MinGap,
+		nodes = append(nodes, &headerNode{RPCHeaders: &ethsepolia.RPCHeaders{Endpoints: []string{u}, Client: r.Client, BatchSize: headerBatch, MinGap: r.MinGap,
 			MaxRetryAfter: r.MaxRetryAfter}})
 	}
-	return q
+	return &quickestSpine{newRow(batchPatience, nodes)}
 }
 
 func (q *quickestSpine) HeaderByHash(ctx context.Context, hash [32]byte) ([]byte, error) {
@@ -249,32 +259,92 @@ func (q *quickestSpine) HeadersByNumber(ctx context.Context, from, to uint64) ([
 // HeadersUpTo is the library's HashedSource.
 func (q *quickestSpine) HeadersUpTo(ctx context.Context, from, to uint64, last [32]byte) ([][]byte, error) {
 	return ask(ctx, &q.row, true, func(ctx context.Context, n *headerNode) ([][]byte, error) {
-		hs, err := n.headers(ctx, from, to)
-		if err != nil {
-			return nil, err
+		hs, err := n.held(ctx, from, to, func(hs [][]byte) error { return ethsepolia.CheckChain(hs, from, to, last) })
+		if errors.Is(err, errOther) {
+			err = strayed{err}
 		}
-		if err := ethsepolia.CheckChain(hs, from, to, last); err != nil {
-			return nil, strayed{&ethsepolia.SourceError{Failures: []ethsepolia.EndpointFailure{{Endpoint: runtime.HostLabel(n.Endpoints[0]), Op: "headers",
-				Reason: fmt.Sprintf("its headers %d..%d are of another chain of blocks: %v", from, to, err)}}}}
-		}
-		return hs, nil
+		return hs, err
 	})
 }
 
-// quickestArb is Arbitrum's view of Ethereum: only the long part, the headers, is asked of the quickest.
+// HeadersFrom is for a range that begins with a hash which nobody has proven.
+func (q *quickestSpine) HeadersFrom(ctx context.Context, from, to uint64, first [32]byte) ([][]byte, error) {
+	return ask(ctx, &q.row, false, func(ctx context.Context, n *headerNode) ([][]byte, error) {
+		return n.held(ctx, from, to, func(hs [][]byte) error { return arbbuild.CheckFrom(hs, from, to, first) })
+	})
+}
+
+var errOther = errors.New("of another chain of blocks")
+
+// held asks the node for a range and holds it to what fits checks.
+func (n *headerNode) held(ctx context.Context, from, to uint64, fits func([][]byte) error) ([][]byte, error) {
+	hs, err := n.headers(ctx, from, to)
+	if err != nil {
+		return nil, err
+	}
+	if err := fits(hs); err != nil {
+		s := &ethsepolia.SourceError{Failures: []ethsepolia.EndpointFailure{{Endpoint: runtime.HostLabel(n.Endpoints[0]), Op: "headers",
+			Reason: fmt.Sprintf("its headers %d..%d are %v: %v", from, to, errOther, err)}}}
+		return nil, errors.Join(errOther, s)
+	}
+	return hs, nil
+}
+
+// quickestArb is Arbitrum's view of Ethereum. The headers are asked of the quickest node. Logs, blocks and state proofs are held to nothing by themselves: each is
+// asked of the nodes in the order of the settings, until one fits the headers that are known.
 type quickestArb struct {
 	arbbuild.L1
-	spine *quickestSpine
+	spine  *quickestSpine
+	whole  row[arbbuild.L1] // for logs and blocks
+	proofs row[arbbuild.L1]
 }
 
 func newQuickestArb(l *arbbuild.LiveL1) *quickestArb {
-	return &quickestArb{l, newQuickestSpine(&ethsepolia.RPCHeaders{Endpoints: l.Endpoints, Client: l.HTTP})}
+	var whole, proofs []arbbuild.L1
+	for _, u := range l.Endpoints {
+		whole = append(whole, &arbbuild.LiveL1{Endpoints: []string{u}, HTTP: l.HTTP})
+	}
+	for _, u := range l.ProofEndpoints {
+		proofs = append(proofs, &arbbuild.LiveL1{ProofEndpoints: []string{u}, HTTP: l.HTTP})
+	}
+	return &quickestArb{l, newQuickestSpine(&ethsepolia.RPCHeaders{Endpoints: l.Endpoints, Client: l.HTTP}), newRow(batchPatience, whole), newRow(batchPatience, proofs)}
 }
 
 func (q *quickestArb) Headers(ctx context.Context, from, to uint64) ([][]byte, error) {
 	return q.spine.HeadersByNumber(ctx, from, to)
 }
 
+func (q *quickestArb) HeaderByHash(ctx context.Context, hash [32]byte) ([]byte, error) {
+	return q.spine.HeaderByHash(ctx, hash)
+}
+
 func (q *quickestArb) HeadersUpTo(ctx context.Context, from, to uint64, last [32]byte) ([][]byte, error) {
 	return q.spine.HeadersUpTo(ctx, from, to, last)
+}
+
+func (q *quickestArb) HeadersFrom(ctx context.Context, from, to uint64, first [32]byte) ([][]byte, error) {
+	return q.spine.HeadersFrom(ctx, from, to, first)
+}
+
+// fitting asks for something that fits. Of an L1 that is no quickestArb there is one node, which is asked as it is.
+func fitting[H any](ctx context.Context, l arbbuild.L1, proof bool, get func(context.Context, arbbuild.L1) (H, error), fits func(H) error) (H, error) {
+	one := func(ctx context.Context, n arbbuild.L1) (H, error) {
+		h, err := get(ctx, n)
+		if err == nil {
+			err = fits(h)
+		}
+		if err != nil {
+			var none H
+			return none, fmt.Errorf("%s: %w", strings.Join(n.Providers(), " "), err)
+		}
+		return h, nil
+	}
+	q, ok := l.(*quickestArb)
+	if !ok {
+		return one(ctx, l)
+	}
+	if proof {
+		return ask(ctx, &q.proofs, false, one)
+	}
+	return ask(ctx, &q.whole, false, one)
 }

@@ -331,13 +331,13 @@ func TestAnotherBlockAtTheEndOfARangeEndsTheMemory(t *testing.T) {
 	single := func(n uint64, fork byte, asked int) {
 		t.Helper()
 		node.asked = 0
-		hs, err := arb.L1.Headers(context.Background(), n, n)
+		hs, err := arb.L1.(arbbuild.HashedL1).HeadersFrom(context.Background(), n, n, crypto.Keccak256Hash(node.chains[fork][n]))
 		if err != nil || len(hs) != 1 || !bytes.Equal(hs[0], node.chains[fork][n]) || node.asked != asked {
 			t.Fatalf("%d headers, %v, %d asked for, not %d", len(hs), err, node.asked, asked)
 		}
 	}
 	single(400, 0, 1)
-	single(400, 0, 1) // held to nothing, so not kept
+	single(400, 0, 1) // held to nothing proven, so not kept
 	all(1, 0, 500)
 	all(1, 0, 0)
 	node.fork = 1

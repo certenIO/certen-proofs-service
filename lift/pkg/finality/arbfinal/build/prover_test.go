@@ -634,7 +634,7 @@ func TestOwnerForceConfirmationIsRefusedByTheVerifierNotBuilt(t *testing.T) {
 	lc, pinsRaw := synthworld.L1Head(crypto.Keccak256Hash(w.l1.headers[wFinalTop]))
 	w.lc.lc = lc
 	w.p.Pins, _ = finality.ParsePinsOverride(pinsRaw)
-	w.l1.logs[1].TxHash = crypto.Keccak256Hash(tb)
+	w.l1.logs[1].TxHash, w.l1.logs[1].BlockHash = crypto.Keccak256Hash(tb), st.Hash
 	add, pend, err := w.build(t)
 	s, ok := finality.AsNamed(err)
 	if add != nil || pend != nil || !ok || s.Code != arbfinal.CodeConfirmedByOwner || s.Fields["path"] != arbfinal.PathForce {

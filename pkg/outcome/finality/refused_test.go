@@ -1,7 +1,6 @@
 package finality
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"math/big"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	arbbuild "github.com/certen/proofs-service/lift/pkg/finality/arbfinal/build"
 	"github.com/certen/proofs-service/lift/pkg/finality/ethsepolia"
@@ -168,7 +168,7 @@ func TestTheSizeOfABatchIsFoundOutOnce(t *testing.T) {
 	q.nodes[0].from.Store(time.Now().Add(-again - time.Second).Unix())
 	asked.Store(0)
 	if _, err := q.HeadersByNumber(context.Background(), 0, 39); err != nil || asked.Load() != 1+14 {
-		t.Fatalf("%v, %d questions: after an hour a full batch is tried again", err, asked.Load())
+		t.Fatalf("%v, %d questions: after a while a full batch is tried again", err, asked.Load())
 	}
 	down, asked := batchNode(t, chain, 0, http.StatusBadGateway)
 	q = newQuickestSpine(&ethsepolia.RPCHeaders{Endpoints: []string{down}})
@@ -241,26 +241,42 @@ func TestANodeOnAnotherChainOfBlocksIsLeftAtOnce(t *testing.T) {
 	}
 }
 
-// An answer that is held to nothing gives its node no place: the good node comes back to the front by itself.
+// An answer that is held to nothing proven gives its node no place, and such a question goes to the nodes in the order of the settings: also when another node came
+// first by its quickness.
 func TestAnAnswerHeldToNothingChangesNoOrder(t *testing.T) {
-	real, _ := chainOf(t, 100, 100, "")
-	other, _ := chainOf(t, 100, 0, "another chain")
-	hiccup := true
+	real, hashes := chainOf(t, 100, 100, "")
+	other, _ := chainOf(t, 100, 60, "another chain")
+	down := false
 	good, _ := numberNode(t, func(_ uint64, _ int, w http.ResponseWriter) []json.RawMessage {
-		if hiccup {
-			hiccup = false
+		if down {
 			http.Error(w, "no", http.StatusBadGateway)
 			return nil
 		}
 		return real
 	})
 	stray, _ := batchNode(t, other, 100, 0)
-	arb := over(http.DefaultClient, good, stray).arb
-	first, err1 := arb.Headers(context.Background(), 50, 50)
-	second, err2 := arb.Headers(context.Background(), 50, 50)
-	want, err3 := newQuickestSpine(&ethsepolia.RPCHeaders{Endpoints: []string{good}}).HeadersByNumber(context.Background(), 50, 50)
-	if err1 != nil || err2 != nil || err3 != nil || bytes.Equal(first[0], want[0]) || !bytes.Equal(second[0], want[0]) {
-		t.Fatalf("%v %v %v: the node that answered once in its place stays before the good one", err1, err2, err3)
+	arb := over(http.DefaultClient, good, stray).arb.(arbbuild.HashedL1)
+	q := newQuickestSpine(&ethsepolia.RPCHeaders{Endpoints: []string{good, stray}})
+	for name, ask := range map[string]func(from, to uint64) ([][]byte, error){
+		"no hash": func(from, to uint64) ([][]byte, error) { return q.HeadersByNumber(context.Background(), from, to) },
+		"a hash from a log": func(from, to uint64) ([][]byte, error) {
+			return arb.HeadersFrom(context.Background(), from, to, hashes[from])
+		},
+	} {
+		down = true
+		if _, err := ask(50, 50); err != nil {
+			t.Fatal(name, err)
+		}
+		for _, l := range []arbbuild.HashedL1{arb, &quickestArb{spine: q}} { // the stray one comes first by a walk, below its fork
+			if _, err := l.HeadersUpTo(context.Background(), 10, 20, hashes[20]); err != nil {
+				t.Fatal(name, err)
+			}
+		}
+		down = false
+		hs, err := ask(59, 70)
+		if err != nil || crypto.Keccak256Hash(hs[11]) != hashes[70] {
+			t.Errorf("%s: %v: the node that came first by a walk is asked before the one of the settings", name, err)
+		}
 	}
 }
 

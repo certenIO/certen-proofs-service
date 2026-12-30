@@ -191,7 +191,7 @@ func TestAStrayNodeHoldsUpNoLegOfSepolia(t *testing.T) {
 	}
 }
 
-func TestAStrayNodeHoldsUpNoLegOfArbitrum(t *testing.T) {
+func TestAStrayNodeHoldsUpNoWalkOfArbitrum(t *testing.T) {
 	_, _, spine := recordedSepolia(t)
 	top, err := lift.ReadHeader(spine[0])
 	if err != nil {
