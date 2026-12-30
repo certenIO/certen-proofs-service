@@ -11,6 +11,7 @@ import (
 
 	arbbuild "github.com/certen/proofs-service/lift/pkg/finality/arbfinal/build"
 	"github.com/certen/proofs-service/lift/pkg/finality/basefinal"
+	"github.com/certen/proofs-service/lift/pkg/finality/ethsepolia"
 )
 
 // A proof of level 3 holds each header of Base or Arbitrum from the leg's block to the one that Ethereum speaks of: up to some thousands, one after the
@@ -19,8 +20,8 @@ import (
 const (
 	headersKept = 40_000 // of each of the two chains, about 40 MB
 	headerAge   = 12 * time.Hour
-	headerChunk = 40  // as many as the library asks for in one call
-	l1Chunk     = 100 // and of Ethereum
+	headerChunk = 40          // as many as the library asks for in one call
+	l1Chunk     = headerBatch // and of Ethereum
 )
 
 type headerCache[K comparable, H any] struct {
@@ -176,7 +177,7 @@ func inChunks(ctx context.Context, a *headerCache[uint64, []byte], ask func(cont
 	return out, nil
 }
 
-// remember gives the provers of Base and Arbitrum a memory for headers, and returns what empties that of one prover.
+// remember gives the provers of Base and Arbitrum a memory for headers, and all three the quickest node of Ethereum, and returns what empties that of one prover.
 func remember(provers []any, now func() time.Time) (forget func(prover any)) {
 	all := map[any]func(){}
 	for _, p := range provers {
@@ -194,8 +195,15 @@ func remember(provers []any, now func() time.Time) (forget func(prover any)) {
 			c := newHeaderCache[uint64, []byte](now)
 			p.L2 = &arbHeaders{p.L2, c}
 			l1 := newHeaderCache[uint64, []byte](now)
+			if r, ok := p.L1.(*arbbuild.LiveL1); ok {
+				p.L1 = newQuickestArb(r)
+			}
 			p.L1 = &arbL1{p.L1, l1}
 			all[p] = func() { c.forget(); l1.forget() }
+		case *ethsepolia.Prover: // it has a memory of its own, in the store
+			if r, ok := p.Exec.(*ethsepolia.RPCHeaders); ok {
+				p.Exec = newQuickestSpine(r)
+			}
 		}
 	}
 	return func(p any) {
