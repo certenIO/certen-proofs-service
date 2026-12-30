@@ -100,9 +100,13 @@ func TestAStrayNodeHoldsUpNoLegOfArbitrum(t *testing.T) {
 	} {
 		for _, v := range []struct {
 			name    string
-			ahead   uint64 // the state's block above the one of the confirmation
-			forEach bool   // each node answers for itself, or the good one gives all but the headers
-		}{{"as the worker runs", 0, true}, {"as the worker runs, only the headers stray", 0, false}, {"state above", 2, true}, {"state above, only the headers stray", 2, false}} {
+			ahead   uint64    // the state's block above the one of the confirmation
+			forEach bool      // each node answers for itself, or the good one gives all but the headers
+			proofs  []*fakeL1 // who gives the state proofs, where that is somebody else
+			refuses bool      // the stray node gives neither state proofs nor receipts
+		}{{name: "as the worker runs", forEach: true}, {name: "as the worker runs, only the headers stray"}, {name: "state above", ahead: 2, forEach: true},
+			{name: "state above, only the headers stray", ahead: 2}, {name: "the state proofs from other nodes", forEach: true, proofs: []*fakeL1{}}, // T-513, as in the live settings
+			{name: "the stray node refuses state proofs and receipts", forEach: true, refuses: true}} {
 			if c.forked == S && c.strayFirst && v.ahead > 0 && !v.forEach {
 				continue // the one that does not come through: only a state proof tells the two blocks S apart, before the walk. The worker takes the state of K itself.
 			}
@@ -110,6 +114,9 @@ func TestAStrayNodeHoldsUpNoLegOfArbitrum(t *testing.T) {
 				w := newArbWorld(t)
 				w.p.StateAhead = v.ahead
 				stray := w.strayFrom(t, c.forked)
+				if v.refuses {
+					stray.states, stray.blocks = nil, nil
+				}
 				var early atomic.Bool
 				var n atomic.Int64
 				good, _ := spineNode(t, newestFirst(w.l1), func(_ int64, rw http.ResponseWriter, _ *http.Request) bool {
@@ -129,6 +136,9 @@ func TestAStrayNodeHoldsUpNoLegOfArbitrum(t *testing.T) {
 					l1s = []*fakeL1{w.l1}
 				}
 				arbOver(w.p, urls, l1s)
+				if v.proofs != nil {
+					w.p.L1.(*arbL1).L1.(*quickestArb).proofs = newRow(batchPatience, []arbbuild.L1{w.l1})
+				}
 				if c.early {
 					early.Store(true)
 					last := crypto.Keccak256Hash(w.l1.headers[wK-2])

@@ -539,7 +539,13 @@ func (k *Keeper) rise(ctx context.Context, w *want) error {
 		}
 		if waits == "" && uint8(best[b.Hash]) < w.top {
 			for _, u := range k.missing(w.leg.ChainID, b.Hash, levels) {
-				waits = strings.ToValidUTF8(fmt.Sprintf("block %s (%s), level %d: %.500s", b.Number, b.Role, u.level, k.of(u).why), "")
+				about, why := fmt.Sprintf("block %s (%s), level %d: ", b.Number, b.Role, u.level), k.of(u).why
+				if why == "" { // nothing was tried since the start: what was known before it still helps whoever reads the row
+					if why = strings.TrimPrefix(w.row.Waits, about); why == "" || why == w.row.Waits {
+						why = "not tried yet since the start"
+					}
+				}
+				waits = strings.ToValidUTF8(fmt.Sprintf("%s%.500s", about, why), "")
 			}
 		}
 	}
@@ -585,7 +591,7 @@ func (k *Keeper) assemble(ctx context.Context, w *want, level uint8, best map[st
 				}
 				raw, err := k.Store.Addition(ctx, u.chain, u.block, uint8(l))
 				if errors.Is(err, store.ErrAbsent) { // it was here: it is made again
-					*k.of(u) = progress{}
+					*k.of(u) = progress{why: "its proof is no longer in the store, and is made again"}
 				}
 				if err != nil {
 					return nil, fmt.Errorf("the proof of block %s, level %d: %w", b.Number, l, err)

@@ -208,6 +208,47 @@ func TestRisesWithTheChain(t *testing.T) {
 	}
 }
 
+// After a start the row of a leg that waits said nothing after "level 3: " until its block had its turn, 10 to 25 minutes later (T-513).
+func TestARestartKeepsTheReason(t *testing.T) {
+	w := begin(t)
+	w.eta = w.now.Add(20 * time.Minute)
+	w.pass(w.keeper("one"))
+	was := w.has(1).Waits
+	if !strings.Contains(was, "not_yet") {
+		t.Fatal(was)
+	}
+	idle := func() *Keeper { // it has no time to try anything
+		k := w.keeper("one")
+		k.units, k.files = map[unit]*progress{}, map[string]*progress{}
+		row := w.has(1)
+		if err := k.rise(ctx, &want{leg: w.leg, is: w.is, row: row, top: 3}); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	idle()
+	if now := w.has(1).Waits; now != was {
+		t.Fatalf("%q in place of %q", now, was)
+	}
+	about, _, _ := strings.Cut(was, "level 3: ")
+	for _, before := range []string{"", about + "level 3: ", about + "level 2: something", "the separate verifier does not answer"} {
+		row := w.has(1)
+		row.Waits = before
+		if err := w.store.SetFinality(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+		idle()
+		if now := w.has(1).Waits; now != about+"level 3: not tried yet since the start" {
+			t.Fatalf("after %q: %q", before, now)
+		}
+	}
+	w.now = w.now.Add(21 * time.Minute)
+	w.pass(w.keeper("one"))
+	if now := w.has(1).Waits; !strings.Contains(now, "not_yet") {
+		t.Fatal(now)
+	}
+}
+
 func TestOneBlockShortIsNoLevel(t *testing.T) {
 	w := begin(t)
 	w.open[2], w.open[3] = true, true
