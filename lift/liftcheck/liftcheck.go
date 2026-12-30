@@ -31,12 +31,13 @@ const (
 
 // ChangedHere are those files, and why each differs from its source.
 var ChangedHere = map[string]string{
-	"pkg/finality/arbfinal/build/prover.go": olderHead,
+	"pkg/finality/arbfinal/build/prover.go":             olderHead + "; the source of its Ethereum headers is told the hash that they must end with (T-496)",
 	"pkg/finality/arbposted/builder.go":                 olderHead,
 	"pkg/finality/basefinal/build.go":                   olderHead,
 	"pkg/finality/basefinal/live.go":                    "a node that answers with another Ethereum block does not lead the proof round for ever (T-363)",
 	"pkg/finality/baseposted/build.go":                  olderHead,
 	"pkg/finality/legacyhdr/isolationtest/isolation.go": "the list of capture items has the kept head of a Sepolia leg (T-496)",
+	"pkg/finality/ethsepolia/spine.go":                  "a source of several nodes is told the hash that the headers must end with, so it leaves a node on another chain of blocks (T-496)",
 	"pkg/finality/ethsepolia/build.go":                  "a leg keeps the finalized head of its first attempt until its proof is made, so a slow node does not hold it up for ever (T-496)",
 }
 

@@ -212,7 +212,7 @@ func (p *Prover) BuildLeg(ctx context.Context, leg finality.BlockRef, have final
 	if !fits {
 		return nil, nil, finality.EvidenceTooLarge("l1Spine", top-low+1, uint64(l1p.MaxSpineHeaders))
 	}
-	asc, err := p.L1.Headers(ctx, low, top)
+	asc, err := headersUpTo(ctx, p.L1, low, top, fh.ExecHash)
 	if err != nil || uint64(len(asc)) != top-low+1 {
 		return nil, p.pending(have, PendingL1State, "block", top, "providers", p.L1.Providers()), nil
 	}

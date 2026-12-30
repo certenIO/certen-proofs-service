@@ -1,7 +1,6 @@
 package finality
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"maps"
@@ -9,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	lift "github.com/certen/proofs-service/lift/pkg/finality"
 	arbbuild "github.com/certen/proofs-service/lift/pkg/finality/arbfinal/build"
 	"github.com/certen/proofs-service/lift/pkg/finality/basefinal"
 	"github.com/certen/proofs-service/lift/pkg/finality/ethsepolia"
@@ -126,20 +126,69 @@ type arbL1 struct {
 	*headerCache[uint64, []byte]
 }
 
-// The last header of a range is always asked for again. It is the finalized head, or the one block of a confirmation, and when it does not fit the proofs the
-// prover waits and says no error by which the memory would end: another block at that height now ends it here.
-func (a *arbL1) Headers(ctx context.Context, from, to uint64) ([][]byte, error) {
-	if to >= from {
-		last, err := a.L1.Headers(ctx, to, to)
-		if err != nil || len(last) != 1 {
-			return nil, errors.Join(err, errors.New("the last header of the range was not given"))
-		}
-		if kept, ok := a.get(to); ok && !bytes.Equal(kept, last[0]) {
-			a.forget()
-		}
-		a.put(to, last[0])
+// HeadersUpTo is the library's HashedL1. It goes down from the last header, whose hash the light client has proven, by the parents that the headers name: so what is
+// kept, and what a node gives, is held to that hash one by one, and a header of another chain of blocks is neither used nor kept.
+func (a *arbL1) HeadersUpTo(ctx context.Context, from, to uint64, last [32]byte) ([][]byte, error) {
+	if to < from {
+		return nil, errors.New("no range of headers")
 	}
-	return inChunks(ctx, a.headerCache, a.L1.Headers, from, to, l1Chunk)
+	out := make([][]byte, to-from+1)
+	for n := to; ; n-- {
+		h, ok := a.get(n)
+		f, err := lift.ReadHeader(h)
+		if ok && err == nil && f.Hash == last {
+			out[n-from], last = h, f.ParentHash
+			if n == from {
+				return out, nil
+			}
+			continue
+		}
+		low := n // the first one of this gap, and of this chunk
+		for low > from && n-low+1 < l1Chunk {
+			if _, ok := a.get(low - 1); ok {
+				break
+			}
+			low--
+		}
+		hs, err := a.chunk(ctx, low, n, last)
+		if err != nil {
+			return nil, err
+		}
+		for i, h := range hs {
+			a.put(low+uint64(i), h)
+			out[low-from+uint64(i)] = h
+		}
+		if low == from {
+			return out, nil
+		}
+		if f, err = lift.ReadHeader(hs[0]); err != nil {
+			return nil, err
+		}
+		n, last = low, f.ParentHash
+	}
+}
+
+func (a *arbL1) chunk(ctx context.Context, from, to uint64, last [32]byte) ([][]byte, error) {
+	if l, ok := a.L1.(arbbuild.HashedL1); ok {
+		return l.HeadersUpTo(ctx, from, to, last)
+	}
+	hs, err := a.L1.Headers(ctx, from, to)
+	if err == nil {
+		err = ethsepolia.CheckChain(hs, from, to, last)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return hs, nil
+}
+
+// Headers is asked for the block of a confirmation and the one of its state, before the light client has said what is final. Such an answer is held to nothing, so it
+// is not kept. When it was of another chain of blocks the prover sees it at the end of its walk and waits; by then the right one is kept, and the next attempt has it.
+func (a *arbL1) Headers(ctx context.Context, from, to uint64) ([][]byte, error) {
+	if h, ok := a.get(from); ok && from == to {
+		return [][]byte{h}, nil
+	}
+	return a.L1.Headers(ctx, from, to)
 }
 
 // inChunks gives the headers from..to: those that are kept, and the others from ask, at most chunk in one call, each kept when it came.
