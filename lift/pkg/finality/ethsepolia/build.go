@@ -265,7 +265,7 @@ func (p *Prover) assemble(ctx context.Context, e *finality.EthSepoliaPins, leg f
 	// client's) on links it would throw away. A finished spine is in hand before the links are fetched.
 	spine, pend, err := p.spineFor(ctx, leg, c)
 	if pend != nil {
-		p.aims.keep(leg.Hash, c) // the next attempt goes on under this head, and not under the newest of then
+		p.keepHead(ctx, leg, c) // the next attempt goes on under this head, and not under the newest of then
 	}
 	if err != nil || pend != nil {
 		return nil, pend, err

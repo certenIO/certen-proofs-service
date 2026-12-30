@@ -5,14 +5,11 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/certen/proofs-service/lift/pkg/finality"
 	"github.com/certen/proofs-service/lift/pkg/finality/ethl1"
 )
-
-func headKey(leg finality.BlockRef) finality.CaptureKey {
-	return finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: leg.Number, L1Hash: leg.Hash, Item: SpineHeadItem}
-}
 
 // What the store says is a head is not believed: one that the light client does not prove, or that cannot serve the leg, is left for the newest, and the proof is made.
 func TestAKeptHeadThatDoesNotHoldIsNotUsed(t *testing.T) {
@@ -157,4 +154,124 @@ func TestTheMemoryOfHeads(t *testing.T) {
 	if errors.As(err, &f) {
 		t.Fatal(f)
 	}
+}
+
+// The kept head must lie at or above the leg, and near enough for the bound of the pins, however well it is proven.
+func TestAKeptHeadServesOnlyLegsWithinTheBound(t *testing.T) {
+	l := loadRecorded(t, "gloas_latest")
+	head, err := finality.ReadHeader(l.body.Spine[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := embeddedPinsT(t)
+	e, _ := pins.Sepolia()
+	bound := uint64(e.MaxSpineHeaders)
+	for name, tc := range map[string]struct {
+		leg uint64
+		ok  bool
+	}{
+		"one above the head": {head.Number + 1, false}, "the head itself": {head.Number, true},
+		"the last within the bound": {head.Number - bound + 1, true}, "one further": {head.Number - bound, false},
+	} {
+		store := finality.NewMemCaptureStore()
+		leg := finality.BlockRef{Chain: finality.ChainSepolia, Number: tc.leg, Hash: [32]byte{9}}
+		if err := store.Put(context.Background(), headKey(leg), l.source.final); err != nil {
+			t.Fatal(err)
+		}
+		p := &Prover{Source: l.source, Exec: l.hdrs, Pins: pins, Verifier: New(), ExtraLinks: l.source.links, Store: store}
+		if _, ok, pend := p.aimed(context.Background(), e, leg); ok != tc.ok || pend != nil {
+			t.Errorf("%s: %v %v", name, ok, pend)
+		}
+	}
+}
+
+// A head whose signature the pins do not reach is left before anything is asked for it.
+func TestAHeadBeyondThePinsIsLeft(t *testing.T) {
+	l := loadRecorded(t, "gloas_latest") // 13 links
+	for max, want := range map[int]bool{12: false, 13: true} {
+		pins := pinsWithMaxLinks(t, max)
+		e, _ := pins.Sepolia()
+		p := &Prover{Source: l.source, Exec: l.hdrs, Pins: pins, Verifier: New(), ExtraLinks: l.source.links}
+		c, err := p.candidateOf(context.Background(), l.source.final)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.source.calls = nil
+		if err := p.proveHead(context.Background(), e, c); (err == nil) != want || (len(l.source.calls) > 0) != want {
+			t.Errorf("%d links: %v after the questions %v", max, err, l.source.calls)
+		}
+	}
+}
+
+// restarting builds the leg with a new process for each attempt; perHeader is what the provider takes for a header.
+func restarting(t *testing.T, store finality.CaptureStore, perHeader time.Duration, most int) (attempts int, eth *movingHead) {
+	t.Helper()
+	l, eth, clk := oneChunkAnAttempt(t)
+	eth.src.perHdr = perHeader
+	leg := legAt(t, l, 1000)
+	for i := 1; i <= most; i++ {
+		add, pend, err := eth.prover(t, l, clk, store).BuildLeg(context.Background(), leg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if add != nil {
+			return i, eth
+		}
+		if _, need, _ := pendingOf(t, pend); need != 1001 {
+			t.Fatalf("attempt %d aims at another head: %d headers", i, need)
+		}
+	}
+	t.Fatalf("no proof after %d processes of one attempt each", most)
+	return 0, nil
+}
+
+// A worker that starts anew after every attempt comes to the proof too: the head is in the store from the first one on. One of the two chunks of an attempt is the one
+// under the head, which is not kept.
+func TestALegComesThroughWithAProcessForEachAttempt(t *testing.T) {
+	n, eth := restarting(t, finality.NewMemCaptureStore(), 1200*time.Millisecond, 1000/SpineWindow+3)
+	if eth.asked != 1 {
+		t.Fatalf("the newest head was asked for %d times in %d attempts", eth.asked, n)
+	}
+}
+
+// The end of the attempt's own time does not keep the head from the store, and a finished leg leaves nothing in the memory.
+func TestTheHeadIsKeptWhenTheTimeIsOver(t *testing.T) {
+	l, eth, clk := oneChunkAnAttempt(t)
+	store := finality.NewMemCaptureStore()
+	p := eth.prover(t, l, clk, store)
+	leg := legAt(t, l, 100)
+	c, err := p.candidateOf(context.Background(), l.source.final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	over, stop := context.WithCancel(context.Background())
+	stop()
+	p.Store = contextStore{store}
+	p.keepHead(over, leg, c)
+	if row, found, _ := store.Get(context.Background(), headKey(leg)); !found || !bytes.Equal(row, l.source.final) {
+		t.Fatal("the head is not in the store")
+	}
+	for range 5 {
+		add, _, err := p.BuildLeg(context.Background(), leg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if add != nil {
+			if n := len(p.aims.m); n != 0 {
+				t.Fatalf("%d heads stay in the memory", n)
+			}
+			return
+		}
+	}
+	t.Fatal("no proof")
+}
+
+// contextStore fails as a database does when the time of a call is over.
+type contextStore struct{ finality.CaptureStore }
+
+func (s contextStore) Put(ctx context.Context, k finality.CaptureKey, data []byte) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.CaptureStore.Put(ctx, k, data)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/certen/proofs-service/lift/pkg/ethrpc"
 	"github.com/certen/proofs-service/lift/pkg/finality"
@@ -17,11 +18,15 @@ import (
 // kept, and the leg fell behind for ever. Under one head every kept chunk is progress, and the walk has an end.
 //
 // Any finalized head at or above the leg, within the bound of the pins, serves the same proof: the evidence has the same form, and the registered verifier judges it
-// as before. The head is kept in the store as well, so a restart goes on with it. The store is not believed: in each process the light client's proof of the head
-// is checked under the pins before the first use, and what does not hold is left for the newest head.
+// as before. The head is kept in the store as well, from the end of the first attempt on, so a restart goes on with it. It is written as it was served, and neither it
+// nor the store is believed: in each process the light client's proof of the head is checked under the pins before a second attempt uses it, and what does not hold is
+// left for the newest head.
 
 // SpineHeadItem is the capture item of that head: the finality update as it was served, under the leg's own block. The table is insert-only, so the first one stays.
-const SpineHeadItem = "spine/head"
+// Items that begin with "spine/" are chunks of headers and are listed as such: this one is none.
+const SpineHeadItem = "spinehead"
+
+const headWriteTime = 5 * time.Second
 
 // aim is what is known of one leg. Without a final update: nothing is to be read from the store, and the newest head is taken.
 type aim struct {
@@ -50,11 +55,13 @@ func (a *aims) set(leg [32]byte, x aim) {
 	a.m[leg] = x
 }
 
-// keep is for an attempt that ended before its proof was made.
-func (a *aims) keep(leg [32]byte, c candidate) {
-	if x, ok := a.get(leg); !ok || x.c.final == nil {
-		a.set(leg, aim{c: c})
+// keep is for an attempt that ended before its proof was made. It says whether the head is a new one for this leg.
+func (a *aims) keep(leg [32]byte, c candidate) bool {
+	if x, ok := a.get(leg); ok && x.c.final != nil {
+		return false
 	}
+	a.set(leg, aim{c: c})
+	return true
 }
 
 // drop: the head did not lead to a proof. The one in the store is not taken again by this process.
@@ -66,13 +73,35 @@ func (a *aims) done(leg [32]byte) {
 	delete(a.m, leg)
 }
 
+func headKey(leg finality.BlockRef) finality.CaptureKey {
+	return finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: leg.Number, L1Hash: leg.Hash, Item: SpineHeadItem}
+}
+
+// keepHead keeps the head of an attempt that ended before its proof was made, in this process and in the store. The attempt's own time may be over.
+func (p *Prover) keepHead(ctx context.Context, leg finality.BlockRef, c candidate) {
+	if p.aims.keep(leg.Hash, c) {
+		ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), headWriteTime)
+		defer stop()
+		p.storeHead(ctx, leg, c)
+	}
+}
+
+// storeHead writes the head. When it cannot, this process goes on with it all the same, and only a restart begins anew.
+func (p *Prover) storeHead(ctx context.Context, leg finality.BlockRef, c candidate) {
+	if p.Store == nil {
+		return
+	}
+	if err := p.Store.Put(ctx, headKey(leg), c.final); err != nil {
+		p.logf("[FINALITY] sepolia spine of leg %d: its head is not kept: %s", leg.Number, ethrpc.RedactText(err.Error()))
+	}
+}
+
 // aimed gives the head that an earlier attempt of this leg aimed at, if there is one and it holds. A source that cannot be asked now is a pending state: the head stays.
 func (p *Prover) aimed(ctx context.Context, e *finality.EthSepoliaPins, leg finality.BlockRef) (candidate, bool, *finality.PendingState) {
 	a, known := p.aims.get(leg.Hash)
 	if known && (a.c.final == nil || a.proven) {
 		return a.c, a.proven, nil
 	}
-	key := finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: leg.Number, L1Hash: leg.Hash, Item: SpineHeadItem}
 	no := func(err error) (candidate, bool, *finality.PendingState) {
 		p.aims.drop(leg.Hash)
 		p.logf("[FINALITY] sepolia spine of leg %d: the head of the attempts before does not serve, the newest is taken: %s", leg.Number, ethrpc.RedactText(err.Error()))
@@ -83,7 +112,7 @@ func (p *Prover) aimed(ctx context.Context, e *finality.EthSepoliaPins, leg fina
 		if p.Store == nil {
 			return candidate{}, false, nil
 		}
-		raw, found, gerr := p.Store.Get(ctx, key)
+		raw, found, gerr := p.Store.Get(ctx, headKey(leg))
 		if gerr != nil {
 			return candidate{}, false, unavailable(fmt.Errorf("reading the head of the attempts before: %w", gerr))
 		}
@@ -107,10 +136,8 @@ func (p *Prover) aimed(ctx context.Context, e *finality.EthSepoliaPins, leg fina
 		return no(err)
 	}
 	p.aims.set(leg.Hash, aim{c: a.c, proven: true})
-	if known && p.Store != nil {
-		if err := p.Store.Put(ctx, key, a.c.final); err != nil { // it goes on in this process, and only a restart would begin anew
-			p.logf("[FINALITY] sepolia spine of leg %d: its head is not kept: %s", leg.Number, ethrpc.RedactText(err.Error()))
-		}
+	if known {
+		p.storeHead(ctx, leg, a.c) // the row is there already, unless the store failed then
 	}
 	return a.c, true, nil
 }
