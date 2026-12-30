@@ -192,3 +192,33 @@ func TestAStateProofIsHeldToItsBlock(t *testing.T) {
 		t.Fatal("another block")
 	}
 }
+
+// T-523: nodes keep the state of a block only for a short time. So a node with an answer that does not hold, though its account fits the block, must be passed over at the
+// first try, and nothing of it may be kept.
+func TestANodeWithAWrongStateProofHoldsUpNoLegOfArbitrum(t *testing.T) {
+	alter := func(ns [][]byte) {
+		last := slices.Clone(ns[len(ns)-1])
+		last[len(last)-1] ^= 1
+		ns[len(ns)-1] = last
+	}
+	for name, spoil := range map[string]func(common.Address, *arbbuild.StateProof){
+		"slots": func(_ common.Address, p *arbbuild.StateProof) {
+			for _, ns := range p.Storage {
+				alter(ns)
+			}
+		},
+		"accounts": func(_ common.Address, p *arbbuild.StateProof) { alter(p.Account) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newArbWorld(t)
+			bad := *w.l1
+			bad.spoil = spoil
+			good, _ := spineNode(t, newestFirst(w.l1), nil)
+			arbOver(w.p, []string{good}, []*fakeL1{&bad, w.l1})
+			add, pend, err := w.p.BuildLeg(context.Background(), w.leg, 0)
+			if err != nil || pend != nil || add == nil {
+				t.Fatalf("pend %v err %v", pend, err)
+			}
+		})
+	}
+}

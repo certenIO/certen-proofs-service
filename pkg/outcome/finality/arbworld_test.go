@@ -129,6 +129,7 @@ type fakeL1 struct {
 	logs        []arbbuild.Log
 	blocks      map[uint64]*arbbuild.L1Block
 	states      map[uint64]*stateT
+	spoil       func(common.Address, *arbbuild.StateProof)
 }
 
 func (f *fakeL1) Providers() []string                  { return []string{"https://l1.example"} }
@@ -170,7 +171,11 @@ func (f *fakeL1) Proof(_ context.Context, addr common.Address, slots []common.Ha
 	if !ok {
 		return nil, errors.New("no state at block")
 	}
-	return st.proof(addr, slots), nil
+	p := st.proof(addr, slots)
+	if f.spoil != nil {
+		f.spoil(addr, p)
+	}
+	return p, nil
 }
 
 type fakeL2 struct {

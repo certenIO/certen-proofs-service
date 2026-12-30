@@ -269,22 +269,25 @@ func (a *arbL1) Block(ctx context.Context, n uint64) (*arbbuild.L1Block, error) 
 }
 
 func (a *arbL1) Proof(ctx context.Context, addr common.Address, slots []common.Hash, n uint64) (*arbbuild.StateProof, error) {
+	return a.ProofThat(ctx, addr, slots, n, func(*arbbuild.StateProof) error { return nil })
+}
+
+// ProofThat is the library's ProvingL1: a node whose answer does not hold is passed over at once, for the nodes keep the state of a block only for a short time (T-523).
+func (a *arbL1) ProofThat(ctx context.Context, addr common.Address, slots []common.Hash, n uint64, holds func(*arbbuild.StateProof) error) (*arbbuild.StateProof, error) {
 	p, err := fitting(ctx, a.L1, true, func(ctx context.Context, l arbbuild.L1) (*arbbuild.StateProof, error) {
 		return l.Proof(ctx, addr, slots, n)
 	},
 		func(p *arbbuild.StateProof) error {
-			h, ok := a.given.get(n)
-			if !ok {
-				return nil
+			if h, ok := a.given.get(n); ok {
+				f, err := lift.ReadHeader(h)
+				if err == nil {
+					_, err = ethproof.VerifyAccount(f.StateRoot, addr, p.Account)
+				}
+				if err != nil {
+					return fmt.Errorf("its state proof does not fit block %d: it is %w: %w", n, errOther, err)
+				}
 			}
-			f, err := lift.ReadHeader(h)
-			if err == nil {
-				_, err = ethproof.VerifyAccount(f.StateRoot, addr, p.Account)
-			}
-			if err != nil {
-				return fmt.Errorf("its state proof does not fit block %d: it is %w: %w", n, errOther, err)
-			}
-			return nil
+			return holds(p)
 		})
 	a.doubt(n, err)
 	return p, err

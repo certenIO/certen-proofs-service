@@ -31,8 +31,8 @@ const (
 
 // ChangedHere are those files, and why each differs from its source.
 var ChangedHere = map[string]string{
-	"pkg/finality/arbfinal/build/prover.go":             olderHead + "; the source of its Ethereum headers is told the hash that they must end with, and the blocks of the confirmation and its state are held to the hash that the log names (T-496)",
-	"pkg/finality/arbfinal/build/prover_test.go":        "a test that builds the block of the confirmation anew names its new hash in the log too (T-496)",
+	"pkg/finality/arbfinal/build/prover.go":             olderHead + "; the source of its Ethereum headers is told the hash that they must end with, and the blocks of the confirmation and its state are held to the hash that the log names (T-496); a state proof is held to its block before it is kept, and a kept one that does not hold is passed over (T-523)",
+	"pkg/finality/arbfinal/build/prover_test.go":        "a test that builds the block of the confirmation anew names its new hash in the log too (T-496), and a world can have a word in the slot of the fast confirmer (T-523)",
 	"pkg/finality/arbposted/builder.go":                 olderHead,
 	"pkg/finality/basefinal/build.go":                   olderHead + "; a game that was captured within the finality delay is captured again when the delay is over (T-521), and what is captured holds against its block before it is kept (T-523)",
 	"pkg/finality/basefinal/capture.go":                 "the builder looks at a capture before it is stored (T-523)",

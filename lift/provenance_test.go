@@ -26,6 +26,8 @@ var ours = map[string]bool{
 	"pkg/finality/olderhead/olderhead_test.go": true,
 	"pkg/finality/ethsepolia/upto.go":          true,
 	"pkg/finality/ethsepolia/upto_test.go":     true,
+	"pkg/finality/arbfinal/build/kept.go":      true, // T-523
+	"pkg/finality/arbfinal/build/kept_test.go": true,
 	"pkg/finality/arbfinal/build/upto.go":      true,
 	"pkg/finality/arbfinal/build/upto_test.go": true,
 	"pkg/finality/ethsepolia/aim.go":           true, // T-496
