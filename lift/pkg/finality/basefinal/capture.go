@@ -108,8 +108,9 @@ type ProofSource interface {
 // Portal {55, 62, impl}, SystemConfig {108, OPTIMISM_PORTAL_SLOT, impl}, ASR {0, 1, 6, blacklist[game], impl}, DGF {uuid, impl},
 // SuperchainConfig {pause[0], pause[portal], impl}, the game {0, 2, 5, 6/TEE, 6/ZK, 7} and the five implementation accounts and
 // the game implementation. A provider that has dropped the state answers with an error, which is returned redacted: a missed
-// window is a named state of the caller (l1_proof_window_unavailable), never a weaker capture.
-func CaptureGame(ctx context.Context, src ProofSource, store CaptureStore, p *Pins, game [20]byte, back uint64) (GameCapture, error) {
+// window is a named state of the caller (l1_proof_window_unavailable), never a weaker capture. Each check sees the capture and the header
+// of its block before it is stored; with an error of one of them nothing is.
+func CaptureGame(ctx context.Context, src ProofSource, store CaptureStore, p *Pins, game [20]byte, back uint64, checks ...func(GameCapture, HeaderInfo) error) (GameCapture, error) {
 	head, err := src.ProofHead(ctx)
 	if err != nil {
 		return GameCapture{}, err
@@ -203,6 +204,11 @@ func CaptureGame(ctx context.Context, src ProofSource, store CaptureStore, p *Pi
 		}
 	}
 	c := GameCapture{L1Block: a, L1Hash: hdr.Hash, Game: game, GameCode: code, Nodes: finality.EncodeNodes(nodes)}
+	for _, check := range checks {
+		if err := check(c, hdr); err != nil {
+			return GameCapture{}, err
+		}
+	}
 	if err := store.Put(ctx, finality.CaptureKey{Chain: uint64(Chain), L1Block: a, L1Hash: hdr.Hash, Item: ItemGame(game)}, c.Encode()); err != nil {
 		return GameCapture{}, err
 	}

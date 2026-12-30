@@ -481,15 +481,13 @@ func TestTheBuilderUsesACaptureOnlyWhileItIsGoodAndRecapturesOtherwise(t *testin
 	if !p.ETA.Equal(time.Unix(int64(resolved+delay), 0)) {
 		t.Errorf("eta %v, want %d", p.ETA, resolved+delay)
 	}
-	// a capture the judge refuses on its own terms is that refusal, not a wait
+	// a capture without its proofs is of no use at any time: it is taken again, and here the provider has dropped the state (T-523)
 	w4 := loadLive(t)
 	st4 := &MemStore{}
 	c := GameCapture{L1Block: w4.body.StateBlock, L1Hash: aOf(w4).Hash, Game: w4.body.GameProxy, GameCode: w4.body.GameCode, Nodes: nil}
 	_ = st4.Put(ctx, finality.CaptureKey{Chain: uint64(Chain), L1Block: c.L1Block, L1Hash: c.L1Hash, Item: ItemGame(c.Game)}, c.Encode())
-	_, _, err = w4.builder(t, st4).buildLeg(ctx, w4.leg, have)
-	if se, ok := finality.AsNamed(err); !ok || se.Code != CodeContractIdentity && se.Code != CodeL1StateProofInvalid {
-		t.Errorf("a capture without proofs: %v", err)
-	}
+	_, p, err = w4.builder(t, st4).buildLeg(ctx, w4.leg, have)
+	wantPendingReason(t, p, err, "l1_proof_window_unavailable")
 	// nothing captured and the provider still has the state: the capture is taken and the wait is for A to be final
 	w5 := loadLive(t)
 	b5 := w5.builder(t, &MemStore{})
@@ -518,14 +516,15 @@ type capturingL1 struct {
 }
 
 func (c capturingL1) L1HeaderByNumber(_ context.Context, n uint64) (HeaderInfo, error) {
-	return HeaderInfo{Number: n, Hash: [32]byte{byte(n), 7}}, nil
+	a := aOf(c.w)
+	return HeaderInfo{Number: n, Hash: [32]byte{byte(n), 7}, StateRoot: a.StateRoot, Timestamp: a.Timestamp}, nil
 }
 
 func (c capturingL1) Code(context.Context, [20]byte, uint64) ([]byte, error) {
 	return c.w.body.GameCode, nil
 }
-func (c capturingL1) Proof(_ context.Context, a [20]byte, _ [][32]byte, _ uint64) (StateProof, error) {
-	return StateProof{Nodes: [][]byte{a[:]}, Values: map[[32]byte][32]byte{}}, nil
+func (c capturingL1) Proof(context.Context, [20]byte, [][32]byte, uint64) (StateProof, error) {
+	return StateProof{Nodes: c.w.body.Nodes, Values: map[[32]byte][32]byte{}}, nil
 }
 
 func TestTheBuilderAttestsOnlyWhenTheLightClientSpineAndVerifierAgree(t *testing.T) {
