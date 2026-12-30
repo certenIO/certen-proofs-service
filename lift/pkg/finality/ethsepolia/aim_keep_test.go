@@ -275,3 +275,20 @@ func (s contextStore) Put(ctx context.Context, k finality.CaptureKey, data []byt
 	}
 	return s.CaptureStore.Put(ctx, k, data)
 }
+
+// A head that the store did not take at the end of the first attempt is given to it again by the second.
+func TestTheHeadIsStoredAgainWhenTheStoreFailed(t *testing.T) {
+	l, eth, clk := oneChunkAnAttempt(t)
+	store := finality.NewMemCaptureStore()
+	p := eth.prover(t, l, clk, brokenStore{store})
+	leg := legAt(t, l, 1000)
+	for i, want := range []bool{false, true} {
+		if _, _, err := p.BuildLeg(context.Background(), leg); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, _ := store.Get(context.Background(), headKey(leg)); found != want {
+			t.Fatalf("after attempt %d the head is in the store: %v", i+1, found)
+		}
+		p.Store = store
+	}
+}
