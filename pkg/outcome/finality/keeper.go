@@ -67,9 +67,9 @@ type progress struct {
 	next  time.Time
 	wait  time.Duration // 0 but after a fault
 	why   string
-	about string    // why, without what changes with the time
-	since time.Time // when about was first so
-	told  time.Time // when the log last had it
+	since time.Time       // when it was first not there
+	named map[string]bool // every reason since then, without what changes with the time
+	told  time.Time       // when the log last had one
 	check time.Time
 }
 
@@ -79,7 +79,7 @@ const (
 	longest = time.Hour
 	later   = 5 * time.Minute  // what waits, and nobody knows for how long
 	audit   = 24 * time.Hour   // between two looks at a file that is finished
-	daily   = 24 * time.Hour   // between two lines about a proof that is still not there, for the same reason
+	daily   = 24 * time.Hour   // between two lines about a proof that is still not there
 	asking  = time.Minute      // of one pass goes to questions about files, however many there are
 	atOnce  = 20               // proofs are tried in one pass, those first that wait the longest
 	making  = 10 * time.Minute // no more of them begin in one pass after that: a new leg is only seen when the next pass begins
@@ -525,18 +525,22 @@ func (k *Keeper) one(ctx context.Context, j job) {
 		}
 	default:
 		p.have = true
+		p.since, p.named = time.Time{}, nil
 		k.Log("finality: block %d on chain %d has a proof of level %d", j.number, j.chain, j.level)
+	}
+	if why != "" && p.since.IsZero() {
+		p.since, p.named = now, map[string]bool{}
 	}
 	switch {
 	case why == "":
-	case about != p.about:
-		p.since, p.told = now, now
+	case !p.named[about]:
+		p.named[about], p.told = true, now
 		k.Log("finality: block %d on chain %d, level %d: %s", j.number, j.chain, j.level, why)
-	case now.Sub(p.told) >= daily: // silence would not tell a wait from a leg that is stuck (T-523)
+	case now.Sub(p.told) >= daily: // silence would not tell a wait from a leg that is stuck, which can go back and forth between two reasons (T-523)
 		p.told = now
-		k.Log("finality: block %d on chain %d, level %d, the same since %s: %s", j.number, j.chain, j.level, p.since.UTC().Format(time.RFC3339), why)
+		k.Log("finality: block %d on chain %d, level %d, waits since %s: %s", j.number, j.chain, j.level, p.since.UTC().Format(time.RFC3339), why)
 	}
-	p.why, p.about = why, about
+	p.why = why
 }
 
 // rise makes the file of the highest level that every block of a leg has, has it checked by the separate verifier, and keeps it. The leg's own file stays what it is.

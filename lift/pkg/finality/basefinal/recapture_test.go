@@ -40,6 +40,7 @@ type placeL1 struct {
 	captures int
 	silent   bool                       // no node gives a header by its hash
 	byNumber func() (HeaderInfo, error) // what is said of a block by its number, in place of what is there
+	lies     map[[32]byte]HeaderInfo    // what is said of a block by its hash, in place of what is there
 }
 
 func (l *placeL1) last() HeaderInfo                          { return l.blocks[len(l.blocks)-1] }
@@ -56,6 +57,9 @@ func (l *placeL1) L1HeaderByNumber(_ context.Context, n uint64) (HeaderInfo, err
 	return HeaderInfo{}, errors.New("no such block")
 }
 func (l *placeL1) L1HeaderByHash(ctx context.Context, h [32]byte) (HeaderInfo, error) {
+	if x, ok := l.lies[h]; ok {
+		return x, nil
+	}
 	for _, x := range l.blocks {
 		if x.Hash == h && !l.silent {
 			return x, nil
@@ -233,6 +237,50 @@ func TestASilentNodeLeadsToNoNewCapture(t *testing.T) {
 		return HeaderInfo{Number: good.Number, Hash: [32]byte{9}, StateRoot: good.StateRoot, Timestamp: good.Timestamp}, nil
 	}
 	if _, says := p.try(); says != "block_not_yet_covered" || p.l1.captures != 1 { // the chain has another one there
+		t.Fatalf("%s after %d captures", says, p.l1.captures)
+	}
+}
+
+// replaced keeps a capture of a block that another one has replaced since. A node still gives it by its hash, and the proofs hold in it.
+func (p *play) replaced(n uint64) {
+	p.t.Helper()
+	h := HeaderInfo{Number: n, Hash: [32]byte{0x53, byte(n)}, StateRoot: p.good.Root, Timestamp: p.over}
+	p.l1.blocks = append(p.l1.blocks, h)
+	p.w.capture(p.t, p.store, n, h.Hash)
+}
+
+// Only the way down from the final head says that the block is gone, and then the capture is gone too (T-523, L11).
+func TestACaptureOfABlockThatWasReplacedIsTakenAgain(t *testing.T) {
+	for name, below := range map[string]uint64{"the final head itself": 0, "a block below it": 3} {
+		t.Run(name, func(t *testing.T) {
+			p := newPlay(t)
+			p.replaced(p.w.finalNum - below)
+			p.l1.add(p.good.Root, p.over+600, p.good.Body.Nodes)
+			if pend, says := p.try(); says != "block_not_yet_covered" || pend.Judged["captured_l1_block"] != p.l1.last().Number || p.l1.captures != 1 || p.kept() != 2 {
+				t.Fatalf("%s after %d captures, %d kept", says, p.l1.captures, p.kept())
+			}
+			p.goesOn(1)
+		})
+	}
+}
+
+// A node that gives another header than the one it was asked for says nothing about the capture.
+func TestAFalseHeaderOnTheWayDownDoesNotEndACapture(t *testing.T) {
+	p := newPlay(t)
+	p.replaced(p.w.finalNum - 1)
+	p.l1.add(p.good.Root, p.over+600, p.good.Body.Nodes)
+	top, err := p.l1.fakeL1.L1HeaderByNumber(context.Background(), p.w.finalNum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for asked, n := range map[[32]byte]uint64{top.Hash: top.Number, top.Parent: top.Number - 1} {
+		p.l1.lies = map[[32]byte]HeaderInfo{asked: {Number: n, Hash: [32]byte{7}, Parent: top.Parent}}
+		if pend, says := p.try(); says != "l1_state_unavailable" || pend.Judged["block"] != p.w.finalNum-1 || p.l1.captures != 0 {
+			t.Fatalf("%d: %s after %d captures", n, says, p.l1.captures)
+		}
+	}
+	p.l1.lies = nil
+	if _, says := p.try(); says != "block_not_yet_covered" || p.l1.captures != 1 {
 		t.Fatalf("%s after %d captures", says, p.l1.captures)
 	}
 }

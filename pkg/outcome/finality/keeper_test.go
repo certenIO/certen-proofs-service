@@ -276,7 +276,7 @@ func TestAWaitThatStaysTheSameIsToldOnceADay(t *testing.T) {
 	if got := hours(23); len(got) != 1 || !strings.Contains(got[0], "not_yet") || strings.Contains(got[0], "past") {
 		t.Fatalf("the first day: %q", got)
 	}
-	since := "the same since " + start.UTC().Format(time.RFC3339)
+	since := "waits since " + start.UTC().Format(time.RFC3339)
 	if got := hours(24); len(got) != 1 || !strings.Contains(got[0], since) || strings.Contains(got[0], "past") {
 		t.Fatalf("the second day: %q", got)
 	}
@@ -294,8 +294,45 @@ func TestAWaitThatStaysTheSameIsToldOnceADay(t *testing.T) {
 	if got := hours(23); len(got) != 1 {
 		t.Fatalf("a fault: %q", got)
 	}
-	if got := hours(25); len(got) != 1 || !strings.Contains(got[0], "the same since ") || !strings.Contains(got[0], "no node answers") {
+	if got := hours(25); len(got) != 1 || !strings.Contains(got[0], since) || !strings.Contains(got[0], "no node answers") {
 		t.Fatalf("a fault that stays: %q", got)
+	}
+}
+
+// A leg that goes back and forth between two reasons wrote a line at every try, and none of them said since when it waits (T-523, L12).
+func TestAWaitThatGoesBackAndForthIsToldOnceADay(t *testing.T) {
+	w := begin(t)
+	w.blocks, w.levels = []uint64{9}, []lift.Level{3}
+	k := w.keeper("one")
+	var said []string
+	k.Log = func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }
+	tries := 0
+	hours := func(n int) []string {
+		t.Helper()
+		said = nil
+		for range n * 4 {
+			w.reason, w.broken = "not_yet", nil
+			if tries++; tries%2 == 0 {
+				w.broken = errors.New("no node answers")
+			}
+			w.pass(k)
+			w.now = w.now.Add(time.Hour / 4)
+		}
+		return said
+	}
+	since := "waits since " + w.now.UTC().Format(time.RFC3339)
+	if got := hours(23); len(got) != 2 || !strings.Contains(got[0], "not_yet") || !strings.Contains(got[1], "no node answers") {
+		t.Fatalf("the first day: %q", got)
+	}
+	for range 2 {
+		if got := hours(24); len(got) != 1 || !strings.Contains(got[0], since) {
+			t.Fatalf("a day: %q", got)
+		}
+	}
+	w.open[3] = true // the wait is over
+	hours(1)
+	if row := w.has(3); row.Waits != "" {
+		t.Fatalf("it still waits: %q", row.Waits)
 	}
 }
 

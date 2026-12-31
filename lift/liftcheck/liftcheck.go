@@ -34,7 +34,7 @@ var ChangedHere = map[string]string{
 	"pkg/finality/arbfinal/build/prover.go":             olderHead + "; the source of its Ethereum headers is told the hash that they must end with, and the blocks of the confirmation and its state are held to the hash that the log names (T-496); a state proof is held to its block before it is kept, and a kept one that does not hold is passed over (T-523)",
 	"pkg/finality/arbfinal/build/prover_test.go":        "a test that builds the block of the confirmation anew names its new hash in the log too (T-496), and a world can have a word in the slot of the fast confirmer (T-523)",
 	"pkg/finality/arbposted/builder.go":                 olderHead,
-	"pkg/finality/basefinal/build.go":                   olderHead + "; a game that was captured within the finality delay is captured again when the delay is over (T-521), and what is captured holds against its block before it is kept (T-523)",
+	"pkg/finality/basefinal/build.go":                   olderHead + "; a game that was captured within the finality delay is captured again when the delay is over (T-521), what is captured holds against its block before it is kept, and a capture of a block that was replaced is taken again (T-523)",
 	"pkg/finality/basefinal/capture.go":                 "the builder looks at a capture before it is stored (T-523)",
 	"pkg/finality/basefinal/gateb8_test.go":             "a kept capture without its proofs is taken again, and a capture that is to be kept has them (T-523)",
 	"pkg/finality/basefinal/live.go":                    "a node that answers with another Ethereum block does not lead the proof round for ever (T-363)",
