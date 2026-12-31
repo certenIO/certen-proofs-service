@@ -24,6 +24,7 @@ import (
 
 // world is a chain of empty blocks, a library whose proofs are words, and a separate verifier that reads them.
 type world struct {
+	clock  sync.Mutex // of now
 	mu     sync.Mutex
 	t      *testing.T
 	store  *store.Memory
@@ -114,9 +115,16 @@ func begin(t *testing.T) *world {
 	return w
 }
 
+// time is for the keeper, which asks in several goroutines.
+func (w *world) time() time.Time {
+	w.clock.Lock()
+	defer w.clock.Unlock()
+	return w.now
+}
+
 func (w *world) keeper(build string) *Keeper {
-	return &Keeper{Store: w.store, Maker: w, Rests: w.rests, Build: build, Builders: 2, Log: w.t.Logf, Now: func() time.Time { return w.now },
-		Replaced: (&worker.Worker{Store: w.store, Log: w.t.Logf, Now: func() time.Time { return w.now }}).Replaced,
+	return &Keeper{Store: w.store, Maker: w, Rests: w.rests, Build: build, Builders: 2, Log: w.t.Logf, Now: w.time,
+		Replaced: (&worker.Worker{Store: w.store, Log: w.t.Logf, Now: w.time}).Replaced,
 		Header:   func(_ context.Context, _, n uint64) (*types.Header, error) { return header(n), nil }}
 }
 
@@ -237,7 +245,8 @@ func TestARestartKeepsTheReason(t *testing.T) {
 		t.Fatalf("%q in place of %q", now, was)
 	}
 	about, _, _ := strings.Cut(was, "level 3: ")
-	for _, before := range []string{"", about + "level 3: ", about + "level 2: something", "the separate verifier does not answer"} {
+	for _, before := range []string{"", about + "level 3: ", about + "level 2: something", "the separate verifier does not answer",
+		"block 7 (other), level 3: something (waits at least since 2026-01-01T00:00:00Z)"} {
 		row := w.has(1)
 		row.Waits = before
 		if err := w.store.SetFinality(ctx, row); err != nil {
@@ -276,7 +285,7 @@ func TestAWaitThatStaysTheSameIsToldOnceADay(t *testing.T) {
 	if got := hours(23); len(got) != 1 || !strings.Contains(got[0], "not_yet") || strings.Contains(got[0], "past") {
 		t.Fatalf("the first day: %q", got)
 	}
-	since := "waits since " + start.UTC().Format(time.RFC3339)
+	since := "waits at least since " + start.UTC().Format(time.RFC3339)
 	if got := hours(24); len(got) != 1 || !strings.Contains(got[0], since) || strings.Contains(got[0], "past") {
 		t.Fatalf("the second day: %q", got)
 	}
@@ -320,7 +329,7 @@ func TestAWaitThatGoesBackAndForthIsToldOnceADay(t *testing.T) {
 		}
 		return said
 	}
-	since := "waits since " + w.now.UTC().Format(time.RFC3339)
+	since := "waits at least since " + w.now.UTC().Format(time.RFC3339)
 	if got := hours(23); len(got) != 2 || !strings.Contains(got[0], "not_yet") || !strings.Contains(got[1], "no node answers") {
 		t.Fatalf("the first day: %q", got)
 	}
@@ -333,6 +342,50 @@ func TestAWaitThatGoesBackAndForthIsToldOnceADay(t *testing.T) {
 	hours(1)
 	if row := w.has(3); row.Waits != "" {
 		t.Fatalf("it still waits: %q", row.Waits)
+	}
+}
+
+// A restart is no new beginning of a wait: the row keeps when it began (T-523, L30).
+func TestARestartKeepsSinceWhenALegWaits(t *testing.T) {
+	w := begin(t)
+	w.blocks, w.levels = []uint64{9}, []lift.Level{2, 3}
+	since := "waits at least since " + w.now.UTC().Format(time.RFC3339)
+	var said []string
+	for _, build := range []string{"one", "one", "two"} { // the same build again, and an update
+		k := w.keeper(build)
+		k.Builders = 1 // for said
+		k.Log = func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }
+		for range 30 * 4 {
+			w.pass(k)
+			w.now = w.now.Add(time.Hour / 4)
+		}
+		var daily []string
+		for _, l := range said {
+			if strings.Contains(l, "waits at least since") {
+				daily = append(daily, l)
+			}
+		}
+		if len(daily) != 2 || !strings.Contains(daily[0], since) || !strings.Contains(daily[1], since) {
+			t.Fatalf("%s: %q", build, said)
+		}
+		if row := w.has(1); !strings.Contains(row.Waits, since) || strings.Count(row.Waits, "since") != 1 {
+			t.Fatalf("%s: the row says %q", build, row.Waits)
+		}
+		said = nil
+	}
+	w.open[2] = true
+	k := w.keeper("two")
+	w.pass(k)
+	w.now = w.now.Add(time.Hour)
+	w.pass(k)
+	if row := w.has(2); !strings.Contains(row.Waits, "level 3") || !strings.Contains(row.Waits, since) { // level 3 has waited as long
+		t.Fatalf("the row says %q", row.Waits)
+	}
+	w.open[3] = true
+	w.now = w.now.Add(time.Hour)
+	w.pass(k)
+	if row := w.has(3); row.Waits != "" {
+		t.Fatalf("the row says %q", row.Waits)
 	}
 }
 
@@ -530,7 +583,12 @@ func TestAPassEndsBeforeTheOldProofsDo(t *testing.T) {
 	w.blocks = []uint64{9, 5, 11, 12, 13, 14}
 	k := w.keeper("one")
 	k.Builders = 1
-	k.Header = func(_ context.Context, _, n uint64) (*types.Header, error) { w.now = w.now.Add(making/2 + time.Second); return header(n), nil }
+	k.Header = func(_ context.Context, _, n uint64) (*types.Header, error) {
+		w.clock.Lock()
+		defer w.clock.Unlock()
+		w.now = w.now.Add(making/2 + time.Second)
+		return header(n), nil
+	}
 	w.pass(k)
 	if len(w.made) > 3 {
 		t.Fatalf("%d proofs were tried in one pass, each of more than five minutes", len(w.made))

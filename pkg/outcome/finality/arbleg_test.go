@@ -207,7 +207,13 @@ func TestANodeWithAWrongStateProofHoldsUpNoLegOfArbitrum(t *testing.T) {
 				alter(ns)
 			}
 		},
-		"accounts": func(_ common.Address, p *arbbuild.StateProof) { alter(p.Account) },
+		"accounts":                func(_ common.Address, p *arbbuild.StateProof) { alter(p.Account) }, // no news: it was so since T-496
+		"padding, one large node": func(_ common.Address, p *arbbuild.StateProof) { p.Account = append(p.Account, make([]byte, 5000)) },
+		"padding, many nodes": func(_ common.Address, p *arbbuild.StateProof) {
+			for i := range 9000 {
+				p.Account = append(p.Account, []byte{1, byte(i >> 8), byte(i)})
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newArbWorld(t)

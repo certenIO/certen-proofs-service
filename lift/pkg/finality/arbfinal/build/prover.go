@@ -331,7 +331,9 @@ func (p *Prover) capture(ctx context.Context, arb *arbfinal.Pins, a *Assertion, 
 	reads := func(x uint64, wallet bool) []common.Hash { return slotsRead(arb, a, x == S, x == K && wallet) }
 	state := func(x uint64, hf finality.HeaderFields, wallet bool) (pend *finality.PendingState, err error) {
 		key := finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: x, L1Hash: hf.Hash, Item: captureItemState + hex.EncodeToString(a.Hash[:])}
-		states[x], pend, err = p.kept(ctx, key, have, func(ns [][]byte) error { return stateHolds(arb, common.Hash(hf.StateRoot), ns, reads(x, wallet)) },
+		states[x], pend, err = p.kept(ctx, key, have, func(ns [][]byte) ([][]byte, error) {
+			return stateNodes(arb, a, common.Hash(hf.StateRoot), ns, reads(x, wallet))
+		},
 			func() ([][]byte, error) { return p.stateProofs(ctx, arb, a, x, hf) })
 		return pend, err
 	}
@@ -357,9 +359,11 @@ func (p *Prover) capture(ctx context.Context, arb *arbfinal.Pins, a *Assertion, 
 	kf, _ := finality.ReadHeader(hdrs[K])
 	whole := func(tx []byte, conf [][]byte) ([][]byte, *finality.PendingState, error) {
 		// only now it is known whether the verifier reads the slot of the fast confirmer
-		if _, ok := calleeOf(arb, tx); ok && stateHolds(arb, common.Hash(kf.StateRoot), states[K], reads(K, true)) != nil {
-			if pend, err := state(K, kf, true); pend != nil || err != nil {
-				return nil, pend, err
+		if _, ok := calleeOf(arb, tx); ok {
+			if _, err := stateNodes(arb, a, common.Hash(kf.StateRoot), states[K], reads(K, true)); err != nil {
+				if pend, err := state(K, kf, true); pend != nil || err != nil {
+					return nil, pend, err
+				}
 			}
 		}
 		wns, pend, err := p.walletProofs(ctx, arb, a, K, kf, tx, have)
@@ -428,15 +432,15 @@ func (p *Prover) walletProofs(ctx context.Context, arb *arbfinal.Pins, a *Assert
 	}
 	root := common.Hash(kf.StateRoot)
 	key := finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: K, L1Hash: kf.Hash, Item: captureItemWallet + hex.EncodeToString(a.Hash[:])}
-	return p.kept(ctx, key, have, func(ns [][]byte) error { return walletHolds(arb, root, callee, ns) }, func() ([][]byte, error) {
+	return p.kept(ctx, key, have, func(ns [][]byte) ([][]byte, error) { return walletNodes(arb, root, callee, ns) }, func() ([][]byte, error) {
 		read := func(sp *StateProof) (bool, error) {
-			return walletSlot(arb, root, callee, sp.Account, sp.Storage[arb.WalletImplSlot])
+			return (&walked{nodes: sp.all(arb.WalletImplSlot)}).wallet(arb, root, callee)
 		}
 		sp, err := proofThat(ctx, p.L1, callee, []common.Hash{arb.WalletImplSlot}, K, func(sp *StateProof) error { _, err := read(sp); return err })
 		if err != nil {
 			return nil, err
 		}
-		all := append(append([][]byte(nil), sp.Account...), sp.Storage[arb.WalletImplSlot]...)
+		all := sp.all(arb.WalletImplSlot)
 		if impl, err := read(sp); err != nil {
 			return nil, err
 		} else if impl {
@@ -465,21 +469,9 @@ func (p *Prover) stateProofs(ctx context.Context, arb *arbfinal.Pins, a *Asserti
 	slots := slotsRead(arb, a, true, true)
 	root := common.Hash(hf.StateRoot)
 	// the logic addresses come from the proven slot words (the same reads the verifier makes)
-	read := func(sp *StateProof) (logic []common.Address, err error) {
-		acct, err := ethproof.VerifyAccount(root, arb.Rollup, sp.Account)
-		if err != nil || !acct.Exists {
-			return nil, fmt.Errorf("the Rollup account proof at %d does not verify", x)
-		}
-		for _, s := range slots {
-			w, err := ethproof.VerifySlot(acct.StorageRoot, s, sp.Storage[s])
-			if err != nil {
-				return nil, fmt.Errorf("the proof of slot %s of the Rollup at %d does not verify: %w", s, x, err)
-			}
-			if s == arb.AdminSlot || s == arb.UserSlot {
-				logic = append(logic, common.BytesToAddress(w[12:]))
-			}
-		}
-		return logic, nil
+	read := func(sp *StateProof) ([]common.Address, error) {
+		_, logic, err := (&walked{nodes: sp.all(slots...)}).rollup(arb, root, slots)
+		return logic, err
 	}
 	sp, err := proofThat(ctx, p.L1, arb.Rollup, slots, x, func(sp *StateProof) error { _, err := read(sp); return err })
 	if err != nil {
@@ -489,10 +481,7 @@ func (p *Prover) stateProofs(ctx context.Context, arb *arbfinal.Pins, a *Asserti
 	if err != nil {
 		return nil, err
 	}
-	all := append([][]byte(nil), sp.Account...)
-	for _, s := range slots {
-		all = append(all, sp.Storage[s]...)
-	}
+	all := sp.all(slots...)
 	for _, l := range logic {
 		ns, err := p.accountProof(ctx, l, x, root)
 		if err != nil {

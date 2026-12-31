@@ -9,6 +9,8 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/certen/proofs-service/lift/pkg/ethproof"
 	"github.com/certen/proofs-service/lift/pkg/ethrpc"
@@ -59,7 +61,10 @@ const secondRow = "/2"
 // kept gives the proof nodes of a capture row that hold, or takes them from the nodes of Ethereum and keeps them. The table changes no row: one that cannot be read or
 // does not hold (older versions kept proofs without a look, T-523) stays as it is and is passed over, and what replaces it is kept under a second name. When that one is
 // taken too, the proof is made without keeping what it was made of.
-func (p *Prover) kept(ctx context.Context, key finality.CaptureKey, have finality.LevelSet, holds func([][]byte) error, take func() ([][]byte, error)) ([][]byte, *finality.PendingState, error) {
+//
+// needed gives those of the nodes that prove what is asked, or says that they do not. Only those are kept and go on into the evidence, from a row as well as from a node of
+// Ethereum: what else is among them proves nothing, but it can be more than the verifier takes (T-523, L29).
+func (p *Prover) kept(ctx context.Context, key finality.CaptureKey, have finality.LevelSet, needed func([][]byte) ([][]byte, error), take func() ([][]byte, error)) ([][]byte, *finality.PendingState, error) {
 	var free *finality.CaptureKey
 	cause := "no node gave state proofs that hold at this block"
 	for _, item := range []string{key.Item, key.Item + secondRow} {
@@ -74,7 +79,7 @@ func (p *Prover) kept(ctx context.Context, key finality.CaptureKey, have finalit
 		}
 		ns, err := decodeNodes(stored)
 		if err == nil {
-			err = holds(ns)
+			ns, err = needed(ns)
 		}
 		if err == nil {
 			return ns, nil, nil
@@ -82,6 +87,9 @@ func (p *Prover) kept(ctx context.Context, key finality.CaptureKey, have finalit
 		cause = "the kept state proofs do not hold at this block, and no node gave others that do"
 	}
 	ns, err := take()
+	if err == nil {
+		ns, err = needed(ns)
+	}
 	if err != nil {
 		// near-head proofs are the one thing a late attempt cannot redo: a named state, never a weaker level
 		if p.OnStatus != nil {
@@ -110,48 +118,122 @@ func slotsRead(arb *arbfinal.Pins, a *Assertion, atS, wallet bool) []common.Hash
 	return slots
 }
 
-// stateHolds says whether nodes prove, by the verifier's rule, the Rollup under root with these slots of it and the two logic accounts.
-func stateHolds(arb *arbfinal.Pins, root common.Hash, nodes [][]byte, slots []common.Hash) error {
-	acct, err := ethproof.VerifyAccount(root, arb.Rollup, nodes)
+// walked reads accounts and slots by the verifier's rule, and gathers the nodes that the walks of their proofs have read, each once.
+type walked struct {
+	nodes, read [][]byte
+	seen        map[common.Hash]bool
+}
+
+func (w *walked) walk(root common.Hash, key []byte) error {
+	_, read, err := ethproof.ProofWalk(root, crypto.Keccak256(key), w.nodes)
 	if err != nil {
-		return fmt.Errorf("the account of the Rollup: %w", err)
+		return err
 	}
-	if !acct.Exists {
-		return errors.New("there is no account of the Rollup")
+	if w.seen == nil {
+		w.seen = map[common.Hash]bool{}
 	}
-	for _, slot := range slots {
-		w, err := ethproof.VerifySlot(acct.StorageRoot, slot, nodes)
-		if err == nil && (slot == arb.AdminSlot || slot == arb.UserSlot) {
-			_, err = ethproof.VerifyAccount(root, common.BytesToAddress(w[12:]), nodes)
-		}
-		if err != nil {
-			return fmt.Errorf("slot %s of the Rollup: %w", slot, err)
+	for _, n := range read {
+		if h := crypto.Keccak256Hash(n); !w.seen[h] {
+			w.seen[h], w.read = true, append(w.read, n)
 		}
 	}
 	return nil
 }
 
-// walletSlot says whether the nodes prove what the callee is, as far as the verifier reads it, and whether it reads the account of the pinned implementation too.
-func walletSlot(arb *arbfinal.Pins, root common.Hash, callee common.Address, account, slot [][]byte) (bool, error) {
-	acct, err := ethproof.VerifyAccount(root, callee, account)
+func (w *walked) account(root common.Hash, addr common.Address) (*ethproof.AccountState, error) {
+	acct, err := ethproof.VerifyAccount(root, addr, w.nodes)
+	if err != nil {
+		return nil, err
+	}
+	return acct, w.walk(root, addr[:])
+}
+
+func (w *walked) slot(acct *ethproof.AccountState, slot common.Hash) (common.Hash, error) {
+	if acct.StorageRoot == types.EmptyRootHash {
+		return common.Hash{}, nil // there is no proof to walk
+	}
+	word, err := ethproof.VerifySlot(acct.StorageRoot, slot, w.nodes)
+	if err != nil {
+		return word, err
+	}
+	return word, w.walk(acct.StorageRoot, slot[:])
+}
+
+// rollup reads the Rollup under root with these slots of it, and gives the addresses of its two logic contracts.
+func (w *walked) rollup(arb *arbfinal.Pins, root common.Hash, slots []common.Hash) (*ethproof.AccountState, []common.Address, error) {
+	acct, err := w.account(root, arb.Rollup)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the account of the Rollup: %w", err)
+	}
+	if !acct.Exists {
+		return nil, nil, errors.New("there is no account of the Rollup")
+	}
+	var logic []common.Address
+	for _, slot := range slots {
+		word, err := w.slot(acct, slot)
+		if err != nil {
+			return nil, nil, fmt.Errorf("slot %s of the Rollup: %w", slot, err)
+		}
+		if slot == arb.AdminSlot || slot == arb.UserSlot {
+			logic = append(logic, common.BytesToAddress(word[12:]))
+		}
+	}
+	return acct, logic, nil
+}
+
+// stateNodes gives the nodes that prove, by the verifier's rule, the Rollup under root with the slots that are read and the two logic accounts. The nodes of the other
+// slots are among them when they are there, so that the evidence is the same whether it is made from a row or from what the nodes of Ethereum say.
+func stateNodes(arb *arbfinal.Pins, a *Assertion, root common.Hash, nodes [][]byte, read []common.Hash) ([][]byte, error) {
+	w := &walked{nodes: nodes}
+	acct, logic, err := w.rollup(arb, root, read)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range logic {
+		if _, err := w.account(root, l); err != nil {
+			return nil, fmt.Errorf("the account of the logic %s: %w", l, err)
+		}
+	}
+	for _, slot := range slotsRead(arb, a, true, true) {
+		_, _ = w.slot(acct, slot) // whether it is there or not
+	}
+	return w.read, nil
+}
+
+// wallet reads what the callee is, as far as the verifier does, and says whether it reads the account of the pinned implementation too.
+func (w *walked) wallet(arb *arbfinal.Pins, root common.Hash, callee common.Address) (bool, error) {
+	acct, err := w.account(root, callee)
 	if err != nil {
 		return false, fmt.Errorf("the account of the wallet: %w", err)
 	}
 	if !acct.Exists || arb.LogicPins[acct.CodeHash] != arbfinal.RoleWalletProxy {
 		return false, nil
 	}
-	word, err := ethproof.VerifySlot(acct.StorageRoot, arb.WalletImplSlot, slot)
+	word, err := w.slot(acct, arb.WalletImplSlot)
 	if err != nil {
 		return false, fmt.Errorf("the implementation slot of the wallet: %w", err)
 	}
 	return word == common.BytesToHash(arb.WalletImpl[:]), nil
 }
 
-// walletHolds says whether nodes prove all that arbfinal.ProveWallet reads under root.
-func walletHolds(arb *arbfinal.Pins, root common.Hash, callee common.Address, nodes [][]byte) error {
-	impl, err := walletSlot(arb, root, callee, nodes, nodes)
+// walletNodes gives the nodes that prove all that arbfinal.ProveWallet reads under root.
+func walletNodes(arb *arbfinal.Pins, root common.Hash, callee common.Address, nodes [][]byte) ([][]byte, error) {
+	w := &walked{nodes: nodes}
+	impl, err := w.wallet(arb, root, callee)
 	if err == nil && impl {
-		_, err = ethproof.VerifyAccount(root, arb.WalletImpl, nodes)
+		_, err = w.account(root, arb.WalletImpl)
 	}
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return w.read, nil
+}
+
+// all are the nodes of an answer.
+func (p *StateProof) all(slots ...common.Hash) [][]byte {
+	out := append([][]byte(nil), p.Account...)
+	for _, s := range slots {
+		out = append(out, p.Storage[s]...)
+	}
+	return out
 }

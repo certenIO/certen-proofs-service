@@ -529,7 +529,10 @@ func (k *Keeper) one(ctx context.Context, j job) {
 		k.Log("finality: block %d on chain %d has a proof of level %d", j.number, j.chain, j.level)
 	}
 	if why != "" && p.since.IsZero() {
-		p.since, p.named = now, map[string]bool{}
+		p.since = now
+	}
+	if p.named == nil {
+		p.named = map[string]bool{}
 	}
 	switch {
 	case why == "":
@@ -538,9 +541,25 @@ func (k *Keeper) one(ctx context.Context, j job) {
 		k.Log("finality: block %d on chain %d, level %d: %s", j.number, j.chain, j.level, why)
 	case now.Sub(p.told) >= daily: // silence would not tell a wait from a leg that is stuck, which can go back and forth between two reasons (T-523)
 		p.told = now
-		k.Log("finality: block %d on chain %d, level %d, waits since %s: %s", j.number, j.chain, j.level, p.since.UTC().Format(time.RFC3339), why)
+		k.Log("finality: block %d on chain %d, level %d, waits at least since %s: %s", j.number, j.chain, j.level, p.since.UTC().Format(time.RFC3339), why)
 	}
 	p.why = why
+}
+
+// sinceMark stands in a row before the time since when its leg waits. The row is all that a restart leaves of it (T-523, L30).
+const sinceMark = " (waits at least since "
+
+// sinceOf takes that time off what a row says.
+func sinceOf(waits string) (string, time.Time) {
+	i := strings.LastIndex(waits, sinceMark)
+	if i < 0 {
+		return waits, time.Time{}
+	}
+	at, err := time.Parse(time.RFC3339, strings.TrimSuffix(waits[i+len(sinceMark):], ")"))
+	if err != nil {
+		return waits, time.Time{}
+	}
+	return waits[:i], at
 }
 
 // rise makes the file of the highest level that every block of a leg has, has it checked by the separate verifier, and keeps it. The leg's own file stays what it is.
@@ -558,14 +577,23 @@ func (k *Keeper) rise(ctx context.Context, w *want) error {
 			level = has
 		}
 		if waits == "" && uint8(best[b.Hash]) < w.top {
+			old, since := sinceOf(w.row.Waits)
+			block := fmt.Sprintf("block %s (%s), level ", b.Number, b.Role)
 			for _, u := range k.missing(w.leg.ChainID, b.Hash, levels) {
-				about, why := fmt.Sprintf("block %s (%s), level %d: ", b.Number, b.Role, u.level), k.of(u).why
+				p := k.of(u)
+				about, why := fmt.Sprintf("%s%d: ", block, u.level), p.why
+				if !since.IsZero() && strings.HasPrefix(old, block) && (p.since.IsZero() || since.Before(p.since)) {
+					p.since = since // the row names the highest level that was missing before a restart, and what is missing below it was so too
+				}
 				if why == "" { // nothing was tried since the start: what was known before it still helps whoever reads the row
-					if why = strings.TrimPrefix(w.row.Waits, about); why == "" || why == w.row.Waits {
+					if why = strings.TrimPrefix(old, about); why == "" || why == old {
 						why = "not tried yet since the start"
 					}
 				}
 				waits = strings.ToValidUTF8(fmt.Sprintf("%s%.500s", about, why), "")
+				if !p.since.IsZero() {
+					waits += sinceMark + p.since.UTC().Format(time.RFC3339) + ")"
+				}
 			}
 		}
 	}

@@ -368,3 +368,87 @@ func TestTheNextNodeIsAskedWhenAnAnswerDoesNotHold(t *testing.T) {
 		})
 	}
 }
+
+// paddings are nodes that no proof needs. They verify nothing and hurt no walk, but the verifier has limits: 4096 bytes for a node, 8192 nodes in all.
+func paddings() map[string][][]byte {
+	out := map[string][][]byte{"a large node": {bytes.Repeat([]byte{1}, 5000)}, "many nodes": nil}
+	for i := range 9000 {
+		out["many nodes"] = append(out["many nodes"], []byte{1, byte(i >> 8), byte(i)})
+	}
+	return out
+}
+
+// Whatever a node adds to a right proof, only what the walks of the proof have read is kept and goes into the evidence (T-523, L29).
+func TestWhatNoProofNeedsIsNotKept(t *testing.T) {
+	for name, pad := range paddings() {
+		for item, of := range map[string]common.Address{captureItemState: synthworld.Rollup, captureItemWallet: walletCallee} {
+			t.Run(name+" in "+item, func(t *testing.T) {
+				w := keptWorld(t, provenWallet())
+				want, pend, err := w.build(t)
+				if err != nil || pend != nil {
+					t.Fatal(pend, err)
+				}
+				k := w.key(t, item, wK)
+				clean := w.row(t, k)
+				same := func() {
+					t.Helper()
+					add, pend, err := w.build(t)
+					if err != nil || pend != nil || add == nil {
+						t.Fatalf("pend %v err %v", pend, err)
+					}
+					if !bytes.Equal(add.Evidence, want.Evidence) {
+						t.Fatal("the padding changes the evidence")
+					}
+				}
+				asked := w.l1.calls
+
+				w.p.Store, w.p.L1 = NewMemStore(), &spoilL1{w.l1, func(_ uint64, a common.Address, p *StateProof) {
+					if a == of {
+						p.Account = append(append([][]byte(nil), pad...), p.Account...)
+					}
+				}}
+				same()
+				if w.l1.calls != 2*asked || !bytes.Equal(w.row(t, k), clean) {
+					t.Fatalf("%d questions, a row of %d bytes in place of %d", w.l1.calls-asked, len(w.row(t, k)), len(clean))
+				}
+
+				// what an older version has kept, when no node has the state any more
+				old, err := decodeNodes(clean)
+				if err != nil {
+					t.Fatal(err)
+				}
+				padded, store := encodeNodes(append(old, pad...)), NewMemStore()
+				for _, i := range []string{captureItemState, captureItemConf, captureItemWallet} {
+					at := w.key(t, i, wK)
+					b := w.row(t, at)
+					if i == item {
+						b = padded
+					}
+					if err := store.Put(context.Background(), at, b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				w.p.Store = store
+				w.closed()
+				same()
+				if !bytes.Equal(w.row(t, k), padded) || store.Len() != 3 {
+					t.Fatalf("the row was touched, or there are more: %d", store.Len())
+				}
+			})
+		}
+	}
+}
+
+// The evidence is the same whether the proofs come from the nodes or from the store, also where a slot is kept that nobody reads this time.
+func TestAKeptRowGivesTheSameEvidence(t *testing.T) {
+	w := keptWorld(t, nil)
+	first, pend, err := w.build(t)
+	if err != nil || pend != nil {
+		t.Fatal(pend, err)
+	}
+	w.closed()
+	second, pend, err := w.build(t)
+	if err != nil || pend != nil || !bytes.Equal(first.Evidence, second.Evidence) {
+		t.Fatal("another evidence", pend, err)
+	}
+}
