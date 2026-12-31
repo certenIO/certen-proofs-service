@@ -73,6 +73,8 @@ func TestAHeaderIsAskedOfTheNodeThatAnswers(t *testing.T) {
 					t.Fatalf("header %d: %v, %v", i, got.Number, err)
 				}
 				if i == 0 {
+					// the third request to a node that refuses leaves after 2 s, just when the good one is asked and answers: it belongs to this question
+					time.Sleep(200 * time.Millisecond)
 					before = sickAsked.Load()
 				}
 			}

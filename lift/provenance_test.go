@@ -21,10 +21,13 @@ var ours = map[string]bool{
 	"pkg/kernel/outcome/repository_test.go":    true,
 	"liftcheck/liftcheck.go":                   true,
 	"pkg/finality/basefinal/walk_test.go":      true,
+	"pkg/finality/basefinal/recapture_test.go": true,
 	"pkg/finality/olderhead/olderhead.go":      true, // T-357
 	"pkg/finality/olderhead/olderhead_test.go": true,
 	"pkg/finality/ethsepolia/upto.go":          true,
 	"pkg/finality/ethsepolia/upto_test.go":     true,
+	"pkg/finality/arbfinal/build/kept.go":      true, // T-523
+	"pkg/finality/arbfinal/build/kept_test.go": true,
 	"pkg/finality/arbfinal/build/upto.go":      true,
 	"pkg/finality/arbfinal/build/upto_test.go": true,
 	"pkg/finality/ethsepolia/aim.go":           true, // T-496

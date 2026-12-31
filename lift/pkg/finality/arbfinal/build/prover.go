@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -328,8 +327,16 @@ func (p *Prover) findConfirmation(ctx context.Context, arb *arbfinal.Pins, a *As
 // with their proofs from K's block; it keeps them in the store and reads them back from there when they exist (a later poll is
 // outside the provider's window).
 func (p *Prover) capture(ctx context.Context, arb *arbfinal.Pins, a *Assertion, conf Log, K, S uint64, have finality.LevelSet) (nodes [][]byte, tx, rcpt []byte, idx uint32, kHdr, sHdr []byte, pend *finality.PendingState, err error) {
-	hdrs := map[uint64][]byte{}
-	var set [][]byte
+	hdrs, states := map[uint64][]byte{}, map[uint64][][]byte{}
+	reads := func(x uint64, wallet bool) []common.Hash { return slotsRead(arb, a, x == S, x == K && wallet) }
+	state := func(x uint64, hf finality.HeaderFields, wallet bool) (pend *finality.PendingState, err error) {
+		key := finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: x, L1Hash: hf.Hash, Item: captureItemState + hex.EncodeToString(a.Hash[:])}
+		states[x], pend, err = p.kept(ctx, key, have, func(ns [][]byte) ([][]byte, error) {
+			return stateNodes(arb, a, common.Hash(hf.StateRoot), ns, reads(x, wallet))
+		},
+			func() ([][]byte, error) { return p.stateProofs(ctx, arb, a, x, hf) })
+		return pend, err
+	}
 	blocks := []uint64{K}
 	if S != K {
 		blocks = append(blocks, S)
@@ -344,38 +351,42 @@ func (p *Prover) capture(ctx context.Context, arb *arbfinal.Pins, a *Assertion, 
 		if rerr != nil || hf.Number != x {
 			return nil, nil, nil, 0, nil, nil, p.pending(have, PendingL1State, "block", x, "providers", p.L1.Providers()), nil
 		}
-		item := captureItemState + hex.EncodeToString(a.Hash[:])
-		if stored, ok, serr := p.Store.Get(ctx, finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: x, L1Hash: hf.Hash, Item: item}); serr == nil && ok {
-			ns, derr := decodeNodes(stored)
-			if derr != nil {
-				return nil, nil, nil, 0, nil, nil, nil, derr
-			}
-			set = append(set, ns...)
-			continue
+		if pend, err := state(x, hf, false); pend != nil || err != nil {
+			return nil, nil, nil, 0, nil, nil, pend, err
 		}
-		ns, perr := p.stateProofs(ctx, arb, a, x, hf)
-		if perr != nil {
-			// near-head proofs are the one thing a late attempt cannot redo: a named state, never a weaker level
-			return nil, nil, nil, 0, nil, nil, p.pending(have, PendingProofWindow, "l1_block", x, "providers", p.L1.Providers()), nil
-		}
-		if serr := p.Store.Put(ctx, finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: x, L1Hash: hf.Hash, Item: item}, encodeNodes(ns)); serr != nil {
-			return nil, nil, nil, 0, nil, nil, nil, finality.AtStage(finality.StageBuild, errors.New(ethrpc.RedactText(serr.Error())))
-		}
-		set = append(set, ns...)
 	}
 	// the confirmation transaction, receipt and their trie proofs at K
 	kf, _ := finality.ReadHeader(hdrs[K])
+	whole := func(tx []byte, conf [][]byte) ([][]byte, *finality.PendingState, error) {
+		// only now it is known whether the verifier reads the slot of the fast confirmer
+		if _, ok := calleeOf(arb, tx); ok {
+			if _, err := stateNodes(arb, a, common.Hash(kf.StateRoot), states[K], reads(K, true)); err != nil {
+				if pend, err := state(K, kf, true); pend != nil || err != nil {
+					return nil, pend, err
+				}
+			}
+		}
+		wns, pend, err := p.walletProofs(ctx, arb, a, K, kf, tx, have)
+		if pend != nil || err != nil {
+			return nil, pend, err
+		}
+		var set [][]byte
+		for _, x := range blocks {
+			set = append(set, states[x]...)
+		}
+		return finality.EncodeNodes(append(append(set, conf...), wns...)), nil, nil
+	}
 	item := captureItemConf + hex.EncodeToString(a.Hash[:])
 	if stored, ok, serr := p.Store.Get(ctx, finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: K, L1Hash: kf.Hash, Item: item}); serr == nil && ok {
 		t, r, i, ns, derr := decodeConf(stored)
 		if derr != nil {
 			return nil, nil, nil, 0, nil, nil, nil, derr
 		}
-		wns, wpend, werr := p.walletProofs(ctx, arb, a, K, kf, t, have)
+		all, wpend, werr := whole(t, ns)
 		if wpend != nil || werr != nil {
 			return nil, nil, nil, 0, nil, nil, wpend, werr
 		}
-		return finality.EncodeNodes(append(append(set, ns...), wns...)), t, r, i, hdrs[K], hdrs[S], nil, nil
+		return all, t, r, i, hdrs[K], hdrs[S], nil, nil
 	}
 	blk, berr := p.L1.Block(ctx, K)
 	if berr != nil {
@@ -400,11 +411,11 @@ func (p *Prover) capture(ctx context.Context, arb *arbfinal.Pins, a *Assertion, 
 	if serr := p.Store.Put(ctx, finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: K, L1Hash: kf.Hash, Item: item}, encodeConf(tx, rcpt, idx, ns)); serr != nil {
 		return nil, nil, nil, 0, nil, nil, nil, finality.AtStage(finality.StageBuild, errors.New(ethrpc.RedactText(serr.Error())))
 	}
-	wns, wpend, werr := p.walletProofs(ctx, arb, a, K, kf, tx, have)
+	all, wpend, werr := whole(tx, ns)
 	if wpend != nil || werr != nil {
 		return nil, nil, nil, 0, nil, nil, wpend, werr
 	}
-	return finality.EncodeNodes(append(append(set, ns...), wns...)), tx, rcpt, idx, hdrs[K], hdrs[S], nil, nil
+	return all, tx, rcpt, idx, hdrs[K], hdrs[S], nil, nil
 }
 
 // walletProofs captures, at K, the proofs arbfinal.ProveWallet reads when the confirmation transaction was sent to a callee other than
@@ -415,83 +426,68 @@ func (p *Prover) capture(ctx context.Context, arb *arbfinal.Pins, a *Assertion, 
 // wallet proof and captures none. The nodes are kept in their own capture row (the conf row of an earlier build, insert-only, does not
 // carry them); a provider that cannot serve the proofs at K is l1_proof_window_unavailable, as for the Rollup proofs.
 func (p *Prover) walletProofs(ctx context.Context, arb *arbfinal.Pins, a *Assertion, K uint64, kf finality.HeaderFields, txRaw []byte, have finality.LevelSet) ([][]byte, *finality.PendingState, error) {
-	var tx types.Transaction
-	if err := tx.UnmarshalBinary(txRaw); err != nil {
-		return nil, nil, nil // not a transaction: the verifier refuses the carried bytes (l1_tx_proof_invalid), there is no callee
-	}
-	callee, ok := arbfinal.WalletCallee(arb, &tx)
+	callee, ok := calleeOf(arb, txRaw)
 	if !ok {
 		return nil, nil, nil
 	}
-	key := finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: K, L1Hash: kf.Hash, Item: captureItemWallet + hex.EncodeToString(a.Hash[:])}
-	if stored, found, serr := p.Store.Get(ctx, key); serr == nil && found {
-		ns, derr := decodeNodes(stored)
-		return ns, nil, derr
-	}
-	unavailable := func() *finality.PendingState {
-		return p.pending(have, PendingProofWindow, "l1_block", K, "providers", p.L1.Providers())
-	}
-	sp, err := p.L1.Proof(ctx, callee, []common.Hash{arb.WalletImplSlot}, K)
-	if err != nil {
-		return nil, unavailable(), nil
-	}
-	all := append(append([][]byte(nil), sp.Account...), sp.Storage[arb.WalletImplSlot]...)
 	root := common.Hash(kf.StateRoot)
-	acct, err := ethproof.VerifyAccount(root, callee, sp.Account)
-	if err != nil {
-		return nil, unavailable(), nil // the provider's account proof does not verify under K's root: it is not a proof
-	}
-	if acct.Exists && arb.LogicPins[acct.CodeHash] == arbfinal.RoleWalletProxy {
-		word, serr := ethproof.VerifySlot(acct.StorageRoot, arb.WalletImplSlot, sp.Storage[arb.WalletImplSlot])
-		if serr != nil {
-			return nil, unavailable(), nil
+	key := finality.CaptureKey{Chain: finality.ChainSepolia, L1Block: K, L1Hash: kf.Hash, Item: captureItemWallet + hex.EncodeToString(a.Hash[:])}
+	return p.kept(ctx, key, have, func(ns [][]byte) ([][]byte, error) { return walletNodes(arb, root, callee, ns) }, func() ([][]byte, error) {
+		read := func(sp *StateProof) (bool, error) {
+			return (&walked{nodes: sp.all(arb.WalletImplSlot)}).wallet(arb, root, callee)
 		}
-		if word == common.BytesToHash(arb.WalletImpl[:]) {
-			ip, ierr := p.L1.Proof(ctx, arb.WalletImpl, nil, K)
-			if ierr != nil {
-				return nil, unavailable(), nil
+		sp, err := proofThat(ctx, p.L1, callee, []common.Hash{arb.WalletImplSlot}, K, func(sp *StateProof) error { _, err := read(sp); return err })
+		if err != nil {
+			return nil, err
+		}
+		all := sp.all(arb.WalletImplSlot)
+		if impl, err := read(sp); err != nil {
+			return nil, err
+		} else if impl {
+			ip, err := p.accountProof(ctx, arb.WalletImpl, K, root)
+			if err != nil {
+				return nil, err
 			}
-			all = append(all, ip.Account...)
+			all = append(all, ip...)
 		}
+		return all, nil
+	})
+}
+
+// calleeOf is the callee of a confirmation that was sent through a wallet. Bytes that are no transaction have none: the verifier refuses them (l1_tx_proof_invalid).
+func calleeOf(arb *arbfinal.Pins, txRaw []byte) (common.Address, bool) {
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(txRaw); err != nil {
+		return common.Address{}, false
 	}
-	if serr := p.Store.Put(ctx, key, encodeNodes(all)); serr != nil {
-		return nil, nil, finality.AtStage(finality.StageBuild, errors.New(ethrpc.RedactText(serr.Error())))
-	}
-	return all, nil, nil
+	return arbfinal.WalletCallee(arb, &tx)
 }
 
 // stateProofs captures the proofs one verifier pass at L1 block x reads: the Rollup account with the two EIP-1967 slots, the
 // assertion node slot, the parent's config slot and the fast-confirmer slot; then the two logic accounts the slots name.
 func (p *Prover) stateProofs(ctx context.Context, arb *arbfinal.Pins, a *Assertion, x uint64, hf finality.HeaderFields) ([][]byte, error) {
-	node := arbfinal.NodeSlot(a.Hash, arb.Layout.AssertionsSlot)
-	cfg := arbfinal.ConfigSlot(a.Parent, arb.Layout.AssertionsSlot, arb.Layout.ConfigSlotOffset)
-	fast := common.BigToHash(new(big.Int).SetUint64(arb.Layout.FastConfirmerSlot))
-	slots := []common.Hash{arb.AdminSlot, arb.UserSlot, node, cfg, fast}
-	sp, err := p.L1.Proof(ctx, arb.Rollup, slots, x)
+	slots := slotsRead(arb, a, true, true)
+	root := common.Hash(hf.StateRoot)
+	// the logic addresses come from the proven slot words (the same reads the verifier makes)
+	read := func(sp *StateProof) ([]common.Address, error) {
+		_, logic, err := (&walked{nodes: sp.all(slots...)}).rollup(arb, root, slots)
+		return logic, err
+	}
+	sp, err := proofThat(ctx, p.L1, arb.Rollup, slots, x, func(sp *StateProof) error { _, err := read(sp); return err })
 	if err != nil {
 		return nil, err
 	}
-	var all [][]byte
-	all = append(all, sp.Account...)
-	for _, s := range slots {
-		all = append(all, sp.Storage[s]...)
+	logic, err := read(sp)
+	if err != nil {
+		return nil, err
 	}
-	// the logic addresses come from the proven slot words (the same reads the verifier makes)
-	root := common.Hash(hf.StateRoot)
-	acct, err := ethproof.VerifyAccount(root, arb.Rollup, sp.Account)
-	if err != nil || !acct.Exists {
-		return nil, fmt.Errorf("the Rollup account proof at %d does not verify", x)
-	}
-	for _, slot := range []common.Hash{arb.AdminSlot, arb.UserSlot} {
-		w, err := ethproof.VerifySlot(acct.StorageRoot, slot, sp.Storage[slot])
-		if err != nil {
-			return nil, fmt.Errorf("an EIP-1967 slot proof at %d does not verify", x)
-		}
-		lp, err := p.L1.Proof(ctx, common.BytesToAddress(w[12:]), nil, x)
+	all := sp.all(slots...)
+	for _, l := range logic {
+		ns, err := p.accountProof(ctx, l, x, root)
 		if err != nil {
 			return nil, err
 		}
-		all = append(all, lp.Account...)
+		all = append(all, ns...)
 	}
 	return all, nil
 }

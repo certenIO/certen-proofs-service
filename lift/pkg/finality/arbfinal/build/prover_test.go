@@ -63,14 +63,14 @@ type stateT struct {
 	storage map[common.Address]*trie.Trie
 }
 
-func buildState(assertion, parent [32]byte, cfg arbfinal.ParentConfig, status uint64) *stateT {
+func buildState(assertion, parent [32]byte, cfg arbfinal.ParentConfig, status uint64, fast common.Hash) *stateT {
 	word := func(a common.Address) common.Hash { var h common.Hash; copy(h[12:], a[:]); return h }
 	node := common.BigToHash(new(big.Int).Lsh(new(big.Int).SetUint64(status), 200))
 	roll := trie.NewEmpty(nil)
 	for s, v := range map[common.Hash]common.Hash{
 		synthworld.AdminSlot: word(synthworld.AdminLogic), synthworld.UserSlot: word(synthworld.UserLogic),
 		arbfinal.NodeSlot(assertion, 117): node, arbfinal.ConfigSlot(parent, 117, 1): common.Hash(arbfinal.ConfigHash(cfg)),
-		common.BigToHash(big.NewInt(123)): {},
+		common.BigToHash(big.NewInt(123)): fast,
 	} {
 		if v == (common.Hash{}) {
 			continue
@@ -331,7 +331,10 @@ type walletOpts struct {
 func newWorld(t *testing.T) *world { return newWorldWith(t, nil) }
 
 // newWorldWith builds the chains the fakes serve: an L2 chain leg..leg+wAbove, an assertion over its top, the confirmation at wK.
-func newWorldWith(t *testing.T, wo *walletOpts) *world {
+func newWorldWith(t *testing.T, wo *walletOpts) *world { return newWorldFast(t, wo, common.Hash{}) }
+
+// newWorldFast has this word in the slot of the fast confirmer, whose lowest byte belongs to another variable.
+func newWorldFast(t *testing.T, wo *walletOpts, fast common.Hash) *world {
 	t.Helper()
 	w := &world{K: wK, S: wK + 2, F: wFinalTop}
 	var l1ref [8]byte
@@ -390,7 +393,7 @@ func newWorldWith(t *testing.T, wo *walletOpts) *world {
 		_ = txTrie.Update(k, txs[i])
 		_ = rcTrie.Update(k, rcs[i])
 	}
-	st := buildState(a.Hash, a.Parent, a.ParentCfg, 2)
+	st := buildState(a.Hash, a.Parent, a.ParentCfg, 2, fast)
 	if wo != nil && wo.proxyCode != nil {
 		implWord := synthworld.WalletImplWord()
 		if wo.implWord != nil {

@@ -5,6 +5,7 @@ package basefinal
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"time"
 
@@ -239,19 +240,31 @@ func (b *Builder) build(ctx context.Context, leg finality.BlockRef, have finalit
 	if err != nil {
 		return nil, nil, sourceUnavailable(StepCaptureRows, err)
 	}
+	bodyOf := func(c GameCapture) Body {
+		return Body{StateBlock: c.L1Block, GameProxy: c.Game, GameCode: c.GameCode, OutputRootIndex: k, L2Spine: l2, Nodes: c.Nodes}
+	}
+	judged := func(c GameCapture, h HeaderInfo) error {
+		_, err := Judge(bp, ethl1.L1Block{Hash: h.Hash, Number: h.Number, StateRoot: h.StateRoot, Timestamp: h.Timestamp}, bodyOf(c), leg, ethl1.FinalizedHead{})
+		return err
+	}
+	var silent *finality.PendingState
 	for _, row := range rows {
 		c, err := DecodeGameCapture(row.Data)
 		if err != nil {
 			continue
 		}
-		body := Body{StateBlock: c.L1Block, GameProxy: c.Game, GameCode: c.GameCode, OutputRootIndex: k, L2Spine: l2, Nodes: c.Nodes}
-		ah, err := b.L1.L1HeaderByHash(ctx, c.L1Hash)
-		if err != nil {
-			continue // the capture's block is not (or no longer) a block of the canonical chain: it is not used
+		ah, there, err := b.blockOf(ctx, c)
+		if err != nil { // it may be good, and another capture would only wait for a later block
+			if silent == nil {
+				silent = b.pending(have, "l1_state_unavailable", time.Time{}, "block", c.L1Block, "providers", b.Providers)
+			}
+			continue
 		}
-		a := ethl1.L1Block{Hash: ah.Hash, Number: ah.Number, StateRoot: ah.StateRoot, Timestamp: ah.Timestamp}
-		if _, jerr := Judge(bp, a, body, leg, ethl1.FinalizedHead{}); jerr != nil {
-			if n, ok := finality.AsNamed(jerr); ok && (n.Code == CodeGameNotResolved || n.Code == CodeGameWithinDelay) {
+		if !there {
+			continue // the capture's block is no longer a block of the canonical chain: it is not used
+		}
+		if jerr := judged(c, ah); jerr != nil {
+			if n, ok := finality.AsNamed(jerr); ok && again(n.Code) {
 				if n.Code == CodeGameWithinDelay {
 					// a capture is judged by the time of its own block, so this one stays within the delay for ever. It is taken again once the block that
 					// would be captured now is past the delay (T-521)
@@ -260,19 +273,53 @@ func (b *Builder) build(ctx context.Context, leg finality.BlockRef, have finalit
 						return nil, b.pending(have, "within_finality_delay", time.Unix(int64(resolved+delay), 0)), nil
 					}
 				}
-				continue // captured before the game resolved, or within the delay: stale, recapture below
+				continue // captured before the game resolved, within the delay, in a pause, or with proofs that do not hold: recapture below
 			}
 			return nil, nil, jerr
 		}
-		return b.attest(ctx, bp, leg, body, ah, have)
+		add, pend, err := b.attest(ctx, bp, leg, bodyOf(c), ah, have)
+		if errors.Is(err, errReplaced) {
+			continue // a node still gives the block by its hash, and its proofs hold in it, but the chain has another one there: recapture below (T-523)
+		}
+		return add, pend, err
 	}
-	// nothing usable captured: capture now, near the head, and wait for A to be final
-	c, err := CaptureGame(ctx, b.L1, b.Store, bp, g.Info.Proxy, b.back())
+	if silent != nil {
+		return nil, silent, nil
+	}
+	// nothing usable captured: capture now, near the head, and wait for A to be final. What does not hold against its block is not kept, for it
+	// never would, and the next try captures again (T-523)
+	c, err := CaptureGame(ctx, b.L1, b.Store, bp, g.Info.Proxy, b.back(), judged)
+	if n, ok := finality.AsNamed(err); ok {
+		if n.Code == CodeGameNotResolved || n.Code == CodeGameWithinDelay { // the block that is captured is some behind the head
+			delay, _ := n.Fields["delay"].(uint64)
+			return nil, b.pending(have, "within_finality_delay", time.Unix(int64(resolved+delay+(b.back()+1)*l1Slot), 0)), nil
+		}
+		return nil, nil, err
+	}
 	if err != nil {
 		return nil, b.pending(have, "l1_proof_window_unavailable", time.Time{}, "l1_block", uint64(0), "providers", b.Providers), nil
 	}
 	eta := b.now().Add(19 * time.Minute)
 	return nil, b.pending(have, "block_not_yet_covered", eta, "latest_finalized_exec_number", uint64(0), "latest_finalized_slot", uint64(0), "observed_head_slot", uint64(0), "captured_l1_block", c.L1Block), nil
+}
+
+// l1Slot is the time in seconds from one block of Ethereum to the next.
+const l1Slot = 12
+
+var errReplaced = errors.New("the block of the capture is not in the chain of the final head")
+
+// again says whether a kept capture with this verdict can be of no use any more, while a new one can.
+func again(code string) bool {
+	return code == CodeGameNotResolved || code == CodeGameWithinDelay || code == CodeL1StateProofInvalid || code == CodeL1SystemPaused
+}
+
+// blockOf gives the header of the block of a capture. That no node gives it by its hash is no answer: only another block at its height says that it is gone.
+func (b *Builder) blockOf(ctx context.Context, c GameCapture) (h HeaderInfo, there bool, err error) {
+	if h, err = b.L1.L1HeaderByHash(ctx, c.L1Hash); err == nil {
+		return h, true, nil
+	}
+	h, err = b.L1.L1HeaderByNumber(ctx, c.L1Block)
+	return h, err == nil && h.Hash == c.L1Hash, err
 }
 
 // captureTime is the time of the block that CaptureGame would take now.
@@ -474,6 +521,8 @@ func (b *Builder) pinsLayout() GameLayout {
 }
 
 // attest assembles the container once the finalized head covers A and returns the addendum its own Kind has verified.
+//
+// errReplaced: the way down from the final head comes to another block than the one of the capture.
 func (b *Builder) attest(ctx context.Context, bp *Pins, leg finality.BlockRef, body Body, a HeaderInfo, have finality.LevelSet) (*finality.Addendum, *finality.PendingState, error) {
 	lc, headSlot, err := b.LC.Finalized(ctx)
 	if err != nil {
@@ -504,11 +553,12 @@ func (b *Builder) attest(ctx context.Context, bp *Pins, leg finality.BlockRef, b
 		h, err := b.L1.L1HeaderByHash(ctx, hash)
 		return h.Number, err
 	})
+	last := head.ExecHash
 	if err == nil && older.Fin.ExecHash != head.ExecHash {
-		lc = older.LC
-		exec, err = b.L1.L1HeaderByHash(ctx, older.Fin.ExecHash)
+		lc, last = older.LC, older.Fin.ExecHash
+		exec, err = b.L1.L1HeaderByHash(ctx, last)
 	}
-	if err != nil {
+	if err != nil || exec.Hash != last {
 		return nil, b.pending(have, "l1_state_unavailable", time.Time{}, "block", a.Number, "providers", b.Providers), nil
 	}
 	if !fits {
@@ -517,12 +567,15 @@ func (b *Builder) attest(ctx context.Context, bp *Pins, leg finality.BlockRef, b
 	spine := [][]byte{exec.Raw}
 	cur := exec
 	for cur.Number > a.Number {
-		below := cur.Number - 1
+		below, parent := cur.Number-1, cur.Parent
 		// a source that answers with another block must not lead the walk round, nor one with a memory past the time that is given
-		if cur, err = b.L1.L1HeaderByHash(ctx, cur.Parent); err != nil || cur.Number != below || ctx.Err() != nil {
+		if cur, err = b.L1.L1HeaderByHash(ctx, parent); err != nil || cur.Number != below || cur.Hash != parent || ctx.Err() != nil {
 			return nil, b.pending(have, "l1_state_unavailable", time.Time{}, "block", a.Number, "providers", b.Providers), nil
 		}
 		spine = append(spine, cur.Raw)
+	}
+	if cur.Hash != a.Hash {
+		return nil, nil, errReplaced
 	}
 	body.LC, body.L1Spine = lc, spine
 	lh, err := finality.ReadHeader(leg.HeaderRLP)

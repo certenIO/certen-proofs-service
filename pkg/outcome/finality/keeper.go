@@ -67,6 +67,9 @@ type progress struct {
 	next  time.Time
 	wait  time.Duration // 0 but after a fault
 	why   string
+	since time.Time       // when it was first not there
+	named map[string]bool // every reason since then, without what changes with the time
+	told  time.Time       // when the log last had one
 	check time.Time
 }
 
@@ -76,6 +79,7 @@ const (
 	longest = time.Hour
 	later   = 5 * time.Minute  // what waits, and nobody knows for how long
 	audit   = 24 * time.Hour   // between two looks at a file that is finished
+	daily   = 24 * time.Hour   // between two lines about a proof that is still not there
 	asking  = time.Minute      // of one pass goes to questions about files, however many there are
 	atOnce  = 20               // proofs are tried in one pass, those first that wait the longest
 	making  = 10 * time.Minute // no more of them begin in one pass after that: a new leg is only seen when the next pass begins
@@ -499,13 +503,19 @@ func (k *Keeper) one(ctx context.Context, j job) {
 	if ctx.Err() != nil {
 		return
 	}
-	now, why := k.now(), ""
+	now, why, about := k.now(), "", ""
 	switch {
 	case err != nil:
 		why = ethrpc.RedactError(err).Error()
+		about, _, _ = strings.Cut(why, "eta")
 		p.later(now)
 	case waits != nil:
 		why = ethrpc.RedactText(waits.Error())
+		about, _, _ = strings.Cut(why, "eta")
+		about += waits.Reason // it can stand behind the eta
+		if !waits.ETA.IsZero() && now.After(waits.ETA) {
+			why += " (that eta is past)"
+		}
 		p.wait, p.next = 0, now.Add(later)
 		if at := waits.ETA.Add(30 * time.Second); at.After(p.next) {
 			p.next = at
@@ -515,12 +525,41 @@ func (k *Keeper) one(ctx context.Context, j job) {
 		}
 	default:
 		p.have = true
+		p.since, p.named = time.Time{}, nil
 		k.Log("finality: block %d on chain %d has a proof of level %d", j.number, j.chain, j.level)
 	}
-	if reason, _, _ := strings.Cut(why, "eta"); why != "" && !strings.HasPrefix(p.why, reason) {
+	if why != "" && p.since.IsZero() {
+		p.since = now
+	}
+	if p.named == nil {
+		p.named = map[string]bool{}
+	}
+	switch {
+	case why == "":
+	case !p.named[about]:
+		p.named[about], p.told = true, now
 		k.Log("finality: block %d on chain %d, level %d: %s", j.number, j.chain, j.level, why)
+	case now.Sub(p.told) >= daily: // silence would not tell a wait from a leg that is stuck, which can go back and forth between two reasons (T-523)
+		p.told = now
+		k.Log("finality: block %d on chain %d, level %d, waits at least since %s: %s", j.number, j.chain, j.level, p.since.UTC().Format(time.RFC3339), why)
 	}
 	p.why = why
+}
+
+// sinceMark stands in a row before the time since when its leg waits. The row is all that a restart leaves of it (T-523, L30).
+const sinceMark = " (waits at least since "
+
+// sinceOf takes that time off what a row says.
+func sinceOf(waits string) (string, time.Time) {
+	i := strings.LastIndex(waits, sinceMark)
+	if i < 0 {
+		return waits, time.Time{}
+	}
+	at, err := time.Parse(time.RFC3339, strings.TrimSuffix(waits[i+len(sinceMark):], ")"))
+	if err != nil {
+		return waits, time.Time{}
+	}
+	return waits[:i], at
 }
 
 // rise makes the file of the highest level that every block of a leg has, has it checked by the separate verifier, and keeps it. The leg's own file stays what it is.
@@ -538,14 +577,23 @@ func (k *Keeper) rise(ctx context.Context, w *want) error {
 			level = has
 		}
 		if waits == "" && uint8(best[b.Hash]) < w.top {
+			old, since := sinceOf(w.row.Waits)
+			block := fmt.Sprintf("block %s (%s), level ", b.Number, b.Role)
 			for _, u := range k.missing(w.leg.ChainID, b.Hash, levels) {
-				about, why := fmt.Sprintf("block %s (%s), level %d: ", b.Number, b.Role, u.level), k.of(u).why
+				p := k.of(u)
+				about, why := fmt.Sprintf("%s%d: ", block, u.level), p.why
+				if !since.IsZero() && strings.HasPrefix(old, block) && (p.since.IsZero() || since.Before(p.since)) {
+					p.since = since // the row names the highest level that was missing before a restart, and what is missing below it was so too
+				}
 				if why == "" { // nothing was tried since the start: what was known before it still helps whoever reads the row
-					if why = strings.TrimPrefix(w.row.Waits, about); why == "" || why == w.row.Waits {
+					if why = strings.TrimPrefix(old, about); why == "" || why == old {
 						why = "not tried yet since the start"
 					}
 				}
 				waits = strings.ToValidUTF8(fmt.Sprintf("%s%.500s", about, why), "")
+				if !p.since.IsZero() {
+					waits += sinceMark + p.since.UTC().Format(time.RFC3339) + ")"
+				}
 			}
 		}
 	}
