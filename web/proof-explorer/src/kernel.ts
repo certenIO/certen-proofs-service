@@ -124,8 +124,8 @@ export function fileName(hash: string, leg: number): string {
   return `certen-evidence-${hash.slice(0, 16)}-leg${leg}.json`;
 }
 
-/** The first version of @certen.io/proof-verify that knows such a file. */
-export const verifierVersion = '0.7.0';
+/** The first version of @certen.io/proof-verify that checks the file of every payment: one before it does not have the release that begins on 1 January 2027 at 18:00 UTC, and refuses what was decided from then on. */
+export const verifierVersion = '0.9.1';
 
 export const checkCommand = (hash: string, leg: number) => `npx --package @certen.io/proof-verify@${verifierVersion} certen-verify ${fileName(hash, leg)}`;
 

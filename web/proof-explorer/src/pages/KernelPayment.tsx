@@ -42,8 +42,8 @@ export function LegCard({ hash, leg, level, onDownload }: LegProps) {
           </Paragraph>
           <pre>{checkCommand(hash, leg.leg_index)}</pre>
           <Paragraph>
-            This needs version {verifierVersion} or newer of @certen.io/proof-verify. An older one, such as 0.6.0, does not know this kind of file and does not have
-            the program certen-verify: that says nothing about the payment. If npm answers that there is no version {verifierVersion}, it is not published yet. Keep
+            This needs version {verifierVersion} or newer of @certen.io/proof-verify. An older one refuses every payment whose outcome was decided on 1 January 2027 at
+            18:00 UTC or later, with the reason release_unknown, and one before 0.7.0 does not have the program certen-verify: neither says anything about the payment. If npm answers that there is no version {verifierVersion}, it is not published yet. Keep
             the file, it can be checked later just as well.
           </Paragraph>
           <Text type="secondary">
