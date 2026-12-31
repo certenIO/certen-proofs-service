@@ -65,9 +65,9 @@ test('the page gives each leg, the way to check it, and says that it proves noth
   assert.match(html, /Level 3 of 3/);
   assert.ok(html.includes('cd'.repeat(32)));
   assert.equal(html.split('Download the evidence file').length, 2, 'only a leg with accepted evidence has a file');
-  assert.ok(html.includes(`npx --package @certen.io/proof-verify@0.9.1 certen-verify certen-evidence-${hash.slice(0, 16)}-leg0.json`));
-  assert.match(html, /needs version 0\.9\.1 or newer of @certen\.io\/proof-verify\. An older one refuses every payment whose outcome was decided on 1 January 2027 at\s+18:00 UTC or later, with the reason release_unknown/);
-  assert.match(html, /no version 0\.9\.1, it is not published yet/);
+  assert.ok(html.includes(`npx --package @certen.io/proof-verify@0.9.2 certen-verify certen-evidence-${hash.slice(0, 16)}-leg0.json`));
+  assert.match(html, /needs version 0\.9\.2 or newer of @certen\.io\/proof-verify\. One before 0\.9\.1 refuses every payment whose outcome was decided on 1 January 2027 at\s+18:00 UTC or later, with the reason release_unknown/);
+  assert.match(html, /no version 0\.9\.2, it is not published yet/);
   assert.match(show([]), /names no legs/);
 });
 
